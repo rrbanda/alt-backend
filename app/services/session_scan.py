@@ -15,6 +15,7 @@ from starlette.concurrency import run_in_threadpool
 
 from app.config import settings
 from app.models.strategy import DeskScan
+from app.research import sec_yoy
 from app.research.decisions import Frozen, MarketEvent, Ref, digest, setup
 
 ID = "STRAT-001-PEAD"
@@ -168,25 +169,34 @@ def evaluate_batch(batch, snapshot, scope, mode):
 
 
 async def scan(db, user, body):
-    if body.strategyVersion != VERSION:
-        raise HTTPException(404, {"error": "UNKNOWN_STRATEGY_VERSION"})
-    batch, snapshot = await run_in_threadpool(load, body.session)
     mode = settings.TRADING_MODE.value
-    selections, evidence, incomplete = await run_in_threadpool(
-        evaluate_batch, batch, snapshot, user.scope, mode
-    )
+    if body.strategyVersion == sec_yoy.VERSION:
+        selections, evidence, count, reasons = await run_in_threadpool(
+            sec_yoy.scan, body.session, user.scope, mode
+        )
+        incomplete = True
+    elif body.strategyVersion == VERSION:
+        batch, snapshot = await run_in_threadpool(load, body.session)
+        selections, evidence, incomplete = await run_in_threadpool(
+            evaluate_batch, batch, snapshot, user.scope, mode
+        )
+        count = len(batch.events)
+        reasons = [batch.evidenceClass, "RESEARCH_ONLY"] + (
+            ["INCOMPLETE_INPUT_COVERAGE"] if incomplete else []
+        )
+    else:
+        raise HTTPException(404, {"error": "UNKNOWN_STRATEGY_VERSION"})
     now = datetime.now(UTC)
     id = str(uuid4())
     result = dict(
         scanId=id,
-        strategyVersion=VERSION,
+        strategyVersion=body.strategyVersion,
         session=body.session.isoformat(),
         status="COMPLETE",
         coverage="PARTIAL" if incomplete else "COMPLETE",
-        evaluated=len(batch.events),
+        evaluated=count,
         matched=len(selections),
-        reasonCodes=[batch.evidenceClass, "RESEARCH_ONLY"]
-        + (["INCOMPLETE_INPUT_COVERAGE"] if incomplete else []),
+        reasonCodes=reasons,
     )
     db.add(
         DeskScan(

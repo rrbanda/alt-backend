@@ -2,10 +2,25 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from uuid import uuid4
 from fastapi import HTTPException
 
 from app.brokers import alpaca_paper as paper
 from app.config import settings
+
+
+async def test_lost_ack_direct_lookup_never_needs_recent_page_or_resubmission(monkeypatch):
+    native=str(uuid4())
+    row=dict(id=native,client_order_id="leg")
+    monkeypatch.setattr(paper,"verify_account",AsyncMock())
+    read=AsyncMock(side_effect=[row,row|{"legs":[]}])
+    monkeypatch.setattr(paper,"read",read)
+    assert (await paper.matched_order(object(),"leg",None))["id"]==native
+    assert read.await_args_list[0].args==("/orders:by_client_order_id",{"client_order_id":"leg"})
+    assert read.await_args_list[1].args==(f"/orders/{native}",{"nested":"true"})
+    read.side_effect=[row]
+    with pytest.raises(HTTPException):
+        await paper.matched_order(object(),"leg","different")
 
 
 @pytest.mark.parametrize(

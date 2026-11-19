@@ -6,6 +6,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth import User, require_auth
+from app.brokers.alpaca_order_terms import profile_vetoes
 from app.config import settings
 from app.database import get_db
 from app.models.account import Account
@@ -66,7 +67,7 @@ async def list_capabilities(provider: str | None = None, planId: str | None = No
                  constraints=["No qualified provider binding."]) for c in projection_service.get_capabilities()]
     rows.append(dict(provider="ALPACA", planId=None, accountType="TAXABLE", jurisdiction="US",
                      mode="PAPER", task="paper_execution",status="NOT_VERIFIED",lastQualifiedAt=None,
-                     expiresAt=None,constraints=["Stop lifetime and partial-fill protection require qualification."]))
+                     expiresAt=None,constraints=profile_vetoes()))
     rows = [r for r in rows if all(v is None or r[k] == v for k, v in
                                    [("provider", provider), ("planId", planId), ("task", task)])]
     if cursor is not None:

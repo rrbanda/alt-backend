@@ -71,6 +71,7 @@ class Settings(BaseSettings):
     ALPACA_EXPECTED_ACCOUNT_NUMBER: str = ""
     ALPACA_DATA_FEED: Literal["iex", "sip"] = "iex"
     PEAD_SCAN_ARCHIVE: str = ""  # operator-mounted point-in-time session exports
+    SEC_YOY_ARCHIVE: str = ""  # date-keyed SEC quarterly EPS exports
     PEAD_RESEARCH_ARCHIVE: str = ""  # content-addressed datasets for the offline worker
     ALPACA_CONNECT_TIMEOUT_SECONDS: float = Field(default=3, gt=0, le=60)
     ALPACA_READ_TIMEOUT_SECONDS: float = Field(default=8, gt=0, le=120)
