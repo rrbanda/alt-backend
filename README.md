@@ -1,16 +1,14 @@
 # alt-backend
 
-Python FastAPI backend for the alt trading platform.
-Remote: `https://github.com/rrbanda/alt-backend.git`
+**Active investing, made deliberate.** alt-backend is the API server for a personal trading platform that connects your household's investment accounts, identifies post-earnings momentum opportunities, sizes them against your actual risk budget, and walks you through every step from signal to placed order — with a full audit trail.
 
-Requirements, contracts and skills live in `alpharadar-intelligence`.
-Read [AGENTS.md](https://github.com/rrbanda/alpharadar-intelligence/blob/main/AGENTS.md) before making any changes to this repository.
+It is designed for a single enrolled investor who wants to run a systematic, evidence-based approach to active investing alongside their retirement savings, without handing control to an algorithm. Every trade requires a human decision. Every number is derived from your actual account balances. The platform never guesses and never acts without you.
 
 ---
 
 ## Table of contents
 
-1. [What this is](#what-this-is)
+1. [Features](#features)
 2. [Tech stack](#tech-stack)
 3. [Project structure](#project-structure)
 4. [Quick start](#quick-start)
@@ -25,19 +23,34 @@ Read [AGENTS.md](https://github.com/rrbanda/alpharadar-intelligence/blob/main/AG
 
 ---
 
-## What this is
+## Features
 
-A spec-driven, agent-developed trading platform backend covering:
+**Portfolio view across all your accounts**
+Import holdings from taxable, IRA, Roth, and 401(k) accounts. The platform reconciles your full household picture — equity, bonds, cash — against a target allocation you confirm, not one it infers.
 
-- **Investment book** — holdings import, employer plan paycheck verification
-- **Household planner** — deterministic IRA/taxable rebalancing (no 401(k) order path)
-- **PEAD research** — post-earnings announcement drift signal evaluation and study registration
-- **Risk engine** — position sizing, fenced capacity reservation, drawdown gate
-- **Ticket lifecycle** — manual claim, gateway authorize, dispatch worker, fill reconciliation
-- **Decision surface** — read models, public capability projection, grounded chat
-- **Operations** — audit chain, diagnostics, reconciliation, settlement
+**Household rebalancing planner**
+When your allocation drifts beyond the threshold you set, the planner produces a deterministic exchange plan using only available IRA cash. It never touches taxable accounts unless you explicitly permit it, and it never creates a 401(k) order.
 
-Paper order submission uses a bracket order (`order_class=bracket`) giving a DAY entry limit and automatic GTC stop-loss. Actual submission is gated by `E04_PAPER_OBSERVATION_REQUIRED` until a full paper round-trip is observed.
+**Employer plan paycheck tracking**
+Import paycheck contribution lines from your 401(k) provider and verify that employee and employer contributions matched your election, fund by fund. Discrepancies are flagged and held for review.
+
+**PEAD signal discovery**
+The platform screens for Post-Earnings Announcement Drift: stocks where earnings came in above expectations and price action confirmed the signal over three sessions. Each candidate is sized against your actual funded equity and sector exposure before it becomes a trade proposal.
+
+**Risk-aware position sizing**
+Every proposed size is derived from your real account balances, risk fraction, sector cap, and existing reservations. Two concurrent requests for the same capacity resolve to exactly one winner. The platform shows the binding constraint — not a rounded guess.
+
+**Trade ticket lifecycle**
+A signal becomes a ticket. You claim it manually or authorize the gateway. Manual instructions never create a broker order. Gateway authorization requires your enrolled signing key, checks mode and identity, and commits an audit event before any broker call. Lost acknowledgments are recovered by querying the broker directly — never by resubmitting.
+
+**Alpaca paper integration**
+Connect your Alpaca paper account to read live positions, orders, and fills. When you're ready to submit, the platform uses a bracket order (DAY entry limit + automatic GTC stop-loss) so protection is in place from the moment your entry fills.
+
+**Immutable audit chain**
+Every material action — authorization, dispatch, fill, clearance — is appended to an RFC 8785 hash chain. The chain can be verified independently. No row is ever updated or deleted by the application.
+
+**Grounded chat**
+Ask questions about your open tickets and signals. The assistant cites only stored, verified decision records — it cannot change a size, override a risk limit, or grant authority.
 
 ---
 
@@ -396,4 +409,4 @@ Outstanding evidence required before capabilities can be promoted:
 | E08 | Production readiness | Deployed recovery drill |
 | E09 | External launch | Jurisdiction, buyer, authority reviewed |
 
-Deferred owner decisions (Q1–Q5) also gate specific capabilities — see `docs/04-delivery/pre-coding-start-gate.md` in `alpharadar-intelligence`.
+Deferred policy decisions (live trading authority, strategy freeze, preset allocation weights) also gate specific capabilities.
