@@ -119,6 +119,35 @@ async def test_curl_desk(engine):
             decision = await curl(endpoint, schema, 201, {"expectedRevision":1,"option":"KEEP"}, "keep")
             receipt = await curl("/plan-decisions/"+decision["decisionId"]+"/receipt","PlanReceipt")
             assert receipt["exchangeStatus"]=="NOT_REQUESTED" and receipt["eligiblePayroll"] is None
+            from examples.decision_packets import household as household_packet, trading
+            endpoint="/research/decision-replays"
+            schema={"type":"object","required":["decisionId","engineVersion","policyDigest","inputDigest","result"]}
+            for i,packet in enumerate([household_packet(),trading(),trading(True)]):
+                key=f"replay-{i}"
+                r=await curl(endpoint,schema,201,packet,key)
+                assert r["executionAuthority"]=="NONE"
+                if i:
+                    assert r["result"]["units"]==[49,20][i-1]
+                else:
+                    assert r["result"]["fundingCashAfterUsd"]=="5990.45"
+                assert r==await curl(endpoint,schema,201,packet,key)
+                await curl(endpoint,"ApiError",409,packet|{"asOf":"2026-05-06T21:00:00Z"},key)
+                resource=f"{endpoint}/{r['decisionId']}"
+                assert (await curl(resource,schema))["result"]==r["result"]
+                assert (await curl(resource+"/verification",{"type":"object"}))["matches"]
+                explanation=await curl(resource+"/explanation",{"type":"object"})
+                assert set(explanation)=={"evidenceKind","policyVersion","outcome","reasonCodes",
+                                          "binding","conditions","executionAuthority"}
+                assert explanation["outcome"]==r["result"]["outcome"]
+            import importlib.util
+            if importlib.util.find_spec("nautilus_trader"):
+                from app.research.decisions import Trading
+                from app.research.nautilus_replay import Tick, run
+                p1=trading(p1=True)
+                api=await curl(endpoint,schema,201,p1,"sim-parity")
+                tape=[Tick.model_validate(t) for t in json.loads(Path("examples/replay-quotes.json").read_text())]
+                simulated=run(Trading.model_validate(p1),tape)
+                assert simulated["decision"]=={k:v for k,v in api.items() if k!="decisionId"}
         finally:
             proc.terminate()
             await proc.wait()
