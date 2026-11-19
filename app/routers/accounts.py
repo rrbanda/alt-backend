@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth import User, require_auth
@@ -48,11 +48,8 @@ async def sync_account(
     user: User = Depends(require_auth),
     db: AsyncSession = Depends(get_db),
 ) -> AccountOut:
-    a = await account_service.request_sync(db, account_id)
-    return AccountOut(id=a.id, scope=a.scope, type=a.type, name=a.name,  # type: ignore[arg-type]
-                      broker_account_ref=a.broker_account_ref,
-                      sync_status=a.sync_status,  # type: ignore[arg-type]
-                      connected_at=a.connected_at, disconnected_at=a.disconnected_at)
+    await account_service.require_account(db, account_id, user.scope)
+    raise HTTPException(503, {"error": "BROKER_READ_UNAVAILABLE"})
 
 
 @router.post("/{account_id}/disconnect", response_model=AccountOut)
@@ -61,7 +58,7 @@ async def disconnect_account(
     user: User = Depends(require_auth),
     db: AsyncSession = Depends(get_db),
 ) -> AccountOut:
-    a = await account_service.disconnect_account(db, account_id)
+    a = await account_service.disconnect_account(db, account_id, user.scope)
     return AccountOut(id=a.id, scope=a.scope, type=a.type, name=a.name,  # type: ignore[arg-type]
                       broker_account_ref=a.broker_account_ref,
                       sync_status=a.sync_status,  # type: ignore[arg-type]
@@ -74,7 +71,8 @@ async def stage_evidence(
     user: User = Depends(require_auth),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
-    return {"status": "STAGED", "account_id": account_id}
+    await account_service.require_account(db, account_id, user.scope)
+    raise HTTPException(503, {"error": "EVIDENCE_STORAGE_UNAVAILABLE"})
 
 
 @router.get("/{account_id}/lots", response_model=list[TaxLotOut])
@@ -83,7 +81,7 @@ async def list_tax_lots(
     user: User = Depends(require_auth),
     db: AsyncSession = Depends(get_db),
 ) -> list[TaxLotOut]:
-    lots = await account_service.list_tax_lots(db, account_id)
+    lots = await account_service.list_tax_lots(db, account_id, user.scope)
     return [TaxLotOut(id=l.id, holding_id=l.holding_id, lot_date=l.lot_date,
                       quantity=l.quantity, cost_basis_per_share=l.cost_basis_per_share)
             for l in lots]
@@ -95,8 +93,5 @@ async def list_equity_history(
     user: User = Depends(require_auth),
     db: AsyncSession = Depends(get_db),
 ) -> list[HoldingOut]:
-    holdings = await account_service.list_equity_history(db, account_id)
-    return [HoldingOut(id=h.id, account_id=h.account_id, instrument_id=h.instrument_id,
-                       display_ticker=h.display_ticker, quantity=h.quantity,
-                       cost_basis_per_share=h.cost_basis, classification=h.classification,
-                       as_of_utc=h.as_of_utc) for h in holdings]
+    await account_service.require_account(db, account_id, user.scope)
+    raise HTTPException(503, {"error": "EQUITY_HISTORY_UNAVAILABLE"})

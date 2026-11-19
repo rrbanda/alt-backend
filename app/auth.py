@@ -1,16 +1,12 @@
+"""WP-1: single enrolled owner, scope-bound short-lived desk assertions.
+
+The publisher credential is accepted exclusively by the publication route.
+The backend never treats browser cookies as owner or transaction signatures.
 """
-Authentication dependency.
-
-Validates NextAuth JWT (from cookie or Authorization header) or X-API-Key.
-Never compares secrets with ==. Anonymous routes skip this dependency.
-"""
-
-from __future__ import annotations
-
-import secrets
 from dataclasses import dataclass
+import secrets
 
-from fastapi import Depends, HTTPException, Request, status
+from fastapi import Depends, Header, HTTPException
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jose import JWTError, jwt
 
@@ -19,55 +15,38 @@ from app.config import settings
 _bearer = HTTPBearer(auto_error=False)
 
 
-@dataclass
+@dataclass(frozen=True)
 class User:
     id: str
     email: str | None
-    scope: str  # = settings.gate_scope for the deployment
+    scope: str
 
 
-async def require_auth(
-    request: Request,
-    credentials: HTTPAuthorizationCredentials | None = Depends(_bearer),
-) -> User:
-    """Resolve the caller from JWT or API key. Raises 401 on failure."""
-    token: str | None = None
-
-    # 1. Bearer token
-    if credentials:
-        token = credentials.credentials
-
-    # 2. X-API-Key
-    api_key = request.headers.get("X-API-Key")
-    if api_key and settings.AGENT_API_KEY:
-        if secrets.compare_digest(api_key, settings.AGENT_API_KEY):
-            return User(id="agent", email=None, scope=settings.gate_scope)
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED,
-                            detail={"error": "INVALID_API_KEY", "message": "Invalid API key."})
-
-    # 3. NextAuth session cookie
-    if not token:
-        cookie = request.cookies.get("next-auth.session-token") or \
-                 request.cookies.get("__Secure-next-auth.session-token")
-        if cookie:
-            token = cookie
-
-    if not token:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED,
-                            detail={"error": "UNAUTHORIZED", "message": "Authentication required."})
-
-    if not settings.NEXTAUTH_SECRET:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED,
-                            detail={"error": "AUTH_NOT_CONFIGURED",
-                                    "message": "Auth not configured."})
-
+def require_auth(credentials: HTTPAuthorizationCredentials | None = Depends(_bearer)) -> User:
+    if not credentials:
+        raise HTTPException(401, {"error": "UNAUTHENTICATED"})
+    if not all((settings.NEXTAUTH_SECRET, settings.OWNER_SUBJECT, settings.INSTALLATION_ID,
+                settings.DESK_ISSUER, settings.DESK_AUDIENCE)):
+        raise HTTPException(503, {"error": "OWNER_IDENTITY_UNAVAILABLE"})
     try:
-        payload = jwt.decode(token, settings.NEXTAUTH_SECRET, algorithms=["HS256"])
-        return User(
-            id=payload.get("sub", ""),
-            email=payload.get("email"),
-            scope=settings.gate_scope,
-        )
-    except JWTError:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED,
-                            detail={"error": "INVALID_TOKEN", "message": "Invalid token."})
+        claims = jwt.decode(credentials.credentials, settings.NEXTAUTH_SECRET, algorithms=["HS256"],
+                            issuer=settings.DESK_ISSUER, audience=settings.DESK_AUDIENCE,
+                            options={"require_exp": True, "require_iat": True, "require_sub": True})
+        import time
+        if not claims["iat"] <= time.time() < claims["exp"] or claims["exp"]-claims["iat"] > 300:
+            raise ValueError("invalid assertion lifetime")
+    except (JWTError, ValueError, TypeError):
+        raise HTTPException(401, {"error": "INVALID_ASSERTION"}) from None
+    if (claims["sub"] != settings.OWNER_SUBJECT or claims.get("scope") != settings.gate_scope
+            or claims.get("mode") != settings.TRADING_MODE.value):
+        raise HTTPException(403, {"error": "FORBIDDEN"})
+    return User(claims["sub"], None, settings.gate_scope)
+
+
+def require_publisher(key: str | None = Header(None, alias="X-API-Key"),
+                      credentials: HTTPAuthorizationCredentials | None = Depends(_bearer)) -> User:
+    supplied = key or (credentials.credentials if credentials else "")
+    if not (settings.INSTALLATION_ID and settings.AGENT_API_KEY and supplied
+            and secrets.compare_digest(supplied.encode(), settings.AGENT_API_KEY.encode())):
+        raise HTTPException(403, {"error": "PUBLISHER_REQUIRED"})
+    return User("briefing-publisher", None, settings.gate_scope)

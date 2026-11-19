@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth import User, require_auth
@@ -18,7 +18,9 @@ async def list_audit_events(
 ) -> list[dict]:
     from sqlalchemy import select
     from app.models.audit import AuditEvent
-    q = select(AuditEvent).where(AuditEvent.scope == (scope or user.scope))
+    if scope is not None and scope != user.scope:
+        raise HTTPException(403, {"error": "FORBIDDEN"})
+    q = select(AuditEvent).where(AuditEvent.scope == user.scope)
     result = await db.execute(q.order_by(AuditEvent.sequence).limit(100))
     events = result.scalars().all()
     return [{"id": str(e.id), "scope": e.scope, "sequence": e.sequence,
@@ -35,8 +37,10 @@ async def verify_audit_range(
     user: User = Depends(require_auth),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
+    if scope is not None and scope != user.scope:
+        raise HTTPException(403, {"error": "FORBIDDEN"})
     ok, detail = await verify_chain_range(
-        db, scope=scope or user.scope,
+        db, scope=user.scope,
         from_sequence=from_sequence, to_sequence=to_sequence,
     )
     return {"verified": ok, "detail": detail}

@@ -17,6 +17,7 @@ from typing import Any
 
 import rfc8785
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.audit import AuditChainHead, AuditEvent
@@ -75,25 +76,18 @@ async def append_audit_event(
     Locks the chain head row for update to prevent concurrent head advancement.
     A rolled-back append does not advance the head.
     """
-    # Lock or create the head row for this scope
+    # SELECT FOR UPDATE cannot lock an absent first row. The unique index
+    # serializes two first writers; do not race an ordinary INSERT.
+    await session.execute(insert(AuditChainHead).values(
+        scope=scope, latest_sequence=0, latest_hash="GENESIS",
+        updated_at=_now_utc(),
+    ).on_conflict_do_nothing(index_elements=["scope"]))
     result = await session.execute(
         select(AuditChainHead)
         .where(AuditChainHead.scope == scope)
         .with_for_update()
     )
-    head = result.scalar_one_or_none()
-
-    if head is None:
-        # First event in scope
-        head = AuditChainHead(
-            scope=scope,
-            latest_sequence=0,
-            latest_hash="GENESIS",
-            latest_event_id=None,
-            updated_at=_now_utc(),
-        )
-        session.add(head)
-        await session.flush()  # get id; still in caller's transaction
+    head = result.scalar_one()
 
     next_seq = head.latest_sequence + 1
     prev_hash = head.latest_hash
@@ -166,9 +160,20 @@ async def verify_chain_range(
     if not events:
         return False, f"No events found in scope {scope!r} from seq {from_sequence}"
 
-    expected_prev = "GENESIS" if from_sequence == 1 else None  # caller anchors for mid-range
+    head = await session.scalar(select(AuditChainHead).where(AuditChainHead.scope == scope))
+    if not head or from_sequence < 1 or events[-1].sequence != (
+        head.latest_sequence if to_sequence is None else to_sequence
+    ):
+        return False, "Incomplete audit range"
+    expected_prev = "GENESIS" if from_sequence == 1 else await session.scalar(
+        select(AuditEvent.event_hash).where(AuditEvent.scope == scope,
+                                           AuditEvent.sequence == from_sequence - 1))
+    if not expected_prev:
+        return False, "Missing previous event"
 
-    for evt in events:
+    for sequence, evt in enumerate(events, start=from_sequence):
+        if evt.sequence != sequence:
+            return False, "Missing audit event"
         if expected_prev is not None and evt.prev_hash != expected_prev:
             return (
                 False,
@@ -202,4 +207,6 @@ async def verify_chain_range(
             )
         expected_prev = evt.event_hash
 
+    if events[-1].sequence == head.latest_sequence and expected_prev != head.latest_hash:
+        return False, "Audit head mismatch"
     return True, f"Chain verified: {len(events)} event(s) in scope {scope!r}"

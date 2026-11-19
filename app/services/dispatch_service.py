@@ -1,122 +1,117 @@
-"""
-Dispatch worker — WP06.
+"""BT1. A durable attempt is never reclaimed, even after a crash before send."""
 
-X5/BT1: DISPATCH_STARTED committed (new session) BEFORE adapter call.
-Crash after DISPATCH_STARTED → UNKNOWN. Never redispatch on lease expiry.
-Recovery: reads native orders, matches fills, appends receipt.
-"""
-
-from __future__ import annotations
-
-import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.brokers.port import BrokerPort
+from app.brokers.fake import FakeBroker
+from app.brokers.port import BrokerPort, LimitWithStop
+from app.config import settings
 from app.database import async_session_factory
 from app.models.order import OrderProjection, OrderWalEvent
-from app.models.ticket import Ticket, TicketLeg
+from app.models.ticket import TicketClaim, TicketLeg
+from app.services import ticket_service as tickets
 
 
 async def dispatch_intent(
     intent_leg_id: str,
     broker: BrokerPort,
     scope: str,
+    *,
+    sessions: async_sessionmaker[AsyncSession] = async_session_factory,
 ) -> None:
-    """
-    Dispatch one leg intent.
-
-    Opens a NEW session (independent of route session), commits DISPATCH_STARTED,
-    then calls broker outside any DB transaction (X5).
-    A failed local commit produces zero broker I/O.
-    """
-    # Step 1: Commit DISPATCH_STARTED in an independent session (X5)
-    async with async_session_factory() as dispatch_session:
-        # Fetch the leg and projection
-        leg_result = await dispatch_session.execute(
-            select(TicketLeg).where(TicketLeg.id == intent_leg_id)
+    # Allowlist a concrete offline implementation only. No adapter can self-certify.
+    if settings.ENVIRONMENT != "test" or type(broker) is not FakeBroker:
+        tickets.deny("ADAPTER_UNQUALIFIED", 403)
+    async with sessions.begin() as db:
+        gate = await tickets.locked_gate(db, scope)
+        ticket_id = await db.scalar(
+            select(TicketLeg.ticket_id).where(TicketLeg.id == intent_leg_id)
         )
-        leg = leg_result.scalar_one_or_none()
-        if not leg:
+        if not ticket_id:
             return
-
-        proj_result = await dispatch_session.execute(
-            select(OrderProjection).where(OrderProjection.leg_id == intent_leg_id)
+        t = await tickets.get_ticket(db, ticket_id, scope, lock=True)
+        legs = await tickets.get_ticket_legs(db, t.id, scope, lock=True)
+        proj = await db.scalar(
+            select(OrderProjection).where(OrderProjection.leg_id == intent_leg_id).with_for_update()
         )
-        proj = proj_result.scalar_one_or_none()
         if not proj or proj.status != "INTENT":
             return
-
-        # Fetch ticket for instrument details
-        from app.models.ticket import Ticket as T
-        ticket_result = await dispatch_session.execute(
-            select(T).where(T.id == leg.ticket_id)
+        if gate != "OPEN":
+            tickets.deny("TRADING_GATE_CLOSED", 403)
+        claim = await db.get(TicketClaim, ticket_id)
+        if (
+            not claim
+            or claim.scope != scope
+            or claim.channel != "GATEWAY"
+            or t.status != "AUTHORIZED"
+            or t.channel != "GATEWAY"
+        ):
+            tickets.deny("NO_GATEWAY_AUTHORITY")
+        manifest = await tickets.checked_manifest(db, t, legs)
+        if claim.manifest != manifest.decode():
+            tickets.deny("MANIFEST_CHANGED")
+        await tickets.verify_signer(
+            db, claim.actor, scope, claim.enrolled_key_id, claim.signature_hex, manifest
         )
-        ticket = ticket_result.scalar_one_or_none()
-        if not ticket:
-            return
-
-        # Append DISPATCH_STARTED WAL — commit this BEFORE broker call (X5)
-        wal_started = OrderWalEvent(
-            scope=scope,
-            leg_id=intent_leg_id,
-            event_type="DISPATCH_STARTED",
-            recorded_at=datetime.now(timezone.utc),
+        leg = legs[0]
+        history = (
+            await db.scalars(select(OrderWalEvent).where(OrderWalEvent.leg_id == leg.id))
+        ).all()
+        if (
+            len(history) != 1
+            or history[0].event_type != "INTENT"
+            or history[0].scope != scope
+            or history[0].quantity != leg.quantity
+            or history[0].price != t.bound_price
+        ):
+            tickets.deny("INTENT_ALREADY_ATTEMPTED_OR_INVALID")
+        if not (leg.broker_account_ref and t.entry_tif and t.stop_tif and t.manifest_digest):
+            tickets.deny("TICKET_BINDINGS_MISSING")
+        order = LimitWithStop(
+            leg.id,
+            scope,
+            leg.account_id,
+            leg.broker_account_ref,
+            t.instrument_id,
+            leg.side,
+            leg.quantity,
+            t.bound_price,
+            t.stop_price,
+            t.entry_tif,
+            t.stop_tif,
+            t.manifest_digest,
         )
-        dispatch_session.add(wal_started)
-        proj.status = "DISPATCHED"
-        proj.updated_at = datetime.now(timezone.utc)
+        db.add(OrderWalEvent(scope=scope, leg_id=leg.id, event_type="DISPATCH_STARTED"))
+        # Crashing after this commit (even before send) leaves an honest UNKNOWN.
+        proj.status = "UNKNOWN"
+        proj.updated_at = datetime.now(UTC)
 
-        await dispatch_session.commit()  # Known successful commit before broker I/O
-
-    # Step 2: Call broker OUTSIDE any DB transaction
-    broker_ref: str | None = None
+    # No DB transaction held. Cannot reach this line on failed/uncertain commit.
     try:
-        broker_ref = broker.submit_order(
-            leg_id=intent_leg_id,
-            instrument_id=ticket.instrument_id,
-            side="BUY",
-            quantity=leg.quantity,
-            limit_price=ticket.bound_price,
-        )
+        ref = broker.submit_order(order)
     except Exception:
-        # Crash / timeout after DISPATCH_STARTED: status is UNKNOWN (BT1)
-        async with async_session_factory() as err_session:
-            proj_r = await err_session.execute(
-                select(OrderProjection).where(OrderProjection.leg_id == intent_leg_id)
-            )
-            p = proj_r.scalar_one_or_none()
-            if p:
-                p.status = "UNKNOWN"
-                p.updated_at = datetime.now(timezone.utc)
-            wal_unknown = OrderWalEvent(
+        ref = None
+    async with sessions.begin() as db:
+        # WAL insert will need the leg's FK lock. Take it before the projection
+        # lock, in the same order as a competing dispatch worker.
+        await db.scalar(
+            select(TicketLeg.id)
+            .where(TicketLeg.id == intent_leg_id)
+            .with_for_update(read=True, key_share=True)
+        )
+        proj = await db.scalar(
+            select(OrderProjection).where(OrderProjection.leg_id == intent_leg_id).with_for_update()
+        )
+        db.add(
+            OrderWalEvent(
                 scope=scope,
                 leg_id=intent_leg_id,
-                event_type="UNKNOWN",
-                recorded_at=datetime.now(timezone.utc),
+                event_type="ACK" if ref else "UNKNOWN",
+                broker_ref=ref,
             )
-            err_session.add(wal_unknown)
-            await err_session.commit()
-        return
-
-    # Step 3: Record broker acknowledgment in a new transaction
-    async with async_session_factory() as ack_session:
-        proj_r = await ack_session.execute(
-            select(OrderProjection).where(OrderProjection.leg_id == intent_leg_id)
         )
-        p = proj_r.scalar_one_or_none()
-        if p:
-            p.broker_ref = broker_ref
-            p.updated_at = datetime.now(timezone.utc)
-
-        wal_ack = OrderWalEvent(
-            scope=scope,
-            leg_id=intent_leg_id,
-            event_type="FILL",
-            broker_ref=broker_ref,
-            recorded_at=datetime.now(timezone.utc),
-        )
-        ack_session.add(wal_ack)
-        await ack_session.commit()
+        if proj and proj.status == "UNKNOWN" and ref:
+            proj.status, proj.broker_ref = "ACKNOWLEDGED", ref
+            proj.updated_at = datetime.now(UTC)

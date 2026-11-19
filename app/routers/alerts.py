@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.auth import User, require_auth
+from app.auth import User, require_auth, require_publisher
 from app.database import get_db
 from app.schemas.alerts import AlertOut, BriefingIn, BriefingOut, NotificationPrefsIn, NotificationPrefsOut
 from app.services import alert_service
@@ -30,14 +30,13 @@ async def acknowledge_alert(alert_id: str, user: User = Depends(require_auth),
 
 @router.get("/notification-preferences", response_model=NotificationPrefsOut)
 async def get_notification_prefs(user: User = Depends(require_auth)) -> NotificationPrefsOut:
-    return NotificationPrefsOut(scope=user.scope, email_enabled=False, alert_types=[])
+    raise HTTPException(503, {"error": "NOTIFICATION_PREFERENCES_UNAVAILABLE"})
 
 
 @router.put("/notification-preferences", response_model=NotificationPrefsOut)
 async def update_notification_prefs(body: NotificationPrefsIn,
                                      user: User = Depends(require_auth)) -> NotificationPrefsOut:
-    return NotificationPrefsOut(scope=user.scope, email_enabled=body.email_enabled,
-                                alert_types=body.alert_types)
+    raise HTTPException(503, {"error": "NOTIFICATION_PREFERENCES_UNAVAILABLE"})
 
 
 @router.get("/briefings", response_model=list[BriefingOut])
@@ -50,7 +49,7 @@ async def list_briefings(user: User = Depends(require_auth),
 
 
 @router.post("/briefings", response_model=BriefingOut, status_code=201)
-async def publish_briefing(body: BriefingIn, user: User = Depends(require_auth),
+async def publish_briefing(body: BriefingIn, user: User = Depends(require_publisher),
                             db: AsyncSession = Depends(get_db)) -> BriefingOut:
     b = await alert_service.publish_briefing(db, user.scope, body.title, body.body, user.id)
     return BriefingOut(id=b.id, title=b.title, body=b.body,
@@ -60,6 +59,6 @@ async def publish_briefing(body: BriefingIn, user: User = Depends(require_auth),
 @router.get("/briefings/{briefing_id}", response_model=BriefingOut)
 async def get_briefing(briefing_id: str, user: User = Depends(require_auth),
                         db: AsyncSession = Depends(get_db)) -> BriefingOut:
-    b = await alert_service.get_briefing(db, briefing_id)
+    b = await alert_service.get_briefing(db, briefing_id, user.scope)
     return BriefingOut(id=b.id, title=b.title, body=b.body,
                        published_at=b.published_at, publisher_id=b.publisher_id)

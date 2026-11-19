@@ -38,6 +38,9 @@ class Settings(BaseSettings):
     # --- Auth ---
     NEXTAUTH_SECRET: str = ""  # required for authenticated routes; liveness exempt
     AGENT_API_KEY: str = ""
+    OWNER_SUBJECT: str = ""
+    DESK_ISSUER: str = "alpharadar-desk"
+    DESK_AUDIENCE: str = "alt-backend"
 
     # --- Operational mode (CONFIG.md) ---
     TRADING_MODE: TradingMode = TradingMode.PAPER

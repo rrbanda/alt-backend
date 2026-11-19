@@ -1,8 +1,17 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
+from decimal import Decimal
 
-from sqlalchemy import BigInteger, CheckConstraint, DateTime, ForeignKey, Numeric, String, UniqueConstraint
+from sqlalchemy import (
+    BigInteger,
+    CheckConstraint,
+    DateTime,
+    ForeignKey,
+    Numeric,
+    String,
+    UniqueConstraint,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import Base
@@ -10,12 +19,25 @@ from app.database import Base
 _NUMERIC = Numeric(38, 18)
 
 _WAL_EVENT_TYPES = (
-    "INTENT", "DISPATCH_STARTED", "FILL", "PARTIAL_FILL",
-    "REJECT", "UNKNOWN", "BUST", "CORRECTION",
+    "INTENT",
+    "DISPATCH_STARTED",
+    "ACK",
+    "FILL",
+    "PARTIAL_FILL",
+    "REJECT",
+    "UNKNOWN",
+    "BUST",
+    "CORRECTION",
 )
 _ORDER_STATUSES = (
-    "INTENT", "DISPATCHED", "FILLED", "PARTIAL_FILL",
-    "REJECTED", "UNKNOWN", "CANCELLED",
+    "INTENT",
+    "DISPATCHED",
+    "ACKNOWLEDGED",
+    "FILLED",
+    "PARTIAL_FILL",
+    "REJECTED",
+    "UNKNOWN",
+    "CANCELLED",
 )
 
 
@@ -36,13 +58,14 @@ class OrderWalEvent(Base):
         ForeignKey("ticket_legs.id", ondelete="RESTRICT"), nullable=False, index=True
     )
     event_type: Mapped[str] = mapped_column(String(32), nullable=False)
-    quantity: Mapped[object | None] = mapped_column(_NUMERIC, nullable=True)   # unit: shares
-    price: Mapped[object | None] = mapped_column(_NUMERIC, nullable=True)      # unit: USD/share
+    quantity: Mapped[object | None] = mapped_column(_NUMERIC, nullable=True)  # unit: shares
+    price: Mapped[object | None] = mapped_column(_NUMERIC, nullable=True)  # unit: USD/share
     broker_ref: Mapped[str | None] = mapped_column(String(256), nullable=True)
-    fee: Mapped[object | None] = mapped_column(_NUMERIC, nullable=True)        # unit: USD
+    fee: Mapped[object | None] = mapped_column(_NUMERIC, nullable=True)  # unit: USD
     recorded_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), nullable=False,
-        default=lambda: datetime.now(timezone.utc),
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(UTC),
     )
 
 
@@ -63,7 +86,7 @@ class OrderProjection(Base):
         ForeignKey("ticket_legs.id", ondelete="RESTRICT"), nullable=False, unique=True
     )
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="INTENT")
-    confirmed_quantity: Mapped[object] = mapped_column(_NUMERIC, nullable=False, default=0)
+    confirmed_quantity: Mapped[Decimal] = mapped_column(_NUMERIC, nullable=False, default=0)
     broker_ref: Mapped[str | None] = mapped_column(String(256), nullable=True)
     protection_status: Mapped[str | None] = mapped_column(String(32), nullable=True)
     reconciliation_status: Mapped[str | None] = mapped_column(String(32), nullable=True)
