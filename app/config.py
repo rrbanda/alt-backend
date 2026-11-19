@@ -70,6 +70,8 @@ class Settings(BaseSettings):
     ALPACA_BASE_URL: str = "https://paper-api.alpaca.markets"
     ALPACA_EXPECTED_ACCOUNT_NUMBER: str = ""
     ALPACA_DATA_FEED: Literal["iex", "sip"] = "iex"
+    PEAD_SCAN_ARCHIVE: str = ""  # operator-mounted point-in-time session exports
+    PEAD_RESEARCH_ARCHIVE: str = ""  # content-addressed datasets for the offline worker
     ALPACA_CONNECT_TIMEOUT_SECONDS: float = Field(default=3, gt=0, le=60)
     ALPACA_READ_TIMEOUT_SECONDS: float = Field(default=8, gt=0, le=120)
     ALPACA_ORDER_LIMIT: int = Field(default=500, ge=1, le=500)

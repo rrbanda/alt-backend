@@ -1,0 +1,52 @@
+# Trading backend: dependency order and acceptance
+
+AR-001/002/003/004/006; ADR-0001/0002, DEC-05/08/15/17/21. A real order is accepted
+only under its actual channel and execution environment. Apply migration `0008`.
+
+| Order | Work and current status | Acceptance |
+|---|---|---|
+| 1 | Strategy identity and market inputs. Reference registry and bounded read-only archive intake implemented; vendor rights, universe/session integrity and original EPS vintages still need E02 qualification. | Discover the ID/version via `/strategies`. No archive is `503`, incomplete observations are partial, genuine zero matches are possible. |
+| 2 | Historical eligibility. Development trial registration, isolated Nautilus worker, report and execution trace implemented. Multi-event portfolio simulation, trial comparison, walk-forward, locked holdout and independent DEC-15 review remain. | Register a content digest, reproduce development fills and costs; a single completed trial cannot become `PAPER_ELIGIBLE`. |
+| 3 | Discovery. Session scan, paginated run history, scoped watchlist and inline five-condition evidence implemented. | The setup evaluator is shared with the replay engine. Retries preserve the scan ID; corrected archive bytes produce distinct evidence. |
+| 4 | Actionable preflight. Reference sizing exists; production issuance still needs a qualified strategy, approved regime and exposure policy, reconciled settled cash, independent current quote and durable capacity reservations. | Fresh next-session T1/T2/T3, blocked stale/over-cap and cross-account cases. Research match yields `409`, never an executable ticket. |
+| 5 | Placement. Existing exclusive manual/gateway claims and durable dispatch exercised in the isolated test profile. Enable real manual instructions only after step 4; broker submission additionally requires E04/E06 and an enrolled human grant. | Exact account, digest, signer, expiry, limit and stop terms; one claim wins. If the supported order form cannot satisfy the two lifetimes, keep it unsupported. |
+| 6 | Observations. Existing Alpaca paper account/orders/positions/fill reads; scoped receipt now uses the bound account and matched native order, with nullable unconfirmed fills. Full stream/reconnect ingestion, corrections, fees and independent protective coverage remain. | Unknown acceptance retains capacity; no resubmit. External orders must not acquire a strategy ticket merely by symbol. |
+| 7 | Exit and settlement. Development simulation exercises entry, stop and closed-trade P&L. Real exits need Q1/Q5 ownership/stop arbitration, durable closeout and reconciled settlement. | A partial stop reduces the eligible exit size; no duplicate sale, and a missed cutoff never implies a fill. |
+| 8 | Deployment and proof. Schedule archive ingestion and research workers, rehearse loss of ACK/restart, run credentialed paper conformance. Live is a separately qualified IBKR capability. | Persist the E02–E06 evidence records and operator sign-off per capability; no broker write as part of CI. |
+
+## Running the research path
+
+Set `PEAD_SCAN_ARCHIVE` to a read-only directory containing `YYYY-MM-DD.json`.
+The JSON shape is `Batch` in `app/services/session_scan.py`: a session date,
+source reference, evidence class, coverage flag and an array of market events.
+Each event supplies comparable EPS vintages, release time, eligible-instrument flag,
+historical capitalization, and aligned completed regular-session instrument/SPY bars.
+The runner evaluates five setup conditions on each event at its observation time.
+An operator export is an input, not a qualification or endorsement. Test-fixture
+exports are rejected outside a test deployment. `POST /trading/scans` evaluates a
+bounded batch before responding and records the result atomically with its intent key.
+
+For development backtests install `.[research]` in the worker. Mount the same read-only
+`PEAD_RESEARCH_ARCHIVE` in the API and worker. A development dataset is
+`{ "packet": …, "ticks": […] }` per `app/research/trial_worker.py`, stored as
+`<sha256 of exact file bytes>.json`. The request binds that digest, the frozen
+PEAD policy digest (`policyDigest` in the reference replay), a unique trial name and
+`window: DEVELOPMENT`. Run `python -m app.research.trial_worker` per queued job with
+the same DB, scope and mode and without broker credentials. Poll `/backtests/{id}`,
+then `/research-reports/{evidenceId}`; `/backtests/{id}/trace` exposes the private
+simulated fills and ending ledger. Do not count it in forward-paper performance.
+
+## Verify through HTTP
+
+With the local `TEST_DATABASE_URL` described in `desk-curl.md`:
+
+```sh
+python -m pip install -e '.[dev,research]'
+python -m pytest -q tests/surface/test_curl_desk.py tests/research/test_session_scans.py tests/tickets
+```
+
+The curl journey starts at a freshly migrated database, reads catalog/scan/signal IDs,
+inspects evidence, attempts ticket preparation and checks the specific qualification
+block. The separate development path starts a worker process, reads the returned
+report and trace, and checks the independently calculated −268.50 USD sample ledger.
+Neither the scan nor the simulation proves a broker order occurred.

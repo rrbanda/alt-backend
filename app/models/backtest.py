@@ -2,7 +2,16 @@ from __future__ import annotations
 
 from datetime import date, datetime, timezone
 
-from sqlalchemy import CheckConstraint, Date, DateTime, ForeignKey, Numeric, String
+from sqlalchemy import (
+    JSON,
+    CheckConstraint,
+    Date,
+    DateTime,
+    ForeignKey,
+    Numeric,
+    String,
+    UniqueConstraint,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import Base
@@ -27,10 +36,26 @@ class Backtest(Base):
     date_range_end: Mapped[date] = mapped_column(Date, nullable=False)
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="PENDING")
     gross_return: Mapped[object | None] = mapped_column(_NUMERIC, nullable=True)  # unit: USD
-    net_return: Mapped[object | None] = mapped_column(_NUMERIC, nullable=True)    # unit: USD
-    net_r: Mapped[object | None] = mapped_column(_NUMERIC, nullable=True)         # unit: fraction
+    net_return: Mapped[object | None] = mapped_column(_NUMERIC, nullable=True)  # unit: USD
+    net_r: Mapped[object | None] = mapped_column(_NUMERIC, nullable=True)  # unit: fraction
     report_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), nullable=False,
+        DateTime(timezone=True),
+        nullable=False,
         default=lambda: datetime.now(timezone.utc),
     )
+
+
+class ResearchTrial(Base):
+    __tablename__ = "research_trials"
+    __table_args__ = (
+        UniqueConstraint("scope", "mode", "registry_id", name="uq_scoped_trial_registry"),
+    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    scope: Mapped[str] = mapped_column(String(256))
+    mode: Mapped[str] = mapped_column(String(8))
+    registry_id: Mapped[str] = mapped_column(String(256))
+    terms: Mapped[dict] = mapped_column(JSON)
+    state: Mapped[str] = mapped_column(String(32))
+    report: Mapped[dict | None] = mapped_column(JSON)
+    trace: Mapped[dict | None] = mapped_column(JSON)
