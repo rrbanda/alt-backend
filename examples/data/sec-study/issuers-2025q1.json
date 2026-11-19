@@ -1,0 +1,7 @@
+{
+  "filings": [
+    {"cik":"0000789019","symbol":"MSFT","accession":"0000950170-25-061046","filed":"2025-04-30","form":"10-Q","tag":"us-gaap:EarningsPerShareDiluted","unit":"USD/shares","quarter":"Q3","reportEnd":"2025-03-31","facts":[{"start":"2025-01-01","end":"2025-03-31","val":"3.46"},{"start":"2024-01-01","end":"2024-03-31","val":"2.94"}]},
+    {"cik":"0001652044","symbol":"GOOGL","accession":"0001652044-25-000043","filed":"2025-04-25","form":"10-Q","tag":"us-gaap:EarningsPerShareDiluted","unit":"USD/shares","quarter":"Q1","reportEnd":"2025-03-31","facts":[{"start":"2025-01-01","end":"2025-03-31","val":"2.81"},{"start":"2024-01-01","end":"2024-03-31","val":"1.89"}]},
+    {"cik":"0001018724","symbol":"AMZN","accession":"0001018724-25-000036","filed":"2025-05-02","form":"10-Q","tag":"us-gaap:EarningsPerShareDiluted","unit":"USD/shares","quarter":"Q1","reportEnd":"2025-03-31","facts":[{"start":"2025-01-01","end":"2025-03-31","val":"1.59"},{"start":"2024-01-01","end":"2024-03-31","val":"0.98"}]}
+  ]
+}
