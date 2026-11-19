@@ -38,14 +38,39 @@ def _snapshots(scope: str) -> Select[RiskSnapshot]:
     )
 
 
-@router.get("", response_model=RiskSnapshotOut)
+@router.get("", operation_id="getRisk")
 async def get_risk(
-    user: User = Depends(require_auth), db: AsyncSession = Depends(get_db)
-) -> RiskSnapshotOut:
-    snap = await db.scalar(_snapshots(user.scope).limit(1))
-    if snap is None:
-        raise HTTPException(503, {"error": "NO_RISK_SNAPSHOT"})
-    return _observation(snap)
+    accountId: str, user: User = Depends(require_auth), db: AsyncSession = Depends(get_db)
+):
+    from datetime import UTC, datetime
+    from hashlib import sha256
+
+    from app.brokers import alpaca_paper as alpaca
+    from app.services.account_service import require_account
+
+    account = await require_account(db, accountId, user.scope)
+    alpaca.assert_binding(account)
+    balance = await alpaca.read("/account")
+    alpaca.check_identity(balance, account.broker_account_ref)
+    if balance.get("currency") != "USD":
+        alpaca.fail("NON_USD_ACCOUNT")
+    equity = alpaca.amount(balance.get("equity"))
+    observed = datetime.now(UTC)
+    return dict(
+        snapshotId=sha256(f"{account.id}:{observed}:{equity}".encode()).hexdigest(),
+        accountId=account.id,
+        mode="PAPER",
+        observedAt=observed,
+        coverage="PARTIAL",
+        decision="BLOCK",
+        regime="UNKNOWN",
+        reasons=["SETTLED_CASH_UNCONFIRMED", "EXPOSURE_AND_REGIME_UNQUALIFIED"],
+        fundedEquityUsd=equity,
+        settledCashUsd=None,
+        reservedUsd=None,
+        portfolioHeatFraction=None,
+        sectorLimits=[],
+    )
 
 
 @router.get("/history", response_model=list[RiskSnapshotOut])

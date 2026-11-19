@@ -54,5 +54,5 @@ async def test_owner_and_publisher_boundaries(db, monkeypatch):
         assert own.json()["filledUnits"] is None
         page = await c.get("/api/v1/orders", params={"accountId": "mine"}, headers=owner)
         assert [x["orderId"] for x in page.json()["items"]] == ["o-mine"]
-        assert (await c.get("/api/v1/positions", headers=owner)).status_code == 503
+        assert (await c.get("/api/v1/positions?accountId=mine", headers=owner)).status_code == 503
         assert (await c.post("/api/v1/controls/freeze", headers=owner)).json()["gate_status"] == "FROZEN"

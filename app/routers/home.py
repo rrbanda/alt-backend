@@ -64,6 +64,9 @@ async def list_capabilities(provider: str | None = None, planId: str | None = No
                  jurisdiction=c["jurisdiction"], mode="LIVE" if c["task"] == "live_trading" else "PAPER",
                  task=c["task"], status=c["status"], lastQualifiedAt=None, expiresAt=None,
                  constraints=["No qualified provider binding."]) for c in projection_service.get_capabilities()]
+    rows.append(dict(provider="ALPACA", planId=None, accountType="TAXABLE", jurisdiction="US",
+                     mode="PAPER", task="paper_execution",status="NOT_VERIFIED",lastQualifiedAt=None,
+                     expiresAt=None,constraints=["Stop lifetime and partial-fill protection require qualification."]))
     rows = [r for r in rows if all(v is None or r[k] == v for k, v in
                                    [("provider", provider), ("planId", planId), ("task", task)])]
     if cursor is not None:

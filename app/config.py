@@ -56,6 +56,8 @@ class Settings(BaseSettings):
     ALPACA_KEY_ID: str = ""
     ALPACA_SECRET_KEY: str = ""
     ALPACA_BASE_URL: str = "https://paper-api.alpaca.markets"
+    ALPACA_EXPECTED_ACCOUNT_NUMBER: str = ""
+    ALPACA_DATA_FEED: Literal["iex", "sip"] = "iex"
 
     IBKR_GATEWAY_HOST: str = "localhost"
     IBKR_GATEWAY_PORT_LIVE: int = 5000
