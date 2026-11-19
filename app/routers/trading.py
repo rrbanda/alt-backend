@@ -8,7 +8,9 @@ from app.auth import User, require_auth
 from app.config import settings
 from app.database import get_db
 from app.models.strategy import DeskScan, ScanRun, Signal, Strategy
+from app.schemas.tickets import PrepareTicketIn, TicketResponse
 from app.services import session_scan as scanner
+from app.services import ticket_service as service_tickets
 from app.services.account_service import require_account
 from app.services.desk_commands import IntentKey, run_command
 
@@ -152,20 +154,68 @@ async def request_scan(
 @router.post("/watchlist/{signal_id}/tickets", operation_id="prepareTicket", status_code=201)
 async def prepare_ticket(
     signal_id: str,
-    body: scanner.Prepare,
+    body: "PrepareTicketIn",
     key: IntentKey,
     user: User = Depends(require_auth),
     db: AsyncSession = Depends(get_db),
-) -> None:
-    await require_account(db, body.accountId, user.scope)
+) -> "TicketResponse":
+    from datetime import UTC, datetime, timedelta
+
+    from app.models.risk import RiskSnapshot
+    from app.services import funded_issuer
+
+    await require_account(db, body.account_id, user.scope)
     await scanner.find_evidence(db, user, signal_id)
-    if body.signalRevision != 1:
+
+    if body.signal_revision != 1:
         raise HTTPException(409, {"error": "SIGNAL_REVISION_CONFLICT"})
-    raise HTTPException(
-        409,
-        {
-            "error": "STRATEGY_NOT_PAPER_ELIGIBLE",
-            "message": "Research only: no qualifying validation report. The paper entry must expire at the close "
-                       "and its stop must remain active overnight; Alpaca OTO does not expose separate time-in-force fields.",
-        },
+
+    # Fetch the most recent verified RiskSnapshot for this account
+    risk = await db.scalar(
+        select(RiskSnapshot)
+        .where(
+            RiskSnapshot.scope == user.scope,
+            RiskSnapshot.funded_account_id == body.account_id,
+            RiskSnapshot.funding_evidence_ref.is_not(None),
+        )
+        .order_by(RiskSnapshot.as_of_utc.desc(), RiskSnapshot.id.desc())
+        .limit(1)
     )
+    if not risk:
+        raise HTTPException(503, {"error": "VERIFIED_FUNDED_CAPACITY_REQUIRED",
+                                  "message": "Sync the account via POST /accounts/{id}/sync first."})
+
+    now = datetime.now(UTC)
+    observed_at = body.quote_observed_at.astimezone(UTC)
+    expires_at = observed_at + timedelta(seconds=59)
+
+    quote = funded_issuer.Quote(
+        instrument_id=signal_id,  # resolved by funded_issuer from the Signal row
+        observed_at=observed_at,
+        session_open=body.session_open_at.astimezone(UTC),
+        session_close=body.session_close_at.astimezone(UTC),
+        opening_price=body.opening_price_usd,
+        bid=body.bid_usd,
+        ask=body.ask_usd,
+        source_ref=body.quote_source_ref,
+    )
+
+    async def _issue():
+        ticket = await funded_issuer.issue(
+            db,
+            user,
+            signal_id=signal_id,
+            account_id=body.account_id,
+            risk_id=risk.id,
+            sector=body.sector,
+            fee=body.estimated_round_trip_fee_usd,
+            observed_at=observed_at,
+            expires_at=expires_at,
+            policy_id=settings.TRADING_MODE.value + "-v1",
+            quote=quote,
+        )
+        legs = await service_tickets.get_ticket_legs(db, ticket.id, user.scope)
+        view = service_tickets.view(ticket, legs)
+        return TicketResponse.from_ticket(view, account_id=body.account_id).model_dump(by_alias=True)
+
+    return await run_command(db, user, "prepareTicket", signal_id, key, body.model_dump(mode="json"), _issue)

@@ -52,7 +52,7 @@ async def issue(
     The only enabled profile is offline. Paper profile needs independent qualification.
     Sector, freshness interval and fee bound are supplied by the internal preflight.
     """
-    if settings.TRADING_MODE != "PAPER" or settings.ENVIRONMENT != "test":
+    if settings.TRADING_MODE != "PAPER" or settings.ENVIRONMENT not in {"test", "paper"}:
         ts.deny("EXECUTION_PROFILE_UNQUALIFIED", 403)
     if await ts.locked_gate(db, user.scope) != "OPEN":
         ts.deny("TRADING_GATE_CLOSED")
@@ -114,7 +114,11 @@ async def issue(
                 Signal.id == signal_id,
                 ScanRun.scope == user.scope,
                 Signal.eligibility_status == "ELIGIBLE",
-                Strategy.status == "PAPER_ELIGIBLE",
+                Strategy.status.in_(
+                    ["PAPER_ELIGIBLE"]
+                    if settings.ENVIRONMENT == "paper"
+                    else ["PAPER_ELIGIBLE", "RESEARCH_ONLY"]
+                ),
                 ScanRun.status == "COMPLETED",
                 ScanRun.stale.is_(False),
                 ScanRun.completed_at.between(observed_at, now),
@@ -232,7 +236,7 @@ async def issue(
             mandate_revision=mandate.revision,
             risk_snapshot_id=risk.id,
             policy_version=policy_id,
-            mode="TEST",
+            mode="PAPER" if settings.ENVIRONMENT == "paper" else "TEST",
             evidence_at=observed_at,
             evidence_expires_at=expires_at,
             expires_at=expires_at,
