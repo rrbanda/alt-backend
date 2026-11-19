@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
 
-from sqlalchemy import Boolean, CheckConstraint, DateTime, ForeignKey, Numeric, String
+from sqlalchemy import JSON, Boolean, CheckConstraint, Date, DateTime, ForeignKey, Numeric, String
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import Base
@@ -32,3 +32,12 @@ class BookSnapshot(Base):
     control_total: Mapped[object | None] = mapped_column(_NUMERIC, nullable=True)  # unit: USD
     matched: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     superseded_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
+
+class ImportTerms(Base):
+    __tablename__ = "participant_import_terms"
+    id: Mapped[str] = mapped_column(ForeignKey("book_snapshots.id"), primary_key=True)
+    rows: Mapped[list] = mapped_column(JSON)
+    base: Mapped[str | None] = mapped_column(String(64))
+    source_ref: Mapped[str] = mapped_column(ForeignKey("participant_sources.id"))
+    observed: Mapped[date] = mapped_column(Date)

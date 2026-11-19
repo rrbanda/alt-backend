@@ -232,19 +232,26 @@ async def test_balance_comparison_http_and_scope(db: AsyncSession) -> None:
         response = await client.post(url, json=payload, headers=headers)
         assert response.status_code == 201, response.text
         comparison = response.json()
-        assert Decimal(comparison["differenceUsd"]["bond"]) == 6000
-        assert Decimal(comparison["differenceUsd"]["stock"]) == -6000
+        from app.models.employer_plan import PlanComparison
+        stored = await db.get(PlanComparison, comparison["comparisonId"])
+        assert Decimal(stored.result["differenceUsd"]["bond"]) == 6000
+        assert Decimal(stored.result["differenceUsd"]["stock"]) == -6000
         assert not comparison["options"] and comparison["missingEvidence"]
         assert (await client.post(url, json=payload, headers=headers)).json() == comparison
         selection = f"/plan-comparisons/{comparison['comparisonId']}/select"
-        assert (await client.post(selection)).status_code == 409
-        assert (await client.post("/employer-plans/p/imports")).status_code == 503
+        choice = {"expectedRevision": 1, "option": "CORRECT_NOW"}
+        assert (await client.post(selection, headers=headers, json=choice)).status_code == 409
+        assert (await client.post("/employer-plans/p/imports")).status_code == 422
         app.dependency_overrides[require_auth] = lambda: User("other", None, "another-scope")
         assert (await client.get("/employer-plans/p/menu")).status_code == 404
         assert (await client.get("/employer-plans/p/elections")).status_code == 404
         assert (await client.post(url, json=payload, headers=headers)).status_code == 404
-        assert (await client.post(selection)).status_code == 404
-        assert (await client.post("/employer-plans/p/imports")).status_code == 404
-        assert (await client.post("/plan-imports/missing/confirm")).status_code == 404
+        assert (await client.post(selection, headers=headers, json=choice)).status_code == 404
+        terms = dict(baseSnapshotId=None, sourceRef="doc", sourceDigest="a"*64,
+                     observedDate="2026-01-01", timezone="UTC", currency="USD", kind="FULL",
+                     cashTreatment="INCLUDED_IN_ROWS", controlTotalUsd="0", rows=[])
+        assert (await client.post("/employer-plans/p/imports", json=terms, headers=headers)).status_code == 404
+        assert (await client.post("/plan-imports/missing/confirm", json={"expectedRevision": 1},
+                                  headers=headers)).status_code == 404
         assert (await client.post("/plan-decisions/missing/evidence")).status_code == 404
         assert (await client.get("/plan-decisions/missing/receipt")).status_code == 404

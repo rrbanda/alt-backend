@@ -37,6 +37,7 @@ class Settings(BaseSettings):
 
     # --- Auth ---
     NEXTAUTH_SECRET: str = ""  # required for authenticated routes; liveness exempt
+    DESK_ASSERTION_SECRET: str = ""
     AGENT_API_KEY: str = ""
     OWNER_SUBJECT: str = ""
     DESK_ISSUER: str = "alpharadar-desk"

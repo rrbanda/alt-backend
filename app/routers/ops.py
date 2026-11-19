@@ -11,9 +11,13 @@ from app.services import ops_service
 router = APIRouter(tags=["operations"])
 
 
-@router.get("/diagnostics", response_model=list[DiagnosticOut])
-async def list_diagnostics(user: User = Depends(require_auth)) -> list[DiagnosticOut]:
-    return [DiagnosticOut(**d) for d in ops_service.get_diagnostics()]
+@router.get("/diagnostics", operation_id="listDiagnostics")
+async def list_diagnostics(user: User = Depends(require_auth), cursor: str | None = None):
+    if cursor is not None:
+        raise HTTPException(400, {"error": "INVALID_CURSOR"})
+    return dict(nextCursor=None, items=[dict(component=d["component"], state="UNKNOWN",
+                observedAt=d["checked_at"], lastSuccessfulAt=None, reasonCodes=["NO_CURRENT_PROBE"])
+                for d in ops_service.get_diagnostics()])
 
 
 @router.get("/reconciliations", response_model=list[ReconciliationOut])

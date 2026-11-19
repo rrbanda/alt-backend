@@ -25,11 +25,12 @@ class User:
 def require_auth(credentials: HTTPAuthorizationCredentials | None = Depends(_bearer)) -> User:
     if not credentials:
         raise HTTPException(401, {"error": "UNAUTHENTICATED"})
-    if not all((settings.NEXTAUTH_SECRET, settings.OWNER_SUBJECT, settings.INSTALLATION_ID,
+    secret = settings.DESK_ASSERTION_SECRET or settings.NEXTAUTH_SECRET
+    if not all((secret, settings.OWNER_SUBJECT, settings.INSTALLATION_ID,
                 settings.DESK_ISSUER, settings.DESK_AUDIENCE)):
         raise HTTPException(503, {"error": "OWNER_IDENTITY_UNAVAILABLE"})
     try:
-        claims = jwt.decode(credentials.credentials, settings.NEXTAUTH_SECRET, algorithms=["HS256"],
+        claims = jwt.decode(credentials.credentials, secret, algorithms=["HS256"],
                             issuer=settings.DESK_ISSUER, audience=settings.DESK_AUDIENCE,
                             options={"require_exp": True, "require_iat": True, "require_sub": True})
         import time
