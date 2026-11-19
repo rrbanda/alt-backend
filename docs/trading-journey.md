@@ -108,3 +108,27 @@ single OTO TIF cannot encode both lifetimes. Capabilities and ticket rejection e
 this limitation. For order observations with a missing ACK, look up the precommitted
 client order ID, then fetch its native order with nested legs under verified account
 identity. A failed lookup does not authorize retry or release capacity.
+
+## Capacity issuer and multi-issuer evidence (AR-002/004/006, BT3)
+
+Migration `0010` adds nullable, account-bound settled-cash and heat observations and a fee
+commitment per reservation. Null means unknown, including existing legacy rows. The internal
+`funded_issuer.issue` locks the gate then the funded account and rechecks the signal, quote,
+book, mandate, risk snapshot, active household commitments and fee reserve. It inserts a
+frozen ticket, leg, reservation and audit record in one caller-owned transaction. The internal
+test profile exercises this under contention and rollback; it does not supply verified
+production funding evidence or activate `prepareTicket` for a research-only scanner signal.
+
+Read-only selected-issuer SEC study (2025 spring filings): AAPL, MSFT, GOOGL and AMZN,
+four eligible EPS comparisons, average 20-session IEX price return relative to SPY
+`-0.002245417693269911` (fraction), no simulated orders. Input digest
+`bc894f878d43471e7c4f953307d32d89bc447cdd9100372e8b4ffe3dcc891f08`.
+To reproduce with an authorized Paper read environment:
+
+```sh
+python -m examples.sec_yoy_market_probe examples/data/sec-yoy/2025-05-02.json examples/data/sec-study/issuers-2025q1.json
+```
+
+This selected sample is not a locked holdout, a costed account-level return, or a passing
+strategy qualification. Entry/size/exit policy for STRAT-002 remains unapproved. The
+existing DAY/GTC requirement and no automatic retry rule remain binding on all adapters.
