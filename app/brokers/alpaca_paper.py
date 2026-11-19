@@ -73,7 +73,8 @@ def _fetch(path, params, origin, version):
     )
     client._session.trust_env = False
     client._retry = 0
-    client._session.request = partial(client._session.request, timeout=(3, 8))
+    client._session.request = partial(client._session.request, timeout=(
+        settings.ALPACA_CONNECT_TIMEOUT_SECONDS, settings.ALPACA_READ_TIMEOUT_SECONDS))
 
     def decode_exact(response, **_):
         response.json = partial(response.json, parse_float=Decimal)
@@ -175,7 +176,7 @@ async def positions(account):
 
 async def history(account):
     await verify_account(account)
-    data = await read("/account/portfolio/history", {"period": "1M", "timeframe": "1D"})
+    data = await read("/account/portfolio/history", {"period": settings.ALPACA_HISTORY_PERIOD, "timeframe": "1D"})
     times, values = data.get("timestamp"), data.get("equity")
     if not isinstance(times, list) or not isinstance(values, list) or len(times) != len(values):
         fail()
@@ -215,7 +216,7 @@ async def instrument(identifier):
 
 
 async def recent_orders():
-    data = await read("/orders", {"status": "all", "nested": "true", "limit": 500}, shape=list)
+    data = await read("/orders", {"status": "all", "nested": "true", "limit": settings.ALPACA_ORDER_LIMIT}, shape=list)
     result = {}
     for parent in data:
         if not isinstance(parent, dict):
@@ -235,7 +236,7 @@ async def observations(account, cursor=None):
     if data.get("currency") != "USD":
         fail("NON_USD_ACCOUNT")
     orders = await recent_orders()
-    fill_params = {"page_size": 100, "direction": "desc"}
+    fill_params = {"page_size": settings.ALPACA_FILL_PAGE_SIZE, "direction": "desc"}
     if cursor:
         fill_params["page_token"] = cursor
     fills = await read("/account/activities/FILL", fill_params, shape=list)
@@ -277,7 +278,7 @@ async def observations(account, cursor=None):
                 )
                 for f in fills
             ],
-            nextFillCursor=fills[-1]["id"] if len(fills) == 100 else None,
+            nextFillCursor=fills[-1]["id"] if len(fills) == settings.ALPACA_FILL_PAGE_SIZE else None,
         )
     except (KeyError, TypeError):
         fail()
