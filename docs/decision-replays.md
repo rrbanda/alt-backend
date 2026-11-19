@@ -4,7 +4,7 @@ AR-001/004/005/006; ADR-0001/0002. Evaluation is read-only with respect to the i
 book. Authenticated owner requests persist an immutable research artifact in PostgreSQL
 (migration `0006`): supplied observations, evaluation time, frozen reference policy,
 version and digests, measurements, reasons and outcome. These are additive research
-operations in the running OpenAPI, outside the pinned V1 release allowlist.
+operations in the canonical V1 contract since release `0.2.0`.
 
 With `DESK_TOKEN` from the normal desk assertion flow and a migrated running backend:
 

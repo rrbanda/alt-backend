@@ -19,7 +19,7 @@ from jsonschema import Draft202012Validator, FormatChecker
 @pytest.mark.asyncio
 async def test_curl_desk(engine):
     raw = Path("contracts/openapi.yaml").read_bytes()
-    assert sha256(raw).hexdigest() == "db95a3a85a0c2bf9f3ab81f9b3300fcef5ceb5692e410944d6047aee13697923"
+    assert sha256(raw).hexdigest() == "2ffc53163ee02fbbf548d140c72954002fb9f506f120425e365403dc260da5ed"
     spec = yaml.safe_load(raw)
     secret = secrets.token_urlsafe(40)
     with socket.socket() as sock:
@@ -121,7 +121,7 @@ async def test_curl_desk(engine):
             assert receipt["exchangeStatus"]=="NOT_REQUESTED" and receipt["eligiblePayroll"] is None
             from examples.decision_packets import household as household_packet, trading
             endpoint="/research/decision-replays"
-            schema={"type":"object","required":["decisionId","engineVersion","policyDigest","inputDigest","result"]}
+            schema="ReplayDecision"
             for i,packet in enumerate([household_packet(),trading(),trading(True)]):
                 key=f"replay-{i}"
                 r=await curl(endpoint,schema,201,packet,key)
@@ -133,12 +133,17 @@ async def test_curl_desk(engine):
                 assert r==await curl(endpoint,schema,201,packet,key)
                 await curl(endpoint,"ApiError",409,packet|{"asOf":"2026-05-06T21:00:00Z"},key)
                 resource=f"{endpoint}/{r['decisionId']}"
-                assert (await curl(resource,schema))["result"]==r["result"]
-                assert (await curl(resource+"/verification",{"type":"object"}))["matches"]
-                explanation=await curl(resource+"/explanation",{"type":"object"})
+                assert (await curl(resource,"ReplayStored"))["result"]==r["result"]
+                assert (await curl(resource+"/verification","ReplayVerification"))["matches"]
+                explanation=await curl(resource+"/explanation","ReplayExplanation")
                 assert set(explanation)=={"evidenceKind","policyVersion","outcome","reasonCodes",
                                           "binding","conditions","executionAuthority"}
                 assert explanation["outcome"]==r["result"]["outcome"]
+            stale=trading()
+            stale["quoteAt"]="2026-05-06T13:31:00Z"
+            blocked=await curl(endpoint,schema,201,stale,"stale-quote")
+            assert blocked["result"]["outcome"]=="BLOCKED"
+            assert "QUOTE_STALE_OR_UNAVAILABLE" in blocked["result"]["reasons"]
             import importlib.util
             if importlib.util.find_spec("nautilus_trader"):
                 from app.research.decisions import Trading
