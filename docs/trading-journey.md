@@ -72,3 +72,39 @@ apply inside the study scope and do not prove an operator has never seen a vendo
 
 Free earnings actuals sample: `examples/data/sec-edgar-aapl-eps-2024q2.json` contains one
 public filed diluted-EPS fact. It lacks analyst consensus and is not a scan archive.
+
+## STRAT-002-SEC-EPS-YOY.reference-v1 (AR-001/006)
+
+This separate discovery hypothesis compares current and year-ago quarterly GAAP
+diluted EPS from the same original 10-Q, using USD/share. Skip ambiguous contexts,
+Q4, amendments and YTD values. For a filing with only a date, the data becomes
+available at midnight NY time after the filing day. The CIK identifies the issuer;
+this is not yet a broker instrument binding. The baseline has no approved exit or sizing policy.
+
+Set `SEC_YOY_ARCHIVE` to an operator-mounted directory. For a first check use the supplied
+`examples/data/sec-yoy`, request a strategy scan for `2025-05-02`, and inspect the
+watchlist and evidence as above. Source: [Apple Q2 FY2025 statement](https://www.sec.gov/Archives/edgar/data/320193/000032019325000057/R2.htm).
+To prepare another research input from an SEC XBRL Company Concept download use
+`python -m app.research.sec_yoy CONCEPT.json SYMBOL ACCESSION REPORT_END` and store its
+output as `YYYY-MM-DD.json` by filing date. Check SEC fair-access requirements when downloading.
+
+SEC event-study backtests use the existing trial registration, worker and report API:
+use the SEC strategy ID/version, `digest(EVENT_POLICY)` from `app.research.sec_yoy`
+(digest function in `app.research.decisions`), and exact dataset-file digest.
+The `Dataset` schema in `app/research/sec_study.py` requires the accession-bound filings,
+exchange calendar and dated issuer/benchmark prices with source references. Measure from
+the first regular open after filing day to the 20th close relative to SPY. Gaps in the
+eligible cohort suppress the headline metric. No order ledger is produced by an event study.
+Real read-only check: `python -m examples.sec_yoy_market_probe` returned
+−0.060579686397592321 excess price return over May 5–June 2, 2025 for the one Apple example
+using historical IEX daily prices. No dividend adjustment, costs, cross-sectional
+coverage or strategy eligibility claim follows from that check.
+
+## Paper execution disposition (AR-002/003)
+
+Retain the DAY limit entry plus GTC protective stop requirement. A GTC entry cancelled
+by a scheduler changes the failure semantics and is not approved. Alpaca's documented
+single OTO TIF cannot encode both lifetimes. Capabilities and ticket rejection expose
+this limitation. For order observations with a missing ACK, look up the precommitted
+client order ID, then fetch its native order with nested legs under verified account
+identity. A failed lookup does not authorize retry or release capacity.

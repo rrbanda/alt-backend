@@ -6,6 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.auth import User, require_auth
 from app.database import get_db
 from app.models.backtest import ResearchTrial
+from app.research import sec_yoy
 from app.services import trial_registry as trials
 from app.services.desk_commands import IntentKey, run_command
 from app.services.session_scan import ID, REGISTRY
@@ -19,11 +20,13 @@ DB = Annotated[AsyncSession, Depends(get_db)]
 async def list_strategies(user: Owner, cursor: str | None = None):
     if cursor is not None:
         raise HTTPException(400, {"error": "INVALID_CURSOR"})
-    return dict(items=[REGISTRY], nextCursor=None)
+    return dict(items=[REGISTRY,sec_yoy.REGISTRY], nextCursor=None)
 
 
 @router.get("/strategies/{strategy_id}", operation_id="getStrategy")
 async def get_strategy(strategy_id: str, user: Owner):
+    if strategy_id==sec_yoy.ID:
+        return sec_yoy.REGISTRY
     if strategy_id != ID:
         raise HTTPException(404, {"error": "STRATEGY_NOT_FOUND"})
     return REGISTRY
@@ -54,9 +57,10 @@ async def get_backtest(backtest_id: str, user: Owner, db: DB):
 
 @router.get("/strategies/{strategy_id}/reports", operation_id="listResearchReports")
 async def list_research_reports(strategy_id: str, user: Owner, db: DB, cursor: str | None = None):
-    if strategy_id != ID:
+    if strategy_id not in {ID,sec_yoy.ID}:
         raise HTTPException(404, {"error": "STRATEGY_NOT_FOUND"})
-    q = trials.scoped(user).where(ResearchTrial.state == "COMPLETE")
+    version=sec_yoy.VERSION if strategy_id==sec_yoy.ID else REGISTRY["version"]
+    q = trials.scoped(user).where(ResearchTrial.state == "COMPLETE",ResearchTrial.terms["strategyVersion"].as_string()==version)
     if cursor is not None:
         if not await db.scalar(q.where(ResearchTrial.id == cursor)):
             raise HTTPException(400, {"error": "INVALID_CURSOR"})

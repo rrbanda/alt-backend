@@ -11,6 +11,7 @@ from starlette.concurrency import run_in_threadpool
 
 from app.config import settings
 from app.models.backtest import RegisteredWindow, ResearchTrial
+from app.research import sec_yoy
 from app.research.decisions import POLICY, Frozen, digest
 from app.services.session_scan import ID, VERSION
 
@@ -40,7 +41,10 @@ def read_dataset(expected):
 
 def view(t):
     return dict(
-        runId=t.id, strategyVersion=VERSION, status=t.state, evidenceId=t.id if t.report else None
+        runId=t.id,
+        strategyVersion=t.terms["strategyVersion"],
+        status=t.state,
+        evidenceId=t.id if t.report else None,
     )
 
 
@@ -51,9 +55,10 @@ def scoped(user):
 
 
 async def queue(db, user, strategy, request):
-    if strategy != ID or request.strategyVersion != VERSION:
+    versions = {ID: (VERSION, POLICY["PEAD"]), sec_yoy.ID: (sec_yoy.VERSION, sec_yoy.EVENT_POLICY)}
+    if strategy not in versions or request.strategyVersion != versions[strategy][0]:
         raise HTTPException(404, {"error": "STRATEGY_VERSION_NOT_FOUND"})
-    if request.parameterDigest != digest(POLICY["PEAD"]):
+    if request.parameterDigest != digest(versions[strategy][1]):
         raise HTTPException(409, {"error": "REFERENCE_POLICY_DIGEST_MISMATCH"})
     from app.research.register_study import lock_registry
 
@@ -70,6 +75,7 @@ async def queue(db, user, strategy, request):
             or window.id != named.id
             or window.phase != request.window
             or window.terms["parameterDigest"] != request.parameterDigest
+            or window.terms["strategyVersion"] != request.strategyVersion
         ):
             raise HTTPException(409, {"error": "REGISTERED_WINDOW_CONFLICT"})
         prev = window.terms["previous"]

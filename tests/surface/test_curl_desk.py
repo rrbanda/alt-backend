@@ -31,7 +31,8 @@ async def test_curl_desk(engine,tmp_path):
                 "ENVIRONMENT": "test", "TRADING_MODE": "PAPER", "BOT_MODE": "DISABLED",
                 "OWNER_SUBJECT": "desk-test", "DESK_ASSERTION_SECRET": secret,
                 "INSTALLATION_ID": "curl", "DESK_ISSUER": "fixture", "DESK_AUDIENCE": "fixture",
-                "PEAD_SCAN_ARCHIVE":str(tmp_path),"PEAD_RESEARCH_ARCHIVE":str(tmp_path)})
+                "PEAD_SCAN_ARCHIVE":str(tmp_path),"PEAD_RESEARCH_ARCHIVE":str(tmp_path),
+                "SEC_YOY_ARCHIVE":str(Path("examples/data/sec-yoy").resolve())})
         now = int(time.time())
         token = jwt.encode(dict(sub="desk-test", scope="test:curl", mode="PAPER", iss="fixture",
                                 aud="fixture", iat=now, exp=now+180), secret, algorithm="HS256")
@@ -122,6 +123,15 @@ async def test_curl_desk(engine,tmp_path):
             assert receipt["exchangeStatus"]=="NOT_REQUESTED" and receipt["eligiblePayroll"] is None
             from examples.decision_packets import household as household_packet, trading
             catalog=await curl("/strategies","StrategyPage")
+            yoy=next(s for s in catalog["items"] if s["strategyId"]=="STRAT-002-SEC-EPS-YOY")
+            yy=await curl("/trading/scans","Scan",202,dict(strategyVersion=yoy["version"],session="2025-05-02"),"sec-yoy")
+            assert yy["matched"]==1 and yy["coverage"]=="PARTIAL"
+            wy=await curl("/trading/watchlist?accountId="+a["accountId"],"Watchlist")
+            sy="/trading/watchlist/"+wy["items"][0]["signalId"]
+            ey=await curl(sy+"/evidence?accountId="+a["accountId"],"Evidence")
+            assert ey["conditions"][0]["measuredValue"]=="1.65" and ey["conditions"][0]["threshold"]=="1.53"
+            assert "0000320193-25-000057" in ey["citations"][0]
+            await curl(sy+"/tickets","ApiError",409,dict(accountId=a["accountId"],signalRevision=1),"sec-ticket")
             strategy=catalog["items"][0]
             assert await curl("/strategies/"+strategy["strategyId"],"Strategy")==strategy
             req=dict(strategyVersion=strategy["version"],session="2026-05-06")
@@ -136,7 +146,7 @@ async def test_curl_desk(engine,tmp_path):
             run=await curl("/trading/scans","Scan",202,req,"scan")
             assert run["evaluated"]==run["matched"]==1
             assert run==await curl("/trading/scans","Scan",202,req,"scan")
-            assert (await curl("/trading/scans","ScanPage"))["items"]==[run]
+            assert (await curl("/trading/scans","ScanPage"))["items"]==[run,yy]
             watch=await curl("/trading/watchlist?accountId="+a["accountId"],"Watchlist")
             candidate=watch["items"][0]
             assert candidate["eligibility"]=="RESEARCH_ONLY"
@@ -220,6 +230,35 @@ async def test_curl_desk(engine,tmp_path):
                 assert (await curl(prefix+"/reports","ResearchReportPage"))["items"]==[report]
                 trace=await curl("/backtests/"+completed["runId"]+"/trace","DevelopmentTrace")
                 assert trace==simulated and trace["endingUnits"]=="0"
+                from app.research.sec_yoy import EVENT_POLICY
+                from app.research.decisions import digest
+                from datetime import date,timedelta
+                filing=json.loads(Path("examples/data/sec-yoy/2025-05-02.json").read_text())["filings"][0]
+                day=date.fromisoformat(filing["filed"])
+                calendar=[]
+                while len(calendar)<21:
+                    if day.weekday()<5 and day.isoformat()!="2025-05-26":
+                        calendar.append(day.isoformat())
+                    day+=timedelta(days=1)
+                raw=json.dumps(dict(filings=[filing],sourceRef=filing["accession"],marketSourceRef="TEST_PRICES",
+                    calendar=calendar,prices=[dict(cik=filing["cik"],session=day,open="100",close="102",
+                    benchmarkOpen="200",benchmarkClose="202") for day in calendar])).encode()
+                sha=sha256(raw).hexdigest()
+                (tmp_path/(sha+".json")).write_bytes(raw)
+                path="/strategies/"+yoy["strategyId"]
+                terms=dict(strategyVersion=yoy["version"],datasetDigest=sha,parameterDigest=digest(EVENT_POLICY),
+                           trialRegistryId="sec-development",window="DEVELOPMENT")
+                accepted=await curl(path+"/backtests","Run",202,terms,"sec-trial")
+                worker=await asyncio.create_subprocess_exec(sys.executable,"-m","app.research.trial_worker",
+                    env={**os.environ,"DATABASE_URL":engine.url.render_as_string(hide_password=False),
+                    "ENVIRONMENT":"test","INSTALLATION_ID":"curl","TRADING_MODE":"PAPER","BOT_MODE":"DISABLED",
+                    "ALPACA_KEY_ID":"","ALPACA_SECRET_KEY":"","PEAD_RESEARCH_ARCHIVE":str(tmp_path)})
+                assert await worker.wait()==0
+                result=await curl("/backtests/"+accepted["runId"],"Run")
+                study=await curl("/research-reports/"+result["evidenceId"],"ResearchReport")
+                assert Decimal(study["gates"][0]["value"])==Decimal("0.01")
+                assert (await curl(path+"/reports","ResearchReportPage"))["items"]==[study]
+                assert (await curl(prefix+"/reports","ResearchReportPage"))["items"]==[report]
         finally:
             proc.terminate()
             await proc.wait()

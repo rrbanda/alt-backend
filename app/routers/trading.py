@@ -165,6 +165,7 @@ async def prepare_ticket(
         409,
         {
             "error": "STRATEGY_NOT_PAPER_ELIGIBLE",
-            "message": "This research signal has no qualified strategy report or execution profile.",
+            "message": "Research only: no qualifying validation report. The paper entry must expire at the close "
+                       "and its stop must remain active overnight; Alpaca OTO does not expose separate time-in-force fields.",
         },
     )
