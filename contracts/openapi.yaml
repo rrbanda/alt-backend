@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: AlphaRadar backend API
-  version: 0.2.0
+  version: 0.3.0
   description: "WP-1 contract candidate for AR-001–007. Reads and commands below are scoped\nto the authenticated\
     \ subject and authorized account. Mode is derived from the\ndeployment, never selected by a mutation. LIVE requires\
     \ separately qualified\nstrategy, broker, signer and operator authorization (Q1/Q2/Q5). Examples are\nfictional.\
@@ -27,6 +27,22 @@ tags:
 - name: Operations
 - name: Research replay
 paths:
+  /backtests/{id}/trace:
+    get:
+      operationId: getDevelopmentSimulationTrace
+      tags: [Strategy research]
+      summary: Read private simulated fills and the ending ledger of a scoped completed development trial
+      x-required-grant: owner
+      parameters:
+      - {in: path, name: id, required: true, schema: {$ref: '#/components/schemas/Id'}}
+      responses:
+        '200':
+          description: Simulated execution only; never broker execution evidence.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DevelopmentTrace'}
+        default: {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
   /research/decision-replays:
     post:
       tags:
@@ -3260,6 +3276,44 @@ components:
                   requestedUnits: '20'
                   verifiedFilledUnits: '12'
   schemas:
+    DevelopmentTrace:
+      type: object
+      additionalProperties: false
+      required: [evidenceKind, decision, fills, endingUnits, endingCashUsd, netRealizedUsd]
+      properties:
+        evidenceKind: {const: SYNTHETIC_NAUTILUS_SIMULATION}
+        decision:
+          type: object
+          required: [engineVersion, policyVersion, policyDigest, inputDigest, evidenceKind, executionAuthority, policy, result]
+          properties:
+            executionAuthority: {const: NONE}
+            evidenceKind: {const: USER_SUPPLIED_REPLAY}
+            engineVersion: {type: string}
+            policyVersion: {type: string}
+            inputDigest: {$ref: '#/components/schemas/Digest'}
+            policyDigest: {$ref: '#/components/schemas/Digest'}
+            policy: {type: object}
+            result:
+              anyOf:
+              - {$ref: '#/components/schemas/ReplaySize'}
+              - {$ref: '#/components/schemas/ReplayBlocked'}
+              - {$ref: '#/components/schemas/ReplaySetup'}
+        fills:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [side, units, price, atNs, feeUsd]
+            properties:
+              side: {enum: [BUY, SELL]}
+              units: {$ref: '#/components/schemas/Amount'}
+              price: {$ref: '#/components/schemas/Amount'}
+              atNs: {type: string, pattern: '^[0-9]+$'}
+              feeUsd: {$ref: '#/components/schemas/Amount'}
+        endingUnits: {$ref: '#/components/schemas/Decimal'}
+        endingCashUsd: {$ref: '#/components/schemas/Decimal'}
+        netRealizedUsd:
+          anyOf: [{$ref: '#/components/schemas/Decimal'}, {type: 'null'}]
     ReplayBalance:
       properties:
         account:

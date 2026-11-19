@@ -1,8 +1,18 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
-from sqlalchemy import Boolean, CheckConstraint, DateTime, ForeignKey, Numeric, String, Text
+from sqlalchemy import (
+    JSON,
+    Boolean,
+    CheckConstraint,
+    Date,
+    DateTime,
+    ForeignKey,
+    Numeric,
+    String,
+    Text,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import Base
@@ -26,7 +36,8 @@ class Strategy(Base):
     description: Mapped[str] = mapped_column(Text, nullable=False, default="")
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="RESEARCH_ONLY")
     created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), nullable=False,
+        DateTime(timezone=True),
+        nullable=False,
         default=lambda: datetime.now(timezone.utc),
     )
 
@@ -67,10 +78,24 @@ class Signal(Base):
     )
     instrument_id: Mapped[str] = mapped_column(String(128), nullable=False)
     display_ticker: Mapped[str] = mapped_column(String(32), nullable=False)
-    sue: Mapped[object] = mapped_column(_NUMERIC, nullable=False)                      # unit: std devs
-    entry_reference_price: Mapped[object] = mapped_column(_NUMERIC, nullable=False)   # unit: USD/share
-    stop_price: Mapped[object] = mapped_column(_NUMERIC, nullable=False)              # unit: USD/share
-    proposed_bound: Mapped[object] = mapped_column(_NUMERIC, nullable=False)          # unit: USD/share
+    sue: Mapped[object] = mapped_column(_NUMERIC, nullable=False)  # unit: std devs
+    entry_reference_price: Mapped[object] = mapped_column(
+        _NUMERIC, nullable=False
+    )  # unit: USD/share
+    stop_price: Mapped[object] = mapped_column(_NUMERIC, nullable=False)  # unit: USD/share
+    proposed_bound: Mapped[object] = mapped_column(_NUMERIC, nullable=False)  # unit: USD/share
     session_window: Mapped[str] = mapped_column(String(32), nullable=False)
     eligibility_status: Mapped[str] = mapped_column(String(32), nullable=False)
     ineligibility_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class DeskScan(Base):
+    __tablename__ = "desk_scans"
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    scope: Mapped[str] = mapped_column(String(256), index=True)
+    mode: Mapped[str] = mapped_column(String(8))
+    session: Mapped[date] = mapped_column(Date)
+    created: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    result: Mapped[dict] = mapped_column(JSON)
+    selections: Mapped[list] = mapped_column(JSON)
+    evidence: Mapped[dict] = mapped_column(JSON)

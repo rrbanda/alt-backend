@@ -348,4 +348,6 @@ async def test_http_owner_authorization_and_replay(
         assert result.status_code == 202 and result.json()["status"] == "AUTHORIZED"
         assert (await client.post(path, headers=headers, json=body)).json() == result.json()
         receipt = await client.get("/tickets/ticket/receipt", headers=headers)
-        assert receipt.json()["status"] == "INTENT"
+        assert receipt.json()["state"] == "PENDING"
+        assert receipt.json()["evidenceKind"] == "LOCAL_DISPATCH_INTENT"
+        assert receipt.json()["verifiedFilledUnits"] is None

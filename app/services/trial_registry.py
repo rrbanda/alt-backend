@@ -1,0 +1,77 @@
+from hashlib import sha256
+from pathlib import Path
+from typing import Annotated, Literal
+from uuid import uuid4
+
+from fastapi import HTTPException
+from pydantic import Field
+from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert
+from starlette.concurrency import run_in_threadpool
+
+from app.config import settings
+from app.models.backtest import ResearchTrial
+from app.research.decisions import POLICY, Frozen, digest
+from app.services.session_scan import ID, VERSION
+
+Hash = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+
+
+class Request(Frozen):
+    strategyVersion: str
+    datasetDigest: Hash
+    parameterDigest: Hash
+    trialRegistryId: str = Field(min_length=1, max_length=256)
+    window: Literal["DEVELOPMENT", "WALK_FORWARD", "LOCKED_HOLDOUT"]
+
+
+def read_dataset(expected):
+    if not settings.PEAD_RESEARCH_ARCHIVE:
+        raise HTTPException(503, {"error": "RESEARCH_ARCHIVE_UNAVAILABLE"})
+    try:
+        with (Path(settings.PEAD_RESEARCH_ARCHIVE) / (expected + ".json")).open("rb") as f:
+            raw = f.read(16 * 1024 * 1024 + 1)
+    except OSError:
+        raise HTTPException(404, {"error": "DATASET_NOT_FOUND"}) from None
+    if len(raw) > 16 * 1024 * 1024 or sha256(raw).hexdigest() != expected:
+        raise HTTPException(409, {"error": "DATASET_DIGEST_MISMATCH"})
+    return raw
+
+
+def view(t):
+    return dict(
+        runId=t.id, strategyVersion=VERSION, status=t.state, evidenceId=t.id if t.report else None
+    )
+
+
+def scoped(user):
+    return select(ResearchTrial).where(
+        ResearchTrial.scope == user.scope, ResearchTrial.mode == settings.TRADING_MODE.value
+    )
+
+
+async def queue(db, user, strategy, request):
+    if strategy != ID or request.strategyVersion != VERSION:
+        raise HTTPException(404, {"error": "STRATEGY_VERSION_NOT_FOUND"})
+    if request.window != "DEVELOPMENT":
+        raise HTTPException(409, {"error": "PREREGISTERED_WINDOW_REQUIRED"})
+    if request.parameterDigest != digest(POLICY["PEAD"]):
+        raise HTTPException(409, {"error": "REFERENCE_POLICY_DIGEST_MISMATCH"})
+    await run_in_threadpool(read_dataset, request.datasetDigest)
+    terms = request.model_dump()
+    await db.execute(
+        insert(ResearchTrial)
+        .values(
+            id=str(uuid4()),
+            scope=user.scope,
+            mode=settings.TRADING_MODE.value,
+            registry_id=request.trialRegistryId,
+            terms=terms,
+            state="QUEUED",
+        )
+        .on_conflict_do_nothing(constraint="uq_scoped_trial_registry")
+    )
+    row = await db.scalar(scoped(user).where(ResearchTrial.registry_id == request.trialRegistryId))
+    if row.terms != terms:
+        raise HTTPException(409, {"error": "REGISTERED_TRIAL_CONFLICT"})
+    return view(row)

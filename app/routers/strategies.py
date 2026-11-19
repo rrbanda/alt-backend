@@ -1,70 +1,89 @@
-from __future__ import annotations
+from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth import User, require_auth
 from app.database import get_db
-from app.models.strategy import ScanRun, Strategy
-from app.schemas.research import BacktestOut, ResearchReportOut, StrategyOut
+from app.models.backtest import ResearchTrial
+from app.services import trial_registry as trials
+from app.services.desk_commands import IntentKey, run_command
+from app.services.session_scan import ID, REGISTRY
 
 router = APIRouter(tags=["strategies"])
+Owner = Annotated[User, Depends(require_auth)]
+DB = Annotated[AsyncSession, Depends(get_db)]
 
 
-@router.get("/strategies", response_model=list[StrategyOut])
-async def list_strategies(
-    user: User = Depends(require_auth), db: AsyncSession = Depends(get_db)
-) -> list[StrategyOut]:
-    result = await db.execute(
-        select(Strategy)
-        .where(Strategy.id.in_(select(ScanRun.strategy_id).where(ScanRun.scope == user.scope)))
-        .order_by(Strategy.created_at.desc())
+@router.get("/strategies", operation_id="listStrategies")
+async def list_strategies(user: Owner, cursor: str | None = None):
+    if cursor is not None:
+        raise HTTPException(400, {"error": "INVALID_CURSOR"})
+    return dict(items=[REGISTRY], nextCursor=None)
+
+
+@router.get("/strategies/{strategy_id}", operation_id="getStrategy")
+async def get_strategy(strategy_id: str, user: Owner):
+    if strategy_id != ID:
+        raise HTTPException(404, {"error": "STRATEGY_NOT_FOUND"})
+    return REGISTRY
+
+
+@router.post("/strategies/{strategy_id}/backtests", operation_id="requestBacktest", status_code=202)
+async def request_backtest(
+    strategy_id: str, body: trials.Request, key: IntentKey, user: Owner, db: DB
+):
+    return await run_command(
+        db,
+        user,
+        "requestBacktest",
+        strategy_id,
+        key,
+        body.model_dump(),
+        lambda: trials.queue(db, user, strategy_id, body),
     )
-    return [StrategyOut.model_validate(s, from_attributes=True) for s in result.scalars()]
 
 
-@router.get("/strategies/{strategy_id}", response_model=StrategyOut)
-async def get_strategy(
-    strategy_id: str, user: User = Depends(require_auth), db: AsyncSession = Depends(get_db)
-) -> StrategyOut:
-    result = await db.execute(
-        select(Strategy).where(
-            Strategy.id == strategy_id,
-            Strategy.id.in_(select(ScanRun.strategy_id).where(ScanRun.scope == user.scope)),
+@router.get("/backtests/{backtest_id}", operation_id="getBacktest")
+async def get_backtest(backtest_id: str, user: Owner, db: DB):
+    row = await db.scalar(trials.scoped(user).where(ResearchTrial.id == backtest_id))
+    if row is None:
+        raise HTTPException(404, {"error": "RUN_NOT_FOUND"})
+    return trials.view(row)
+
+
+@router.get("/strategies/{strategy_id}/reports", operation_id="listResearchReports")
+async def list_research_reports(strategy_id: str, user: Owner, db: DB, cursor: str | None = None):
+    if strategy_id != ID:
+        raise HTTPException(404, {"error": "STRATEGY_NOT_FOUND"})
+    q = trials.scoped(user).where(ResearchTrial.state == "COMPLETE")
+    if cursor is not None:
+        if not await db.scalar(q.where(ResearchTrial.id == cursor)):
+            raise HTTPException(400, {"error": "INVALID_CURSOR"})
+        q = q.where(ResearchTrial.id > cursor)
+    rows = (await db.scalars(q.order_by(ResearchTrial.id).limit(101))).all()
+    return dict(
+        items=[r.report for r in rows[:100]], nextCursor=rows[99].id if len(rows) > 100 else None
+    )
+
+
+@router.get("/research-reports/{report_id}", operation_id="getEvidenceReport")
+async def get_evidence_report(report_id: str, user: Owner, db: DB):
+    row = await db.scalar(
+        trials.scoped(user).where(ResearchTrial.id == report_id, ResearchTrial.state == "COMPLETE")
+    )
+    if not row:
+        raise HTTPException(404, {"error": "REPORT_NOT_FOUND"})
+    return row.report
+
+
+@router.get("/backtests/{backtest_id}/trace", operation_id="getDevelopmentSimulationTrace")
+async def get_trial_trace(backtest_id: str, user: Owner, db: DB):
+    row = await db.scalar(
+        trials.scoped(user).where(
+            ResearchTrial.id == backtest_id, ResearchTrial.state == "COMPLETE"
         )
     )
-    s = result.scalar_one_or_none()
-    if not s:
-        raise HTTPException(404, {"error": "STRATEGY_NOT_FOUND"})
-    return StrategyOut.model_validate(s, from_attributes=True)
-
-
-@router.post("/strategies/{strategy_id}/backtests", response_model=BacktestOut, status_code=202)
-async def request_backtest(
-    strategy_id: str,
-    user: User = Depends(require_auth),
-    db: AsyncSession = Depends(get_db),
-) -> BacktestOut:
-    raise HTTPException(503, {"error": "QUALIFIED_BACKTEST_RUNNER_UNAVAILABLE"})
-
-
-@router.get("/backtests/{backtest_id}", response_model=BacktestOut)
-async def get_backtest(
-    backtest_id: str, user: User = Depends(require_auth), db: AsyncSession = Depends(get_db)
-) -> BacktestOut:
-    raise HTTPException(503, {"error": "SCOPED_BACKTEST_RECORDS_UNAVAILABLE"})
-
-
-@router.get("/strategies/{strategy_id}/reports", response_model=list[ResearchReportOut])
-async def list_research_reports(
-    strategy_id: str, user: User = Depends(require_auth), db: AsyncSession = Depends(get_db)
-) -> list[ResearchReportOut]:
-    raise HTTPException(503, {"error": "SCOPED_RESEARCH_REPORTS_UNAVAILABLE"})
-
-
-@router.get("/research-reports/{report_id}", response_model=ResearchReportOut)
-async def get_evidence_report(
-    report_id: str, user: User = Depends(require_auth), db: AsyncSession = Depends(get_db)
-) -> ResearchReportOut:
-    raise HTTPException(503, {"error": "SCOPED_RESEARCH_REPORTS_UNAVAILABLE"})
+    if not row or not row.trace:
+        raise HTTPException(404, {"error": "TRIAL_TRACE_NOT_FOUND"})
+    return row.trace

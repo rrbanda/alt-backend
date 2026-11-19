@@ -17,9 +17,9 @@ from jsonschema import Draft202012Validator, FormatChecker
 
 
 @pytest.mark.asyncio
-async def test_curl_desk(engine):
+async def test_curl_desk(engine,tmp_path):
     raw = Path("contracts/openapi.yaml").read_bytes()
-    assert sha256(raw).hexdigest() == "2ffc53163ee02fbbf548d140c72954002fb9f506f120425e365403dc260da5ed"
+    assert sha256(raw).hexdigest() == "01b297b5fe649de16f07124b08158200b280ca0942b59520563a7f90f02e1769"
     spec = yaml.safe_load(raw)
     secret = secrets.token_urlsafe(40)
     with socket.socket() as sock:
@@ -30,7 +30,8 @@ async def test_curl_desk(engine):
                 **os.environ, "DATABASE_URL": engine.url.render_as_string(hide_password=False),
                 "ENVIRONMENT": "test", "TRADING_MODE": "PAPER", "BOT_MODE": "DISABLED",
                 "OWNER_SUBJECT": "desk-test", "DESK_ASSERTION_SECRET": secret,
-                "INSTALLATION_ID": "curl", "DESK_ISSUER": "fixture", "DESK_AUDIENCE": "fixture"})
+                "INSTALLATION_ID": "curl", "DESK_ISSUER": "fixture", "DESK_AUDIENCE": "fixture",
+                "PEAD_SCAN_ARCHIVE":str(tmp_path),"PEAD_RESEARCH_ARCHIVE":str(tmp_path)})
         now = int(time.time())
         token = jwt.encode(dict(sub="desk-test", scope="test:curl", mode="PAPER", iss="fixture",
                                 aud="fixture", iat=now, exp=now+180), secret, algorithm="HS256")
@@ -120,6 +121,30 @@ async def test_curl_desk(engine):
             receipt = await curl("/plan-decisions/"+decision["decisionId"]+"/receipt","PlanReceipt")
             assert receipt["exchangeStatus"]=="NOT_REQUESTED" and receipt["eligiblePayroll"] is None
             from examples.decision_packets import household as household_packet, trading
+            catalog=await curl("/strategies","StrategyPage")
+            strategy=catalog["items"][0]
+            assert await curl("/strategies/"+strategy["strategyId"],"Strategy")==strategy
+            req=dict(strategyVersion=strategy["version"],session="2026-05-06")
+            await curl("/trading/scans","ApiError",503,req,"before-source")
+            packet=trading(p1=True)
+            event={k:packet[k] for k in ("instrument","sourceRef","releaseAt","actual","consensus",
+                "priorSurprises","bars","marketCapAtRelease")}
+            event.update(symbol="A",asOf="2026-05-06T21:00:00Z",comparableBasis=True,eligibleCommonEquity=True)
+            archive=dict(source="offline acceptance",evidenceClass="TEST_FIXTURE",session=req["session"],
+                         universeComplete=True,events=[event])
+            (tmp_path/"2026-05-06.json").write_text(json.dumps(archive))
+            run=await curl("/trading/scans","Scan",202,req,"scan")
+            assert run["evaluated"]==run["matched"]==1
+            assert run==await curl("/trading/scans","Scan",202,req,"scan")
+            assert (await curl("/trading/scans","ScanPage"))["items"]==[run]
+            watch=await curl("/trading/watchlist?accountId="+a["accountId"],"Watchlist")
+            candidate=watch["items"][0]
+            assert candidate["eligibility"]=="RESEARCH_ONLY"
+            sig="/trading/watchlist/"+candidate["signalId"]
+            facts=await curl(sig+"/evidence?accountId="+a["accountId"],"Evidence")
+            assert len(facts["conditions"])==5 and all(f["result"]=="PASS" for f in facts["conditions"])
+            reject=await curl(sig+"/tickets","ApiError",409,dict(accountId=a["accountId"],signalRevision=1),"prepare")
+            assert reject["error"]=="STRATEGY_NOT_PAPER_ELIGIBLE"
             endpoint="/research/decision-replays"
             schema="ReplayDecision"
             for i,packet in enumerate([household_packet(),trading(),trading(True)]):
@@ -174,6 +199,27 @@ async def test_curl_desk(engine):
                 tape=[Tick.model_validate(t) for t in json.loads(Path("examples/replay-quotes.json").read_text())]
                 simulated=run(Trading.model_validate(p1),tape)
                 assert simulated["decision"]=={k:v for k,v in api.items() if k!="decisionId"}
+                bundle=json.dumps(dict(packet=p1,ticks=json.loads(Path("examples/replay-quotes.json").read_text()))).encode()
+                d=sha256(bundle).hexdigest()
+                (tmp_path/(d+".json")).write_bytes(bundle)
+                trial=dict(datasetDigest=d,parameterDigest=api["policyDigest"],strategyVersion=strategy["version"],
+                           window="DEVELOPMENT",trialRegistryId="development-1")
+                prefix="/strategies/"+strategy["strategyId"]
+                registration=await curl(prefix+"/backtests","Run",202,trial,"trial")
+                await curl(prefix+"/backtests","ApiError",409,trial|{"window":"LOCKED_HOLDOUT"},"holdout")
+                worker=await asyncio.create_subprocess_exec(sys.executable,"-m","app.research.trial_worker",
+                    env={**os.environ,"DATABASE_URL":engine.url.render_as_string(hide_password=False),
+                    "ENVIRONMENT":"test","INSTALLATION_ID":"curl","TRADING_MODE":"PAPER","BOT_MODE":"DISABLED",
+                    "ALPACA_KEY_ID":"","ALPACA_SECRET_KEY":"","PEAD_RESEARCH_ARCHIVE":str(tmp_path)})
+                assert await worker.wait()==0
+                completed=await curl("/backtests/"+registration["runId"],"Run")
+                assert completed["status"]=="COMPLETE"
+                report=await curl("/research-reports/"+completed["evidenceId"],"ResearchReport")
+                from decimal import Decimal
+                assert Decimal(report["windows"][0]["netPnlUsd"])==Decimal("-268.50")
+                assert (await curl(prefix+"/reports","ResearchReportPage"))["items"]==[report]
+                trace=await curl("/backtests/"+completed["runId"]+"/trace","DevelopmentTrace")
+                assert trace==simulated and trace["endingUnits"]=="0"
         finally:
             proc.terminate()
             await proc.wait()

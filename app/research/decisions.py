@@ -75,8 +75,7 @@ class Book(Frozen):
     roundTripFeeReserveUsd: Amount
 
 
-class Trading(Frozen):
-    kind: Literal["PEAD"]
+class MarketEvent(Frozen):
     instrument: Ref
     asOf: AwareDatetime
     sourceRef: Ref
@@ -86,6 +85,10 @@ class Trading(Frozen):
     priorSurprises: list[Estimate] = Field(max_length=128)
     bars: list[Bar] = Field(min_length=1, max_length=1024)
     marketCapAtRelease: Amount
+
+
+class Trading(MarketEvent):
+    kind: Literal["PEAD"]
     nextOpenAt: AwareDatetime
     nextCloseAt: AwareDatetime
     openingPrice: Amount
@@ -191,7 +194,7 @@ def household(p):
     )
 
 
-def trading(p):
+def setup(p: MarketEvent):
     policy = POLICY["PEAD"]
     bars = p.bars
     if any(a.closesAt >= b.opensAt for a, b in zip(bars, bars[1:])) or bars[-1].closesAt > p.asOf:
@@ -261,6 +264,18 @@ def trading(p):
     atr = sum(ranges[:n]) / n
     for tr in ranges[n:]:
         atr = (atr * (n - 1) + tr) / n
+    return dict(outcome="SETUP_ONLY", evidence=evidence, atr14=atr)
+
+
+def trading(p):
+    policy = POLICY["PEAD"]
+    market = setup(p)
+    if market["outcome"] != "SETUP_ONLY":
+        return market
+    evidence = market["evidence"]
+    atr = market["atr14"]
+    bars = p.bars
+    close = D(bars[-1].close)
     if not bars[-1].closesAt < p.nextOpenAt < p.nextCloseAt:
         return blocked("INVALID_ENTRY_WINDOW", **evidence)
     if p.asOf < p.nextOpenAt:
