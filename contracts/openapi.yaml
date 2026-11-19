@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: AlphaRadar backend API
-  version: 0.1.0
+  version: 0.2.0
   description: "WP-1 contract candidate for AR-001–007. Reads and commands below are scoped\nto the authenticated\
     \ subject and authorized account. Mode is derived from the\ndeployment, never selected by a mutation. LIVE requires\
     \ separately qualified\nstrategy, broker, signer and operator authorization (Q1/Q2/Q5). Examples are\nfictional.\
@@ -25,7 +25,168 @@ tags:
 - name: Alerts and briefings
 - name: Grounded chat
 - name: Operations
+- name: Research replay
 paths:
+  /research/decision-replays:
+    post:
+      tags:
+      - Research replay
+      operationId: evaluateResearchDecision
+      summary: Evaluate and persist a research decision
+      description: Accepts a HOUSEHOLD or PEAD packet. A completed evaluation, including
+        a BLOCKED outcome, returns 201. Identical retries return the original decision;
+        changing the packet under the same key returns 409. No execution authority.
+      x-required-grant: owner
+      parameters:
+      - $ref: '#/components/parameters/IntentKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReplayPacket'
+            examples:
+              household:
+                value:
+                  kind: HOUSEHOLD
+                  asOf: '2026-05-07T13:31:00Z'
+                  snapshotRef: example-book
+                  mandateRef: custom-70-25-5
+                  fundingIra: ira
+                  reservedCash: '0'
+                  balances:
+                  - account: 401k
+                    asset: EQUITY
+                    value: '264180'
+                  - account: 401k
+                    asset: EQUITY
+                    value: '13051'
+                  - account: 401k
+                    asset: BOND
+                    value: '32781'
+                  - account: ira
+                    asset: CASH
+                    value: '95000'
+                  - account: taxable
+                    asset: EQUITY
+                    value: '37797'
+                  - account: taxable
+                    asset: CASH
+                    value: '17000'
+                  targets:
+                    EQUITY: '0.70'
+                    BOND: '0.25'
+                    CASH: '0.05'
+                  menu:
+                    EQUITY: E
+                    BOND: B
+      responses:
+        '201':
+          description: Evaluate and persist a research decision.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReplayDecision'
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+  /research/decision-replays/{decision_id}:
+    get:
+      tags:
+      - Research replay
+      operationId: readResearchDecision
+      summary: Read the stored decision and private input packet
+      description: Scoped to the original owner, installation and mode. The packet can
+        contain private balances and holdings.
+      x-required-grant: owner
+      parameters:
+      - in: path
+        name: decision_id
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Read the stored decision and private input packet.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReplayStored'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+  /research/decision-replays/{decision_id}/verification:
+    get:
+      tags:
+      - Research replay
+      operationId: verifyResearchDecision
+      summary: Verify the stored decision by replay
+      description: Recompute from the stored packet with the current evaluator and compare
+        against the stored verdict. A mismatch returns matches=false.
+      x-required-grant: owner
+      parameters:
+      - in: path
+        name: decision_id
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Verify the stored decision by replay.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReplayVerification'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+  /research/decision-replays/{decision_id}/explanation:
+    get:
+      tags:
+      - Research replay
+      operationId: explainResearchDecision
+      summary: Read the qualitative explanation for agent commentary
+      description: Returns qualitative reasons and conditions only. Never includes the
+        private packet, balances, quantities, or order permissions.
+      x-required-grant: owner
+      parameters:
+      - in: path
+        name: decision_id
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Read the qualitative explanation for agent commentary.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReplayExplanation'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
   /trading/watchlist:
     get:
       operationId: listStrategyWatchlist
@@ -3099,6 +3260,573 @@ components:
                   requestedUnits: '20'
                   verifiedFilledUnits: '12'
   schemas:
+    ReplayBalance:
+      properties:
+        account:
+          type: string
+          maxLength: 128
+          minLength: 1
+        asset:
+          type: string
+          enum:
+          - EQUITY
+          - BOND
+          - CASH
+          - UNKNOWN
+        value:
+          type: string
+          pattern: ^(0|[1-9][0-9]{0,15})(\.[0-9]{1,8})?$
+      additionalProperties: false
+      type: object
+      required:
+      - account
+      - asset
+      - value
+    ReplayHousehold:
+      properties:
+        kind:
+          type: string
+          const: HOUSEHOLD
+        asOf:
+          type: string
+          format: date-time
+        snapshotRef:
+          type: string
+          maxLength: 128
+          minLength: 1
+        mandateRef:
+          type: string
+          maxLength: 128
+          minLength: 1
+        balances:
+          items:
+            $ref: '#/components/schemas/ReplayBalance'
+          type: array
+          maxItems: 2048
+          minItems: 1
+        targets:
+          additionalProperties:
+            type: string
+            pattern: ^(0|[1-9][0-9]{0,15})(\.[0-9]{1,8})?$
+          propertyNames:
+            enum:
+            - EQUITY
+            - BOND
+            - CASH
+          type: object
+        fundingIra:
+          type: string
+          maxLength: 128
+          minLength: 1
+        reservedCash:
+          type: string
+          pattern: ^(0|[1-9][0-9]{0,15})(\.[0-9]{1,8})?$
+        menu:
+          additionalProperties:
+            type: string
+            maxLength: 128
+            minLength: 1
+          propertyNames:
+            enum:
+            - EQUITY
+            - BOND
+          type: object
+      additionalProperties: false
+      type: object
+      required:
+      - kind
+      - asOf
+      - snapshotRef
+      - mandateRef
+      - balances
+      - targets
+      - fundingIra
+      - reservedCash
+      - menu
+    ReplayEstimate:
+      properties:
+        at:
+          type: string
+          format: date-time
+        value:
+          type: string
+          pattern: ^-?(0|[1-9][0-9]{0,15})(\.[0-9]{1,8})?$
+      additionalProperties: false
+      type: object
+      required:
+      - at
+      - value
+    ReplayBar:
+      properties:
+        opensAt:
+          type: string
+          format: date-time
+        closesAt:
+          type: string
+          format: date-time
+        high:
+          type: string
+          pattern: ^(0|[1-9][0-9]{0,15})(\.[0-9]{1,8})?$
+        low:
+          type: string
+          pattern: ^(0|[1-9][0-9]{0,15})(\.[0-9]{1,8})?$
+        close:
+          type: string
+          pattern: ^(0|[1-9][0-9]{0,15})(\.[0-9]{1,8})?$
+        spyClose:
+          type: string
+          pattern: ^(0|[1-9][0-9]{0,15})(\.[0-9]{1,8})?$
+        volume:
+          type: integer
+          maximum: 1000000000000.0
+          minimum: 0.0
+      additionalProperties: false
+      type: object
+      required:
+      - opensAt
+      - closesAt
+      - high
+      - low
+      - close
+      - spyClose
+      - volume
+    ReplayBook:
+      properties:
+        ref:
+          type: string
+          maxLength: 128
+          minLength: 1
+        at:
+          type: string
+          format: date-time
+        equity:
+          type: string
+          pattern: ^(0|[1-9][0-9]{0,15})(\.[0-9]{1,8})?$
+        settledUnreservedCash:
+          type: string
+          pattern: ^(0|[1-9][0-9]{0,15})(\.[0-9]{1,8})?$
+        riskFraction:
+          type: string
+          pattern: ^(0|[1-9][0-9]{0,15})(\.[0-9]{1,8})?$
+        householdEquity:
+          type: string
+          pattern: ^(0|[1-9][0-9]{0,15})(\.[0-9]{1,8})?$
+        sectorCapFraction:
+          type: string
+          pattern: ^(0|[1-9][0-9]{0,15})(\.[0-9]{1,8})?$
+        sectorHeld:
+          type: string
+          pattern: ^(0|[1-9][0-9]{0,15})(\.[0-9]{1,8})?$
+        sectorBuyReserved:
+          type: string
+          pattern: ^(0|[1-9][0-9]{0,15})(\.[0-9]{1,8})?$
+        roundTripFeeReserveUsd:
+          type: string
+          pattern: ^(0|[1-9][0-9]{0,15})(\.[0-9]{1,8})?$
+      additionalProperties: false
+      type: object
+      required:
+      - ref
+      - at
+      - equity
+      - settledUnreservedCash
+      - riskFraction
+      - householdEquity
+      - sectorCapFraction
+      - sectorHeld
+      - sectorBuyReserved
+      - roundTripFeeReserveUsd
+    ReplayTrading:
+      properties:
+        kind:
+          type: string
+          const: PEAD
+        instrument:
+          type: string
+          maxLength: 128
+          minLength: 1
+        asOf:
+          type: string
+          format: date-time
+        sourceRef:
+          type: string
+          maxLength: 128
+          minLength: 1
+        releaseAt:
+          type: string
+          format: date-time
+        actual:
+          type: string
+          pattern: ^-?(0|[1-9][0-9]{0,15})(\.[0-9]{1,8})?$
+        consensus:
+          items:
+            $ref: '#/components/schemas/ReplayEstimate'
+          type: array
+          maxItems: 128
+        priorSurprises:
+          items:
+            $ref: '#/components/schemas/ReplayEstimate'
+          type: array
+          maxItems: 128
+        bars:
+          items:
+            $ref: '#/components/schemas/ReplayBar'
+          type: array
+          maxItems: 1024
+          minItems: 1
+        marketCapAtRelease:
+          type: string
+          pattern: ^(0|[1-9][0-9]{0,15})(\.[0-9]{1,8})?$
+        nextOpenAt:
+          type: string
+          format: date-time
+        nextCloseAt:
+          type: string
+          format: date-time
+        openingPrice:
+          type: string
+          pattern: ^(0|[1-9][0-9]{0,15})(\.[0-9]{1,8})?$
+        ask:
+          type: string
+          pattern: ^(0|[1-9][0-9]{0,15})(\.[0-9]{1,8})?$
+        quoteAt:
+          type: string
+          format: date-time
+        book:
+          $ref: '#/components/schemas/ReplayBook'
+      additionalProperties: false
+      type: object
+      required:
+      - kind
+      - instrument
+      - asOf
+      - sourceRef
+      - releaseAt
+      - actual
+      - consensus
+      - priorSurprises
+      - bars
+      - marketCapAtRelease
+      - nextOpenAt
+      - nextCloseAt
+      - openingPrice
+      - ask
+      - quoteAt
+      - book
+    ReplayPacket:
+      oneOf:
+      - $ref: '#/components/schemas/ReplayHousehold'
+      - $ref: '#/components/schemas/ReplayTrading'
+      discriminator:
+        propertyName: kind
+        mapping:
+          HOUSEHOLD: '#/components/schemas/ReplayHousehold'
+          PEAD: '#/components/schemas/ReplayTrading'
+    ReplayLeg:
+      properties:
+        account:
+          type: string
+        fund:
+          type: string
+        asset:
+          type: string
+          enum:
+          - EQUITY
+          - BOND
+        exchangeUsd:
+          type: string
+        afterUsd:
+          additionalProperties:
+            type: string
+          type: object
+      additionalProperties: false
+      type: object
+      required:
+      - account
+      - fund
+      - asset
+      - exchangeUsd
+      - afterUsd
+    ReplayAllocation:
+      properties:
+        outcome:
+          type: string
+          enum:
+          - SCENARIO
+          - KEEP
+        legs:
+          items:
+            $ref: '#/components/schemas/ReplayLeg'
+          type: array
+        totalUsd:
+          type: string
+        beforeUsd:
+          additionalProperties:
+            type: string
+          type: object
+        afterUsd:
+          additionalProperties:
+            type: string
+          type: object
+        fundingCashAfterUsd:
+          type: string
+        taxableSalesUsd:
+          type: string
+          const: '0'
+      additionalProperties: false
+      type: object
+      required:
+      - outcome
+      - legs
+      - totalUsd
+      - beforeUsd
+      - afterUsd
+      - fundingCashAfterUsd
+      - taxableSalesUsd
+    ReplayBlocked:
+      properties:
+        outcome:
+          type: string
+          const: BLOCKED
+        reasons:
+          items:
+            type: string
+          type: array
+        evidence:
+          additionalProperties:
+            anyOf:
+            - type: string
+            - items:
+                type: string
+              type: array
+            - additionalProperties:
+                type: boolean
+              type: object
+          type: object
+      additionalProperties: false
+      type: object
+      required:
+      - outcome
+      - reasons
+      - evidence
+    ReplaySetup:
+      properties:
+        outcome:
+          type: string
+          const: SETUP_ONLY
+        evidence:
+          additionalProperties:
+            anyOf:
+            - type: string
+            - additionalProperties:
+                type: boolean
+              type: object
+          type: object
+      additionalProperties: false
+      type: object
+      required:
+      - outcome
+      - evidence
+    ReplaySize:
+      properties:
+        outcome:
+          type: string
+          enum:
+          - SIZED_SCENARIO
+          - BLOCKED
+        units:
+          type: integer
+        binding:
+          items:
+            type: string
+            enum:
+            - STOP_RISK
+            - SECTOR
+            - SETTLED_CASH
+          type: array
+        unitLimits:
+          additionalProperties:
+            type: integer
+          propertyNames:
+            enum:
+            - STOP_RISK
+            - SECTOR
+            - SETTLED_CASH
+          type: object
+        plannedRiskUsd:
+          type: string
+        notionalUsd:
+          type: string
+        riskBudgetUsd:
+          type: string
+        remainingSectorUsd:
+          type: string
+        evidence:
+          additionalProperties:
+            anyOf:
+            - type: string
+            - additionalProperties:
+                type: boolean
+              type: object
+          type: object
+      additionalProperties: false
+      type: object
+      required:
+      - outcome
+      - units
+      - binding
+      - unitLimits
+      - plannedRiskUsd
+      - notionalUsd
+      - riskBudgetUsd
+      - remainingSectorUsd
+      - evidence
+    ReplayDecision:
+      properties:
+        decisionId:
+          type: string
+        engineVersion:
+          type: string
+        policyVersion:
+          type: string
+        policy:
+          additionalProperties:
+            anyOf:
+            - type: string
+            - type: integer
+          type: object
+        policyDigest:
+          type: string
+          pattern: ^[a-f0-9]{64}$
+        inputDigest:
+          type: string
+          pattern: ^[a-f0-9]{64}$
+        evidenceKind:
+          type: string
+          const: USER_SUPPLIED_REPLAY
+        executionAuthority:
+          type: string
+          const: NONE
+        result:
+          anyOf:
+          - $ref: '#/components/schemas/ReplayAllocation'
+          - $ref: '#/components/schemas/ReplayBlocked'
+          - $ref: '#/components/schemas/ReplaySetup'
+          - $ref: '#/components/schemas/ReplaySize'
+      additionalProperties: false
+      type: object
+      required:
+      - decisionId
+      - engineVersion
+      - policyVersion
+      - policy
+      - policyDigest
+      - inputDigest
+      - evidenceKind
+      - executionAuthority
+      - result
+    ReplayStored:
+      properties:
+        decisionId:
+          type: string
+        engineVersion:
+          type: string
+        policyVersion:
+          type: string
+        policy:
+          additionalProperties:
+            anyOf:
+            - type: string
+            - type: integer
+          type: object
+        policyDigest:
+          type: string
+          pattern: ^[a-f0-9]{64}$
+        inputDigest:
+          type: string
+          pattern: ^[a-f0-9]{64}$
+        evidenceKind:
+          type: string
+          const: USER_SUPPLIED_REPLAY
+        executionAuthority:
+          type: string
+          const: NONE
+        result:
+          anyOf:
+          - $ref: '#/components/schemas/ReplayAllocation'
+          - $ref: '#/components/schemas/ReplayBlocked'
+          - $ref: '#/components/schemas/ReplaySetup'
+          - $ref: '#/components/schemas/ReplaySize'
+        packet:
+          $ref: '#/components/schemas/ReplayPacket'
+      additionalProperties: false
+      type: object
+      required:
+      - decisionId
+      - engineVersion
+      - policyVersion
+      - policy
+      - policyDigest
+      - inputDigest
+      - evidenceKind
+      - executionAuthority
+      - result
+      - packet
+    ReplayVerification:
+      properties:
+        decisionId:
+          type: string
+        matches:
+          type: boolean
+      additionalProperties: false
+      type: object
+      required:
+      - decisionId
+      - matches
+    ReplayExplanation:
+      properties:
+        evidenceKind:
+          type: string
+          const: USER_SUPPLIED_REPLAY
+        policyVersion:
+          type: string
+        outcome:
+          type: string
+          enum:
+          - BLOCKED
+          - SETUP_ONLY
+          - SIZED_SCENARIO
+          - SCENARIO
+          - KEEP
+        reasonCodes:
+          items:
+            type: string
+          type: array
+        binding:
+          items:
+            type: string
+            enum:
+            - STOP_RISK
+            - SECTOR
+            - SETTLED_CASH
+          type: array
+        conditions:
+          additionalProperties:
+            type: boolean
+          type: object
+        executionAuthority:
+          type: string
+          const: NONE
+      additionalProperties: false
+      type: object
+      required:
+      - evidenceKind
+      - policyVersion
+      - outcome
+      - reasonCodes
+      - binding
+      - conditions
+      - executionAuthority
     Id:
       type: string
       minLength: 1

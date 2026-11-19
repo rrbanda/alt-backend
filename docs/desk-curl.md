@@ -1,6 +1,6 @@
 # Desk acceptance (AR-000 / ENTRY-1 and AR-005 / K1)
 
-Pinned V1 `0.1.0` source: intelligence commit `a6f9add5b2bdb3d5b9bf32d2cfb08a20926c9f28`,
+Pinned V1 `0.2.0` source: intelligence commit `c30f8098f8aec74f2cd46b3caac767ead0a35799`,
 vendored at `contracts/openapi.yaml`. FastAPI's `/openapi.json` describes the running
 implementation. The vendored spec is the test oracle, not a replacement for that export.
 
