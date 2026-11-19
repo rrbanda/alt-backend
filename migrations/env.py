@@ -31,6 +31,7 @@ from app.models import (  # noqa: F401
     paycheck,
     rebalance,
     reconciliation,
+    replay,
     risk,
     settlement,
     strategy,

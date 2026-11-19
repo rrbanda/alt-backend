@@ -42,6 +42,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+research = ["nautilus-trader==1.231.0"]
 dev = [
     "jsonschema[format]>=4.25",
     "PyYAML>=6",

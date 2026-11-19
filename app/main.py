@@ -23,6 +23,7 @@ from app.routers import (
     audit_api,
     chat,
     controls,
+    decision_replays,
     employer_plans,
     health,
     home,
@@ -74,6 +75,7 @@ def create_app() -> FastAPI:
     # All authenticated routes under /api/v1
     for router in [
         accounts.router,
+        decision_replays.router,
         household.router,
         employer_plans.router,
         trading.router,
