@@ -9,6 +9,7 @@ from app.auth import User, require_auth
 from app.config import settings
 from app.database import get_db
 from app.models.replay import DecisionReplay
+from app.models.activity import ActivityEvent
 from app.research.decisions import Packet, evaluate
 from app.schemas.replays import ReplayDecision, ReplayExplanation, ReplayStored, ReplayVerification
 from app.services.desk_commands import IntentKey, run_command
@@ -36,6 +37,8 @@ async def create(
             verdict=verdict,
         )
         db.add(record)
+        db.add(ActivityEvent(id=str(uuid4()),scope=user.scope,event_type="RESEARCH_REPLAY",
+                             reference_id=record.id,description=f"Research replay: {verdict['result']['outcome']}."))
         return {"decisionId": record.id, **verdict}
 
     return await run_command(db, user, "evaluateResearchDecision", "", key, packet, persist)
