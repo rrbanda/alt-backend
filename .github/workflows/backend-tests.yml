@@ -27,3 +27,18 @@ jobs:
           python-version: "3.12"
       - run: python -m pip install -e '.[dev]'
       - run: python -m pytest -q
+  container-config:
+    runs-on: ubuntu-latest
+    env:
+      POSTGRES_PASSWORD: isolated-ci-only
+      API_PORT: 8119
+      API_PUBLISHED_PORT: 18119
+    steps:
+      - uses: actions/checkout@v4
+      - run: cp .env.example .env
+      - run: docker compose build api
+      - run: docker compose run --rm api alembic upgrade head
+      - run: docker compose up -d api
+      - run: curl --retry 15 --retry-connrefused --retry-delay 1 -fsS http://127.0.0.1:18119/api/v1/health | jq -e '.status == "UP"'
+      - if: always()
+        run: docker compose down -v

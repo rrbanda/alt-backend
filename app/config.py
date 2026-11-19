@@ -11,8 +11,9 @@ from decimal import Decimal
 from enum import Enum
 from typing import Literal
 
-from pydantic import field_validator, model_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from sqlalchemy.engine import URL
 
 
 class TradingMode(str, Enum):
@@ -27,10 +28,21 @@ class BotMode(str, Enum):
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore",
+                                      hide_input_in_errors=True)
+
+    API_HOST: str = Field(default="127.0.0.1", min_length=1)
+    API_PORT: int = Field(default=8000, ge=1, le=65535)
+    API_WORKERS: int = Field(default=1, ge=1)
+    API_LOG_LEVEL: Literal["critical", "error", "warning", "info", "debug"] = "info"
 
     # --- Database ---
-    DATABASE_URL: str = "postgresql+asyncpg://alt:alt@localhost:5432/alt_backend"
+    DATABASE_URL: str = Field(default="", repr=False)
+    POSTGRES_HOST: str = "localhost"
+    POSTGRES_PORT: int = Field(default=5432, ge=1, le=65535)
+    POSTGRES_DB: str = "alt_backend"
+    POSTGRES_USER: str = "alt"
+    POSTGRES_PASSWORD: str = Field(default="", repr=False)
 
     # --- Redis ---
     REDIS_URL: str = "redis://localhost:6379/0"
@@ -58,6 +70,16 @@ class Settings(BaseSettings):
     ALPACA_BASE_URL: str = "https://paper-api.alpaca.markets"
     ALPACA_EXPECTED_ACCOUNT_NUMBER: str = ""
     ALPACA_DATA_FEED: Literal["iex", "sip"] = "iex"
+    ALPACA_CONNECT_TIMEOUT_SECONDS: float = Field(default=3, gt=0, le=60)
+    ALPACA_READ_TIMEOUT_SECONDS: float = Field(default=8, gt=0, le=120)
+    ALPACA_ORDER_LIMIT: int = Field(default=500, ge=1, le=500)
+    ALPACA_FILL_PAGE_SIZE: int = Field(default=100, ge=1, le=100)
+    ALPACA_HISTORY_PERIOD: Literal["1M", "3M", "6M", "1A"] = "1M"
+    ALPACA_NEWS_PAGE_SIZE: int = Field(default=50, ge=1, le=50)
+    ALPACA_BAR_PAGE_SIZE: int = Field(default=500, ge=1, le=10000)
+    ALPACA_BAR_LOOKBACK_DAYS: int = Field(default=90, ge=1, le=3650)
+    ALPACA_CALENDAR_WINDOW_DAYS: int = Field(default=30, ge=1, le=365)
+    DISPLAY_QUOTE_MAX_AGE_SECONDS: int = Field(default=60, ge=1, le=60)
 
     IBKR_GATEWAY_HOST: str = "localhost"
     IBKR_GATEWAY_PORT_LIVE: int = 5000
@@ -88,6 +110,12 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_live_constraints(self) -> "Settings":
+        if not self.DATABASE_URL:
+            self.DATABASE_URL = URL.create(
+                "postgresql+asyncpg", username=self.POSTGRES_USER,
+                password=self.POSTGRES_PASSWORD or None, host=self.POSTGRES_HOST,
+                port=self.POSTGRES_PORT, database=self.POSTGRES_DB,
+            ).render_as_string(hide_password=False)
         if self.TRADING_MODE == TradingMode.LIVE and self.PAPER_AUTO_APPROVE:
             raise ValueError("PAPER_AUTO_APPROVE must be false in LIVE mode (C10)")
         if self.BOT_MODE == BotMode.LIVE and self.TRADING_MODE != TradingMode.LIVE:

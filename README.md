@@ -30,21 +30,42 @@ conformance and E01–E09 still require independent evidence.
 
 ---
 
-## Development setup
+## Runtime configuration (AR-000)
+
+Copy [`.env.example`](.env.example) to `.env` in the repository root, set a local
+PostgreSQL password, and fill in the identity and Alpaca settings for authenticated
+reads. `.env` is ignored by Git and excluded from image builds. The native process
+reads exported environment variables first, then `.env`, then typed defaults.
+The API, background worker, and Alembic share the same database settings.
+`DATABASE_URL`, when supplied, must be a full `postgresql+asyncpg://…` URL
+reachable from the running process. Otherwise `POSTGRES_*` builds the URL and
+escapes special characters in the password.
+
+**Native Python**, from this directory:
 
 ```bash
-# Start PostgreSQL and Redis
-docker-compose up -d postgres redis
-
-# Install (editable)
+docker compose up -d postgres redis
 pip install -e ".[dev]"
-
-# Apply migrations
 alembic upgrade head
-
-# Run the API (port 8000)
-uvicorn app.main:app --reload --port 8000
+python -m app
 ```
+
+**Containers**, using the same `.env` and image for migrations and serving:
+
+```bash
+docker compose build api
+docker compose run --rm api alembic upgrade head
+docker compose up -d
+```
+
+Compose passes `.env` to the API and sets the internal bind and service addresses.
+Leave `DATABASE_URL` unset to use the bundled PostgreSQL in both modes. If using
+nondefault published DB/Redis ports with native Python, set `POSTGRES_PORT` and
+`REDIS_URL` to the matching host ports. Configure host port mappings with the
+`*_PUBLISHED_PORT` variables. For a standalone image use `docker run --env-file`
+with container-reachable service addresses, `API_HOST=0.0.0.0`, and a port mapping
+matching `API_PORT`. Restart the process or recreate the container after changing
+configuration. See [Alpaca paper setup](docs/alpaca-paper.md) for the broker binding.
 
 ## Running tests (WP01 platform suite)
 

@@ -20,7 +20,7 @@ async def calendar(*, single=False, cursor=None):
         fail("INVALID_CURSOR", 400)
     if single and not clock["is_open"]:
         start = stamp(clock.get("next_open")).astimezone(ET).date()
-    end = start if single else start + timedelta(days=30)
+    end = start if single else start + timedelta(days=settings.ALPACA_CALENDAR_WINDOW_DAYS)
     sessions = await read(
         "/calendar", {"start": start.isoformat(), "end": end.isoformat()}, shape=list
     )
@@ -72,7 +72,7 @@ async def quote(identifier):
                 observedAt=at,
                 source="ALPACA",
                 entitlement=feed.upper(),
-                coverage="PARTIAL" if not valid else "STALE" if not 0 <= age <= 60 else "COMPLETE",
+                coverage="PARTIAL" if not valid else "STALE" if not 0 <= age <= settings.DISPLAY_QUOTE_MAX_AGE_SECONDS else "COMPLETE",
             )
         ],
         nextCursor=None,
@@ -82,7 +82,7 @@ async def quote(identifier):
 async def bars(identifier, start, end, cursor):
     _, symbol = await instrument(identifier)
     end = end or datetime.now(ET).date()
-    start = start or end - timedelta(days=90)
+    start = start or end - timedelta(days=settings.ALPACA_BAR_LOOKBACK_DAYS)
     if end < start:
         fail("INVALID_DATE_RANGE", 400)
     params = dict(
@@ -91,7 +91,7 @@ async def bars(identifier, start, end, cursor):
         timeframe="1Day",
         adjustment="raw",
         feed=settings.ALPACA_DATA_FEED,
-        limit=500,
+        limit=settings.ALPACA_BAR_PAGE_SIZE,
     )
     if cursor:
         params["page_token"] = cursor
@@ -118,7 +118,7 @@ async def bars(identifier, start, end, cursor):
 
 async def news(identifier, cursor):
     configured()
-    params = {"limit": 50}
+    params = {"limit": settings.ALPACA_NEWS_PAGE_SIZE}
     asset_id = None
     if identifier:
         asset_id, params["symbols"] = await instrument(identifier)
