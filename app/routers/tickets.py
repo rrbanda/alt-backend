@@ -1,19 +1,15 @@
-from datetime import UTC, datetime
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Header
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth import User, require_auth
 from app.database import get_db
-from app.models.order import OrderProjection
 from app.models.ticket import Ticket
 from app.schemas.tickets import (
     AuthorizeIn,
     DeclineIn,
     ManualObsIn,
-    ReceiptOut,
     RequestClearanceIn,
     RevisionIn,
     TicketOut,
@@ -99,30 +95,8 @@ async def request_clearance(
     )
 
 
-@router.get("/{ticket_id}/receipt", response_model=ReceiptOut)
-async def get_receipt(ticket_id: str, user: Owner, db: Database) -> ReceiptOut:
-    await service.get_ticket(db, ticket_id, user.scope)
-    legs = await service.get_ticket_legs(db, ticket_id, user.scope)
-    if len(legs) > 1:
-        service.deny("MULTILEG_RECEIPT_UNAVAILABLE", 503)
-    p = await db.scalar(
-        select(OrderProjection).where(OrderProjection.leg_id.in_([leg.id for leg in legs]))
-    )
-    if not p:
-        return ReceiptOut(
-            ticket_id=ticket_id, status="AWAITING_EVIDENCE", recorded_at=datetime.now(UTC)
-        )
-    return ReceiptOut.model_validate(
-        {
-            "ticket_id": ticket_id,
-            "status": p.status,
-            "confirmed_quantity": (
-                p.confirmed_quantity
-                if p.confirmed_quantity > 0 or p.status in {"FILLED", "REJECTED"}
-                else None
-            ),
-            "broker_ref": p.broker_ref,
-            "protection_status": p.protection_status,
-            "recorded_at": p.updated_at,
-        }
-    )
+@router.get("/{ticket_id}/receipt", operation_id="getTradeReceipt")
+async def get_receipt(ticket_id: str, user: Owner, db: Database):
+    from app.services.trade_receipts import receipt
+
+    return await receipt(db, user, ticket_id)
