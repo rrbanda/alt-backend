@@ -30,6 +30,7 @@ dependencies = [
 
     # HTTP client
     "httpx>=0.27",
+    "alpaca-py==0.45.0",
 
     # Auth (NextAuth JWT validation)
     "python-jose[cryptography]>=3.3",

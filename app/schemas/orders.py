@@ -10,7 +10,7 @@ class OrderOut(BaseModel):
     legId: str
     instrumentId: str
     role: Literal["ENTRY", "EXIT"]
-    status: Literal["PENDING", "ACKNOWLEDGED", "UNKNOWN", "PARTIAL", "FILLED", "REJECTED", "CANCELLED"]
+    status: Literal["PENDING", "ACKNOWLEDGED", "UNKNOWN", "PARTIAL", "FILLED", "REJECTED", "CANCELLED", "EXPIRED"]
     requestedUnits: str
     filledUnits: str | None
     remainingUnits: str | None
