@@ -50,3 +50,25 @@ inspects evidence, attempts ticket preparation and checks the specific qualifica
 block. The separate development path starts a worker process, reads the returned
 report and trace, and checks the independently calculated −268.50 USD sample ledger.
 Neither the scan nor the simulation proves a broker order occurred.
+
+## Registered multi-event studies (migration 0009)
+
+An operator in a fresh isolated study scope runs `python -m app.research.register_study manifest.json`
+before any trial in that scope. The manifest binds `studyId`, `sourceEvidenceRef`, `strategyVersion`,
+`parameterDigest` and `windows`, each with `phase`, inclusive NY `start`/`end` and
+`datasetDigest`. Register development first, one or more subsequent validation windows, then
+one disjoint final holdout. Each file contains `{"samples":[{"packet":...,"ticks":[...]}]}`.
+Submit normal backtest commands using `trialRegistryId` equal to `studyId:1`, `studyId:2`, etc.,
+and the corresponding registered phase in `window`. Retrieve window results through the existing
+report endpoint. The development single-event trace endpoint has no cohort response shape.
+
+The reference cohort runner uses one account and one occupied slot, orders simultaneous
+candidates by surprise then instrument, carries realized P&L within each window, and
+checks decision and outcome dates. Windows reset to the same input-book model; there is
+no training/optimization or production promotion. Below-minimum samples withhold aggregate
+return metrics. A worker commits `RUNNING` before opening the dataset for evaluation; a crash
+requires operator investigation rather than a second look at a holdout. Database restrictions
+apply inside the study scope and do not prove an operator has never seen a vendor file elsewhere.
+
+Free earnings actuals sample: `examples/data/sec-edgar-aapl-eps-2024q2.json` contains one
+public filed diluted-EPS fact. It lacks analyst consensus and is not a scan archive.

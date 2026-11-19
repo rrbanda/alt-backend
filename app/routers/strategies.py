@@ -86,4 +86,6 @@ async def get_trial_trace(backtest_id: str, user: Owner, db: DB):
     )
     if not row or not row.trace:
         raise HTTPException(404, {"error": "TRIAL_TRACE_NOT_FOUND"})
+    if "registration" in row.terms:
+        raise HTTPException(409, {"error": "READ_REGISTERED_WINDOW_REPORT"})
     return row.trace

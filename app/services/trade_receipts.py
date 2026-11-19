@@ -1,5 +1,6 @@
 """AR-002/003: observation-only projection. Never changes an intent or releases capacity."""
 
+from decimal import Decimal
 from types import SimpleNamespace
 
 from fastapi import HTTPException
@@ -11,6 +12,7 @@ from app.models.account import Account
 from app.models.order import OrderProjection
 from app.models.risk import Reservation
 from app.services import ticket_service
+from app.services.fill_evidence import observed_fills, stop_coverage
 
 
 async def receipt(db, user, ticket_id):
@@ -115,4 +117,28 @@ async def receipt(db, user, ticket_id):
         reasonCodes=["PROTECTION_UNVERIFIED"],
     )
     line.update(verifiedFilledUnits=amount, evidenceRefs=[remote["id"]])
+    if amount is not None and Decimal(amount) > 0:
+        try:
+            activities = await alpaca_paper.read(
+                "/account/activities/FILL",
+                {"page_size": settings.ALPACA_FILL_PAGE_SIZE, "direction": "desc"},
+                shape=list,
+            )
+            qty, price, refs, gap = observed_fills(remote, activities)
+        except HTTPException:
+            qty, price, refs, gap = None, None, [], "FILL_ACTIVITIES_UNAVAILABLE"
+        if gap:
+            result["reasonCodes"].append(gap)
+            result["state"] = "UNKNOWN"
+        result["verifiedFilledUnits"] = qty
+        line.update(
+            verifiedFilledUnits=qty, averageFillPriceUsd=price, evidenceRefs=[remote["id"], *refs]
+        )
+        if qty is not None and leg.side == "BUY":
+            try:
+                positions = await alpaca_paper.read("/positions", shape=list)
+                status, reason = stop_coverage(remote, positions, t, qty)
+            except HTTPException:
+                status, reason = "UNCONFIRMED", "POSITION_OBSERVATION_UNAVAILABLE"
+            result.update(protectionStatus=status, reasonCodes=[reason])
     return result
