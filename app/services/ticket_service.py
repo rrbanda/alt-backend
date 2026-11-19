@@ -142,7 +142,8 @@ async def locked_gate(db: AsyncSession, scope: str) -> str | None:
 
 async def checked_manifest(db: AsyncSession, t: Ticket, legs: list[TicketLeg]) -> bytes:
     """Q1/Q2/Q5: no external paper or live qualification. Test issuer must pre-reserve."""
-    if settings.ENVIRONMENT != "test" or settings.TRADING_MODE != "PAPER" or t.mode != "TEST":
+    allowed_modes = {"TEST", "PAPER"} if settings.ENVIRONMENT == "paper" else {"TEST"}
+    if settings.TRADING_MODE != "PAPER" or settings.ENVIRONMENT not in {"test", "paper"} or t.mode not in allowed_modes:
         deny("EXECUTION_PROFILE_UNQUALIFIED", 403)
     if len(legs) != 1 or not all(
         (
