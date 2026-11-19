@@ -1,0 +1,21 @@
+{
+  "source": "SEC EDGAR XBRL Company Concept",
+  "url": "https://data.sec.gov/api/xbrl/companyconcept/CIK0000320193/us-gaap/EarningsPerShareDiluted.json",
+  "cik": "0000320193",
+  "taxonomy": "us-gaap",
+  "tag": "EarningsPerShareDiluted",
+  "unit": "USD/shares",
+  "fact": {
+    "start": "2023-12-31",
+    "end": "2024-03-30",
+    "val": 1.53,
+    "accn": "0000320193-24-000069",
+    "fy": 2024,
+    "fp": "Q2",
+    "form": "10-Q",
+    "filed": "2024-05-03"
+  },
+  "evidenceClass": "REPORTED_ACTUAL_ONLY",
+  "firstPublicReleaseAt": null,
+  "preReleaseConsensus": null
+}
