@@ -59,3 +59,20 @@ class ResearchTrial(Base):
     state: Mapped[str] = mapped_column(String(32))
     report: Mapped[dict | None] = mapped_column(JSON)
     trace: Mapped[dict | None] = mapped_column(JSON)
+
+
+class RegisteredWindow(Base):
+    """Dataset assignment is permanent, including after a failed run."""
+
+    __tablename__ = "registered_research_windows"
+    __table_args__ = (
+        UniqueConstraint("scope", "mode", "dataset", name="uq_registered_dataset"),
+        UniqueConstraint("scope", "mode", "registry_id", name="uq_registered_name"),
+    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    scope: Mapped[str] = mapped_column(String(256))
+    mode: Mapped[str] = mapped_column(String(8))
+    registry_id: Mapped[str] = mapped_column(String(256))
+    dataset: Mapped[str] = mapped_column(String(64))
+    phase: Mapped[str] = mapped_column(String(32))
+    terms: Mapped[dict] = mapped_column(JSON)

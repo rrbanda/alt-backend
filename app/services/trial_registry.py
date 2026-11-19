@@ -10,7 +10,7 @@ from sqlalchemy.dialects.postgresql import insert
 from starlette.concurrency import run_in_threadpool
 
 from app.config import settings
-from app.models.backtest import ResearchTrial
+from app.models.backtest import RegisteredWindow, ResearchTrial
 from app.research.decisions import POLICY, Frozen, digest
 from app.services.session_scan import ID, VERSION
 
@@ -53,12 +53,36 @@ def scoped(user):
 async def queue(db, user, strategy, request):
     if strategy != ID or request.strategyVersion != VERSION:
         raise HTTPException(404, {"error": "STRATEGY_VERSION_NOT_FOUND"})
-    if request.window != "DEVELOPMENT":
-        raise HTTPException(409, {"error": "PREREGISTERED_WINDOW_REQUIRED"})
     if request.parameterDigest != digest(POLICY["PEAD"]):
         raise HTTPException(409, {"error": "REFERENCE_POLICY_DIGEST_MISMATCH"})
+    from app.research.register_study import lock_registry
+
+    await lock_registry(db, user.scope, settings.TRADING_MODE.value)
+    wq = select(RegisteredWindow).where(
+        RegisteredWindow.scope == user.scope, RegisteredWindow.mode == settings.TRADING_MODE.value
+    )
+    window = await db.scalar(wq.where(RegisteredWindow.dataset == request.datasetDigest))
+    named = await db.scalar(wq.where(RegisteredWindow.registry_id == request.trialRegistryId))
+    if window or named:
+        if (
+            window is None
+            or named is None
+            or window.id != named.id
+            or window.phase != request.window
+            or window.terms["parameterDigest"] != request.parameterDigest
+        ):
+            raise HTTPException(409, {"error": "REGISTERED_WINDOW_CONFLICT"})
+        prev = window.terms["previous"]
+        if prev and not await db.scalar(
+            scoped(user).where(ResearchTrial.registry_id == prev, ResearchTrial.state == "COMPLETE")
+        ):
+            raise HTTPException(409, {"error": "PRIOR_WINDOW_INCOMPLETE"})
+    elif request.window != "DEVELOPMENT" or await db.scalar(wq.limit(1)):
+        raise HTTPException(409, {"error": "PREREGISTERED_WINDOW_REQUIRED"})
     await run_in_threadpool(read_dataset, request.datasetDigest)
     terms = request.model_dump()
+    if window:
+        terms["registration"] = window.terms
     await db.execute(
         insert(ResearchTrial)
         .values(
