@@ -28,6 +28,28 @@ authorized server-side tool. That projection returns only evidence class, refere
 policy, qualitative outcome/reasons, binding constraints and pass/fail conditions.
 The private full decision is for the authenticated desk, not the model.
 
+### Ask about a decision (AR-007)
+
+Apply migration `0007`. With the variables and returned decision ID above, this is the
+same conversation sequence used by Trading → Activity → Explain decision:
+
+```sh
+desk="${api%/research/decision-replays}"
+auth="Authorization: Bearer $DESK_TOKEN"
+thread=$(curl -fsS -H "$auth" -H "Idempotency-Key: explain-$id" \
+  --json "$(jq -nc --arg id "$id" '{title:"Decision explanation",decisionId:$id}')" "$desk/threads")
+thread_id=$(jq -er '.threadId' <<<"$thread")
+revision=$(jq -er '.revision' <<<"$thread")
+curl -fsS -H "$auth" -H "Idempotency-Key: why-$thread_id" \
+  --json "$(jq -nc --argjson rev "$revision" '{expectedRevision:$rev,text:"Explain this decision"}')" \
+  "$desk/threads/$thread_id/messages"
+```
+
+The stored-record responder supports questions about the replay outcome. It cites the
+immutable decision and returns `decisionRevision` with the answer. Unsupported questions
+return `503`; no external inference is configured for this path. Threads created before
+`0007` lack owner/mode bindings; they are preserved in storage but not exposed by this API.
+
 **P1/P2 event simulation:** in a separate offline Python 3.12 research environment
 without broker credentials:
 

@@ -144,6 +144,27 @@ async def test_curl_desk(engine):
             blocked=await curl(endpoint,schema,201,stale,"stale-quote")
             assert blocked["result"]["outcome"]=="BLOCKED"
             assert "QUOTE_STALE_OR_UNAVAILABLE" in blocked["result"]["reasons"]
+            did=blocked["decisionId"]
+            source=f"/research/decision-replays/{did}/explanation"
+            original=await curl(source,"ReplayExplanation")
+            events=await curl("/activity?decisionId="+did,"ActivityPage")
+            assert [(e["kind"],e["resourceId"]) for e in events["items"]]==[("RESEARCH_REPLAY",did)]
+            t=await curl("/threads","Thread",201,{"title":"Why blocked?","decisionId":did},"explain")
+            thread_url="/threads/"+t["threadId"]
+            assert t==await curl(thread_url,"Thread")
+            assert t in (await curl("/threads","ThreadPage"))["items"]
+            question={"expectedRevision":t["revision"],"text":"Why was this decision blocked?"}
+            msg_url=thread_url+"/messages"
+            answer=await curl(msg_url,"Message",200,question,"why")
+            assert answer["citations"]==["/api/v1"+source] and answer["decisionRevision"]==1
+            assert original["reasonCodes"][0] in answer["text"]
+            assert answer==await curl(msg_url,"Message",200,question,"why")
+            await curl(msg_url,"ApiError",409,question|{"expectedRevision":2},"wrong-revision")
+            await curl(msg_url,"ApiError",503,question|{"text":"Forecast my returns"},"unavailable")
+            assert original==await curl(source,"ReplayExplanation")
+            history=await curl(msg_url,"MessagePage")
+            assert [m["role"] for m in history["items"]]==["USER","ASSISTANT"]
+            assert history["items"][-1]==answer
             import importlib.util
             if importlib.util.find_spec("nautilus_trader"):
                 from app.research.decisions import Trading

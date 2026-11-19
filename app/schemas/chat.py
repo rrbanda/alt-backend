@@ -1,36 +1,45 @@
-from __future__ import annotations
-
 from datetime import datetime
 from typing import Literal
-
-from pydantic import BaseModel, ConfigDict
-
-
-MessageRole = Literal["USER", "ASSISTANT"]
+from pydantic import BaseModel, ConfigDict, Field
 
 
-class ThreadOut(BaseModel):
-    model_config = ConfigDict(frozen=True)
-    id: str
-    scope: str
-    subject: str | None = None
-    created_at: datetime
+class Model(BaseModel):
+    model_config = ConfigDict(extra="forbid")
 
 
-class MessageOut(BaseModel):
-    model_config = ConfigDict(frozen=True)
-    id: str
-    thread_id: str
-    role: MessageRole
-    content: str
-    # Financial terms come from DB, not model output (U1).
-    # This content field is model commentary only.
-    created_at: datetime
+class CreateThreadIn(Model):
+    title: str = Field(max_length=512)
+    decisionId: str | None
 
 
-class AskIn(BaseModel):
-    content: str
+class AskIn(Model):
+    expectedRevision: int = Field(strict=True, ge=1)
+    text: str = Field(min_length=1, max_length=4000)
 
 
-class CreateThreadIn(BaseModel):
-    subject: str | None = None
+class ThreadOut(Model):
+    threadId: str
+    revision: int
+    title: str
+    decisionId: str | None
+    createdAt: datetime
+
+
+class MessageOut(Model):
+    messageId: str
+    threadId: str
+    role: Literal["USER", "ASSISTANT"]
+    text: str
+    observedAt: datetime
+    decisionRevision: int | None
+    citations: list[str]
+
+
+class ThreadPage(Model):
+    items: list[ThreadOut]
+    nextCursor: str | None
+
+
+class MessagePage(Model):
+    items: list[MessageOut]
+    nextCursor: str | None
