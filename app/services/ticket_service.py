@@ -195,7 +195,8 @@ async def checked_manifest(db: AsyncSession, t: Ticket, legs: list[TicketLeg]) -
     )
     latest_risk = await db.scalar(
         select(RiskSnapshot)
-        .where(RiskSnapshot.scope == t.scope)
+        .where(RiskSnapshot.scope == t.scope,
+               (RiskSnapshot.funded_account_id==leg.account_id) | RiskSnapshot.funded_account_id.is_(None))
         .order_by(RiskSnapshot.as_of_utc.desc(), RiskSnapshot.id.desc())
         .limit(1)
         .with_for_update(read=True)
