@@ -38,10 +38,20 @@ def test_skip_ytd_later_restatements_and_ambiguous_comparatives():
 @pytest.mark.parametrize(
     "entry,stop,reason",
     [
-        ("DAY", "GTC", "ALPACA_OTO_INDEPENDENT_TIF_UNSUPPORTED"),
+        # DAY+GTC is now valid with bracket order class — no OTO TIF conflict.
+        # Submission is gated by E04 via profile_vetoes(), not by vetoes().
         ("GTC", "GTC", "ORDER_LIFETIMES_OUTSIDE_POLICY"),
         ("DAY", "DAY", "ORDER_LIFETIMES_OUTSIDE_POLICY"),
     ],
 )
-def test_no_group_tif_silently_changes_an_order(entry, stop, reason):
+def test_wrong_tif_combination_blocked(entry, stop, reason):
     assert reason in vetoes(OrderTerms(entry, stop, Decimal(1), Decimal(100), Decimal(90)))
+
+
+def test_day_gtc_valid_with_bracket_order_class():
+    """DAY entry + GTC stop is representable via bracket; vetoes() returns empty."""
+    from app.brokers.alpaca_order_terms import profile_vetoes
+    result = vetoes(OrderTerms("DAY", "GTC", Decimal(1), Decimal(100), Decimal(90)))
+    assert result == [], f"Term vetoes unexpectedly present: {result}"
+    # Submission-time gate remains via profile_vetoes
+    assert "E04_PAPER_OBSERVATION_REQUIRED" in profile_vetoes()
