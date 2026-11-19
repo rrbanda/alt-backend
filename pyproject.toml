@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "alt-backend"
 version = "0.1.0"
-description = "AlphaRadar trading platform — Python FastAPI backend."
+description = "alt-backend — Python FastAPI trading platform backend."
 requires-python = ">=3.12"
 dependencies = [
     # Web framework
