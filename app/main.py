@@ -1,10 +1,10 @@
 """
-FastAPI application factory and lifespan.
+FastAPI application factory and lifespan — alt-backend.
 
-WP01 constraints:
-- No scheduler start (C5 — topology unresolved)
-- No broker client construction (broker keys absent → unavailable, not error)
-- Migrations are a deployment step, not startup auto-run (be-alembic-patterns)
+WP01 constraints retained:
+- No scheduler start (C5)
+- No broker client construction at startup
+- Migrations are a deployment step, not startup auto-run
 """
 
 from __future__ import annotations
@@ -14,14 +14,32 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
-from app.routers import health
+from app.routers import (
+    accounts,
+    alerts,
+    audit_api,
+    chat,
+    controls,
+    employer_plans,
+    health,
+    home,
+    household,
+    market,
+    ops,
+    orders,
+    risk,
+    strategies,
+    tickets,
+    trading,
+)
+
+_V1 = "/api/v1"
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
-    # WP01: no scheduler, no broker client, no auto-migration
+    # No scheduler, no broker client, no auto-migration (WP01/C5)
     yield
-    # Teardown: nothing to close in WP01
 
 
 def create_app() -> FastAPI:
@@ -33,7 +51,28 @@ def create_app() -> FastAPI:
         redoc_url=None,
     )
 
+    # Public (no auth)
     app.include_router(health.router)
+
+    # All authenticated routes under /api/v1
+    for router in [
+        accounts.router,
+        household.router,
+        employer_plans.router,
+        trading.router,
+        tickets.router,
+        orders.router,
+        strategies.router,
+        risk.router,
+        controls.router,
+        market.router,
+        alerts.router,
+        chat.router,
+        home.router,
+        audit_api.router,
+        ops.router,
+    ]:
+        app.include_router(router, prefix=_V1)
 
     return app
 

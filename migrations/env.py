@@ -12,7 +12,29 @@ from sqlalchemy.pool import NullPool
 from app.database import Base
 
 # Import all models so autogenerate detects them
-from app.models import audit, gate, job_lease  # noqa: F401
+from app.models import (  # noqa: F401
+    account,
+    activity,
+    alert,
+    audit,
+    backtest,
+    book_snapshot,
+    briefing,
+    chat,
+    employer_plan,
+    gate,
+    holding,
+    job_lease,
+    mandate,
+    order,
+    paycheck,
+    rebalance,
+    reconciliation,
+    risk,
+    settlement,
+    strategy,
+    ticket,
+)
 
 config = context.config
 
