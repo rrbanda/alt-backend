@@ -15,10 +15,12 @@ def stop_coverage(parent, positions, ticket, verified_units):
         p for p in positions if isinstance(p, dict) and p.get("asset_id") == ticket.instrument_id
     ]
     children = parent.get("legs")
+    # Accept both OTO (legacy) and bracket (current) order classes.
+    # Bracket gives DAY entry + GTC stop natively; OTO required matching TIF.
     if (
         len(owned) != 1
         or owned[0].get("side") != "long"
-        or parent.get("order_class") != "oto"
+        or parent.get("order_class") not in {"oto", "bracket"}
         or not isinstance(children, list)
         or len(children) != 1
         or not isinstance(children[0], dict)

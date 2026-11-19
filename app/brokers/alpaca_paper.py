@@ -301,6 +301,92 @@ async def observations(account, cursor=None):
         fail()
 
 
+def _post(path, body, origin=PAPER, version="v2"):
+    """Synchronous POST to Alpaca.  Reuses the same session pattern as _fetch."""
+    from alpaca.common.exceptions import APIError
+    from alpaca.common.rest import RESTClient
+    from requests import RequestException
+
+    client = RESTClient(
+        api_key=settings.ALPACA_KEY_ID,
+        secret_key=settings.ALPACA_SECRET_KEY,
+        base_url=origin,
+        api_version=version,
+    )
+    client._session.trust_env = False
+    client._retry = 0
+    client._session.request = partial(
+        client._session.request,
+        timeout=(settings.ALPACA_CONNECT_TIMEOUT_SECONDS, settings.ALPACA_READ_TIMEOUT_SECONDS),
+    )
+    try:
+        return client.post(path, body)
+    except APIError as exc:
+        fail(
+            {
+                403: "ALPACA_PERMISSION_DENIED",
+                401: "ALPACA_AUTH_FAILED",
+                422: "ALPACA_ORDER_REJECTED",
+                429: "ALPACA_RATE_LIMITED",
+            }.get(exc.status_code, "ALPACA_UNAVAILABLE")
+        )
+    except (RequestException, ValueError):
+        fail("ALPACA_UNAVAILABLE")
+    finally:
+        client._session.close()
+
+
+async def submit_order(order) -> str:
+    """
+    AR-002: submit a bracket limit order and return the Alpaca order UUID.
+
+    Uses order_class='bracket' so the entry TIF is DAY and the stop-loss child
+    is automatically GTC — resolving the OTO single-TIF constraint.
+
+    Blocked by E04_PAPER_OBSERVATION_REQUIRED until a full paper round-trip
+    has been observed and recorded.  Callers must check profile_vetoes() first.
+
+    The Alpaca bracket payload:
+        {
+          "symbol": "<instrument>",
+          "qty": "<whole shares>",
+          "side": "buy",
+          "type": "limit",
+          "time_in_force": "day",           ← entry leg only
+          "limit_price": "<bound>",
+          "order_class": "bracket",
+          "stop_loss": {"stop_price": "<stop>"}  ← child is always GTC
+        }
+
+    The client_order_id is set to leg_id so a lost ACK can be recovered via
+    matched_order().
+    """
+    from app.brokers.alpaca_order_terms import ORDER_CLASS, ENTRY_TIF, profile_vetoes
+
+    configured()
+    remaining = profile_vetoes()
+    if remaining:
+        fail("SUBMISSION_VETOED_" + remaining[0], 503)
+
+    body = {
+        "symbol": order.instrument_id,
+        "qty": str(int(order.quantity)),
+        "side": order.side.lower(),
+        "type": "limit",
+        "time_in_force": ENTRY_TIF.lower(),
+        "limit_price": str(order.limit_price),
+        "order_class": ORDER_CLASS,
+        "stop_loss": {"stop_price": str(order.stop_price)},
+        "client_order_id": order.leg_id,
+        "extended_hours": False,
+    }
+
+    result = await run_in_threadpool(_post, "/orders", body)
+    if not isinstance(result, dict) or not isinstance(result.get("id"), str):
+        fail("ALPACA_ORDER_RESPONSE_INVALID")
+    return str(UUID(result["id"]))
+
+
 def order_observation(row, item):
     side = "buy" if item.role == "ENTRY" else "sell"
     if (

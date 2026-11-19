@@ -21,8 +21,18 @@ async def dispatch_intent(
     *,
     sessions: async_sessionmaker[AsyncSession] = async_session_factory,
 ) -> None:
-    # Allowlist a concrete offline implementation only. No adapter can self-certify.
-    if settings.ENVIRONMENT != "test" or type(broker) is not FakeBroker:
+    # Allowlist concrete implementations only.  No adapter can self-certify.
+    # FakeBroker: test environment only.
+    # AlpacaPaper adapter: paper environment only, still gated by profile_vetoes()
+    #   which returns E04_PAPER_OBSERVATION_REQUIRED until E04 is recorded.
+    from app.brokers import alpaca_paper as _paper
+    _is_fake = settings.ENVIRONMENT == "test" and type(broker) is FakeBroker
+    _is_alpaca_paper = (
+        settings.ENVIRONMENT == "paper"
+        and settings.TRADING_MODE.value == "PAPER"
+        and broker is _paper
+    )
+    if not (_is_fake or _is_alpaca_paper):
         tickets.deny("ADAPTER_UNQUALIFIED", 403)
     async with sessions.begin() as db:
         gate = await tickets.locked_gate(db, scope)
