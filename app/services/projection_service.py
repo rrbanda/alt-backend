@@ -10,54 +10,71 @@ ENTRY-1: public capabilities contain no account alias, balance, order, or token.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
-
-from sqlalchemy import select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.models.account import Account
 from app.models.alert import Alert
 from app.models.order import OrderProjection
-from app.models.ticket import Ticket
+from app.models.ticket import Ticket, TicketLeg
 
 
-async def get_home_next_move(session: AsyncSession, scope: str) -> dict:
+async def get_home_next_move(session: AsyncSession, scope: str) -> dict[str, object]:
     """
     U2 priority ranking. Returns the highest-priority item.
     """
     # 1. Unprotected or UNKNOWN order state
     unprotected = await session.execute(
-        select(OrderProjection).where(
-            OrderProjection.status.in_(["UNKNOWN"]),
-        ).limit(1)
+        select(OrderProjection)
+        .join(TicketLeg, TicketLeg.id == OrderProjection.leg_id)
+        .join(Ticket, Ticket.id == TicketLeg.ticket_id)
+        .join(Account, Account.id == TicketLeg.account_id)
+        .where(
+            Ticket.scope == scope,
+            Account.scope == scope,
+            or_(
+                OrderProjection.status == "UNKNOWN",
+                OrderProjection.protection_status.in_(["UNPROTECTED", "UNKNOWN"]),
+                and_(
+                    OrderProjection.status.in_(["FILLED", "PARTIAL_FILL"]),
+                    TicketLeg.side == "BUY",
+                    OrderProjection.protection_status.is_(None),
+                ),
+            ),
+        )
+        .limit(1)
     )
     if unprotected.scalar_one_or_none():
         return {
             "category": "UNPROTECTED_POSITION",
-            "description": "An order outcome is unknown and requires reconciliation.",
+            "description": "An order outcome or its protection requires reconciliation.",
             "on_target": None,
         }
 
     # 2. Unresolved manual or broker outcome
     pending_ticket = await session.execute(
-        select(Ticket).where(
+        select(Ticket)
+        .where(
             Ticket.scope == scope,
-            Ticket.status.in_(["MANUAL_CLAIMED", "PENDING_CLEARANCE"]),
-        ).limit(1)
+            Ticket.status.in_(["MANUAL_CLAIMED", "PENDING_CLEARANCE", "GATEWAY_CLAIMED"]),
+        )
+        .limit(1)
     )
     if pending_ticket.scalar_one_or_none():
         return {
             "category": "UNRESOLVED_OUTCOME",
-            "description": "A manual trade instruction awaits confirmation.",
+            "description": "A claimed trade instruction awaits confirmation.",
             "on_target": None,
         }
 
     # 3. Data gap (critical alert)
     data_gap = await session.execute(
-        select(Alert).where(
+        select(Alert)
+        .where(
             Alert.scope == scope,
             Alert.severity == "CRITICAL",
-            Alert.acknowledged_at.is_(None),
-        ).limit(1)
+        )
+        .limit(1)
     )
     if data_gap.scalar_one_or_none():
         return {
@@ -68,29 +85,35 @@ async def get_home_next_move(session: AsyncSession, scope: str) -> dict:
 
     # 4. Actionable trade
     open_ticket = await session.execute(
-        select(Ticket).where(
+        select(Ticket)
+        .where(
             Ticket.scope == scope,
             Ticket.status == "OPEN",
-        ).limit(1)
+            Ticket.manifest_digest.is_not(None),
+            Ticket.evidence_at <= func.now(),
+            Ticket.expires_at > func.now(),
+            Ticket.evidence_expires_at > func.now(),
+        )
+        .limit(1)
     )
-    if open_ticket.scalar_one_or_none():
-        t = open_ticket.scalar_one_or_none()
+    t = open_ticket.scalar_one_or_none()
+    if t:
         return {
             "category": "ACTIONABLE_TRADE",
             "description": "A trade ticket is ready for review.",
-            "reference_id": t.id if t else None,
+            "reference_id": t.id,
             "on_target": None,
         }
 
     # 5. No action
     return {
-        "category": "NO_ACTION",
-        "description": "Portfolio is on target.",
-        "on_target": True,
+        "category": "DATA_GAP",
+        "description": "No verified household allocation comparison is available.",
+        "on_target": None,
     }
 
 
-def get_capabilities() -> list[dict]:
+def get_capabilities() -> list[dict[str, str | None]]:
     """
     Public projection of supported capabilities.
     Contains NO account aliases, balances, orders, or tokens (ENTRY-1/U3).

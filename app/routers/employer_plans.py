@@ -1,79 +1,136 @@
-from __future__ import annotations
+"""Scoped employer-plan reads and evidence-limited comparison commands."""
 
-from fastapi import APIRouter, Depends
+from typing import Annotated, NoReturn
+
+from fastapi import APIRouter, Depends, Header, HTTPException
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth import User, require_auth
 from app.database import get_db
+from app.models.account import Account
+from app.models.employer_plan import EmployerPlan, PlanComparison
 from app.schemas.employer_plan import (
-    PaycheckBatchOut, PaycheckLineOut, PlanElectionsOut, PlanImportIn, PlanMenuOut, FundItemOut, ElectionOut,
+    ComparisonRequest,
+    ElectionOut,
+    FundItemOut,
+    PlanComparisonOut,
+    PlanElectionsOut,
+    PlanMenuOut,
 )
-from app.services import employer_plan_service
+from app.services import employer_plan_service as service
 
 router = APIRouter(tags=["employer_plans"])
+Owner = Annotated[User, Depends(require_auth)]
+DB = Annotated[AsyncSession, Depends(get_db)]
 
 
-@router.get("/employer-plans/{plan_id}/menu", response_model=PlanMenuOut)
-async def get_plan_menu(plan_id: str, user: User = Depends(require_auth),
-                         db: AsyncSession = Depends(get_db)) -> PlanMenuOut:
-    funds = await employer_plan_service.get_plan_menu(db, plan_id)
-    return PlanMenuOut(plan_id=plan_id, funds=[
-        FundItemOut(fund_id=f.fund_id, display_name=f.display_name,
-                    asset_class=f.asset_class, min_increment=f.min_increment)
-        for f in funds
-    ])
+def missing() -> NoReturn:
+    raise HTTPException(404, {"error": "NOT_FOUND", "message": "Resource not found."})
 
 
-@router.get("/employer-plans/{plan_id}/elections", response_model=PlanElectionsOut)
-async def get_plan_elections(plan_id: str, user: User = Depends(require_auth),
-                              db: AsyncSession = Depends(get_db)) -> PlanElectionsOut:
-    elections = await employer_plan_service.get_elections(db, plan_id)
-    return PlanElectionsOut(plan_id=plan_id, elections=[
-        ElectionOut(participant_type=e.participant_type,  # type: ignore[arg-type]
-                    fund_id=e.fund_id, fraction=e.fraction, effective_date=e.effective_date)
-        for e in elections
-    ])
-
-
-@router.post("/employer-plans/{plan_id}/imports", response_model=PaycheckBatchOut, status_code=201)
-async def stage_plan_import(plan_id: str, body: PlanImportIn,
-                             user: User = Depends(require_auth),
-                             db: AsyncSession = Depends(get_db)) -> PaycheckBatchOut:
-    batch = await employer_plan_service.stage_plan_import(
-        db, plan_id=plan_id, batch_ref=body.batch_ref,
-        payroll_total=body.payroll_total, as_of_utc=body.as_of_utc,
+@router.get("/employer-plans/{plan_id}/menu", operation_id="getPlanMenu")
+async def get_plan_menu(plan_id: str, user: Owner, db: DB) -> PlanMenuOut:
+    try:
+        funds = await service.get_plan_menu(db, user.scope, plan_id)
+    except service.NotFound:
+        missing()
+    return PlanMenuOut(
+        plan_id=plan_id, funds=[FundItemOut.model_validate(f, from_attributes=True) for f in funds]
     )
-    return PaycheckBatchOut(id=batch.id, batch_ref=batch.batch_ref,
-                            payroll_total=batch.payroll_total,
-                            verdict=batch.verdict,  # type: ignore[arg-type]
-                            as_of_utc=batch.as_of_utc, lines=[])
 
 
-@router.post("/plan-imports/{import_id}/confirm", response_model=dict)
-async def confirm_plan_import(import_id: str, user: User = Depends(require_auth),
-                               db: AsyncSession = Depends(get_db)) -> dict:
-    return {"import_id": import_id, "status": "CONFIRMED"}
+@router.get("/employer-plans/{plan_id}/elections", operation_id="getPlanElections")
+async def get_plan_elections(plan_id: str, user: Owner, db: DB) -> PlanElectionsOut:
+    try:
+        elections = await service.get_elections(db, user.scope, plan_id)
+    except service.NotFound:
+        missing()
+    return PlanElectionsOut(
+        plan_id=plan_id,
+        elections=[ElectionOut.model_validate(e, from_attributes=True) for e in elections],
+    )
 
 
-@router.get("/employer-plans/{plan_id}/comparisons", response_model=list)
-async def compare_plan_paths(plan_id: str, user: User = Depends(require_auth),
-                              db: AsyncSession = Depends(get_db)) -> list:
-    return []
+@router.post(
+    "/employer-plans/{plan_id}/imports", operation_id="stagePlanImport", response_model=None
+)
+async def stage_plan_import(plan_id: str, user: Owner, db: DB) -> NoReturn:
+    try:
+        await service.require_plan(db, user.scope, plan_id)
+    except service.NotFound:
+        missing()
+    raise HTTPException(
+        503,
+        {"error": "IMPORT_UNAVAILABLE", "message": "Plan holdings evidence intake is unavailable."},
+    )
 
 
-@router.post("/plan-comparisons/{comparison_id}/select", response_model=dict)
-async def select_manual_path(comparison_id: str, user: User = Depends(require_auth),
-                              db: AsyncSession = Depends(get_db)) -> dict:
-    return {"comparison_id": comparison_id, "status": "SELECTED"}
+@router.post(
+    "/plan-imports/{import_id}/confirm", operation_id="confirmPlanImport", response_model=None
+)
+async def confirm_plan_import(import_id: str, user: Owner) -> NoReturn:
+    # No plan holdings import is staged by this release.
+    missing()
 
 
-@router.post("/plan-decisions/{decision_id}/evidence", response_model=dict)
-async def submit_plan_evidence(decision_id: str, user: User = Depends(require_auth),
-                                db: AsyncSession = Depends(get_db)) -> dict:
-    return {"decision_id": decision_id, "status": "STAGED"}
+@router.post(
+    "/employer-plans/{plan_id}/comparisons", status_code=201, operation_id="comparePlanPaths"
+)
+async def compare_plan_paths(
+    plan_id: str,
+    body: ComparisonRequest,
+    user: Owner,
+    db: DB,
+    key: Annotated[str, Header(alias="Idempotency-Key", min_length=1, max_length=128)],
+) -> PlanComparisonOut:
+    try:
+        return await service.compare_plan_paths(db, user.scope, user.id, plan_id, key, body)
+    except service.NotFound:
+        missing()
+    except service.EvidenceConflict as exc:
+        raise HTTPException(409, {"error": "COMPARISON_CONFLICT", "message": str(exc)}) from exc
 
 
-@router.get("/plan-decisions/{decision_id}/receipt", response_model=dict)
-async def get_plan_receipt(decision_id: str, user: User = Depends(require_auth),
-                            db: AsyncSession = Depends(get_db)) -> dict:
-    return {"decision_id": decision_id, "status": "AWAITING_EVIDENCE"}
+@router.post(
+    "/plan-comparisons/{comparison_id}/select",
+    operation_id="selectManualPlanPath",
+    response_model=None,
+)
+async def select_manual_path(comparison_id: str, user: Owner, db: DB) -> NoReturn:
+    existing = await db.scalar(
+        select(PlanComparison.id)
+        .join(EmployerPlan)
+        .join(Account)
+        .where(
+            PlanComparison.id == comparison_id,
+            EmployerPlan.scope == user.scope,
+            Account.scope == user.scope,
+            Account.type == "PLAN_401K",
+            PlanComparison.actor == user.id,
+        )
+    )
+    if not existing:
+        missing()
+    raise HTTPException(
+        409,
+        {
+            "error": "NO_QUALIFIED_OPTION",
+            "message": "Balance comparison has no selectable instruction.",
+        },
+    )
+
+
+@router.post(
+    "/plan-decisions/{decision_id}/evidence", operation_id="submitPlanEvidence", response_model=None
+)
+async def submit_plan_evidence(decision_id: str, user: Owner) -> NoReturn:
+    missing()
+
+
+@router.get(
+    "/plan-decisions/{decision_id}/receipt", operation_id="getPlanReceipt", response_model=None
+)
+async def get_plan_receipt(decision_id: str, user: Owner) -> NoReturn:
+    # Payroll batches alone do not establish a plan decision.
+    missing()

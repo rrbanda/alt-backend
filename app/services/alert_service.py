@@ -53,8 +53,8 @@ async def publish_briefing(
     return b
 
 
-async def get_briefing(session: AsyncSession, briefing_id: str) -> Briefing:
-    result = await session.execute(select(Briefing).where(Briefing.id == briefing_id))
+async def get_briefing(session: AsyncSession, briefing_id: str, scope: str) -> Briefing:
+    result = await session.execute(select(Briefing).where(Briefing.id == briefing_id, Briefing.scope == scope))
     b = result.scalar_one_or_none()
     if not b:
         from fastapi import HTTPException

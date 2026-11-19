@@ -1,33 +1,13 @@
-"""Market data service stubs — WP07. Regime is UNKNOWN until Q2 resolved."""
+"""No entitled market-data adapter or timestamped regime observations are registered."""
 
-from __future__ import annotations
-
-from datetime import datetime, timezone
+from fastapi import HTTPException
 
 
-def get_clock() -> dict:
-    return {
-        "is_open": False,
-        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
-        "next_open_utc": None,
-        "next_close_utc": None,
-    }
-
-
-def get_regime() -> dict:
-    # UNKNOWN until Q2 (regime version) is recorded
-    return {"regime": "UNKNOWN", "as_of_utc": None}
-
-
-def get_quotes(instrument_ids: list[str]) -> list[dict]:
-    return [
+def unavailable(dataset: str) -> HTTPException:
+    return HTTPException(
+        503,
         {
-            "instrument_id": iid,
-            "bid": None,
-            "ask": None,
-            "last": None,
-            "as_of_utc": datetime.now(timezone.utc).isoformat(),
-            "stale": True,  # stale=True when no live provider (Q5)
-        }
-        for iid in instrument_ids
-    ]
+            "error": "MARKET_DATA_UNAVAILABLE",
+            "message": f"No qualified source of {dataset} observations is configured.",
+        },
+    )

@@ -40,32 +40,29 @@ async def enroll_account(
     return account
 
 
-async def request_sync(session: AsyncSession, account_id: str) -> Account:
-    result = await session.execute(select(Account).where(Account.id == account_id))
+async def require_account(session: AsyncSession, account_id: str, scope: str) -> Account:
+    from fastapi import HTTPException
+    result = await session.execute(select(Account).where(Account.id == account_id, Account.scope == scope))
     account = result.scalar_one_or_none()
     if not account:
-        raise ValueError(f"Account {account_id} not found")
-    account.sync_status = "PENDING"
-    await session.flush()
+        raise HTTPException(404, {"error": "ACCOUNT_NOT_FOUND"})
     return account
 
 
-async def disconnect_account(session: AsyncSession, account_id: str) -> Account:
-    result = await session.execute(select(Account).where(Account.id == account_id))
-    account = result.scalar_one_or_none()
-    if not account:
-        raise ValueError(f"Account {account_id} not found")
+async def disconnect_account(session: AsyncSession, account_id: str, scope: str) -> Account:
+    account = await require_account(session, account_id, scope)
     account.sync_status = "DISCONNECTED"
     account.disconnected_at = datetime.now(timezone.utc)
     await session.flush()
     return account
 
 
-async def list_tax_lots(session: AsyncSession, account_id: str) -> list[TaxLot]:
+async def list_tax_lots(session: AsyncSession, account_id: str, scope: str) -> list[TaxLot]:
+    await require_account(session, account_id, scope)
     result = await session.execute(
         select(TaxLot)
         .join(Holding, TaxLot.holding_id == Holding.id)
-        .where(Holding.account_id == account_id)
+        .where(Holding.account_id == account_id, Holding.scope == scope)
     )
     return list(result.scalars().all())
 

@@ -22,3 +22,8 @@ class HealthResponse(BaseModel):
 @router.get("/health", response_model=HealthResponse)
 async def liveness() -> HealthResponse:
     return HealthResponse(status="ok")
+
+
+@router.get("/api/v1/health", response_model=HealthResponse, operation_id="probeLiveness")
+async def probe_liveness() -> HealthResponse:
+    return HealthResponse(status="UP")
