@@ -1,0 +1,21 @@
+{
+  "filings": [
+    {
+      "cik": "0000320193",
+      "symbol": "AAPL",
+      "accession": "0000320193-25-000057",
+      "filed": "2025-05-02",
+      "form": "10-Q",
+      "tag": "us-gaap:EarningsPerShareDiluted",
+      "unit": "USD/shares",
+      "quarter": "Q2",
+      "reportEnd": "2025-03-29",
+      "facts": [
+        {"start":"2024-12-29","end":"2025-03-29","val":"1.65"},
+        {"start":"2023-12-31","end":"2024-03-30","val":"1.53"},
+        {"start":"2024-09-29","end":"2025-03-29","val":"4.05"},
+        {"start":"2023-10-01","end":"2024-03-30","val":"3.71"}
+      ]
+    }
+  ]
+}

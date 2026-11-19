@@ -85,17 +85,7 @@ async def receipt(db, user, ticket_id):
     ):
         return result
     try:
-        await alpaca_paper.verify_account(account)
-        orders = await alpaca_paper.recent_orders()
-        matches = [
-            o
-            for o in orders.values()
-            if o.get("client_order_id") == leg.id
-            and (not order.broker_ref or o["id"] == order.broker_ref)
-        ]
-        if len(matches) != 1:
-            return result
-        remote = matches[0]
+        remote=await alpaca_paper.matched_order(account,leg.id,order.broker_ref)
         obs = alpaca_paper.order_observation(
             remote,
             SimpleNamespace(

@@ -228,6 +228,23 @@ async def recent_orders():
     return result
 
 
+async def matched_order(account,leg_id,broker_ref):
+    """Recover a lost acknowledgment by its precommitted client ID, even off the recent page."""
+    await verify_account(account)
+    found=await read("/orders:by_client_order_id",{"client_order_id":leg_id})
+    native=found.get("id")
+    if not isinstance(native,str) or found.get("client_order_id")!=leg_id or (broker_ref and native!=broker_ref):
+        fail("ALPACA_ORDER_BINDING_MISMATCH")
+    try:
+        identifier=UUID(native)
+    except ValueError:
+        fail()
+    nested=await read(f"/orders/{identifier}",{"nested":"true"})
+    if nested.get("id")!=native or nested.get("client_order_id")!=leg_id:
+        fail("ALPACA_ORDER_BINDING_MISMATCH")
+    return nested
+
+
 async def observations(account, cursor=None):
     """Provider-native orders and executions may have no desk ticket."""
     assert_binding(account)
