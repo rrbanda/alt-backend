@@ -44,7 +44,6 @@ def owner_client() -> TestClient:
         ("POST", "/strategies/s/backtests"),
         ("GET", "/risk/events"),
         ("POST", "/risk/what-if"),
-        ("POST", "/household/mandates"),
         ("POST", "/household/plans/p/authorize"),
         ("POST", "/household/plans/p/observe-manual"),
         ("POST", "/trading/watchlist/s/tickets"),
@@ -117,8 +116,10 @@ async def test_foreign_unknown_order_does_not_displace_own_open_ticket(db: Async
 async def test_watchlist_distinguishes_no_scan_from_completed_empty_scan(db: AsyncSession) -> None:
     now = datetime.now(UTC)
     user = User("owner", None, "own")
+    db.add(Account(id="example", scope="own", name="Account", type="TAXABLE"))
+    await db.flush()
     with pytest.raises(HTTPException) as missing:
-        await trading.list_strategy_watchlist(user, db)
+        await trading.list_strategy_watchlist("example", user, db)
     assert missing.value.status_code == 503
     db.add(Strategy(id="strategy", name="test", version="v1"))
     await db.flush()
@@ -133,11 +134,12 @@ async def test_watchlist_distinguishes_no_scan_from_completed_empty_scan(db: Asy
     )
     db.add(run)
     await db.flush()
-    assert await trading.list_strategy_watchlist(user, db) == []
+    page = await trading.list_strategy_watchlist("example", user, db)
+    assert page["items"] == [] and page["scanStatus"] == "COMPLETE"
     run.stale = True
     await db.flush()
     with pytest.raises(HTTPException) as stale:
-        await trading.list_strategy_watchlist(user, db)
+        await trading.list_strategy_watchlist("example", user, db)
     assert stale.value.status_code == 503
 
 

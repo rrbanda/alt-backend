@@ -6,17 +6,22 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth import User, require_auth
 from app.database import get_db
-from app.models.strategy import ScanRun, Signal
+from app.config import settings
+from app.models.strategy import ScanRun, Signal, Strategy
+from app.services.account_service import require_account
 from app.schemas.research import ScanRunOut, SignalOut
 
 router = APIRouter(prefix="/trading", tags=["trading"])
 
 
-@router.get("/watchlist", response_model=list[SignalOut])
+@router.get("/watchlist", operation_id="listStrategyWatchlist")
 async def list_strategy_watchlist(
+    accountId: str,
     user: User = Depends(require_auth),
     db: AsyncSession = Depends(get_db),
-) -> list[SignalOut]:
+    cursor: str | None = None,
+):
+    await require_account(db, accountId, user.scope)
     latest = await db.scalar(
         select(ScanRun)
         .where(ScanRun.scope == user.scope)
@@ -34,7 +39,22 @@ async def list_strategy_watchlist(
     signals = result.scalars().all()
     if len(signals) != latest.candidate_count:
         raise HTTPException(503, {"error": "SCAN_RESULT_COUNT_MISMATCH"})
-    return [SignalOut.model_validate(s, from_attributes=True) for s in signals]
+    signals = sorted(signals, key=lambda s: s.id)
+    if cursor is not None:
+        if cursor not in {s.id for s in signals}:
+            raise HTTPException(400, {"error": "INVALID_CURSOR"})
+        signals = [s for s in signals if s.id > cursor]
+    strategy = await db.get(Strategy, latest.strategy_id)
+    return dict(scanStatus="COMPLETE", observedAt=latest.completed_at,
+                lastSuccessfulScanAt=latest.completed_at, accountId=accountId,
+                mode=settings.TRADING_MODE.value, strategyVersion=strategy.version,
+                nextCursor=signals[99].id if len(signals)>100 else None,
+                items=[dict(signalId=s.id, instrumentId=s.instrument_id, symbol=s.display_ticker,
+                            previousStage=None, stage="MATCHED" if s.eligibility_status=="ELIGIBLE" else "CONFIRMING",
+                            eligibility="RESEARCH_ONLY" if strategy.status=="RESEARCH_ONLY" else "INDETERMINATE",
+                            reasonCodes=[s.eligibility_status, "ACCOUNT_ELIGIBILITY_UNVERIFIED"],
+                            orderStatus="UNKNOWN", ticketId=None, orderId=None, positionId=None)
+                       for s in signals[:100]])
 
 
 @router.get("/watchlist/{signal_id}/evidence", response_model=dict)

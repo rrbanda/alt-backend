@@ -19,7 +19,7 @@ class EmployerPlan(Base):
     account_id: Mapped[str] = mapped_column(
         ForeignKey("accounts.id", ondelete="RESTRICT"), nullable=False
     )
-    provider: Mapped[str] = mapped_column(String(128), nullable=False)
+    provider: Mapped[str] = mapped_column(String(256), nullable=False)
     plan_name: Mapped[str] = mapped_column(String(256), nullable=False)
     plan_type: Mapped[str] = mapped_column(String(64), nullable=False)
 
@@ -92,3 +92,10 @@ class PlanComparison(Base):
     intent_key: Mapped[str] = mapped_column(String(128))
     input_digest: Mapped[str] = mapped_column(String(64))
     result: Mapped[dict[str, object]] = mapped_column(JSON)
+
+
+class ParticipantDecision(Base):
+    __tablename__ = "participant_decisions"
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    comparison_id: Mapped[str] = mapped_column(ForeignKey("plan_comparisons.id"), unique=True)
+    receipt: Mapped[dict] = mapped_column(JSON)

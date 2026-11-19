@@ -1,0 +1,124 @@
+"""AR-000 / ENTRY-1: real curl, migrations, assertions, concurrent retries, no DB seeds."""
+import asyncio
+import base64
+import json
+import os
+import secrets
+import socket
+import sys
+import time
+from hashlib import sha256
+from pathlib import Path
+
+import pytest
+import yaml
+from jose import jwt
+from jsonschema import Draft202012Validator, FormatChecker
+
+
+@pytest.mark.asyncio
+async def test_curl_desk(engine):
+    raw = Path("contracts/openapi.yaml").read_bytes()
+    assert sha256(raw).hexdigest() == "db95a3a85a0c2bf9f3ab81f9b3300fcef5ceb5692e410944d6047aee13697923"
+    spec = yaml.safe_load(raw)
+    secret = secrets.token_urlsafe(40)
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        proc = await asyncio.create_subprocess_exec(sys.executable, "-m", "uvicorn", "app.main:app",
+            "--fd", str(sock.fileno()), "--log-level", "error", pass_fds=(sock.fileno(),), env={
+                **os.environ, "DATABASE_URL": engine.url.render_as_string(hide_password=False),
+                "ENVIRONMENT": "test", "TRADING_MODE": "PAPER", "BOT_MODE": "DISABLED",
+                "OWNER_SUBJECT": "desk-test", "DESK_ASSERTION_SECRET": secret,
+                "INSTALLATION_ID": "curl", "DESK_ISSUER": "fixture", "DESK_AUDIENCE": "fixture"})
+        now = int(time.time())
+        token = jwt.encode(dict(sub="desk-test", scope="test:curl", mode="PAPER", iss="fixture",
+                                aud="fixture", iat=now, exp=now+180), secret, algorithm="HS256")
+
+        async def curl(path, schema, status=200, body=None, key=None):
+            args = ["curl", "--disable", "--silent", "--show-error", "--noproxy", "*", "--max-time", "8",
+                    "--config", "-", "-w", "\n%{http_code}", f"http://127.0.0.1:{port}/api/v1{path}"]
+            if body is not None:
+                args.extend(["--json", json.dumps(body)])
+            if key:
+                args.extend(["-H", f"Idempotency-Key: {key}"])
+            sub = await asyncio.create_subprocess_exec(*args, stdin=-1, stdout=-1)
+            stdout, _ = await sub.communicate(f'header = "Authorization: Bearer {token}"\n'.encode())
+            payload, code = stdout.rsplit(b"\n", 1)
+            assert int(code) == status, payload
+            result = json.loads(payload)
+            item = {"$ref": "#/components/schemas/"+schema} if isinstance(schema, str) else schema
+            Draft202012Validator({"components": spec["components"], **item},
+                                 format_checker=FormatChecker()).validate(result)
+            return result
+        try:
+            async with asyncio.timeout(10):
+                while True:
+                    try:
+                        _, w = await asyncio.open_connection("127.0.0.1", port)
+                        w.close()
+                        await w.wait_closed()
+                        break
+                    except OSError:
+                        await asyncio.sleep(.03)
+            assert (await curl("/accounts", "AccountPage"))["items"] == []
+            body = dict(alias="Retirement", accountType="PLAN_401K", provider="Participant", method="MANUAL")
+            a, b = await asyncio.gather(*[curl("/accounts", "Account", 201, body, "one") for _ in range(2)])
+            assert a == b
+            await curl("/accounts", "ApiError", 409, body | {"alias": "Different"}, "one")
+            await curl("/accounts", "ApiError", 400, body)
+            assert (await curl("/accounts", "AccountPage"))["items"] == [a]
+            assert (await curl("/session", "Principal"))["accountIds"] == [a["accountId"]]
+            await curl("/home", "Home")
+            await curl("/diagnostics", "DiagnosticPage")
+            await curl("/capabilities", "CapabilityPage")
+            assert not (await curl("/capabilities?provider=unlisted", "CapabilityPage"))["items"]
+            events = await curl("/activity?decisionId="+a["accountId"], "ActivityPage")
+            assert len(events["items"]) == 1
+            upload = dict(sourceType="STATEMENT", sourceDate="2026-01-01", filename="note.txt",
+                          mediaType="text/plain", contentBase64="bm90ZQ==")
+            path = "/accounts/"+a["accountId"]+"/evidence"
+            doc = await curl(path, "EvidenceHandle", 201, upload, "doc")
+            assert doc["digest"] == sha256(b"note").hexdigest()
+            assert doc == await curl(path, "EvidenceHandle", 201, upload, "doc")
+            statement = dict(observedDate="2026-01-01", timezone="America/New_York", currency="USD",
+                             kind="FULL", cashTreatment="INCLUDED_IN_ROWS", controlTotalUsd="125.50",
+                             rows=[dict(fundId="plan-A", units="1.5", valueUsd="125.50",
+                                        assetClass="EQUITY", change="UPSERT")])
+            encoded = base64.b64encode(json.dumps(statement | {
+                "costBasisPerUnitUsd": {"plan-A": "75.00"}}).encode()).decode()
+            source = await curl(path, "EvidenceHandle", 201, upload | dict(
+                filename="source.json", mediaType="application/json", contentBase64=encoded), "json")
+            terms = statement | dict(baseSnapshotId=None, sourceRef=source["evidenceRef"],
+                                     sourceDigest=source["digest"])
+            imports = f"/employer-plans/{a['accountId']}/imports"
+            await curl(imports, "ApiError", 422, terms | {"controlTotalUsd": "50"}, "bad")
+            preview = await curl(imports, "ImportPreview", 201, terms, "preview")
+            confirm = f"/plan-imports/{preview['importId']}/confirm"
+            await curl(confirm, "ApiError", 409, {"expectedRevision": 2}, "stale")
+            snapshot = await curl(confirm, "Snapshot", 200, {"expectedRevision": 1}, "commit")
+            assert snapshot["evidenceRefs"] == [source["evidenceRef"]]
+            assert snapshot["accountId"] == a["accountId"]
+            household = await curl("/household", "Household")
+            assert household["accountSnapshots"] == [snapshot]
+            mandate = dict(expectedRevision=0, accountIds=[a["accountId"]], goal="Retirement",
+                           targetWeights={"EQUITY":"0.6","BOND":"0.4"}, cashReserveUsd="0",
+                           taxableSalesPreference="AVOID")
+            saved = await curl("/household/mandates", "Mandate", 201, mandate, "mandate")
+            assert await curl("/household/mandate", "Mandate") == saved
+            await curl("/household/mandates", "ApiError", 409, mandate, "different")
+            menu = await curl(path, "EvidenceHandle", 201, upload | {"sourceType":"MENU"}, "menu")
+            comparison = await curl(imports.replace("/imports","/comparisons"), "Comparison", 201,
+                dict(snapshotId=snapshot["snapshotId"], menuEvidenceRef=menu["evidenceRef"],
+                     assumptions=[], targetWeights=mandate["targetWeights"]), "compare")
+            options = comparison["options"]
+            assert [(o["option"],o["feasible"]) for o in options] == [("KEEP", True)]
+            endpoint = "/plan-comparisons/"+comparison["comparisonId"]+"/select"
+            await curl(endpoint, "ApiError", 409, {"expectedRevision":1,"option":"CORRECT_NOW"}, "reject")
+            schema = spec["paths"]["/plan-comparisons/{id}/select"]["post"]["responses"]["201"]["content"]["application/json"]["schema"]
+            decision = await curl(endpoint, schema, 201, {"expectedRevision":1,"option":"KEEP"}, "keep")
+            receipt = await curl("/plan-decisions/"+decision["decisionId"]+"/receipt","PlanReceipt")
+            assert receipt["exchangeStatus"]=="NOT_REQUESTED" and receipt["eligiblePayroll"] is None
+        finally:
+            proc.terminate()
+            await proc.wait()
