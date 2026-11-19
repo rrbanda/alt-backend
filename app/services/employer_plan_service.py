@@ -12,8 +12,8 @@ from uuid import uuid4
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.account import Account
-from app.models.book_snapshot import BookSnapshot
+from app.models.account import Account, SourceDocument
+from app.models.book_snapshot import BookSnapshot, ImportTerms
 from app.models.employer_plan import (
     EmployerPlan,
     PlanBalanceValue,
@@ -291,6 +291,19 @@ async def compare_plan_paths(
     current: dict[str, Decimal] = defaultdict(Decimal)
     with localcontext() as ctx:
         ctx.prec = 90
+        terms = await session.get(ImportTerms, snapshot.id)
+        if terms and not values:
+            # Participant menu is context for a scenario, never an exchange permission.
+            menu = await session.scalar(select(SourceDocument.id).where(
+                SourceDocument.id == request.menuEvidenceRef, SourceDocument.kind == "MENU",
+                SourceDocument.account_id == plan.account_id))
+            if not menu:
+                raise EvidenceConflict("An account-scoped plan menu document is required.")
+            for holding in terms.rows:
+                asset = holding["classification"]
+                if asset.strip().upper() in {"", "UNKNOWN"}:
+                    raise EvidenceConflict("Unresolved classification.")
+                current[asset] += Decimal(holding["market_value"])
         for row in values:
             if row.asset_class.strip().upper() in {"", "UNKNOWN"} or row.market_value_usd < 0:
                 raise EvidenceConflict("Unresolved valuation or asset class.")
@@ -302,6 +315,17 @@ async def compare_plan_paths(
             for key in current.keys() | request.targetWeights.keys()
         }
         delta = {key: value - current[key] for key, value in target.items()}
+        options = []
+        if terms:
+            cumulative, last, projected = Decimal(0), Decimal(0), {}
+            for asset in sorted(current):
+                cumulative += current[asset]
+                next_weight = (cumulative / total).quantize(Decimal("1e-18"))
+                projected[asset] = format(next_weight - last, "f")
+                last = next_weight
+            options.append(dict(option="KEEP", feasible=True, reasonCodes=["NO_CHANGE"],
+                                exchangeUsd="0", projectedWeights=projected,
+                                followUp="Keep existing holdings and elections."))
     result = PlanComparisonOut(
         comparisonId=str(uuid4()),
         revision=1,
@@ -311,7 +335,7 @@ async def compare_plan_paths(
         currentUsd=_record_amounts(current),
         targetUsd=_record_amounts(target),
         differenceUsd=_record_amounts(delta),
-        options=[],
+        options=options,
         missingEvidence=["VERIFIED_EXCHANGE_RULES", "QUALIFIED_FUTURE_SOURCE_AND_SCHEDULE"],
     )
     session.add(

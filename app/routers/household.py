@@ -11,39 +11,32 @@ from app.database import get_db
 from app.models.rebalance import PlanReceipt, RebalancePlan
 from app.schemas.plan import MandateOut, PlanReceiptOut, RebalanceLegOut, RebalancePlanOut
 from app.services import plan_service
+from app.services import desk_household
+from app.services.desk_commands import IntentKey, run_command
 
 router = APIRouter(prefix="/household", tags=["household"])
 
 
-@router.get("/mandate", response_model=MandateOut)
+@router.get("/mandate", operation_id="getMandate")
 async def get_mandate(
     user: User = Depends(require_auth), db: AsyncSession = Depends(get_db)
-) -> MandateOut:
+):
     mandate = await plan_service.get_latest_mandate(db, user.scope)
     if not mandate:
         raise HTTPException(404, {"error": "MANDATE_NOT_FOUND"})
-    return MandateOut.model_validate(
-        {
-            "id": mandate.id,
-            "scope": mandate.scope,
-            "revision": mandate.revision,
-            "targets": json.loads(mandate.targets),
-            "drift_threshold_pct": mandate.drift_threshold_pct,
-            "confirmed_at": mandate.confirmed_at,
-            "confirmed_by": mandate.confirmed_by,
-        }
-    )
+    return desk_household.view(mandate)
 
 
-@router.post("/mandates", response_model=MandateOut, status_code=201)
-async def save_mandate(user: User = Depends(require_auth)) -> None:
-    # Existing storage cannot preserve the user's account set, cash reserve or sale preference.
-    raise HTTPException(503, {"error": "REVISION_BOUND_MANDATE_STORAGE_UNAVAILABLE"})
+@router.post("/mandates", operation_id="saveMandate", status_code=201)
+async def save_mandate(body: desk_household.Terms, key: IntentKey, user: User = Depends(require_auth),
+                       db: AsyncSession = Depends(get_db)):
+    return await run_command(db, user, "saveMandate", "", key, body.model_dump(),
+                             lambda: desk_household.save(db, user, body))
 
 
-@router.get("", response_model=dict)
-async def get_household(user: User = Depends(require_auth)) -> None:
-    raise HTTPException(503, {"error": "RECONCILED_HOUSEHOLD_VALUATIONS_UNAVAILABLE"})
+@router.get("", operation_id="getHousehold")
+async def get_household(user: User = Depends(require_auth), db: AsyncSession = Depends(get_db)):
+    return await desk_household.household(db, user.scope)
 
 
 @router.get("/history", response_model=list)

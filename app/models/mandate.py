@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import DateTime, Integer, Numeric, String, Text, UniqueConstraint
+from sqlalchemy import JSON, DateTime, Integer, Numeric, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import Base
@@ -21,6 +21,7 @@ class Mandate(Base):
     revision: Mapped[int] = mapped_column(Integer, nullable=False)
     # JSON: {"EQUITY": "0.70", "BOND": "0.25", "CASH": "0.05"} — fractions as decimal strings
     targets: Mapped[str] = mapped_column(Text, nullable=False)
+    desk_terms: Mapped[dict | None] = mapped_column(JSON)
     # Stored as percentage points (5.0 = 5 pp), not fraction — C2 unit named
     drift_threshold_pct: Mapped[object] = mapped_column(_NUMERIC, nullable=False)
     confirmed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)

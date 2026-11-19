@@ -1,0 +1,6371 @@
+openapi: 3.1.0
+info:
+  title: AlphaRadar backend API
+  version: 0.1.0
+  description: "WP-1 contract candidate for AR-001–007. Reads and commands below are scoped\nto the authenticated\
+    \ subject and authorized account. Mode is derived from the\ndeployment, never selected by a mutation. LIVE requires\
+    \ separately qualified\nstrategy, broker, signer and operator authorization (Q1/Q2/Q5). Examples are\nfictional.\
+    \ Only the isolated gateway can contact a broker to place an order.\n Canonical full V1 client/operator contract.\
+    \ See openapi-guide.md for boundaries, adoption and catalog migration."
+servers:
+- url: /api/v1
+security:
+- DeskAssertion: []
+tags:
+- name: Trading
+- name: Tickets
+- name: Employer plans
+- name: Entry
+- name: Accounts
+- name: Home and activity
+- name: Household wealth
+- name: Strategy research
+- name: Risk and controls
+- name: Market data
+- name: Alerts and briefings
+- name: Grounded chat
+- name: Operations
+paths:
+  /trading/watchlist:
+    get:
+      operationId: listStrategyWatchlist
+      tags:
+      - Trading
+      summary: Read strategy matches and account-specific order status
+      parameters:
+      - $ref: '#/components/parameters/Account'
+      - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: Scan completeness and dated rows. A failed scan may include stale prior rows.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Watchlist'
+              example:
+                scanStatus: COMPLETE
+                observedAt: '2026-05-07T13:31:00Z'
+                lastSuccessfulScanAt: '2026-05-06T20:30:00Z'
+                accountId: sample-paper
+                mode: PAPER
+                strategyVersion: STRAT-001-PEAD.v1
+                nextCursor: null
+                items:
+                - signalId: event-medx-1
+                  instrumentId: instrument-medx
+                  symbol: MEDX
+                  previousStage: CONFIRMING
+                  stage: MATCHED
+                  eligibility: ACTIONABLE
+                  reasonCodes:
+                  - CONFIRMATION_COMPLETE
+                  orderStatus: NO_ORDER
+                  ticketId: ticket-t2
+                  orderId: null
+                  positionId: null
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+      x-required-grant: scoped-reader
+  /trading/watchlist/{signalId}/evidence:
+    get:
+      operationId: getSignalEvidence
+      tags:
+      - Trading
+      summary: Expand Why this stock without generating or claiming an order
+      parameters:
+      - name: signalId
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/Id'
+      - $ref: '#/components/parameters/Account'
+      responses:
+        '200':
+          description: Frozen evidence for this event and revision
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Evidence'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+      x-required-grant: scoped-reader
+  /tickets/{id}:
+    parameters:
+    - $ref: '#/components/parameters/Id'
+    get:
+      operationId: getTradeTicket
+      tags:
+      - Tickets
+      summary: Review immutable bounded entry terms and permitted actions
+      responses:
+        '200':
+          description: Ticket preview; does not place an order
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Ticket'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+      x-required-grant: scoped-reader
+  /tickets/{id}/claim-manual:
+    parameters:
+    - $ref: '#/components/parameters/Id'
+    - $ref: '#/components/parameters/IntentKey'
+    post:
+      operationId: claimManualPlacement
+      tags:
+      - Tickets
+      summary: Exclusively reserve this revision for external manual placement
+      description: Authorized account owner only. Return the exact claimed ticket. Never enqueue a broker write.
+      requestBody:
+        $ref: '#/components/requestBodies/Revision'
+      responses:
+        '200':
+          description: Manual instructions; receipt available at /tickets/{id}/receipt
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Ticket'
+        '409':
+          $ref: '#/components/responses/Error'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+        '400':
+          $ref: '#/components/responses/Error'
+        '422':
+          $ref: '#/components/responses/Error'
+      x-required-grant: owner
+  /tickets/{id}/authorize:
+    parameters:
+    - $ref: '#/components/parameters/Id'
+    - $ref: '#/components/parameters/IntentKey'
+    post:
+      operationId: authorizeTicket
+      tags:
+      - Tickets
+      summary: Authorize an exact gateway action
+      description: 'Owner only. Compare grantKind with trusted deployment mode; a paper grant is invalid for LIVE.
+
+        Recheck snapshot, expiry, mandate, risk, funding, channel and signed terms.
+
+        Verify live signature against the enrolled, unrevoked key. Never accept an order body or a public key here.
+
+        Refuse unsupported signing profiles until Q1 is approved. A committed command is not a broker acknowledgment.
+
+        '
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+              - $ref: '#/components/schemas/PaperGrant'
+              - $ref: '#/components/schemas/LiveGrant'
+      responses:
+        '202':
+          $ref: '#/components/responses/Accepted'
+        '403':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+        '422':
+          $ref: '#/components/responses/Error'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+        '400':
+          $ref: '#/components/responses/Error'
+      x-required-grant: enrolled-owner-signer
+  /tickets/{id}/decline:
+    parameters:
+    - $ref: '#/components/parameters/Id'
+    - $ref: '#/components/parameters/IntentKey'
+    post:
+      operationId: declineTicket
+      tags:
+      - Tickets
+      summary: Retire an unclaimed ticket without cancelling any broker order
+      requestBody:
+        $ref: '#/components/requestBodies/Revision'
+      responses:
+        '200':
+          $ref: '#/components/responses/TradeReceipt'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+        '400':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+        '422':
+          $ref: '#/components/responses/Error'
+      x-required-grant: owner
+  /tickets/{id}/manual-observations:
+    parameters:
+    - $ref: '#/components/parameters/Id'
+    - $ref: '#/components/parameters/IntentKey'
+    post:
+      operationId: recordManualObservation
+      tags:
+      - Tickets
+      summary: Append an attestation or correction for a claimed manual leg
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ManualObservation'
+      responses:
+        '202':
+          $ref: '#/components/responses/Accepted'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+        '400':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+        '422':
+          $ref: '#/components/responses/Error'
+      x-required-grant: owner
+  /tickets/{id}/request-manual-clearance:
+    parameters:
+    - $ref: '#/components/parameters/Id'
+    - $ref: '#/components/parameters/IntentKey'
+    post:
+      operationId: requestManualClearance
+      tags:
+      - Tickets
+      summary: Retire a manual ticket and request reconciliation of its reservation
+      description: Only the claimant may request clearance. Attestation, expiry or absence of holdings cannot release
+        capacity.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ClearanceRequest'
+      responses:
+        '202':
+          $ref: '#/components/responses/Accepted'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+        '400':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+        '422':
+          $ref: '#/components/responses/Error'
+      x-required-grant: owner
+  /tickets/{id}/receipt:
+    parameters:
+    - $ref: '#/components/parameters/Id'
+    get:
+      operationId: getTradeReceipt
+      tags:
+      - Tickets
+      summary: Read the last observed outcome independently of the current scan
+      responses:
+        '200':
+          $ref: '#/components/responses/TradeReceipt'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+      x-required-grant: scoped-reader
+  /orders:
+    get:
+      operationId: listOrders
+      tags:
+      - Trading
+      summary: Read working, uncertain and terminal orders in the authorized account
+      parameters:
+      - $ref: '#/components/parameters/Account'
+      - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: Scoped order observations with their coverage
+          content:
+            application/json:
+              schema:
+                allOf:
+                - $ref: '#/components/schemas/BookPage'
+                - type: object
+                  required:
+                  - items
+                  properties:
+                    items:
+                      type: array
+                      items:
+                        $ref: '#/components/schemas/Order'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+      x-required-grant: scoped-reader
+  /positions:
+    get:
+      operationId: listPositions
+      tags:
+      - Trading
+      summary: Read observed owned units and independently confirmed stop coverage
+      parameters:
+      - $ref: '#/components/parameters/Account'
+      - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: Filled positions only; incomplete coverage is not a flat book
+          content:
+            application/json:
+              schema:
+                allOf:
+                - $ref: '#/components/schemas/BookPage'
+                - type: object
+                  required:
+                  - items
+                  properties:
+                    items:
+                      type: array
+                      items:
+                        $ref: '#/components/schemas/Position'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+      x-required-grant: scoped-reader
+  /employer-plans/{id}/imports:
+    parameters:
+    - $ref: '#/components/parameters/Id'
+    - $ref: '#/components/parameters/IntentKey'
+    post:
+      operationId: stagePlanImport
+      tags:
+      - Employer plans
+      summary: Stage normalized holdings for review; does not replace the current snapshot
+      description: id identifies a previously enrolled, account-scoped plan. Resolve source and plan-fund IDs, reject
+        ambiguities; FULL requires the provider control total.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PlanImport'
+      responses:
+        '201':
+          description: Staged import with proposed changes
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ImportPreview'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+        '400':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+        '422':
+          $ref: '#/components/responses/Error'
+      x-required-grant: owner
+  /plan-imports/{id}/confirm:
+    parameters:
+    - $ref: '#/components/parameters/Id'
+    - $ref: '#/components/parameters/IntentKey'
+    post:
+      operationId: confirmPlanImport
+      tags:
+      - Employer plans
+      summary: Publish a reconciled snapshot using the staged base revision
+      requestBody:
+        $ref: '#/components/requestBodies/Revision'
+      responses:
+        '200':
+          description: New snapshot or result of an identical prior request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Snapshot'
+        '409':
+          $ref: '#/components/responses/Error'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+        '400':
+          $ref: '#/components/responses/Error'
+        '422':
+          $ref: '#/components/responses/Error'
+      x-required-grant: owner
+  /employer-plans/{id}/comparisons:
+    parameters:
+    - $ref: '#/components/parameters/Id'
+    - $ref: '#/components/parameters/IntentKey'
+    post:
+      operationId: comparePlanPaths
+      tags:
+      - Employer plans
+      summary: Compare feasible balance and future employee-election paths
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ComparisonRequest'
+      responses:
+        '201':
+          description: Versioned comparison; unqualified paths carry explicit reasons
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Comparison'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+        '400':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+        '422':
+          $ref: '#/components/responses/Error'
+      x-required-grant: owner
+  /plan-comparisons/{id}/select:
+    parameters:
+    - $ref: '#/components/parameters/Id'
+    - $ref: '#/components/parameters/IntentKey'
+    post:
+      operationId: selectManualPlanPath
+      tags:
+      - Employer plans
+      summary: Record a manual choice and return the provider instructions
+      description: Reference the server-issued option. Never send an employer-plan instruction to a brokerage gateway.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required:
+              - expectedRevision
+              - option
+              properties:
+                expectedRevision:
+                  $ref: '#/components/schemas/Revision'
+                option:
+                  $ref: '#/components/schemas/PlanPath'
+      responses:
+        '201':
+          description: Manual decision and steps, including no changes if KEEP
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - decisionId
+                - revision
+                - instructions
+                properties:
+                  decisionId:
+                    $ref: '#/components/schemas/Id'
+                  revision:
+                    $ref: '#/components/schemas/Revision'
+                  instructions:
+                    type: array
+                    items:
+                      type: string
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+        '400':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+        '422':
+          $ref: '#/components/responses/Error'
+      x-required-grant: owner
+  /plan-decisions/{id}/evidence:
+    parameters:
+    - $ref: '#/components/parameters/Id'
+    - $ref: '#/components/parameters/IntentKey'
+    post:
+      operationId: submitPlanEvidence
+      tags:
+      - Employer plans
+      summary: Attach a scoped provider record for independent comparison
+      description: Reference a previously staged, authorized document/observation. Server establishes provenance,
+        source, effective payroll and batch completeness. The caller cannot set a verification outcome.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required:
+              - expectedRevision
+              - evidenceRef
+              - purpose
+              properties:
+                expectedRevision:
+                  $ref: '#/components/schemas/Revision'
+                evidenceRef:
+                  $ref: '#/components/schemas/Id'
+                purpose:
+                  enum:
+                  - BALANCE_EXCHANGE
+                  - ELECTION
+                  - PAYROLL
+      responses:
+        '202':
+          $ref: '#/components/responses/Accepted'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+        '400':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+        '422':
+          $ref: '#/components/responses/Error'
+      x-required-grant: owner
+  /plan-decisions/{id}/receipt:
+    parameters:
+    - $ref: '#/components/parameters/Id'
+    get:
+      operationId: getPlanReceipt
+      tags:
+      - Employer plans
+      summary: Compare the exchange, election and source-specific posting independently
+      responses:
+        '200':
+          description: Outcome may remain pending even when the investment election is known
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PlanReceipt'
+              examples:
+                incompleteEmployeeBatch:
+                  value:
+                    decisionId: example-paycheck
+                    revision: 1
+                    observedAt: '2026-05-07T17:00:00Z'
+                    mode: LIVE
+                    channel: MANUAL
+                    evidenceKind: PROVIDER_DOCUMENT
+                    state: AWAITING_POSTING
+                    reasonCodes:
+                    - ELIGIBLE_BATCH_INCOMPLETE
+                    exchangeStatus: NOT_OBSERVED
+                    electionStatus: ELECTION_RECORDED
+                    source: EMPLOYEE
+                    eligiblePayroll: '2026-05-06'
+                    investableTotalUsd: '1000.00'
+                    expectedUsd:
+                      stock: '600.00'
+                      bond: '400.00'
+                    observedUsd:
+                      stock: '600.00'
+                      bond: null
+                    excludedEmployerStockUsd: '300.00'
+                    batchComplete: false
+                    allowedActions:
+                    - VIEW_ACTIVITY
+                    - SUPPLY_LATER_ACTIVITY
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+      x-required-grant: scoped-reader
+  /capabilities:
+    get:
+      tags:
+      - Entry
+      operationId: listCapabilities
+      summary: Check sanitized plan/account support per task
+      x-required-grant: public
+      parameters:
+      - $ref: '#/components/parameters/Cursor'
+      - name: provider
+        in: query
+        required: false
+        schema:
+          $ref: '#/components/schemas/Id'
+      - name: planId
+        in: query
+        required: false
+        schema:
+          $ref: '#/components/schemas/Id'
+      - name: task
+        in: query
+        required: false
+        schema:
+          $ref: '#/components/schemas/Id'
+      security: []
+      responses:
+        '200':
+          description: Check sanitized plan/account support per task.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CapabilityPage'
+        default:
+          $ref: '#/components/responses/Error'
+  /session:
+    get:
+      tags:
+      - Entry
+      operationId: getSession
+      summary: Read effective backend identity and permitted accounts
+      x-required-grant: scoped-reader
+      responses:
+        '200':
+          description: Read effective backend identity and permitted accounts.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Principal'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+  /accounts:
+    get:
+      tags:
+      - Accounts
+      operationId: listAccounts
+      summary: List authorized observed, funded and manual accounts
+      x-required-grant: scoped-reader
+      parameters:
+      - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: List authorized observed, funded and manual accounts.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AccountPage'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+    post:
+      tags:
+      - Accounts
+      operationId: enrollAccount
+      summary: Enroll a manual account or register a read-only broker binding
+      x-required-grant: owner
+      description: Credential enrollment is out of band. Verify account against deployment binding before returning
+        connected. No withdrawal or trade grant.
+      parameters:
+      - $ref: '#/components/parameters/IntentKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Enroll'
+      responses:
+        '201':
+          description: Enroll a manual account or register a read-only broker binding.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Account'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+        '400':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+        '422':
+          $ref: '#/components/responses/Error'
+  /accounts/{id}/sync:
+    post:
+      tags:
+      - Accounts
+      operationId: requestAccountSync
+      summary: Request fresh independent broker observations
+      x-required-grant: owner
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/Id'
+      - $ref: '#/components/parameters/IntentKey'
+      responses:
+        '202':
+          description: Command accepted; use returned reference to poll.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CommandAccepted'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+        '400':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+        '422':
+          $ref: '#/components/responses/Error'
+  /accounts/{id}/disconnect:
+    post:
+      tags:
+      - Accounts
+      operationId: disconnectAccount
+      summary: Revoke a read connection, retaining evidence and unresolved commitments
+      x-required-grant: owner
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/Id'
+      - $ref: '#/components/parameters/IntentKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReviewCommand'
+      responses:
+        '200':
+          description: Revoke a read connection, retaining evidence and unresolved commitments.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Connection'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+        '400':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+        '422':
+          $ref: '#/components/responses/Error'
+  /accounts/{id}/evidence:
+    post:
+      tags:
+      - Accounts
+      operationId: stageEvidence
+      summary: Stage participant-provided evidence for a scoped review
+      x-required-grant: owner
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/Id'
+      - $ref: '#/components/parameters/IntentKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EvidenceUpload'
+      responses:
+        '201':
+          description: Stage participant-provided evidence for a scoped review.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EvidenceHandle'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+        '400':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+        '422':
+          $ref: '#/components/responses/Error'
+  /home:
+    get:
+      tags:
+      - Home and activity
+      operationId: getNextMove
+      summary: Read the highest-priority case and since-last-visit changes
+      x-required-grant: scoped-reader
+      parameters:
+      - name: since
+        in: query
+        required: false
+        schema:
+          type: string
+          format: date-time
+      responses:
+        '200':
+          description: Read the highest-priority case and since-last-visit changes.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Home'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+  /activity:
+    get:
+      tags:
+      - Home and activity
+      operationId: listActivity
+      summary: Read decision, alert and receipt history
+      x-required-grant: scoped-reader
+      parameters:
+      - $ref: '#/components/parameters/Cursor'
+      - name: decisionId
+        in: query
+        required: false
+        schema:
+          $ref: '#/components/schemas/Id'
+      responses:
+        '200':
+          description: Read decision, alert and receipt history.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ActivityPage'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+  /events/stream:
+    get:
+      tags:
+      - Home and activity
+      operationId: streamUpdates
+      summary: Stream private updates after an opaque event cursor
+      x-required-grant: scoped-reader
+      description: Authenticated SSE; resume with after. Each data line is StreamEvent JSON. Re-read scoped resource
+        on sequence gaps; no client action implied.
+      parameters:
+      - name: after
+        in: query
+        required: false
+        schema:
+          $ref: '#/components/schemas/Id'
+      responses:
+        '200':
+          description: Stream private updates after an opaque event cursor.
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+  /household:
+    get:
+      tags:
+      - Household wealth
+      operationId: getHousehold
+      summary: Read included book, coverage and allocation weights
+      x-required-grant: scoped-reader
+      responses:
+        '200':
+          description: Read included book, coverage and allocation weights.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Household'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+  /household/mandate:
+    get:
+      tags:
+      - Household wealth
+      operationId: getMandate
+      summary: Read current confirmed goal and allocation constraints
+      x-required-grant: scoped-reader
+      responses:
+        '200':
+          description: Read current confirmed goal and allocation constraints.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Mandate'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+  /household/mandates:
+    post:
+      tags:
+      - Household wealth
+      operationId: saveMandate
+      summary: Create a new user-confirmed mandate revision
+      x-required-grant: owner
+      parameters:
+      - $ref: '#/components/parameters/IntentKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MandateInput'
+      responses:
+        '201':
+          description: Create a new user-confirmed mandate revision.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Mandate'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+        '400':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+        '422':
+          $ref: '#/components/responses/Error'
+  /household/history:
+    get:
+      tags:
+      - Household wealth
+      operationId: listAllocations
+      summary: Inspect observed drift and intended weights over time
+      x-required-grant: scoped-reader
+      parameters:
+      - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: Inspect observed drift and intended weights over time.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AllocationPointPage'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+  /accounts/{id}/lots:
+    get:
+      tags:
+      - Household wealth
+      operationId: listTaxLots
+      summary: Inspect known basis and coverage before a taxable sale
+      x-required-grant: scoped-reader
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/Id'
+      - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: Inspect known basis and coverage before a taxable sale.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LotPage'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+  /accounts/{id}/history:
+    get:
+      tags:
+      - Household wealth
+      operationId: listEquityHistory
+      summary: Read account equity history and external flows
+      x-required-grant: scoped-reader
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/Id'
+      - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: Read account equity history and external flows.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EquityPointPage'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+  /employer-plans/{id}/menu:
+    get:
+      tags:
+      - Employer plans
+      operationId: getPlanMenu
+      summary: Read eligible funds and verified plan restrictions
+      x-required-grant: scoped-reader
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/Id'
+      - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: Read eligible funds and verified plan restrictions.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FundPage'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+  /employer-plans/{id}/elections:
+    get:
+      tags:
+      - Employer plans
+      operationId: getPlanElections
+      summary: Inspect dated source-specific investment elections
+      x-required-grant: scoped-reader
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/Id'
+      - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: Inspect dated source-specific investment elections.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ElectionPage'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+  /household/plans:
+    post:
+      tags:
+      - Household wealth
+      operationId: proposeRebalance
+      summary: Compute a bounded household rebalance
+      x-required-grant: owner
+      parameters:
+      - $ref: '#/components/parameters/IntentKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WealthRequest'
+      responses:
+        '201':
+          description: Compute a bounded household rebalance.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WealthPlan'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+        '400':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+        '422':
+          $ref: '#/components/responses/Error'
+    get:
+      tags:
+      - Household wealth
+      operationId: listRebalancePlans
+      summary: Read household plan history
+      x-required-grant: scoped-reader
+      parameters:
+      - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: Read household plan history.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WealthPlanPage'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+  /household/plans/{id}:
+    get:
+      tags:
+      - Household wealth
+      operationId: getRebalancePlan
+      summary: Review frozen manual and executable legs
+      x-required-grant: scoped-reader
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/Id'
+      responses:
+        '200':
+          description: Review frozen manual and executable legs.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WealthPlan'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+  /household/plans/{id}/authorize:
+    post:
+      tags:
+      - Household wealth
+      operationId: authorizeRebalance
+      summary: Authorize exact connected manifest only under approved Q1 profile
+      x-required-grant: enrolled-owner-signer
+      description: Q1 gated; disabled until reviewed signature profile and broker capability exist. No plan-401k
+        leg may enter the gateway. Manual instructions and simulations cannot be promoted to live.
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/Id'
+      - $ref: '#/components/parameters/IntentKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LiveGrant'
+      responses:
+        '202':
+          description: Command accepted; use returned reference to poll.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CommandAccepted'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+        '400':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+        '422':
+          $ref: '#/components/responses/Error'
+  /household/plans/{id}/observe-manual:
+    post:
+      tags:
+      - Household wealth
+      operationId: recordWealthManualEvidence
+      summary: Report evidence for a manual rebalance leg
+      x-required-grant: owner
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/Id'
+      - $ref: '#/components/parameters/IntentKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ManualObservation'
+      responses:
+        '202':
+          description: Command accepted; use returned reference to poll.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CommandAccepted'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+        '400':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+        '422':
+          $ref: '#/components/responses/Error'
+  /household/plans/{id}/receipt:
+    get:
+      tags:
+      - Household wealth
+      operationId: getWealthReceipt
+      summary: Verify intended instruments, quantities and weights against observations
+      x-required-grant: scoped-reader
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/Id'
+      responses:
+        '200':
+          description: Verify intended instruments, quantities and weights against observations.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WealthReceipt'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+  /trading/scans:
+    get:
+      tags:
+      - Trading
+      operationId: listScanRuns
+      summary: Read scan coverage and failed or no-match sessions
+      x-required-grant: scoped-reader
+      parameters:
+      - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: Read scan coverage and failed or no-match sessions.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ScanPage'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+    post:
+      tags:
+      - Trading
+      operationId: requestScan
+      summary: Request a deduplicated scan for a qualified session
+      x-required-grant: operator
+      parameters:
+      - $ref: '#/components/parameters/IntentKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RequestScanRequest'
+      responses:
+        '202':
+          description: Command accepted; use returned reference to poll.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Scan'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+        '400':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+        '422':
+          $ref: '#/components/responses/Error'
+  /trading/watchlist/{signalId}/tickets:
+    post:
+      tags:
+      - Tickets
+      operationId: prepareTicket
+      summary: Compute eligible terms from fresh next-session observations
+      x-required-grant: owner
+      description: Never accept client prices, units or risk. No actionable terms on stale, research-only, blocked
+        or ambiguous data.
+      parameters:
+      - name: signalId
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/Id'
+      - $ref: '#/components/parameters/IntentKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PrepareTicketRequest'
+      responses:
+        '201':
+          description: Compute eligible terms from fresh next-session observations.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Ticket'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+        '400':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+        '422':
+          $ref: '#/components/responses/Error'
+  /tickets:
+    get:
+      tags:
+      - Tickets
+      operationId: listTickets
+      summary: List scoped review queue and manual follow-ups
+      x-required-grant: scoped-reader
+      parameters:
+      - $ref: '#/components/parameters/Account'
+      - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: List scoped review queue and manual follow-ups.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TicketPage'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+  /orders/{id}:
+    get:
+      tags:
+      - Trading
+      operationId: getOrder
+      summary: Inspect a scoped native order and verified fill quantity
+      x-required-grant: scoped-reader
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/Id'
+      responses:
+        '200':
+          description: Inspect a scoped native order and verified fill quantity.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Order'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+  /positions/{id}/exit-reviews:
+    post:
+      tags:
+      - Trading
+      operationId: prepareExitReview
+      summary: Request a fresh exact exit ticket for owned units
+      x-required-grant: owner
+      description: A review request does not cancel a stop or dispatch a sell. Unsupported stop/time-exit arbitration
+        blocks issuance.
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/Id'
+      - $ref: '#/components/parameters/IntentKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ExitRequest'
+      responses:
+        '201':
+          description: Request a fresh exact exit ticket for owned units.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Ticket'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+        '400':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+        '422':
+          $ref: '#/components/responses/Error'
+  /strategies:
+    get:
+      tags:
+      - Strategy research
+      operationId: listStrategies
+      summary: Read supported strategy versions and evidence status
+      x-required-grant: scoped-reader
+      parameters:
+      - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: Read supported strategy versions and evidence status.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StrategyPage'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+  /strategies/{id}:
+    get:
+      tags:
+      - Strategy research
+      operationId: getStrategy
+      summary: Read latest status including suspension and evidence link
+      x-required-grant: scoped-reader
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/Id'
+      responses:
+        '200':
+          description: Read latest status including suspension and evidence link.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Strategy'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+  /strategies/{id}/backtests:
+    post:
+      tags:
+      - Strategy research
+      operationId: requestBacktest
+      summary: Request a registered reproducible backtest
+      x-required-grant: research-operator
+      description: Holdout access is single-use per registered freeze. Attempted trials persist; no research operation
+        has broker submission authority.
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/Id'
+      - $ref: '#/components/parameters/IntentKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RunRequest'
+      responses:
+        '202':
+          description: Command accepted; use returned reference to poll.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Run'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+        '400':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+        '422':
+          $ref: '#/components/responses/Error'
+  /backtests/{id}:
+    get:
+      tags:
+      - Strategy research
+      operationId: getBacktest
+      summary: Read run progress and report reference
+      x-required-grant: scoped-reader
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/Id'
+      responses:
+        '200':
+          description: Read run progress and report reference.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Run'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+  /strategies/{id}/reports:
+    get:
+      tags:
+      - Strategy research
+      operationId: listResearchReports
+      summary: List immutable evidence reports by version
+      x-required-grant: scoped-reader
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/Id'
+      - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: List immutable evidence reports by version.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ResearchReportPage'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+  /research-reports/{id}:
+    get:
+      tags:
+      - Strategy research
+      operationId: getEvidenceReport
+      summary: Read net/gross report, costs, dataset and applicable historical or operational gate results
+      x-required-grant: scoped-reader
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/Id'
+      responses:
+        '200':
+          description: Read net/gross report, costs, dataset and applicable historical or operational gate results.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ResearchReport'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+  /risk:
+    get:
+      tags:
+      - Risk and controls
+      operationId: getRisk
+      summary: Read funded and household risk, limits, coverage and binding veto
+      x-required-grant: scoped-reader
+      parameters:
+      - $ref: '#/components/parameters/Account'
+      responses:
+        '200':
+          description: Read funded and household risk, limits, coverage and binding veto.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Risk'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+  /risk/history:
+    get:
+      tags:
+      - Risk and controls
+      operationId: listRiskSnapshots
+      summary: Read dated risk observations
+      x-required-grant: scoped-reader
+      parameters:
+      - $ref: '#/components/parameters/Account'
+      - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: Read dated risk observations.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RiskPage'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+  /risk/events:
+    get:
+      tags:
+      - Risk and controls
+      operationId: listRiskEvents
+      summary: Read risk blocks, stress events and circuit breaker history
+      x-required-grant: scoped-reader
+      parameters:
+      - $ref: '#/components/parameters/Account'
+      - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: Read risk blocks, stress events and circuit breaker history.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ActivityPage'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+  /risk/what-if:
+    post:
+      tags:
+      - Risk and controls
+      operationId: evaluateWhatIf
+      summary: Evaluate a hypothetical exposure without changing limits or reserving capacity
+      x-required-grant: owner
+      parameters:
+      - $ref: '#/components/parameters/Account'
+      - $ref: '#/components/parameters/IntentKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RiskScenario'
+      responses:
+        '200':
+          description: Evaluate a hypothetical exposure without changing limits or reserving capacity.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Risk'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+        '400':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+        '422':
+          $ref: '#/components/responses/Error'
+  /controls:
+    get:
+      tags:
+      - Risk and controls
+      operationId: getControls
+      summary: Read server-controlled mode, gate and versioned config
+      x-required-grant: scoped-reader
+      responses:
+        '200':
+          description: Read server-controlled mode, gate and versioned config.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Controls'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+  /controls/freeze:
+    post:
+      tags:
+      - Risk and controls
+      operationId: freezeEntries
+      summary: Freeze new exposure before scoped entry cancellation
+      x-required-grant: operator
+      description: Never cancel all stops or liquidate all positions. An accepted freeze does not imply that in-flight
+        entries are cancelled.
+      parameters:
+      - $ref: '#/components/parameters/IntentKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReviewCommand'
+      responses:
+        '200':
+          description: Freeze new exposure before scoped entry cancellation.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Controls'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+        '400':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+        '422':
+          $ref: '#/components/responses/Error'
+  /controls/reopen:
+    post:
+      tags:
+      - Risk and controls
+      operationId: reopenEntries
+      summary: Review reopening a frozen gate
+      x-required-grant: risk-owner
+      description: Require current complete incident-specific reconciliation, clean integrity checks and trusted
+        authority. Never switch to live through this action.
+      parameters:
+      - $ref: '#/components/parameters/IntentKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReviewCommand'
+      responses:
+        '200':
+          description: Review reopening a frozen gate.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Controls'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+        '400':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+        '422':
+          $ref: '#/components/responses/Error'
+  /market/clock:
+    get:
+      tags:
+      - Market data
+      operationId: getMarketClock
+      summary: Read the regular exchange clock
+      x-required-grant: scoped-reader
+      responses:
+        '200':
+          description: Read the regular exchange clock.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Clock'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+  /market/calendar:
+    get:
+      tags:
+      - Market data
+      operationId: listSessions
+      summary: Read exchange sessions and holiday coverage
+      x-required-grant: scoped-reader
+      parameters:
+      - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: Read exchange sessions and holiday coverage.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ClockPage'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+  /market/quotes:
+    get:
+      tags:
+      - Market data
+      operationId: getQuotes
+      summary: Read entitled display quotes with observation times
+      x-required-grant: scoped-reader
+      parameters:
+      - $ref: '#/components/parameters/Cursor'
+      - name: instrumentId
+        in: query
+        required: false
+        schema:
+          $ref: '#/components/schemas/Id'
+      responses:
+        '200':
+          description: Read entitled display quotes with observation times.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/QuotePage'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+  /market/instruments/{id}/bars:
+    get:
+      tags:
+      - Market data
+      operationId: listBars
+      summary: Read entitled historical bars and adjustment convention
+      x-required-grant: scoped-reader
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/Id'
+      - $ref: '#/components/parameters/Cursor'
+      - name: from
+        in: query
+        required: false
+        schema:
+          type: string
+          format: date
+      - name: through
+        in: query
+        required: false
+        schema:
+          type: string
+          format: date
+      responses:
+        '200':
+          description: Read entitled historical bars and adjustment convention.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BarPage'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+  /market/regime:
+    get:
+      tags:
+      - Market data
+      operationId: getMarketRegime
+      summary: Read persisted deterministic regime inputs
+      x-required-grant: scoped-reader
+      responses:
+        '200':
+          description: Read persisted deterministic regime inputs.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Regime'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+  /market/corporate-actions:
+    get:
+      tags:
+      - Market data
+      operationId: listCorporateActions
+      summary: Read authoritative action observations and revision references
+      x-required-grant: scoped-reader
+      parameters:
+      - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: Read authoritative action observations and revision references.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ActionEventPage'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+  /market/news:
+    get:
+      tags:
+      - Market data
+      operationId: listMarketSources
+      summary: Read entitled public research citations
+      x-required-grant: scoped-reader
+      parameters:
+      - $ref: '#/components/parameters/Cursor'
+      - name: instrumentId
+        in: query
+        required: false
+        schema:
+          $ref: '#/components/schemas/Id'
+      responses:
+        '200':
+          description: Read entitled public research citations.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SourceItemPage'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+  /alerts:
+    get:
+      tags:
+      - Alerts and briefings
+      operationId: listAlerts
+      summary: Read scoped incidents and notification status
+      x-required-grant: scoped-reader
+      parameters:
+      - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: Read scoped incidents and notification status.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AlertPage'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+  /alerts/{id}/acknowledge:
+    post:
+      tags:
+      - Alerts and briefings
+      operationId: acknowledgeAlert
+      summary: Acknowledge an alert without clearing the underlying incident
+      x-required-grant: owner-or-operator
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/Id'
+      - $ref: '#/components/parameters/IntentKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RevisionCommand'
+      responses:
+        '200':
+          description: Acknowledge an alert without clearing the underlying incident.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Alert'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+        '400':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+        '422':
+          $ref: '#/components/responses/Error'
+  /notification-preferences:
+    get:
+      tags:
+      - Alerts and briefings
+      operationId: getNotificationPreferences
+      summary: Read notification channels and quiet hours
+      x-required-grant: scoped-reader
+      responses:
+        '200':
+          description: Read notification channels and quiet hours.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeliveryPreferences'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+    put:
+      tags:
+      - Alerts and briefings
+      operationId: updateNotificationPreferences
+      summary: Update permitted channels while preserving urgent escalation
+      x-required-grant: owner
+      parameters:
+      - $ref: '#/components/parameters/IntentKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PreferenceChange'
+      responses:
+        '200':
+          description: Update permitted channels while preserving urgent escalation.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeliveryPreferences'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+        '400':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+        '422':
+          $ref: '#/components/responses/Error'
+  /briefings:
+    get:
+      tags:
+      - Alerts and briefings
+      operationId: listBriefings
+      summary: Read DEC-16 commentary and scheduled reviews
+      x-required-grant: scoped-reader
+      parameters:
+      - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: Read DEC-16 commentary and scheduled reviews.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NotePage'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+    post:
+      tags:
+      - Alerts and briefings
+      operationId: publishBriefing
+      summary: Publish scoped commentary for a date and kind
+      x-required-grant: briefing-publisher
+      description: DEC-16 remains operative pending owner disposition. Deterministic Home summary remains usable
+        if publication is unavailable. No gateway or user-thread grant.
+      parameters:
+      - $ref: '#/components/parameters/IntentKey'
+      security:
+      - PublisherAssertion: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PublishBriefingRequest'
+      responses:
+        '201':
+          description: Publish scoped commentary for a date and kind.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Note'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+        '400':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+        '422':
+          $ref: '#/components/responses/Error'
+  /briefings/{id}:
+    get:
+      tags:
+      - Alerts and briefings
+      operationId: getBriefing
+      summary: Read a specific stored note
+      x-required-grant: scoped-reader
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/Id'
+      responses:
+        '200':
+          description: Read a specific stored note.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Note'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+  /threads:
+    get:
+      tags:
+      - Grounded chat
+      operationId: listChatThreads
+      summary: List only this authenticated subject’s threads
+      x-required-grant: scoped-reader
+      parameters:
+      - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: List only this authenticated subject’s threads.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ThreadPage'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+    post:
+      tags:
+      - Grounded chat
+      operationId: createChatThread
+      summary: Start a private decision-scoped thread
+      x-required-grant: owner
+      parameters:
+      - $ref: '#/components/parameters/IntentKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateChatThreadRequest'
+      responses:
+        '201':
+          description: Start a private decision-scoped thread.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Thread'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+        '400':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+        '422':
+          $ref: '#/components/responses/Error'
+  /threads/{id}:
+    get:
+      tags:
+      - Grounded chat
+      operationId: getChatThread
+      summary: Read authorized chat thread metadata
+      x-required-grant: scoped-reader
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/Id'
+      responses:
+        '200':
+          description: Read authorized chat thread metadata.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Thread'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+  /threads/{id}/messages:
+    get:
+      tags:
+      - Grounded chat
+      operationId: listMessages
+      summary: Read thread history and citations
+      x-required-grant: scoped-reader
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/Id'
+      - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: Read thread history and citations.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MessagePage'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+    post:
+      tags:
+      - Grounded chat
+      operationId: askDecisionQuestion
+      summary: Ask for an explanation tied to a decision revision
+      x-required-grant: owner
+      description: Return grounded explanation or explicit unavailable status. Redact private data before inference;
+        cannot create or alter orders, limits or settings.
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/Id'
+      - $ref: '#/components/parameters/IntentKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AskDecisionQuestionRequest'
+      responses:
+        '200':
+          description: Ask for an explanation tied to a decision revision.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Message'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+        '400':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+        '422':
+          $ref: '#/components/responses/Error'
+  /audit/events:
+    get:
+      tags:
+      - Operations
+      operationId: listAuditEvents
+      summary: Read scoped redacted chain events
+      x-required-grant: auditor
+      parameters:
+      - $ref: '#/components/parameters/Cursor'
+      - name: traceId
+        in: query
+        required: false
+        schema:
+          $ref: '#/components/schemas/Id'
+      - name: eventType
+        in: query
+        required: false
+        schema:
+          $ref: '#/components/schemas/Id'
+      responses:
+        '200':
+          description: Read scoped redacted chain events.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuditPage'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+  /audit/verification:
+    get:
+      tags:
+      - Operations
+      operationId: verifyAuditRange
+      summary: Verify a specified chain range without rewriting it
+      x-required-grant: auditor
+      parameters:
+      - name: fromSequence
+        in: query
+        required: false
+        schema:
+          type: integer
+      - name: throughSequence
+        in: query
+        required: false
+        schema:
+          type: integer
+      responses:
+        '200':
+          description: Verify a specified chain range without rewriting it.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Verification'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+  /health:
+    get:
+      tags:
+      - Operations
+      operationId: probeLiveness
+      summary: Read minimal public liveness without side effects
+      x-required-grant: public
+      security: []
+      responses:
+        '200':
+          description: Read minimal public liveness without side effects.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Liveness'
+        default:
+          $ref: '#/components/responses/Error'
+  /diagnostics:
+    get:
+      tags:
+      - Operations
+      operationId: listDiagnostics
+      summary: Inspect broker sessions, workers, freshness, model and durable job heartbeats
+      x-required-grant: operator
+      parameters:
+      - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: Inspect broker sessions, workers, freshness, model and durable job heartbeats.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DiagnosticPage'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+  /reconciliations:
+    get:
+      tags:
+      - Operations
+      operationId: listReconciliations
+      summary: Inspect reconciliation scope, coverage and unknowns
+      x-required-grant: operator
+      parameters:
+      - $ref: '#/components/parameters/Account'
+      - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: Inspect reconciliation scope, coverage and unknowns.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReconcilePage'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+    post:
+      tags:
+      - Operations
+      operationId: requestReconciliation
+      summary: Schedule scoped observation recovery, never broker replay
+      x-required-grant: operator
+      parameters:
+      - $ref: '#/components/parameters/IntentKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RequestReconciliationRequest'
+      responses:
+        '202':
+          description: Command accepted; use returned reference to poll.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Reconcile'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+        '400':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+        '422':
+          $ref: '#/components/responses/Error'
+  /reconciliations/{id}:
+    get:
+      tags:
+      - Operations
+      operationId: getReconciliation
+      summary: Inspect matching evidence and remaining discrepancies
+      x-required-grant: operator
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/Id'
+      responses:
+        '200':
+          description: Inspect matching evidence and remaining discrepancies.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Reconcile'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+  /settlements:
+    get:
+      tags:
+      - Operations
+      operationId: listSettlements
+      summary: Read scoped numeric settlements separately from commentary
+      x-required-grant: scoped-reader
+      parameters:
+      - $ref: '#/components/parameters/Account'
+      - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: Read scoped numeric settlements separately from commentary.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SettlementPage'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+  /settlements/reconcile:
+    post:
+      tags:
+      - Operations
+      operationId: requestSettlementReview
+      summary: Rebuild settlement projections from confirmed observations
+      x-required-grant: operator
+      parameters:
+      - $ref: '#/components/parameters/IntentKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RequestSettlementReviewRequest'
+      responses:
+        '202':
+          description: Command accepted; use returned reference to poll.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CommandAccepted'
+        default:
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+        '400':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+        '422':
+          $ref: '#/components/responses/Error'
+components:
+  securitySchemes:
+    DeskAssertion:
+      type: http
+      scheme: bearer
+      description: Short-lived verified desk-to-API assertion. Enforce subject, deployment, tenant, account and
+        operation grants independently. Browser cookie mutations require CSRF protection at the desk boundary. Publisher
+        and model principals have no access to these owner commands.
+    PublisherAssertion:
+      type: http
+      scheme: bearer
+      description: Audience-, mode- and route-restricted publisher identity; not accepted as a desk signer.
+  parameters:
+    Id:
+      name: id
+      in: path
+      required: true
+      schema:
+        $ref: '#/components/schemas/Id'
+    Account:
+      name: accountId
+      in: query
+      required: true
+      schema:
+        $ref: '#/components/schemas/Id'
+      description: Selects a permitted account; never establishes permission.
+    Cursor:
+      name: cursor
+      in: query
+      schema:
+        type: string
+      description: Opaque paging cursor bound to query and account.
+    IntentKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 128
+      description: Scope to actor, environment, operation and resource. Same key and request digest returns original
+        result; different terms return 409.
+  requestBodies:
+    Revision:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            additionalProperties: false
+            required:
+            - expectedRevision
+            properties:
+              expectedRevision:
+                $ref: '#/components/schemas/Revision'
+  responses:
+    Error:
+      description: Safe failure. 400 malformed, 401 unauthenticated, 403 forbidden, 404 absent or undisclosable,
+        409 conflicting state/reused key, 422 invalid/expired terms, 503 required service unavailable. Consult receipt
+        on uncertain dispatch; never blindly retry.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+    Accepted:
+      description: Command recorded for processing. No fill or verification is implied.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/CommandAccepted'
+    TradeReceipt:
+      description: Scoped decision and reconciliation evidence, including unknown outcomes
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/TradeReceipt'
+          examples:
+            lostAcknowledgment:
+              value:
+                decisionId: example-trade
+                revision: 1
+                observedAt: '2026-05-07T13:32:00Z'
+                mode: PAPER
+                channel: GATEWAY
+                evidenceKind: LOCAL_DISPATCH_INTENT
+                state: UNKNOWN
+                reasonCodes:
+                - BROKER_ACK_MISSING
+                reservationStatus: RETAINED
+                brokerOrderId: null
+                verifiedFilledUnits: null
+                protectionStatus: UNCONFIRMED
+                allowedActions:
+                - VIEW_RECONCILIATION
+                legs:
+                - legId: example-entry
+                  requestedUnits: '20'
+                  verifiedFilledUnits: null
+            partialFill:
+              value:
+                decisionId: example-trade
+                revision: 2
+                observedAt: '2026-05-07T13:34:00Z'
+                mode: PAPER
+                channel: GATEWAY
+                evidenceKind: BROKER_PAPER
+                state: PARTIAL
+                reasonCodes:
+                - PROTECTION_UNCONFIRMED
+                reservationStatus: PARTIALLY_CONVERTED
+                brokerOrderId: example-broker-ref
+                verifiedFilledUnits: '12'
+                protectionStatus: UNCONFIRMED
+                allowedActions:
+                - VIEW_RECONCILIATION
+                - VIEW_POSITION
+                legs:
+                - legId: example-entry
+                  requestedUnits: '20'
+                  verifiedFilledUnits: '12'
+  schemas:
+    Id:
+      type: string
+      minLength: 1
+      maxLength: 256
+    Revision:
+      type: integer
+      minimum: 1
+    Decimal:
+      type: string
+      pattern: ^-?(0|[1-9][0-9]{0,19})(\.[0-9]{1,18})?$
+      description: Exact decimal string; the field name or documentation supplies units.
+    Amount:
+      type: string
+      pattern: ^(0|[1-9][0-9]{0,19})(\.[0-9]{1,18})?$
+      description: Nonnegative decimal for cash amounts, prices or units.
+    Fraction:
+      type: string
+      pattern: ^(0(\.[0-9]{1,18})?|1(\.0{1,18})?)$
+      description: Fraction in [0,1]; 0.25 means 25 percent.
+    Mode:
+      type: string
+      enum:
+      - PAPER
+      - LIVE
+    Digest:
+      type: string
+      pattern: ^[0-9a-f]{64}$
+    AmountsByFund:
+      type: object
+      additionalProperties:
+        $ref: '#/components/schemas/Amount'
+    ObservedByFund:
+      type: object
+      additionalProperties:
+        anyOf:
+        - $ref: '#/components/schemas/Amount'
+        - type: 'null'
+    Weights:
+      type: object
+      minProperties: 1
+      additionalProperties:
+        $ref: '#/components/schemas/Fraction'
+      description: Asset-class key to target weight; validate that weights sum exactly to one.
+    Status:
+      type: string
+      enum:
+      - NO_ORDER
+      - MANUAL_UNVERIFIED
+      - PENDING
+      - ACKNOWLEDGED
+      - PARTIAL
+      - FILLED
+      - UNKNOWN
+      - REJECTED
+      - CANCELLED
+      - EXPIRED
+      - CLOSED
+    Coverage:
+      type: string
+      enum:
+      - COMPLETE
+      - PARTIAL
+      - STALE
+      - UNAVAILABLE
+    Protection:
+      type: string
+      enum:
+      - UNCONFIRMED
+      - PARTIAL
+      - CONFIRMED
+      - NOT_APPLICABLE
+    PlanPath:
+      type: string
+      enum:
+      - KEEP
+      - FUTURE_ONLY
+      - CORRECT_NOW
+      - CATCH_UP
+    ApiError:
+      type: object
+      additionalProperties: false
+      required:
+      - error
+      - message
+      properties:
+        error:
+          $ref: '#/components/schemas/Id'
+        message:
+          type: string
+        details:
+          $ref: '#/components/schemas/ErrorDetails'
+        traceId:
+          $ref: '#/components/schemas/Id'
+    ErrorDetails:
+      type: object
+      additionalProperties: true
+      description: Redacted, display-safe context. Never include raw vendor exceptions or secrets.
+    CommandAccepted:
+      type: object
+      additionalProperties: false
+      required:
+      - operationId
+      - resourceId
+      - revision
+      - state
+      - receiptUrl
+      properties:
+        operationId:
+          $ref: '#/components/schemas/Id'
+        resourceId:
+          $ref: '#/components/schemas/Id'
+        revision:
+          $ref: '#/components/schemas/Revision'
+        state:
+          type: string
+          enum:
+          - PENDING
+        receiptUrl:
+          type: string
+    Selection:
+      type: object
+      additionalProperties: false
+      required:
+      - signalId
+      - instrumentId
+      - symbol
+      - previousStage
+      - stage
+      - eligibility
+      - reasonCodes
+      - orderStatus
+      - ticketId
+      - orderId
+      - positionId
+      properties:
+        signalId:
+          $ref: '#/components/schemas/Id'
+        instrumentId:
+          $ref: '#/components/schemas/Id'
+        symbol:
+          type: string
+        previousStage:
+          anyOf:
+          - type: string
+          - type: 'null'
+        stage:
+          type: string
+          enum:
+          - CONFIRMING
+          - MATCHED
+          - INVALIDATED
+        eligibility:
+          type: string
+          enum:
+          - ACTIONABLE
+          - WAIT
+          - BLOCKED
+          - RESEARCH_ONLY
+          - INDETERMINATE
+        reasonCodes:
+          type: array
+          items:
+            $ref: '#/components/schemas/Id'
+        orderStatus:
+          $ref: '#/components/schemas/Status'
+        ticketId:
+          anyOf:
+          - $ref: '#/components/schemas/Id'
+          - type: 'null'
+        orderId:
+          anyOf:
+          - $ref: '#/components/schemas/Id'
+          - type: 'null'
+        positionId:
+          anyOf:
+          - $ref: '#/components/schemas/Id'
+          - type: 'null'
+    Watchlist:
+      type: object
+      additionalProperties: false
+      required:
+      - scanStatus
+      - observedAt
+      - lastSuccessfulScanAt
+      - accountId
+      - mode
+      - strategyVersion
+      - items
+      - nextCursor
+      properties:
+        scanStatus:
+          type: string
+          enum:
+          - COMPLETE
+          - PARTIAL
+          - FAILED
+          - SKIPPED
+        observedAt:
+          type: string
+          format: date-time
+        lastSuccessfulScanAt:
+          anyOf:
+          - type: string
+            format: date-time
+          - type: 'null'
+        accountId:
+          $ref: '#/components/schemas/Id'
+        mode:
+          $ref: '#/components/schemas/Mode'
+        strategyVersion:
+          $ref: '#/components/schemas/Id'
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Selection'
+        nextCursor:
+          anyOf:
+          - $ref: '#/components/schemas/Id'
+          - type: 'null'
+    Condition:
+      type: object
+      additionalProperties: false
+      required:
+      - name
+      - measuredValue
+      - unit
+      - comparator
+      - threshold
+      - result
+      - evidenceRefs
+      properties:
+        name:
+          $ref: '#/components/schemas/Id'
+        measuredValue:
+          anyOf:
+          - $ref: '#/components/schemas/Decimal'
+          - type: 'null'
+        unit:
+          type: string
+        comparator:
+          type: string
+        threshold:
+          anyOf:
+          - $ref: '#/components/schemas/Decimal'
+          - type: 'null'
+        result:
+          type: string
+          enum:
+          - PASS
+          - FAIL
+          - MISSING
+        evidenceRefs:
+          type: array
+          items:
+            $ref: '#/components/schemas/Id'
+    Evidence:
+      type: object
+      additionalProperties: false
+      required:
+      - signalId
+      - snapshotId
+      - strategyVersion
+      - observedAt
+      - conditions
+      - vetoes
+      - citations
+      - commentary
+      properties:
+        signalId:
+          $ref: '#/components/schemas/Id'
+        snapshotId:
+          $ref: '#/components/schemas/Id'
+        strategyVersion:
+          $ref: '#/components/schemas/Id'
+        observedAt:
+          type: string
+          format: date-time
+        conditions:
+          type: array
+          items:
+            $ref: '#/components/schemas/Condition'
+        vetoes:
+          type: array
+          items:
+            $ref: '#/components/schemas/Id'
+        citations:
+          type: array
+          items:
+            type: string
+        commentary:
+          anyOf:
+          - type: string
+          - type: 'null'
+    TradeLeg:
+      type: object
+      additionalProperties: false
+      required:
+      - legId
+      - accountId
+      - instrumentId
+      - symbol
+      - side
+      - orderType
+      - units
+      - priceBoundUsd
+      - timeInForce
+      - purpose
+      properties:
+        legId:
+          $ref: '#/components/schemas/Id'
+        accountId:
+          $ref: '#/components/schemas/Id'
+        instrumentId:
+          $ref: '#/components/schemas/Id'
+        symbol:
+          type: string
+        side:
+          type: string
+          enum:
+          - BUY
+          - SELL
+        orderType:
+          type: string
+          enum:
+          - LIMIT
+          - STOP
+        units:
+          $ref: '#/components/schemas/Amount'
+        priceBoundUsd:
+          $ref: '#/components/schemas/Amount'
+        timeInForce:
+          $ref: '#/components/schemas/Id'
+        purpose:
+          type: string
+          enum:
+          - ENTRY
+          - PROTECTIVE_EXIT
+          - TIMED_EXIT
+          - AUTHORIZED_EXIT
+    Ticket:
+      type: object
+      additionalProperties: false
+      required:
+      - ticketId
+      - revision
+      - accountId
+      - signalId
+      - mode
+      - sourceSnapshotId
+      - mandateVersion
+      - policyVersion
+      - strategyVersion
+      - issuedAt
+      - expiresAt
+      - observedAt
+      - state
+      - channel
+      - eligibility
+      - reasonCodes
+      - coverage
+      - legs
+      - commitments
+      - approvalRequired
+      - evidenceRefs
+      - manifestDigest
+      - riskPerShareUsd
+      - plannedTicketRiskUsd
+      - remainingRiskCapacityUsd
+      - allowedActions
+      properties:
+        ticketId:
+          $ref: '#/components/schemas/Id'
+        revision:
+          $ref: '#/components/schemas/Revision'
+        accountId:
+          $ref: '#/components/schemas/Id'
+        signalId:
+          $ref: '#/components/schemas/Id'
+        mode:
+          $ref: '#/components/schemas/Mode'
+        sourceSnapshotId:
+          $ref: '#/components/schemas/Id'
+        mandateVersion:
+          $ref: '#/components/schemas/Id'
+        policyVersion:
+          $ref: '#/components/schemas/Id'
+        strategyVersion:
+          $ref: '#/components/schemas/Id'
+        issuedAt:
+          type: string
+          format: date-time
+        expiresAt:
+          type: string
+          format: date-time
+        observedAt:
+          type: string
+          format: date-time
+        state:
+          type: string
+          enum:
+          - REVIEWABLE
+          - CLAIMED
+          - VOID
+          - EXPIRED
+          - DECLINED
+        channel:
+          anyOf:
+          - $ref: '#/components/schemas/Channel'
+          - type: 'null'
+        eligibility:
+          type: string
+          enum:
+          - ALLOW
+          - REVIEW
+          - BLOCK
+        reasonCodes:
+          type: array
+          items:
+            $ref: '#/components/schemas/Id'
+        coverage:
+          $ref: '#/components/schemas/Coverage'
+        legs:
+          type: array
+          items:
+            $ref: '#/components/schemas/TradeLeg'
+        commitments:
+          type: array
+          items:
+            $ref: '#/components/schemas/Id'
+        approvalRequired:
+          type: boolean
+        evidenceRefs:
+          type: array
+          items:
+            $ref: '#/components/schemas/Id'
+        manifestDigest:
+          $ref: '#/components/schemas/Digest'
+        riskPerShareUsd:
+          $ref: '#/components/schemas/Amount'
+        plannedTicketRiskUsd:
+          $ref: '#/components/schemas/Amount'
+        remainingRiskCapacityUsd:
+          $ref: '#/components/schemas/Amount'
+        allowedActions:
+          type: array
+          items:
+            $ref: '#/components/schemas/Id'
+    Channel:
+      type: string
+      enum:
+      - MANUAL
+      - GATEWAY
+    PaperGrant:
+      type: object
+      additionalProperties: false
+      required:
+      - expectedRevision
+      - grantKind
+      - manifestDigest
+      properties:
+        expectedRevision:
+          $ref: '#/components/schemas/Revision'
+        grantKind:
+          type: string
+          enum:
+          - PAPER_SESSION
+        manifestDigest:
+          $ref: '#/components/schemas/Digest'
+    LiveGrant:
+      type: object
+      additionalProperties: false
+      required:
+      - expectedRevision
+      - grantKind
+      - manifestDigest
+      - enrolledKeyId
+      - signatureHex
+      properties:
+        expectedRevision:
+          $ref: '#/components/schemas/Revision'
+        grantKind:
+          type: string
+          enum:
+          - LIVE_SIGNATURE
+        manifestDigest:
+          $ref: '#/components/schemas/Digest'
+        enrolledKeyId:
+          $ref: '#/components/schemas/Id'
+        signatureHex:
+          $ref: '#/components/schemas/Signature'
+    Signature:
+      type: string
+      pattern: ^[0-9a-fA-F]{128}$
+      description: Ed25519 signature of reviewed canonical terms per approved signing profile.
+    ManualObservation:
+      type: object
+      additionalProperties: false
+      required:
+      - expectedRevision
+      - legId
+      - observedAt
+      - action
+      properties:
+        expectedRevision:
+          $ref: '#/components/schemas/Revision'
+        legId:
+          $ref: '#/components/schemas/Id'
+        observedAt:
+          type: string
+          format: date-time
+        action:
+          type: string
+          enum:
+          - attest
+          - correct
+        evidenceRef:
+          $ref: '#/components/schemas/Id'
+        supersedes:
+          $ref: '#/components/schemas/Id'
+      allOf:
+      - if:
+          properties:
+            action:
+              const: correct
+        then:
+          required:
+          - supersedes
+    ClearanceRequest:
+      type: object
+      additionalProperties: false
+      required:
+      - expectedRevision
+      - legId
+      - reason
+      properties:
+        expectedRevision:
+          $ref: '#/components/schemas/Revision'
+        legId:
+          $ref: '#/components/schemas/Id'
+        reason:
+          type: string
+          enum:
+          - never_placed
+          - cancelled_at_provider
+        evidenceRef:
+          $ref: '#/components/schemas/Id'
+    LegObservation:
+      type: object
+      additionalProperties: false
+      required:
+      - legId
+      - requestedUnits
+      - verifiedFilledUnits
+      properties:
+        legId:
+          $ref: '#/components/schemas/Id'
+        requestedUnits:
+          $ref: '#/components/schemas/Amount'
+        verifiedFilledUnits:
+          anyOf:
+          - $ref: '#/components/schemas/Amount'
+          - type: 'null'
+        averageFillPriceUsd:
+          anyOf:
+          - $ref: '#/components/schemas/Amount'
+          - type: 'null'
+        feesUsd:
+          anyOf:
+          - $ref: '#/components/schemas/Amount'
+          - type: 'null'
+        evidenceRefs:
+          type: array
+          items:
+            $ref: '#/components/schemas/Id'
+    TradeReceipt:
+      type: object
+      additionalProperties: false
+      required:
+      - decisionId
+      - revision
+      - observedAt
+      - mode
+      - channel
+      - evidenceKind
+      - state
+      - reasonCodes
+      - reservationStatus
+      - brokerOrderId
+      - verifiedFilledUnits
+      - protectionStatus
+      - allowedActions
+      - legs
+      properties:
+        decisionId:
+          $ref: '#/components/schemas/Id'
+        revision:
+          $ref: '#/components/schemas/Revision'
+        observedAt:
+          type: string
+          format: date-time
+        mode:
+          $ref: '#/components/schemas/Mode'
+        channel:
+          anyOf:
+          - $ref: '#/components/schemas/Channel'
+          - type: 'null'
+        evidenceKind:
+          type: string
+          enum:
+          - LOCAL_DISPATCH_INTENT
+          - BROKER_PAPER
+          - BROKER_LIVE
+          - USER_ATTESTED
+          - PROVIDER_DOCUMENT
+          - NONE
+        state:
+          type: string
+          enum:
+          - NO_ORDER
+          - MANUAL_CLAIMED
+          - AWAITING_CLEARANCE
+          - PENDING
+          - ACKNOWLEDGED
+          - UNKNOWN
+          - PARTIAL
+          - FILLED
+          - DECLINED
+          - CANCELLED
+          - EXPIRED
+          - REJECTED
+          - CLOSED
+        reasonCodes:
+          type: array
+          items:
+            $ref: '#/components/schemas/Id'
+        reservationStatus:
+          type: string
+          enum:
+          - NONE
+          - RETAINED
+          - PARTIALLY_CONVERTED
+          - CONVERTED
+          - RELEASED
+        brokerOrderId:
+          anyOf:
+          - $ref: '#/components/schemas/Id'
+          - type: 'null'
+        verifiedFilledUnits:
+          anyOf:
+          - $ref: '#/components/schemas/Amount'
+          - type: 'null'
+        protectionStatus:
+          $ref: '#/components/schemas/Protection'
+        allowedActions:
+          type: array
+          items:
+            $ref: '#/components/schemas/Id'
+        legs:
+          type: array
+          items:
+            $ref: '#/components/schemas/LegObservation'
+        exitReason:
+          anyOf:
+          - type: string
+          - type: 'null'
+        realizedNetPnlUsd:
+          anyOf:
+          - $ref: '#/components/schemas/Decimal'
+          - type: 'null'
+    BookPage:
+      type: object
+      required:
+      - accountId
+      - mode
+      - observedAt
+      - coverage
+      - nextCursor
+      properties:
+        accountId:
+          $ref: '#/components/schemas/Id'
+        mode:
+          $ref: '#/components/schemas/Mode'
+        observedAt:
+          type: string
+          format: date-time
+        coverage:
+          $ref: '#/components/schemas/Coverage'
+        nextCursor:
+          anyOf:
+          - $ref: '#/components/schemas/Id'
+          - type: 'null'
+    Order:
+      type: object
+      additionalProperties: false
+      required:
+      - orderId
+      - ticketId
+      - legId
+      - instrumentId
+      - role
+      - status
+      - requestedUnits
+      - filledUnits
+      - remainingUnits
+      - brokerOrderId
+      - observedAt
+      properties:
+        orderId:
+          $ref: '#/components/schemas/Id'
+        ticketId:
+          $ref: '#/components/schemas/Id'
+        legId:
+          $ref: '#/components/schemas/Id'
+        instrumentId:
+          $ref: '#/components/schemas/Id'
+        role:
+          type: string
+          enum:
+          - ENTRY
+          - STOP
+          - EXIT
+        status:
+          $ref: '#/components/schemas/Status'
+        requestedUnits:
+          $ref: '#/components/schemas/Amount'
+        filledUnits:
+          anyOf:
+          - $ref: '#/components/schemas/Amount'
+          - type: 'null'
+        remainingUnits:
+          anyOf:
+          - $ref: '#/components/schemas/Amount'
+          - type: 'null'
+        brokerOrderId:
+          anyOf:
+          - $ref: '#/components/schemas/Id'
+          - type: 'null'
+        observedAt:
+          type: string
+          format: date-time
+    Position:
+      type: object
+      additionalProperties: false
+      required:
+      - positionId
+      - ticketId
+      - instrumentId
+      - ownedUnits
+      - protectedUnits
+      - protectionStatus
+      - ownership
+      - observedAt
+      - exitSession
+      - unrealizedPnlUsd
+      properties:
+        positionId:
+          $ref: '#/components/schemas/Id'
+        ticketId:
+          anyOf:
+          - $ref: '#/components/schemas/Id'
+          - type: 'null'
+        instrumentId:
+          $ref: '#/components/schemas/Id'
+        ownedUnits:
+          $ref: '#/components/schemas/Amount'
+        protectedUnits:
+          anyOf:
+          - $ref: '#/components/schemas/Amount'
+          - type: 'null'
+        protectionStatus:
+          $ref: '#/components/schemas/Protection'
+        ownership:
+          type: string
+          enum:
+          - STRATEGY
+          - EXTERNAL
+          - UNKNOWN
+        observedAt:
+          type: string
+          format: date-time
+        exitSession:
+          anyOf:
+          - type: string
+            format: date
+          - type: 'null'
+        unrealizedPnlUsd:
+          anyOf:
+          - $ref: '#/components/schemas/Decimal'
+          - type: 'null'
+    HoldingRow:
+      type: object
+      additionalProperties: false
+      required:
+      - fundId
+      - units
+      - valueUsd
+      - assetClass
+      - change
+      properties:
+        fundId:
+          $ref: '#/components/schemas/Id'
+        units:
+          anyOf:
+          - $ref: '#/components/schemas/Amount'
+          - type: 'null'
+        valueUsd:
+          anyOf:
+          - $ref: '#/components/schemas/Amount'
+          - type: 'null'
+        assetClass:
+          $ref: '#/components/schemas/Id'
+        change:
+          type: string
+          enum:
+          - UPSERT
+          - REMOVE
+    PlanImport:
+      type: object
+      additionalProperties: false
+      required:
+      - baseSnapshotId
+      - sourceRef
+      - sourceDigest
+      - observedDate
+      - timezone
+      - currency
+      - kind
+      - cashTreatment
+      - rows
+      properties:
+        baseSnapshotId:
+          anyOf:
+          - $ref: '#/components/schemas/Id'
+          - type: 'null'
+        sourceRef:
+          $ref: '#/components/schemas/Id'
+        sourceDigest:
+          $ref: '#/components/schemas/Digest'
+        observedDate:
+          type: string
+          format: date
+        timezone:
+          $ref: '#/components/schemas/Id'
+        currency:
+          type: string
+          enum:
+          - USD
+        kind:
+          type: string
+          enum:
+          - FULL
+          - DELTA
+        cashTreatment:
+          type: string
+        controlTotalUsd:
+          $ref: '#/components/schemas/Amount'
+        rows:
+          type: array
+          items:
+            $ref: '#/components/schemas/HoldingRow'
+      allOf:
+      - if:
+          properties:
+            kind:
+              const: FULL
+        then:
+          required:
+          - controlTotalUsd
+    ImportPreview:
+      type: object
+      additionalProperties: false
+      required:
+      - importId
+      - revision
+      - baseSnapshotId
+      - state
+      - additions
+      - changes
+      - removals
+      - reasonCodes
+      properties:
+        importId:
+          $ref: '#/components/schemas/Id'
+        revision:
+          $ref: '#/components/schemas/Revision'
+        baseSnapshotId:
+          anyOf:
+          - $ref: '#/components/schemas/Id'
+          - type: 'null'
+        state:
+          type: string
+          enum:
+          - READY
+          - NEEDS_EVIDENCE
+        additions:
+          type: array
+          items:
+            $ref: '#/components/schemas/Id'
+        changes:
+          type: array
+          items:
+            $ref: '#/components/schemas/Id'
+        removals:
+          type: array
+          items:
+            $ref: '#/components/schemas/Id'
+        reasonCodes:
+          type: array
+          items:
+            $ref: '#/components/schemas/Id'
+    Snapshot:
+      type: object
+      additionalProperties: false
+      required:
+      - snapshotId
+      - revision
+      - accountId
+      - observedDate
+      - totalUsd
+      - coverage
+      - evidenceRefs
+      properties:
+        snapshotId:
+          $ref: '#/components/schemas/Id'
+        revision:
+          $ref: '#/components/schemas/Revision'
+        accountId:
+          $ref: '#/components/schemas/Id'
+        observedDate:
+          type: string
+          format: date
+        totalUsd:
+          anyOf:
+          - $ref: '#/components/schemas/Amount'
+          - type: 'null'
+        coverage:
+          $ref: '#/components/schemas/Coverage'
+        evidenceRefs:
+          type: array
+          items:
+            $ref: '#/components/schemas/Id'
+    ComparisonRequest:
+      type: object
+      additionalProperties: false
+      required:
+      - snapshotId
+      - targetWeights
+      - menuEvidenceRef
+      - assumptions
+      properties:
+        snapshotId:
+          $ref: '#/components/schemas/Id'
+        targetWeights:
+          $ref: '#/components/schemas/Weights'
+        menuEvidenceRef:
+          $ref: '#/components/schemas/Id'
+        electionEvidenceRef:
+          $ref: '#/components/schemas/Id'
+        expectedEmployeeDepositUsd:
+          $ref: '#/components/schemas/Amount'
+        depositCount:
+          $ref: '#/components/schemas/Revision'
+        assumptions:
+          type: array
+          items:
+            type: string
+    PlanOption:
+      type: object
+      additionalProperties: false
+      required:
+      - option
+      - feasible
+      - reasonCodes
+      - exchangeUsd
+      - projectedWeights
+      - followUp
+      properties:
+        option:
+          $ref: '#/components/schemas/PlanPath'
+        feasible:
+          type: boolean
+        reasonCodes:
+          type: array
+          items:
+            $ref: '#/components/schemas/Id'
+        exchangeUsd:
+          anyOf:
+          - $ref: '#/components/schemas/Amount'
+          - type: 'null'
+        projectedWeights:
+          $ref: '#/components/schemas/Weights'
+        followUp:
+          anyOf:
+          - type: string
+          - type: 'null'
+    Comparison:
+      type: object
+      additionalProperties: false
+      required:
+      - comparisonId
+      - revision
+      - snapshotId
+      - observedAt
+      - assumptions
+      - options
+      - missingEvidence
+      properties:
+        comparisonId:
+          $ref: '#/components/schemas/Id'
+        revision:
+          $ref: '#/components/schemas/Revision'
+        snapshotId:
+          $ref: '#/components/schemas/Id'
+        observedAt:
+          type: string
+          format: date-time
+        assumptions:
+          type: array
+          items:
+            type: string
+        options:
+          type: array
+          items:
+            $ref: '#/components/schemas/PlanOption'
+        missingEvidence:
+          type: array
+          items:
+            $ref: '#/components/schemas/Id'
+    PlanReceipt:
+      type: object
+      additionalProperties: false
+      required:
+      - decisionId
+      - revision
+      - observedAt
+      - mode
+      - channel
+      - evidenceKind
+      - state
+      - reasonCodes
+      - exchangeStatus
+      - electionStatus
+      - source
+      - eligiblePayroll
+      - investableTotalUsd
+      - expectedUsd
+      - observedUsd
+      - batchComplete
+      - allowedActions
+      properties:
+        decisionId:
+          $ref: '#/components/schemas/Id'
+        revision:
+          $ref: '#/components/schemas/Revision'
+        observedAt:
+          type: string
+          format: date-time
+        mode:
+          $ref: '#/components/schemas/Mode'
+        channel:
+          type: string
+          enum:
+          - MANUAL
+        evidenceKind:
+          type: string
+          enum:
+          - PROVIDER_DOCUMENT
+          - USER_ATTESTED
+          - AUTHORIZED_FEED
+          - NONE
+        state:
+          type: string
+          enum:
+          - SCENARIO_ONLY
+          - ELECTION_RECORDED
+          - AWAITING_POSTING
+          - NEEDS_EVIDENCE
+          - POSTING_MATCHED
+          - POSTING_DISCREPANCY
+        reasonCodes:
+          type: array
+          items:
+            $ref: '#/components/schemas/Id'
+        exchangeStatus:
+          type: string
+          enum:
+          - NOT_REQUESTED
+          - NOT_OBSERVED
+          - MATCHED
+          - PARTIAL
+          - DISCREPANCY
+        electionStatus:
+          type: string
+          enum:
+          - NOT_OBSERVED
+          - ELECTION_RECORDED
+        source:
+          anyOf:
+          - $ref: '#/components/schemas/Id'
+          - type: 'null'
+        eligiblePayroll:
+          anyOf:
+          - type: string
+            format: date
+          - type: 'null'
+        investableTotalUsd:
+          anyOf:
+          - $ref: '#/components/schemas/Amount'
+          - type: 'null'
+        expectedUsd:
+          $ref: '#/components/schemas/AmountsByFund'
+        observedUsd:
+          $ref: '#/components/schemas/ObservedByFund'
+        excludedEmployerStockUsd:
+          anyOf:
+          - $ref: '#/components/schemas/Amount'
+          - type: 'null'
+        batchComplete:
+          type: boolean
+        allowedActions:
+          type: array
+          items:
+            $ref: '#/components/schemas/Id'
+    Capability:
+      type: object
+      additionalProperties: false
+      required:
+      - provider
+      - planId
+      - accountType
+      - jurisdiction
+      - mode
+      - task
+      - status
+      - lastQualifiedAt
+      - expiresAt
+      - constraints
+      properties:
+        provider:
+          $ref: '#/components/schemas/Id'
+        planId:
+          anyOf:
+          - $ref: '#/components/schemas/Id'
+          - type: 'null'
+        accountType:
+          $ref: '#/components/schemas/Id'
+        jurisdiction:
+          $ref: '#/components/schemas/Id'
+        mode:
+          $ref: '#/components/schemas/Mode'
+        task:
+          $ref: '#/components/schemas/Id'
+        status:
+          type: string
+          enum:
+          - QUALIFIED
+          - NOT_VERIFIED
+          - UNSUPPORTED
+          - PLANNED
+        lastQualifiedAt:
+          anyOf:
+          - type: string
+            format: date-time
+          - type: 'null'
+        expiresAt:
+          anyOf:
+          - type: string
+            format: date-time
+          - type: 'null'
+        constraints:
+          type: array
+          items:
+            type: string
+    Principal:
+      type: object
+      additionalProperties: false
+      required:
+      - subjectId
+      - roles
+      - accountIds
+      - mode
+      properties:
+        subjectId:
+          $ref: '#/components/schemas/Id'
+        roles:
+          type: array
+          items:
+            $ref: '#/components/schemas/Id'
+        accountIds:
+          type: array
+          items:
+            $ref: '#/components/schemas/Id'
+        mode:
+          $ref: '#/components/schemas/Mode'
+    Account:
+      type: object
+      additionalProperties: false
+      required:
+      - accountId
+      - alias
+      - accountType
+      - mode
+      - provider
+      - capabilities
+      - connectionState
+      - lastObservedAt
+      properties:
+        accountId:
+          $ref: '#/components/schemas/Id'
+        alias:
+          type: string
+        accountType:
+          type: string
+          enum:
+          - TAXABLE
+          - IRA_TRADITIONAL
+          - IRA_ROTH
+          - PLAN_401K
+          - OTHER
+        mode:
+          $ref: '#/components/schemas/Mode'
+        provider:
+          $ref: '#/components/schemas/Id'
+        capabilities:
+          type: array
+          items:
+            $ref: '#/components/schemas/Id'
+        connectionState:
+          type: string
+          enum:
+          - MANUAL
+          - CONNECTED
+          - UNAVAILABLE
+          - REVOKED
+        lastObservedAt:
+          anyOf:
+          - type: string
+            format: date-time
+          - type: 'null'
+    Enroll:
+      type: object
+      additionalProperties: false
+      required:
+      - alias
+      - accountType
+      - provider
+      - method
+      properties:
+        alias:
+          type: string
+        accountType:
+          type: string
+          enum:
+          - TAXABLE
+          - IRA_TRADITIONAL
+          - IRA_ROTH
+          - PLAN_401K
+          - OTHER
+        provider:
+          $ref: '#/components/schemas/Id'
+        method:
+          type: string
+          enum:
+          - MANUAL
+          - BROKER_READ
+    Connection:
+      type: object
+      additionalProperties: false
+      required:
+      - connectionId
+      - accountId
+      - state
+      - grants
+      - observedAt
+      properties:
+        connectionId:
+          $ref: '#/components/schemas/Id'
+        accountId:
+          $ref: '#/components/schemas/Id'
+        state:
+          type: string
+          enum:
+          - PENDING
+          - CONNECTED
+          - UNAVAILABLE
+          - REVOKED
+        grants:
+          type: array
+          items:
+            $ref: '#/components/schemas/Id'
+        observedAt:
+          type: string
+          format: date-time
+    EvidenceUpload:
+      type: object
+      additionalProperties: false
+      required:
+      - sourceType
+      - sourceDate
+      - filename
+      - mediaType
+      - contentBase64
+      properties:
+        sourceType:
+          type: string
+          enum:
+          - STATEMENT
+          - MENU
+          - ELECTION
+          - PAYROLL
+          - ACTIVITY
+          - LOT
+        sourceDate:
+          type: string
+          format: date
+        filename:
+          type: string
+        mediaType:
+          $ref: '#/components/schemas/Id'
+        contentBase64:
+          type: string
+          contentEncoding: base64
+          maxLength: 13981016
+          description: Base64-encoded authorized source, 10 MiB decoded limit. Check content, size and scope before
+            storing. Never log contents.
+    EvidenceHandle:
+      type: object
+      additionalProperties: false
+      required:
+      - evidenceRef
+      - accountId
+      - state
+      - digest
+      - reasonCodes
+      properties:
+        evidenceRef:
+          $ref: '#/components/schemas/Id'
+        accountId:
+          $ref: '#/components/schemas/Id'
+        state:
+          type: string
+          enum:
+          - STAGED
+          - REJECTED
+        digest:
+          $ref: '#/components/schemas/Digest'
+        reasonCodes:
+          type: array
+          items:
+            $ref: '#/components/schemas/Id'
+    HomeItem:
+      type: object
+      additionalProperties: false
+      required:
+      - decisionId
+      - kind
+      - headline
+      - reasonCodes
+      - observedAt
+      - allowedActions
+      properties:
+        decisionId:
+          $ref: '#/components/schemas/Id'
+        kind:
+          type: string
+          enum:
+          - INCIDENT
+          - RECEIPT
+          - DATA_GAP
+          - TICKET
+          - PLAN
+          - NO_ACTION
+        headline:
+          type: string
+        reasonCodes:
+          type: array
+          items:
+            $ref: '#/components/schemas/Id'
+        observedAt:
+          type: string
+          format: date-time
+        allowedActions:
+          type: array
+          items:
+            $ref: '#/components/schemas/Id'
+    Home:
+      type: object
+      additionalProperties: false
+      required:
+      - mode
+      - asOf
+      - coverage
+      - primary
+      - outstanding
+      properties:
+        mode:
+          $ref: '#/components/schemas/Mode'
+        asOf:
+          type: string
+          format: date-time
+        coverage:
+          $ref: '#/components/schemas/Coverage'
+        primary:
+          anyOf:
+          - $ref: '#/components/schemas/HomeItem'
+          - type: 'null'
+        outstanding:
+          type: array
+          items:
+            $ref: '#/components/schemas/HomeItem'
+    Activity:
+      type: object
+      additionalProperties: false
+      required:
+      - eventId
+      - resourceId
+      - kind
+      - status
+      - headline
+      - occurredAt
+      - mode
+      - evidenceKind
+      properties:
+        eventId:
+          $ref: '#/components/schemas/Id'
+        resourceId:
+          $ref: '#/components/schemas/Id'
+        kind:
+          $ref: '#/components/schemas/Id'
+        status:
+          $ref: '#/components/schemas/Id'
+        headline:
+          type: string
+        occurredAt:
+          type: string
+          format: date-time
+        mode:
+          $ref: '#/components/schemas/Mode'
+        evidenceKind:
+          $ref: '#/components/schemas/Id'
+    MandateInput:
+      type: object
+      additionalProperties: false
+      required:
+      - expectedRevision
+      - accountIds
+      - goal
+      - targetWeights
+      - cashReserveUsd
+      - taxableSalesPreference
+      properties:
+        expectedRevision:
+          type: integer
+          minimum: 0
+          description: Zero creates the first mandate only if none exists; otherwise require the current revision.
+        accountIds:
+          type: array
+          items:
+            $ref: '#/components/schemas/Id'
+        goal:
+          type: string
+        targetWeights:
+          $ref: '#/components/schemas/Weights'
+        cashReserveUsd:
+          $ref: '#/components/schemas/Amount'
+        taxableSalesPreference:
+          type: string
+          enum:
+          - AVOID
+          - MINIMIZE
+          - ALLOW
+    Mandate:
+      type: object
+      additionalProperties: false
+      required:
+      - mandateId
+      - revision
+      - accountIds
+      - goal
+      - targetWeights
+      - cashReserveUsd
+      - taxableSalesPreference
+      - effectiveAt
+      properties:
+        mandateId:
+          $ref: '#/components/schemas/Id'
+        revision:
+          $ref: '#/components/schemas/Revision'
+        accountIds:
+          type: array
+          items:
+            $ref: '#/components/schemas/Id'
+        goal:
+          type: string
+        targetWeights:
+          $ref: '#/components/schemas/Weights'
+        cashReserveUsd:
+          $ref: '#/components/schemas/Amount'
+        taxableSalesPreference:
+          type: string
+          enum:
+          - AVOID
+          - MINIMIZE
+          - ALLOW
+        effectiveAt:
+          type: string
+          format: date-time
+    Household:
+      type: object
+      additionalProperties: false
+      required:
+      - snapshotId
+      - asOf
+      - coverage
+      - accountSnapshots
+      - totalUsd
+      - weights
+      - missingEvidence
+      properties:
+        snapshotId:
+          $ref: '#/components/schemas/Id'
+        asOf:
+          type: string
+          format: date-time
+        coverage:
+          $ref: '#/components/schemas/Coverage'
+        accountSnapshots:
+          type: array
+          items:
+            $ref: '#/components/schemas/Snapshot'
+        totalUsd:
+          anyOf:
+          - $ref: '#/components/schemas/Amount'
+          - type: 'null'
+        weights:
+          $ref: '#/components/schemas/Weights'
+        missingEvidence:
+          type: array
+          items:
+            $ref: '#/components/schemas/Id'
+    AllocationPoint:
+      type: object
+      additionalProperties: false
+      required:
+      - snapshotId
+      - observedAt
+      - weights
+      - targetWeights
+      properties:
+        snapshotId:
+          $ref: '#/components/schemas/Id'
+        observedAt:
+          type: string
+          format: date-time
+        weights:
+          $ref: '#/components/schemas/Weights'
+        targetWeights:
+          $ref: '#/components/schemas/Weights'
+    Lot:
+      type: object
+      additionalProperties: false
+      required:
+      - lotId
+      - accountId
+      - instrumentId
+      - acquired
+      - units
+      - basisPerUnitUsd
+      - coverage
+      properties:
+        lotId:
+          $ref: '#/components/schemas/Id'
+        accountId:
+          $ref: '#/components/schemas/Id'
+        instrumentId:
+          $ref: '#/components/schemas/Id'
+        acquired:
+          anyOf:
+          - type: string
+            format: date
+          - type: 'null'
+        units:
+          $ref: '#/components/schemas/Amount'
+        basisPerUnitUsd:
+          anyOf:
+          - $ref: '#/components/schemas/Amount'
+          - type: 'null'
+        coverage:
+          $ref: '#/components/schemas/Coverage'
+    Fund:
+      type: object
+      additionalProperties: false
+      required:
+      - fundId
+      - name
+      - assetClass
+      - actions
+      - restrictions
+      - effectiveDate
+      - evidenceRef
+      properties:
+        fundId:
+          $ref: '#/components/schemas/Id'
+        name:
+          type: string
+        assetClass:
+          $ref: '#/components/schemas/Id'
+        actions:
+          type: array
+          items:
+            $ref: '#/components/schemas/Id'
+        restrictions:
+          type: array
+          items:
+            type: string
+        effectiveDate:
+          type: string
+          format: date
+        evidenceRef:
+          $ref: '#/components/schemas/Id'
+    Election:
+      type: object
+      additionalProperties: false
+      required:
+      - source
+      - effectivePayroll
+      - observedDate
+      - allocations
+      - evidenceRef
+      properties:
+        source:
+          $ref: '#/components/schemas/Id'
+        effectivePayroll:
+          anyOf:
+          - type: string
+            format: date
+          - type: 'null'
+        observedDate:
+          type: string
+          format: date
+        allocations:
+          $ref: '#/components/schemas/Weights'
+        evidenceRef:
+          $ref: '#/components/schemas/Id'
+    WealthRequest:
+      type: object
+      additionalProperties: false
+      required:
+      - snapshotId
+      - mandateId
+      - mandateRevision
+      properties:
+        snapshotId:
+          $ref: '#/components/schemas/Id'
+        mandateId:
+          $ref: '#/components/schemas/Id'
+        mandateRevision:
+          $ref: '#/components/schemas/Revision'
+    WealthLeg:
+      type: object
+      additionalProperties: false
+      required:
+      - legId
+      - accountId
+      - instrumentId
+      - method
+      - side
+      - units
+      - valueUsd
+      - priceBoundUsd
+      - lotIds
+      - evidenceRefs
+      properties:
+        legId:
+          $ref: '#/components/schemas/Id'
+        accountId:
+          $ref: '#/components/schemas/Id'
+        instrumentId:
+          $ref: '#/components/schemas/Id'
+        method:
+          type: string
+          enum:
+          - MANUAL
+          - CONNECTED
+        side:
+          type: string
+          enum:
+          - BUY
+          - SELL
+        units:
+          anyOf:
+          - $ref: '#/components/schemas/Amount'
+          - type: 'null'
+        valueUsd:
+          $ref: '#/components/schemas/Amount'
+        priceBoundUsd:
+          anyOf:
+          - $ref: '#/components/schemas/Amount'
+          - type: 'null'
+        lotIds:
+          type: array
+          items:
+            $ref: '#/components/schemas/Id'
+        evidenceRefs:
+          type: array
+          items:
+            $ref: '#/components/schemas/Id'
+    WealthPlan:
+      type: object
+      additionalProperties: false
+      required:
+      - planId
+      - revision
+      - snapshotId
+      - mandateVersion
+      - mode
+      - feasible
+      - reasonCodes
+      - legs
+      - intendedWeights
+      - residualPp
+      - taxableSalesUsd
+      - estimatedGainUsd
+      - expiresAt
+      - manifestDigest
+      properties:
+        planId:
+          $ref: '#/components/schemas/Id'
+        revision:
+          $ref: '#/components/schemas/Revision'
+        snapshotId:
+          $ref: '#/components/schemas/Id'
+        mandateVersion:
+          $ref: '#/components/schemas/Id'
+        mode:
+          $ref: '#/components/schemas/Mode'
+        feasible:
+          type: boolean
+        reasonCodes:
+          type: array
+          items:
+            $ref: '#/components/schemas/Id'
+        legs:
+          type: array
+          items:
+            $ref: '#/components/schemas/WealthLeg'
+        intendedWeights:
+          $ref: '#/components/schemas/Weights'
+        residualPp:
+          $ref: '#/components/schemas/Amount'
+        taxableSalesUsd:
+          $ref: '#/components/schemas/Amount'
+        estimatedGainUsd:
+          anyOf:
+          - $ref: '#/components/schemas/Decimal'
+          - type: 'null'
+        expiresAt:
+          type: string
+          format: date-time
+        manifestDigest:
+          $ref: '#/components/schemas/Digest'
+    WealthReceipt:
+      type: object
+      additionalProperties: false
+      required:
+      - planId
+      - revision
+      - state
+      - observedAt
+      - intendedWeights
+      - actualWeights
+      - legs
+      - evidenceRefs
+      - discrepancies
+      properties:
+        planId:
+          $ref: '#/components/schemas/Id'
+        revision:
+          $ref: '#/components/schemas/Revision'
+        state:
+          type: string
+          enum:
+          - PENDING
+          - PARTIAL
+          - COMPLETE
+          - UNKNOWN
+          - DISCREPANCY
+        observedAt:
+          type: string
+          format: date-time
+        intendedWeights:
+          $ref: '#/components/schemas/Weights'
+        actualWeights:
+          anyOf:
+          - $ref: '#/components/schemas/Weights'
+          - type: 'null'
+        legs:
+          type: array
+          items:
+            $ref: '#/components/schemas/LegObservation'
+        evidenceRefs:
+          type: array
+          items:
+            $ref: '#/components/schemas/Id'
+        discrepancies:
+          type: array
+          items:
+            type: string
+    Scan:
+      type: object
+      additionalProperties: false
+      required:
+      - scanId
+      - strategyVersion
+      - session
+      - status
+      - coverage
+      - evaluated
+      - matched
+      - reasonCodes
+      properties:
+        scanId:
+          $ref: '#/components/schemas/Id'
+        strategyVersion:
+          $ref: '#/components/schemas/Id'
+        session:
+          type: string
+          format: date
+        status:
+          type: string
+          enum:
+          - PENDING
+          - RUNNING
+          - COMPLETE
+          - FAILED
+          - SKIPPED
+        coverage:
+          $ref: '#/components/schemas/Coverage'
+        evaluated:
+          type: integer
+        matched:
+          type: integer
+        reasonCodes:
+          type: array
+          items:
+            $ref: '#/components/schemas/Id'
+    Strategy:
+      type: object
+      additionalProperties: false
+      required:
+      - strategyId
+      - version
+      - name
+      - status
+      - evidenceId
+      properties:
+        strategyId:
+          $ref: '#/components/schemas/Id'
+        version:
+          $ref: '#/components/schemas/Id'
+        name:
+          type: string
+        status:
+          type: string
+          enum:
+          - UNTESTED
+          - INSUFFICIENT_DATA
+          - RESEARCH_ONLY
+          - PAPER_ELIGIBLE
+          - LIVE_REVIEW_REQUIRED
+          - SUSPENDED
+        evidenceId:
+          anyOf:
+          - $ref: '#/components/schemas/Id'
+          - type: 'null'
+    RunRequest:
+      type: object
+      additionalProperties: false
+      required:
+      - strategyVersion
+      - datasetDigest
+      - parameterDigest
+      - trialRegistryId
+      - window
+      properties:
+        strategyVersion:
+          $ref: '#/components/schemas/Id'
+        datasetDigest:
+          $ref: '#/components/schemas/Digest'
+        parameterDigest:
+          $ref: '#/components/schemas/Digest'
+        trialRegistryId:
+          $ref: '#/components/schemas/Id'
+        window:
+          type: string
+          enum:
+          - DEVELOPMENT
+          - WALK_FORWARD
+          - LOCKED_HOLDOUT
+    Run:
+      type: object
+      additionalProperties: false
+      required:
+      - runId
+      - strategyVersion
+      - status
+      - evidenceId
+      properties:
+        runId:
+          $ref: '#/components/schemas/Id'
+        strategyVersion:
+          $ref: '#/components/schemas/Id'
+        status:
+          type: string
+          enum:
+          - QUEUED
+          - RUNNING
+          - COMPLETE
+          - FAILED
+          - INSUFFICIENT_DATA
+        evidenceId:
+          anyOf:
+          - $ref: '#/components/schemas/Id'
+          - type: 'null'
+    GateMetric:
+      type: object
+      additionalProperties: false
+      required:
+      - name
+      - population
+      - value
+      - unit
+      - threshold
+      - comparator
+      - status
+      properties:
+        name:
+          $ref: '#/components/schemas/Id'
+        population:
+          $ref: '#/components/schemas/Id'
+        value:
+          anyOf:
+          - $ref: '#/components/schemas/Decimal'
+          - type: 'null'
+        unit:
+          $ref: '#/components/schemas/Id'
+        threshold:
+          $ref: '#/components/schemas/Decimal'
+        comparator:
+          $ref: '#/components/schemas/Id'
+        status:
+          type: string
+          enum:
+          - PASS
+          - FAIL
+          - MISSING
+    ResearchReport:
+      type: object
+      additionalProperties: false
+      required:
+      - reportId
+      - strategyVersion
+      - datasetDigest
+      - generatedAt
+      - lockedHoldout
+      - gates
+      - costAssumptions
+      - warnings
+      - benchmark
+      - trialRegistryId
+      - evidenceRefs
+      - windows
+      - parameterDigest
+      - dataSources
+      - sensitivity
+      - assignedStatus
+      properties:
+        windows:
+          type: array
+          items:
+            $ref: '#/components/schemas/ResearchWindow'
+        parameterDigest:
+          $ref: '#/components/schemas/Digest'
+        dataSources:
+          type: array
+          items: {type: string}
+        sensitivity:
+          type: array
+          items: {type: string}
+        assignedStatus:
+          type: string
+          enum: [UNTESTED, INSUFFICIENT_DATA, RESEARCH_ONLY, PAPER_ELIGIBLE, LIVE_REVIEW_REQUIRED, SUSPENDED]
+        reportId:
+          $ref: '#/components/schemas/Id'
+        strategyVersion:
+          $ref: '#/components/schemas/Id'
+        datasetDigest:
+          $ref: '#/components/schemas/Digest'
+        generatedAt:
+          type: string
+          format: date-time
+        lockedHoldout:
+          type: boolean
+        gates:
+          type: array
+          items:
+            $ref: '#/components/schemas/GateMetric'
+        costAssumptions:
+          type: array
+          items:
+            type: string
+        warnings:
+          type: array
+          items:
+            type: string
+        benchmark:
+          $ref: '#/components/schemas/Id'
+        trialRegistryId:
+          $ref: '#/components/schemas/Id'
+        evidenceRefs:
+          type: array
+          items:
+            $ref: '#/components/schemas/Id'
+    ResearchWindow:
+      type: object
+      additionalProperties: false
+      required: [kind, start, end, events, signals, trades, grossPnlUsd, netPnlUsd, netExpectancyR, confidenceInterval95R]
+      properties:
+        kind: {type: string, enum: [DEVELOPMENT, VALIDATION, HOLDOUT, FORWARD_PAPER]}
+        start: {type: string, format: date}
+        end: {type: string, format: date}
+        events: {type: integer, minimum: 0}
+        signals: {type: integer, minimum: 0}
+        trades: {type: integer, minimum: 0}
+        grossPnlUsd: {anyOf: [{$ref: '#/components/schemas/Decimal'}, {type: 'null'}]}
+        netPnlUsd: {anyOf: [{$ref: '#/components/schemas/Decimal'}, {type: 'null'}]}
+        netExpectancyR: {anyOf: [{$ref: '#/components/schemas/Decimal'}, {type: 'null'}]}
+        confidenceInterval95R:
+          anyOf:
+          - type: 'null'
+          - type: object
+            required: [lower, upper, method]
+            properties:
+              lower: {$ref: '#/components/schemas/Decimal'}
+              upper: {$ref: '#/components/schemas/Decimal'}
+              method: {type: string}
+    Risk:
+      type: object
+      additionalProperties: false
+      required:
+      - snapshotId
+      - accountId
+      - mode
+      - observedAt
+      - coverage
+      - decision
+      - regime
+      - reasons
+      - fundedEquityUsd
+      - settledCashUsd
+      - reservedUsd
+      - portfolioHeatFraction
+      - sectorLimits
+      properties:
+        snapshotId:
+          $ref: '#/components/schemas/Id'
+        accountId:
+          $ref: '#/components/schemas/Id'
+        mode:
+          $ref: '#/components/schemas/Mode'
+        observedAt:
+          type: string
+          format: date-time
+        coverage:
+          $ref: '#/components/schemas/Coverage'
+        decision:
+          type: string
+          enum:
+          - ALLOW
+          - BLOCK
+          - REVIEW
+        regime:
+          $ref: '#/components/schemas/Id'
+        reasons:
+          type: array
+          items:
+            $ref: '#/components/schemas/Id'
+        fundedEquityUsd:
+          anyOf:
+          - $ref: '#/components/schemas/Amount'
+          - type: 'null'
+        settledCashUsd:
+          anyOf:
+          - $ref: '#/components/schemas/Amount'
+          - type: 'null'
+        reservedUsd:
+          anyOf:
+          - $ref: '#/components/schemas/Amount'
+          - type: 'null'
+        portfolioHeatFraction:
+          anyOf:
+          - $ref: '#/components/schemas/Fraction'
+          - type: 'null'
+        sectorLimits:
+          type: array
+          items:
+            $ref: '#/components/schemas/GateMetric'
+    RiskScenario:
+      type: object
+      additionalProperties: false
+      required:
+      - snapshotId
+      - instrumentId
+      - hypotheticalUnits
+      properties:
+        snapshotId:
+          $ref: '#/components/schemas/Id'
+        instrumentId:
+          $ref: '#/components/schemas/Id'
+        hypotheticalUnits:
+          $ref: '#/components/schemas/Amount'
+    Alert:
+      type: object
+      additionalProperties: false
+      required:
+      - alertId
+      - revision
+      - accountId
+      - severity
+      - reason
+      - decisionId
+      - state
+      - observedAt
+      properties:
+        alertId:
+          $ref: '#/components/schemas/Id'
+        revision:
+          $ref: '#/components/schemas/Revision'
+        accountId:
+          anyOf:
+          - $ref: '#/components/schemas/Id'
+          - type: 'null'
+        severity:
+          type: string
+          enum:
+          - URGENT
+          - IMPORTANT
+          - ROUTINE
+        reason:
+          $ref: '#/components/schemas/Id'
+        decisionId:
+          anyOf:
+          - $ref: '#/components/schemas/Id'
+          - type: 'null'
+        state:
+          type: string
+          enum:
+          - OPEN
+          - ACKNOWLEDGED
+          - RESOLVED
+        observedAt:
+          type: string
+          format: date-time
+    DeliveryPreferences:
+      type: object
+      additionalProperties: false
+      required:
+      - revision
+      - routineChannels
+      - importantChannels
+      - quietStart
+      - quietEnd
+      - timezone
+      properties:
+        revision:
+          $ref: '#/components/schemas/Revision'
+        routineChannels:
+          type: array
+          items:
+            type: string
+        importantChannels:
+          type: array
+          items:
+            type: string
+        quietStart:
+          type: string
+        quietEnd:
+          type: string
+        timezone:
+          $ref: '#/components/schemas/Id'
+    PreferenceChange:
+      type: object
+      additionalProperties: false
+      required:
+      - expectedRevision
+      - routineChannels
+      - importantChannels
+      - quietStart
+      - quietEnd
+      - timezone
+      properties:
+        expectedRevision:
+          $ref: '#/components/schemas/Revision'
+        routineChannels:
+          type: array
+          items:
+            type: string
+        importantChannels:
+          type: array
+          items:
+            type: string
+        quietStart:
+          type: string
+        quietEnd:
+          type: string
+        timezone:
+          $ref: '#/components/schemas/Id'
+    Audit:
+      type: object
+      additionalProperties: false
+      required:
+      - eventId
+      - sequence
+      - scope
+      - actorRef
+      - eventType
+      - occurredAt
+      - resourceId
+      - traceId
+      - previousHash
+      - eventHash
+      properties:
+        eventId:
+          $ref: '#/components/schemas/Id'
+        sequence:
+          type: integer
+        scope:
+          $ref: '#/components/schemas/Id'
+        actorRef:
+          $ref: '#/components/schemas/Id'
+        eventType:
+          $ref: '#/components/schemas/Id'
+        occurredAt:
+          type: string
+          format: date-time
+        resourceId:
+          $ref: '#/components/schemas/Id'
+        traceId:
+          $ref: '#/components/schemas/Id'
+        previousHash:
+          type: string
+        eventHash:
+          $ref: '#/components/schemas/Digest'
+    Verification:
+      type: object
+      additionalProperties: false
+      required:
+      - scope
+      - firstSequence
+      - lastSequence
+      - verifiedThrough
+      - valid
+      - checkpointRef
+      - checkedAt
+      properties:
+        scope:
+          $ref: '#/components/schemas/Id'
+        firstSequence:
+          type: integer
+        lastSequence:
+          type: integer
+        verifiedThrough:
+          anyOf:
+          - $ref: '#/components/schemas/Id'
+          - type: 'null'
+        valid:
+          type: boolean
+        checkpointRef:
+          anyOf:
+          - $ref: '#/components/schemas/Id'
+          - type: 'null'
+        checkedAt:
+          type: string
+          format: date-time
+    Diagnostic:
+      type: object
+      additionalProperties: false
+      required:
+      - component
+      - state
+      - observedAt
+      - lastSuccessfulAt
+      - reasonCodes
+      properties:
+        component:
+          $ref: '#/components/schemas/Id'
+        state:
+          type: string
+          enum:
+          - HEALTHY
+          - DEGRADED
+          - DOWN
+          - UNKNOWN
+        observedAt:
+          type: string
+          format: date-time
+        lastSuccessfulAt:
+          anyOf:
+          - type: string
+            format: date-time
+          - type: 'null'
+        reasonCodes:
+          type: array
+          items:
+            $ref: '#/components/schemas/Id'
+    Reconcile:
+      type: object
+      additionalProperties: false
+      required:
+      - runId
+      - accountId
+      - coverage
+      - status
+      - coveredFacts
+      - unresolvedRefs
+      - through
+      properties:
+        runId:
+          $ref: '#/components/schemas/Id'
+        accountId:
+          $ref: '#/components/schemas/Id'
+        coverage:
+          $ref: '#/components/schemas/Coverage'
+        status:
+          type: string
+          enum:
+          - PENDING
+          - COMPLETE
+          - UNRESOLVED
+          - FAILED
+        coveredFacts:
+          type: array
+          items:
+            $ref: '#/components/schemas/Id'
+        unresolvedRefs:
+          type: array
+          items:
+            $ref: '#/components/schemas/Id'
+        through:
+          anyOf:
+          - type: string
+            format: date-time
+          - type: 'null'
+    Controls:
+      type: object
+      additionalProperties: false
+      required:
+      - revision
+      - mode
+      - botMode
+      - gate
+      - configVersion
+      - riskPolicyVersion
+      - reasonCodes
+      properties:
+        revision:
+          $ref: '#/components/schemas/Revision'
+        mode:
+          $ref: '#/components/schemas/Mode'
+        botMode:
+          type: string
+          enum:
+          - DISABLED
+          - PAPER
+          - LIVE
+        gate:
+          type: string
+          enum:
+          - OPEN
+          - FROZEN
+        configVersion:
+          $ref: '#/components/schemas/Id'
+        riskPolicyVersion:
+          $ref: '#/components/schemas/Id'
+        reasonCodes:
+          type: array
+          items:
+            $ref: '#/components/schemas/Id'
+    ReviewCommand:
+      type: object
+      additionalProperties: false
+      required:
+      - expectedRevision
+      - reason
+      - evidenceRefs
+      properties:
+        expectedRevision:
+          $ref: '#/components/schemas/Revision'
+        reason:
+          type: string
+        evidenceRefs:
+          type: array
+          items:
+            $ref: '#/components/schemas/Id'
+    Thread:
+      type: object
+      additionalProperties: false
+      required:
+      - threadId
+      - revision
+      - title
+      - decisionId
+      - createdAt
+      properties:
+        threadId:
+          $ref: '#/components/schemas/Id'
+        revision:
+          $ref: '#/components/schemas/Revision'
+        title:
+          type: string
+        decisionId:
+          anyOf:
+          - $ref: '#/components/schemas/Id'
+          - type: 'null'
+        createdAt:
+          type: string
+          format: date-time
+    Message:
+      type: object
+      additionalProperties: false
+      required:
+      - messageId
+      - threadId
+      - role
+      - text
+      - observedAt
+      - decisionRevision
+      - citations
+      properties:
+        messageId:
+          $ref: '#/components/schemas/Id'
+        threadId:
+          $ref: '#/components/schemas/Id'
+        role:
+          type: string
+          enum:
+          - USER
+          - ASSISTANT
+        text:
+          type: string
+        observedAt:
+          type: string
+          format: date-time
+        decisionRevision:
+          anyOf:
+          - $ref: '#/components/schemas/Revision'
+          - type: 'null'
+        citations:
+          type: array
+          items:
+            type: string
+    Note:
+      type: object
+      additionalProperties: false
+      required:
+      - noteId
+      - kind
+      - targetDate
+      - text
+      - evidenceRefs
+      - mode
+      properties:
+        noteId:
+          $ref: '#/components/schemas/Id'
+        kind:
+          type: string
+          enum:
+          - MORNING
+          - END_OF_DAY
+          - WEEKLY
+          - MONTHLY
+          - QUARTERLY
+        targetDate:
+          type: string
+          format: date
+        text:
+          type: string
+        evidenceRefs:
+          type: array
+          items:
+            $ref: '#/components/schemas/Id'
+        mode:
+          $ref: '#/components/schemas/Mode'
+    Quote:
+      type: object
+      additionalProperties: false
+      required:
+      - instrumentId
+      - bidUsd
+      - askUsd
+      - observedAt
+      - source
+      - coverage
+      - entitlement
+      properties:
+        instrumentId:
+          $ref: '#/components/schemas/Id'
+        bidUsd:
+          anyOf:
+          - $ref: '#/components/schemas/Amount'
+          - type: 'null'
+        askUsd:
+          anyOf:
+          - $ref: '#/components/schemas/Amount'
+          - type: 'null'
+        observedAt:
+          type: string
+          format: date-time
+        source:
+          $ref: '#/components/schemas/Id'
+        coverage:
+          $ref: '#/components/schemas/Coverage'
+        entitlement:
+          $ref: '#/components/schemas/Id'
+    Bar:
+      type: object
+      additionalProperties: false
+      required:
+      - session
+      - openUsd
+      - highUsd
+      - lowUsd
+      - closeUsd
+      - volume
+      - adjustment
+      properties:
+        session:
+          type: string
+          format: date
+        openUsd:
+          $ref: '#/components/schemas/Amount'
+        highUsd:
+          $ref: '#/components/schemas/Amount'
+        lowUsd:
+          $ref: '#/components/schemas/Amount'
+        closeUsd:
+          $ref: '#/components/schemas/Amount'
+        volume:
+          $ref: '#/components/schemas/Amount'
+        adjustment:
+          $ref: '#/components/schemas/Id'
+    Clock:
+      type: object
+      additionalProperties: false
+      required:
+      - regularSession
+      - session
+      - opensAt
+      - closesAt
+      - observedAt
+      properties:
+        regularSession:
+          type: boolean
+        session:
+          type: string
+          format: date
+        opensAt:
+          type: string
+          format: date-time
+        closesAt:
+          type: string
+          format: date-time
+        observedAt:
+          type: string
+          format: date-time
+    Regime:
+      type: object
+      additionalProperties: false
+      required:
+      - regime
+      - snapshotId
+      - observedAt
+      - coverage
+      - indicators
+      properties:
+        regime:
+          $ref: '#/components/schemas/Id'
+        snapshotId:
+          $ref: '#/components/schemas/Id'
+        observedAt:
+          type: string
+          format: date-time
+        coverage:
+          $ref: '#/components/schemas/Coverage'
+        indicators:
+          type: array
+          items:
+            $ref: '#/components/schemas/Condition'
+    ActionEvent:
+      type: object
+      additionalProperties: false
+      required:
+      - eventId
+      - instrumentId
+      - effectiveDate
+      - kind
+      - evidenceRefs
+      properties:
+        eventId:
+          $ref: '#/components/schemas/Id'
+        instrumentId:
+          $ref: '#/components/schemas/Id'
+        effectiveDate:
+          type: string
+          format: date
+        kind:
+          $ref: '#/components/schemas/Id'
+        evidenceRefs:
+          type: array
+          items:
+            $ref: '#/components/schemas/Id'
+    SourceItem:
+      type: object
+      additionalProperties: false
+      required:
+      - sourceId
+      - instrumentId
+      - headline
+      - availableAt
+      - sourceUrl
+      properties:
+        sourceId:
+          $ref: '#/components/schemas/Id'
+        instrumentId:
+          anyOf:
+          - $ref: '#/components/schemas/Id'
+          - type: 'null'
+        headline:
+          type: string
+        availableAt:
+          type: string
+          format: date-time
+        sourceUrl:
+          type: string
+    EquityPoint:
+      type: object
+      additionalProperties: false
+      required:
+      - observedAt
+      - equityUsd
+      - externalFlowUsd
+      - mode
+      - coverage
+      properties:
+        observedAt:
+          type: string
+          format: date-time
+        equityUsd:
+          anyOf:
+          - $ref: '#/components/schemas/Amount'
+          - type: 'null'
+        externalFlowUsd:
+          anyOf:
+          - $ref: '#/components/schemas/Decimal'
+          - type: 'null'
+        mode:
+          $ref: '#/components/schemas/Mode'
+        coverage:
+          $ref: '#/components/schemas/Coverage'
+    ExitRequest:
+      type: object
+      additionalProperties: false
+      required:
+      - expectedRevision
+      - reason
+      - observedPositionSnapshot
+      properties:
+        expectedRevision:
+          $ref: '#/components/schemas/Revision'
+        reason:
+          type: string
+          enum:
+          - USER_DIRECTED
+          - STRATEGY_TIME
+        observedPositionSnapshot:
+          $ref: '#/components/schemas/Id'
+    StreamEvent:
+      type: object
+      additionalProperties: false
+      required:
+      - eventId
+      - resourceId
+      - revision
+      - type
+      - occurredAt
+      properties:
+        eventId:
+          $ref: '#/components/schemas/Id'
+        resourceId:
+          $ref: '#/components/schemas/Id'
+        revision:
+          $ref: '#/components/schemas/Revision'
+        type:
+          $ref: '#/components/schemas/Id'
+        occurredAt:
+          type: string
+          format: date-time
+    CapabilityPage:
+      type: object
+      additionalProperties: false
+      required:
+      - items
+      - nextCursor
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Capability'
+        nextCursor:
+          anyOf:
+          - $ref: '#/components/schemas/Id'
+          - type: 'null'
+    AccountPage:
+      type: object
+      additionalProperties: false
+      required:
+      - items
+      - nextCursor
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Account'
+        nextCursor:
+          anyOf:
+          - $ref: '#/components/schemas/Id'
+          - type: 'null'
+    ActivityPage:
+      type: object
+      additionalProperties: false
+      required:
+      - items
+      - nextCursor
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Activity'
+        nextCursor:
+          anyOf:
+          - $ref: '#/components/schemas/Id'
+          - type: 'null'
+    AllocationPointPage:
+      type: object
+      additionalProperties: false
+      required:
+      - items
+      - nextCursor
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/AllocationPoint'
+        nextCursor:
+          anyOf:
+          - $ref: '#/components/schemas/Id'
+          - type: 'null'
+    LotPage:
+      type: object
+      additionalProperties: false
+      required:
+      - items
+      - nextCursor
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Lot'
+        nextCursor:
+          anyOf:
+          - $ref: '#/components/schemas/Id'
+          - type: 'null'
+    EquityPointPage:
+      type: object
+      additionalProperties: false
+      required:
+      - items
+      - nextCursor
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/EquityPoint'
+        nextCursor:
+          anyOf:
+          - $ref: '#/components/schemas/Id'
+          - type: 'null'
+    FundPage:
+      type: object
+      additionalProperties: false
+      required:
+      - items
+      - nextCursor
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Fund'
+        nextCursor:
+          anyOf:
+          - $ref: '#/components/schemas/Id'
+          - type: 'null'
+    ElectionPage:
+      type: object
+      additionalProperties: false
+      required:
+      - items
+      - nextCursor
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Election'
+        nextCursor:
+          anyOf:
+          - $ref: '#/components/schemas/Id'
+          - type: 'null'
+    WealthPlanPage:
+      type: object
+      additionalProperties: false
+      required:
+      - items
+      - nextCursor
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/WealthPlan'
+        nextCursor:
+          anyOf:
+          - $ref: '#/components/schemas/Id'
+          - type: 'null'
+    ScanPage:
+      type: object
+      additionalProperties: false
+      required:
+      - items
+      - nextCursor
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Scan'
+        nextCursor:
+          anyOf:
+          - $ref: '#/components/schemas/Id'
+          - type: 'null'
+    RequestScanRequest:
+      type: object
+      additionalProperties: false
+      required:
+      - strategyVersion
+      - session
+      properties:
+        strategyVersion:
+          $ref: '#/components/schemas/Id'
+        session:
+          type: string
+          format: date
+    PrepareTicketRequest:
+      type: object
+      additionalProperties: false
+      required:
+      - accountId
+      - signalRevision
+      properties:
+        accountId:
+          $ref: '#/components/schemas/Id'
+        signalRevision:
+          $ref: '#/components/schemas/Revision'
+    TicketPage:
+      type: object
+      additionalProperties: false
+      required:
+      - items
+      - nextCursor
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Ticket'
+        nextCursor:
+          anyOf:
+          - $ref: '#/components/schemas/Id'
+          - type: 'null'
+    StrategyPage:
+      type: object
+      additionalProperties: false
+      required:
+      - items
+      - nextCursor
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Strategy'
+        nextCursor:
+          anyOf:
+          - $ref: '#/components/schemas/Id'
+          - type: 'null'
+    ResearchReportPage:
+      type: object
+      additionalProperties: false
+      required:
+      - items
+      - nextCursor
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/ResearchReport'
+        nextCursor:
+          anyOf:
+          - $ref: '#/components/schemas/Id'
+          - type: 'null'
+    RiskPage:
+      type: object
+      additionalProperties: false
+      required:
+      - items
+      - nextCursor
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Risk'
+        nextCursor:
+          anyOf:
+          - $ref: '#/components/schemas/Id'
+          - type: 'null'
+    ClockPage:
+      type: object
+      additionalProperties: false
+      required:
+      - items
+      - nextCursor
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Clock'
+        nextCursor:
+          anyOf:
+          - $ref: '#/components/schemas/Id'
+          - type: 'null'
+    QuotePage:
+      type: object
+      additionalProperties: false
+      required:
+      - items
+      - nextCursor
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Quote'
+        nextCursor:
+          anyOf:
+          - $ref: '#/components/schemas/Id'
+          - type: 'null'
+    BarPage:
+      type: object
+      additionalProperties: false
+      required:
+      - items
+      - nextCursor
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Bar'
+        nextCursor:
+          anyOf:
+          - $ref: '#/components/schemas/Id'
+          - type: 'null'
+    ActionEventPage:
+      type: object
+      additionalProperties: false
+      required:
+      - items
+      - nextCursor
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/ActionEvent'
+        nextCursor:
+          anyOf:
+          - $ref: '#/components/schemas/Id'
+          - type: 'null'
+    SourceItemPage:
+      type: object
+      additionalProperties: false
+      required:
+      - items
+      - nextCursor
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/SourceItem'
+        nextCursor:
+          anyOf:
+          - $ref: '#/components/schemas/Id'
+          - type: 'null'
+    AlertPage:
+      type: object
+      additionalProperties: false
+      required:
+      - items
+      - nextCursor
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Alert'
+        nextCursor:
+          anyOf:
+          - $ref: '#/components/schemas/Id'
+          - type: 'null'
+    RevisionCommand:
+      type: object
+      additionalProperties: false
+      required:
+      - expectedRevision
+      properties:
+        expectedRevision:
+          $ref: '#/components/schemas/Revision'
+    NotePage:
+      type: object
+      additionalProperties: false
+      required:
+      - items
+      - nextCursor
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Note'
+        nextCursor:
+          anyOf:
+          - $ref: '#/components/schemas/Id'
+          - type: 'null'
+    PublishBriefingRequest:
+      type: object
+      additionalProperties: false
+      required:
+      - kind
+      - targetDate
+      - text
+      - evidenceRefs
+      properties:
+        kind:
+          type: string
+          enum:
+          - MORNING
+          - END_OF_DAY
+          - WEEKLY
+          - MONTHLY
+          - QUARTERLY
+        targetDate:
+          type: string
+          format: date
+        text:
+          type: string
+        evidenceRefs:
+          type: array
+          items:
+            $ref: '#/components/schemas/Id'
+    ThreadPage:
+      type: object
+      additionalProperties: false
+      required:
+      - items
+      - nextCursor
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Thread'
+        nextCursor:
+          anyOf:
+          - $ref: '#/components/schemas/Id'
+          - type: 'null'
+    CreateChatThreadRequest:
+      type: object
+      additionalProperties: false
+      required:
+      - title
+      - decisionId
+      properties:
+        title:
+          type: string
+        decisionId:
+          anyOf:
+          - $ref: '#/components/schemas/Id'
+          - type: 'null'
+    MessagePage:
+      type: object
+      additionalProperties: false
+      required:
+      - items
+      - nextCursor
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Message'
+        nextCursor:
+          anyOf:
+          - $ref: '#/components/schemas/Id'
+          - type: 'null'
+    AskDecisionQuestionRequest:
+      type: object
+      additionalProperties: false
+      required:
+      - expectedRevision
+      - text
+      properties:
+        expectedRevision:
+          $ref: '#/components/schemas/Revision'
+        text:
+          type: string
+    AuditPage:
+      type: object
+      additionalProperties: false
+      required:
+      - items
+      - nextCursor
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Audit'
+        nextCursor:
+          anyOf:
+          - $ref: '#/components/schemas/Id'
+          - type: 'null'
+    Liveness:
+      type: object
+      additionalProperties: false
+      required:
+      - status
+      properties:
+        status:
+          type: string
+          enum:
+          - UP
+          - DOWN
+    DiagnosticPage:
+      type: object
+      additionalProperties: false
+      required:
+      - items
+      - nextCursor
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Diagnostic'
+        nextCursor:
+          anyOf:
+          - $ref: '#/components/schemas/Id'
+          - type: 'null'
+    ReconcilePage:
+      type: object
+      additionalProperties: false
+      required:
+      - items
+      - nextCursor
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Reconcile'
+        nextCursor:
+          anyOf:
+          - $ref: '#/components/schemas/Id'
+          - type: 'null'
+    RequestReconciliationRequest:
+      type: object
+      additionalProperties: false
+      required:
+      - accountId
+      - facts
+      - reason
+      properties:
+        accountId:
+          $ref: '#/components/schemas/Id'
+        facts:
+          type: array
+          items:
+            $ref: '#/components/schemas/Id'
+        reason:
+          type: string
+    Settlement:
+      type: object
+      additionalProperties: false
+      required:
+      - decisionId
+      - accountId
+      - mode
+      - state
+      - closedUnits
+      - realizedNetPnlUsd
+      - netR
+      - evidenceRefs
+      properties:
+        decisionId:
+          $ref: '#/components/schemas/Id'
+        accountId:
+          $ref: '#/components/schemas/Id'
+        mode:
+          $ref: '#/components/schemas/Mode'
+        state:
+          type: string
+          enum:
+          - PENDING
+          - PROVISIONAL
+          - RECONCILED
+        closedUnits:
+          $ref: '#/components/schemas/Amount'
+        realizedNetPnlUsd:
+          anyOf:
+          - $ref: '#/components/schemas/Decimal'
+          - type: 'null'
+        netR:
+          anyOf:
+          - $ref: '#/components/schemas/Decimal'
+          - type: 'null'
+        evidenceRefs:
+          type: array
+          items:
+            $ref: '#/components/schemas/Id'
+    SettlementPage:
+      type: object
+      additionalProperties: false
+      required:
+      - items
+      - nextCursor
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Settlement'
+        nextCursor:
+          anyOf:
+          - $ref: '#/components/schemas/Id'
+          - type: 'null'
+    RequestSettlementReviewRequest:
+      type: object
+      additionalProperties: false
+      required:
+      - accountId
+      - reason
+      properties:
+        accountId:
+          $ref: '#/components/schemas/Id'
+        reason:
+          type: string
