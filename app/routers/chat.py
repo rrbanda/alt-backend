@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth import User, require_auth
@@ -36,6 +36,7 @@ async def get_thread(thread_id: str, user: User = Depends(require_auth),
 @router.get("/threads/{thread_id}/messages", response_model=list[MessageOut])
 async def list_messages(thread_id: str, user: User = Depends(require_auth),
                          db: AsyncSession = Depends(get_db)) -> list[MessageOut]:
+    await chat_service.get_thread(db, thread_id, user.scope)
     msgs = await chat_service.list_messages(db, thread_id)
     return [MessageOut(id=m.id, thread_id=m.thread_id, role=m.role,  # type: ignore[arg-type]
                        content=m.content, created_at=m.created_at) for m in msgs]
@@ -44,6 +45,5 @@ async def list_messages(thread_id: str, user: User = Depends(require_auth),
 @router.post("/threads/{thread_id}/messages", response_model=MessageOut, status_code=201)
 async def ask_question(thread_id: str, body: AskIn, user: User = Depends(require_auth),
                         db: AsyncSession = Depends(get_db)) -> MessageOut:
-    msg = await chat_service.ask_question(db, thread_id, body.content)
-    return MessageOut(id=msg.id, thread_id=msg.thread_id, role=msg.role,  # type: ignore[arg-type]
-                      content=msg.content, created_at=msg.created_at)
+    await chat_service.get_thread(db, thread_id, user.scope)
+    raise HTTPException(503, {"error": "GROUNDED_EXPLAINER_UNAVAILABLE"})

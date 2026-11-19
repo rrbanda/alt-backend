@@ -14,9 +14,9 @@ from app.models.settlement import Settlement
 
 def get_diagnostics() -> list[dict]:
     return [
-        {"component": "database", "status": "OK", "detail": None,
+        {"component": "database", "status": "UNAVAILABLE", "detail": "No current probe",
          "checked_at": datetime.now(timezone.utc).isoformat()},
-        {"component": "redis", "status": "OK", "detail": None,
+        {"component": "redis", "status": "UNAVAILABLE", "detail": "No current probe",
          "checked_at": datetime.now(timezone.utc).isoformat()},
         {"component": "broker_paper", "status": "UNAVAILABLE",
          "detail": "E04 required", "checked_at": datetime.now(timezone.utc).isoformat()},
@@ -46,8 +46,9 @@ async def request_reconciliation(
     return r
 
 
-async def get_reconciliation(session: AsyncSession, rec_id: str) -> Reconciliation:
-    result = await session.execute(select(Reconciliation).where(Reconciliation.id == rec_id))
+async def get_reconciliation(session: AsyncSession, rec_id: str, scope: str) -> Reconciliation:
+    result = await session.execute(select(Reconciliation).where(
+        Reconciliation.id == rec_id, Reconciliation.scope == scope))
     r = result.scalar_one_or_none()
     if not r:
         from fastapi import HTTPException

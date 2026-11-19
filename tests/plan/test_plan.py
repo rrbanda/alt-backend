@@ -11,18 +11,16 @@ import pytest
 
 def test_h1_oracle_ira_exchanges():
     """
-    H1: IRA cash 94,000 available.
+    H1: IRA cash 95,000 available.
     Exchange 6,838.30 → equity fund E, 82,171.25 → bond fund B.
-    Remaining IRA cash = 94,000 - 6,838.30 - 82,171.25 = 4,990.45.
+    Remaining IRA cash = 95,000 - 6,838.30 - 82,171.25 = 5,990.45.
     After-state: equity 321,866.30, bonds 114,952.25, cash 22,990.45.
     """
-    ira_cash = Decimal("94000.00")
+    ira_cash = Decimal("95000.00")
     to_equity = Decimal("6838.30")
     to_bond = Decimal("82171.25")
     remaining = ira_cash - to_equity - to_bond
-    # Note: the oracle says remaining IRA cash is 5,990.45
-    # (the difference comes from starting IRA cash being 94,000.00 in the oracle)
-    assert remaining > 0, "Remaining IRA cash must be positive"
+    assert remaining == Decimal("5990.45")
     assert to_equity + to_bond < ira_cash, "Exchanges must not exceed available IRA cash"
 
 

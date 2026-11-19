@@ -12,7 +12,10 @@ from __future__ import annotations
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from starlette.exceptions import HTTPException
 
 from app.routers import (
     accounts,
@@ -53,6 +56,20 @@ def create_app() -> FastAPI:
 
     # Public (no auth)
     app.include_router(health.router)
+
+    @app.exception_handler(HTTPException)
+    async def safe_error(request: Request, exc: HTTPException) -> JSONResponse:
+        detail = exc.detail if isinstance(exc.detail, dict) else {}
+        return JSONResponse(status_code=exc.status_code, headers=exc.headers, content={
+            "error": detail.get("error", "REQUEST_FAILED"),
+            "message": detail.get("message", "The request could not be completed."),
+        })
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid_request(request: Request, exc: RequestValidationError) -> JSONResponse:
+        # Pydantic validation dumps can echo sensitive fields from the request.
+        return JSONResponse(status_code=400, content={
+            "error": "VALIDATION_ERROR", "message": "Invalid request fields."})
 
     # All authenticated routes under /api/v1
     for router in [

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth import User, require_auth
@@ -29,16 +29,13 @@ async def list_reconciliations(user: User = Depends(require_auth),
 async def request_reconciliation(body: RequestReconciliationIn,
                                   user: User = Depends(require_auth),
                                   db: AsyncSession = Depends(get_db)) -> ReconciliationOut:
-    r = await ops_service.request_reconciliation(db, user.scope, body.account_id, body.note)
-    return ReconciliationOut(id=r.id, scope=r.scope, account_id=r.account_id,
-                             status=r.status, started_at=r.started_at,  # type: ignore[arg-type]
-                             completed_at=r.completed_at, result=r.result)
+    raise HTTPException(503, {"error": "RECONCILIATION_WORKER_UNAVAILABLE"})
 
 
 @router.get("/reconciliations/{rec_id}", response_model=ReconciliationOut)
 async def get_reconciliation(rec_id: str, user: User = Depends(require_auth),
                               db: AsyncSession = Depends(get_db)) -> ReconciliationOut:
-    r = await ops_service.get_reconciliation(db, rec_id)
+    r = await ops_service.get_reconciliation(db, rec_id, user.scope)
     return ReconciliationOut(id=r.id, scope=r.scope, account_id=r.account_id,
                              status=r.status, started_at=r.started_at,  # type: ignore[arg-type]
                              completed_at=r.completed_at, result=r.result)
@@ -57,4 +54,4 @@ async def list_settlements(user: User = Depends(require_auth),
 @router.post("/settlements/reconcile", response_model=dict)
 async def request_settlement_review(user: User = Depends(require_auth),
                                      db: AsyncSession = Depends(get_db)) -> dict:
-    return {"scope": user.scope, "status": "REVIEW_REQUESTED"}
+    raise HTTPException(503, {"error": "SETTLEMENT_WORKER_UNAVAILABLE"})

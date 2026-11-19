@@ -1,28 +1,27 @@
-"""Broker port (protocol) — WP06."""
+"""A submitted instruction is a frozen limit parent with an attached stop."""
 
-from __future__ import annotations
-
+from dataclasses import dataclass
 from decimal import Decimal
-from typing import Protocol, runtime_checkable
+from typing import Protocol
 
 
-@runtime_checkable
+@dataclass(frozen=True)
+class LimitWithStop:
+    leg_id: str
+    scope: str
+    account_id: str
+    broker_account_ref: str
+    instrument_id: str
+    side: str
+    quantity: Decimal
+    limit_price: Decimal
+    stop_price: Decimal
+    entry_tif: str
+    stop_tif: str
+    manifest_digest: str
+
+
 class BrokerPort(Protocol):
-    def submit_order(
-        self,
-        leg_id: str,
-        instrument_id: str,
-        side: str,
-        quantity: Decimal,
-        limit_price: Decimal,
-    ) -> str:
-        """Returns broker_ref. Raises on failure."""
-        ...
-
-    def get_order_status(self, broker_ref: str) -> dict:
-        """Returns dict with status, filled_quantity, avg_price."""
-        ...
-
-    def get_fills(self, broker_ref: str) -> list[dict]:
-        """Returns list of fill events."""
+    def submit_order(self, order: LimitWithStop) -> str:
+        """Return acknowledgment reference; never implies execution or protection."""
         ...
