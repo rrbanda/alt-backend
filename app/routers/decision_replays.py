@@ -10,12 +10,13 @@ from app.config import settings
 from app.database import get_db
 from app.models.replay import DecisionReplay
 from app.research.decisions import Packet, evaluate
+from app.schemas.replays import ReplayDecision, ReplayExplanation, ReplayStored, ReplayVerification
 from app.services.desk_commands import IntentKey, run_command
 
 router = APIRouter(prefix="/research/decision-replays", tags=["Research replay"])
 
 
-@router.post("", status_code=201, operation_id="evaluateResearchDecision")
+@router.post("", status_code=201, operation_id="evaluateResearchDecision", response_model=ReplayDecision)
 async def create(
     body: Packet,
     key: IntentKey,
@@ -40,7 +41,7 @@ async def create(
     return await run_command(db, user, "evaluateResearchDecision", "", key, packet, persist)
 
 
-@router.get("/{decision_id}", operation_id="readResearchDecision")
+@router.get("/{decision_id}", operation_id="readResearchDecision", response_model=ReplayStored)
 async def retrieve(
     decision_id: str, user: User = Depends(require_auth), db: AsyncSession = Depends(get_db)
 ):
@@ -57,7 +58,7 @@ async def retrieve(
     return dict(decisionId=row.id, packet=row.packet, **row.verdict)
 
 
-@router.get("/{decision_id}/verification", operation_id="verifyResearchDecision")
+@router.get("/{decision_id}/verification", operation_id="verifyResearchDecision", response_model=ReplayVerification)
 async def verify(
     decision_id: str, user: User = Depends(require_auth), db: AsyncSession = Depends(get_db)
 ):
@@ -67,7 +68,7 @@ async def verify(
     return dict(decisionId=decision_id, matches=evaluate(packet) == stored)
 
 
-@router.get("/{decision_id}/explanation", operation_id="explainResearchDecision")
+@router.get("/{decision_id}/explanation", operation_id="explainResearchDecision", response_model=ReplayExplanation)
 async def explain(
     decision_id: str, user: User = Depends(require_auth), db: AsyncSession = Depends(get_db)
 ):
