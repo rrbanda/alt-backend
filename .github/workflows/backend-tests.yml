@@ -38,7 +38,19 @@ jobs:
       - run: cp .env.example .env
       - run: docker compose build api
       - run: docker compose run --rm api alembic upgrade head
-      - run: docker compose up -d api
-      - run: curl --retry 15 --retry-connrefused --retry-delay 1 -fsS http://127.0.0.1:18119/api/v1/health | jq -e '.status == "UP"'
+      - run: docker compose up -d --wait --wait-timeout 60 api
+      - name: Verify published API port
+        run: curl --connect-timeout 2 --max-time 5 -fsS http://127.0.0.1:18119/api/v1/health | jq -e '.status == "UP"'
+      - name: Capture startup diagnostics before teardown
+        if: failure()
+        run: |
+          docker compose ps -a
+          docker compose logs --no-color --timestamps api postgres
+          cid=$(docker compose ps -a -q api)
+          if [ -n "$cid" ]; then
+            docker inspect --format '{{json .State}}' "$cid"
+            docker events --since 10m --until "$(date -u +%FT%TZ)" \
+              --filter "container=$cid" --format '{{.Time}} {{.Action}}'
+          fi
       - if: always()
         run: docker compose down -v
