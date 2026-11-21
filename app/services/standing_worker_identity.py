@@ -25,6 +25,12 @@ async def verify(db):
           and not exists(select 1 from pg_auth_members where member=r.oid)
           and not has_database_privilege(current_database(),'CREATE')
           and not has_schema_privilege('public','CREATE')
+          and has_column_privilege('public.paper_executor_stops','alert_id','INSERT')
+          and has_column_privilege('public.paper_executor_stops','position_id','INSERT')
+          and not has_any_column_privilege('public.paper_executor_stops','UPDATE')
+          and not has_table_privilege('public.paper_executor_stops','DELETE,TRUNCATE,TRIGGER')
+          and exists(select 1 from pg_trigger where tgrelid='public.paper_executor_stops'::regclass
+            and tgfoid='public.apply_executor_stop()'::regprocedure and tgenabled in ('O','A'))
           and not exists(select 1 from pg_attribute a where a.attrelid in
               ('public.accounts'::regclass,'public.trading_gates'::regclass)
               and a.attnum>0 and not a.attisdropped and a.attname<>'executor_lock'

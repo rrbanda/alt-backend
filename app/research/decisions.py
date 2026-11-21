@@ -7,7 +7,6 @@ from typing import Annotated, Literal
 
 import rfc8785
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
-from app.services.strategy_execution_policy import bounded_entry, within_bounds, size_limits
 
 Amount = Annotated[str, Field(pattern=r"^(0|[1-9][0-9]{0,15})(\.[0-9]{1,8})?$")]
 Signed = Annotated[str, Field(pattern=r"^-?(0|[1-9][0-9]{0,15})(\.[0-9]{1,8})?$")]
@@ -101,22 +100,6 @@ class Trading(MarketEvent):
 Packet = Annotated[Household | Trading, Field(discriminator="kind")]
 ENGINE = "replay-1"
 POLICY = {
-    "PEAD": dict(
-        id="PEAD-reference-v1",
-        confirmationSessions=3,
-        smaSessions=50,
-        atrSessions=14,
-        atrMultiplier="2",
-        maxGapFraction="0.02",
-        tickUsd="0.01",
-        maxObservationAgeSeconds=60,
-        maxRiskFraction="0.0075",
-        minPriceUsd="10",
-        maxPriceUsd="10000",
-        minAvgVolume=500000,
-        minAvgDollarVolume="20000000",
-        minMarketCapUsd="1000000000",
-    ),
     "HOUSEHOLD": dict(
         id="HOUSEHOLD-reference-v1",
         objective="EXACT_TARGET",
@@ -195,143 +178,16 @@ def household(p):
     )
 
 
-def setup(p: MarketEvent):
-    policy = POLICY["PEAD"]
-    bars = p.bars
-    if any(a.closesAt >= b.opensAt for a, b in zip(bars, bars[1:])) or bars[-1].closesAt > p.asOf:
-        return blocked("SESSION_SEQUENCE_INVALID")
-    if p.releaseAt > p.asOf:
-        return blocked("EARNINGS_NOT_YET_PUBLIC")
-    estimates = [e for e in p.consensus if e.at < p.releaseAt]
-    prior = [D(e.value) for e in p.priorSurprises if e.at < p.releaseAt]
-    if (
-        not estimates
-        or len(prior) < 4
-        or len({e.at for e in p.priorSurprises if e.at < p.releaseAt}) != len(prior)
-    ):
-        return blocked("EPS_VINTAGE_REQUIRED")
-    est = max(estimates, key=lambda e: e.at)
-    if len({e.value for e in estimates if e.at == est.at}) != 1:
-        return blocked("AMBIGUOUS_CONSENSUS")
-    variance = sum((v - sum(prior) / len(prior)) ** 2 for v in prior) / (len(prior) - 1)
-    if not variance:
-        return blocked("ZERO_PRIOR_VARIANCE")
-    sue = (D(p.actual) - D(est.value)) / variance.sqrt()
-    day0 = next((i for i, b in enumerate(bars) if b.opensAt > p.releaseAt), len(bars))
-    if (
-        len(bars) < policy["smaSessions"]
-        or day0 < 1
-        or len(bars) - day0 != policy["confirmationSessions"]
-    ):
-        return blocked("INCOMPLETE_CONFIRMATION_WINDOW")
-    ref = D(bars[day0 - 1].close)
-    close = D(bars[-1].close)
-    sma = sum(D(b.close) for b in bars[-policy["smaSessions"] :]) / policy["smaSessions"]
-    spy = D(bars[-1].spyClose) / D(bars[day0 - 1].spyClose) - 1
-    vol = sum(b.volume for b in bars[-20:]) / D(20)
-    dollar_vol = sum(D(b.close) * b.volume for b in bars[-20:]) / 20
-    conditions = dict(
-        earnings_surprise=sue > 0,
-        day0_reaction=D(bars[day0].close) > ref,
-        confirmation_closes=all(D(b.close) > ref for b in bars[day0:]),
-        final_sma50=close > sma,
-        relative_return=close / ref - 1 > spy,
-    )
-    evidence = dict(
-        conditions=conditions,
-        sue=text(sue),
-        consensus=est.value,
-        consensusAt=est.at.isoformat(),
-        sma50=text(sma),
-        referenceClose=text(ref),
-        stockReturn=text(close / ref - 1),
-        benchmarkReturn=text(spy),
-        signalAt=bars[-1].closesAt.isoformat(),
-    )
-    if not all(conditions.values()):
-        return blocked("SIGNAL_FAILED", **evidence)
-    if not (
-        D(policy["minPriceUsd"]) <= close <= D(policy["maxPriceUsd"])
-        and vol >= policy["minAvgVolume"]
-        and dollar_vol >= D(policy["minAvgDollarVolume"])
-        and D(p.marketCapAtRelease) >= D(policy["minMarketCapUsd"])
-    ):
-        return blocked("UNIVERSE_FILTER", **evidence)
-    ranges = [
-        max(D(b.high) - D(b.low), abs(D(b.high) - D(a.close)), abs(D(b.low) - D(a.close)))
-        for a, b in zip(bars, bars[1:])
-    ]
-    n = policy["atrSessions"]
-    atr = sum(ranges[:n]) / n
-    for tr in ranges[n:]:
-        atr = (atr * (n - 1) + tr) / n
-    return dict(outcome="SETUP_ONLY", evidence=evidence, atr14=atr)
 
 
-def trading(p):
-    policy = POLICY["PEAD"]
-    market = setup(p)
-    if market["outcome"] != "SETUP_ONLY":
-        return market
-    evidence = market["evidence"]
-    atr = market["atr14"]
-    bars = p.bars
-    close = D(bars[-1].close)
-    if not bars[-1].closesAt < p.nextOpenAt < p.nextCloseAt:
-        return blocked("INVALID_ENTRY_WINDOW", **evidence)
-    if p.asOf < p.nextOpenAt:
-        return dict(outcome="SETUP_ONLY", evidence=evidence)
-    if (
-        not p.nextOpenAt <= p.quoteAt <= p.asOf
-        or (p.asOf - p.quoteAt).total_seconds() > policy["maxObservationAgeSeconds"]
-    ):
-        return blocked("QUOTE_STALE_OR_UNAVAILABLE", **evidence)
-    if (
-        p.asOf >= p.nextCloseAt
-        or not p.nextOpenAt <= p.book.at <= p.asOf
-        or (p.asOf - p.book.at).total_seconds() > policy["maxObservationAgeSeconds"]
-    ):
-        return blocked("ENTRY_OR_BOOK_EXPIRED", **evidence)
-    try:
-        entry=bounded_entry(close,atr,gap=D(policy["maxGapFraction"]),multiple=D(policy["atrMultiplier"]),tick=D(policy["tickUsd"]))
-    except ValueError:
-        return blocked("ENTRY_OUTSIDE_BOUNDS",**evidence)
-    bound,stop=entry.limit,entry.stop
-    evidence.update(atr14=text(atr), entryLimit=text(bound), stop=text(stop))
-    if not within_bounds(entry,D(p.openingPrice),D(p.ask),D(p.ask)):
-        return blocked("ENTRY_OUTSIDE_BOUNDS", **evidence)
-    b = p.book
-    if not (
-        0 < D(b.riskFraction) <= D(policy["maxRiskFraction"])
-        and 0 < D(b.sectorCapFraction) <= 1
-        and D(b.householdEquity) >= D(b.equity) > 0
-    ):
-        return blocked("INVALID_BOOK_LIMITS", **evidence)
-    budget = D(b.equity) * D(b.riskFraction)
-    capacity = max(
-        D(0),
-        D(b.householdEquity) * D(b.sectorCapFraction) - D(b.sectorHeld) - D(b.sectorBuyReserved),
-    )
-    fees = D(b.roundTripFeeReserveUsd)
-    limits=size_limits(entry,cash=D(b.settledUnreservedCash),sector=capacity,risk=budget,fees=fees)
-    units = min(limits.values())
-    return dict(
-        outcome="SIZED_SCENARIO" if units else "BLOCKED",
-        units=units,
-        binding=sorted(k for k, v in limits.items() if v == units),
-        unitLimits=limits,
-        plannedRiskUsd=text(units * (bound - stop)),
-        notionalUsd=text(units * bound),
-        riskBudgetUsd=text(budget),
-        remainingSectorUsd=text(capacity),
-        evidence=evidence,
-    )
 
 
 def evaluate(packet: Packet) -> dict:
     with localcontext() as ctx:
         ctx.prec = 80
-        result = household(packet) if isinstance(packet, Household) else trading(packet)
+        if not isinstance(packet, Household):
+            raise ValueError("TRADING_REPLAY_RETIRED")
+        result = household(packet)
     return dict(
         engineVersion=ENGINE,
         policyVersion=POLICY[packet.kind]["id"],

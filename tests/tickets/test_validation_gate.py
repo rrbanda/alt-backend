@@ -5,7 +5,6 @@ from uuid import uuid4
 import pytest
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
-from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.auth import User
 from app.config import settings
@@ -13,81 +12,86 @@ from app.research.decisions import digest
 from app.services import validation_gate as v
 
 
+from tests.tickets.standing_fixture import original  # noqa: F401
+
+
 @pytest.fixture
-async def rig(engine, monkeypatch):
-    native = str(uuid4())
-    for k, val in dict(
-        ENVIRONMENT="test",
-        INSTALLATION_ID="validation-fixture",
-        OWNER_SUBJECT="tester",
-        MOMENTUM_VALIDATION_ACCOUNT_ID=native,
-        TRADING_MODE="PAPER",
-        BOT_MODE="PAPER",
-        POSTFILL_PAPER_ENABLED=False,
-        MOMENTUM_VALIDATION_WORKER=True,
-    ).items():
-        monkeypatch.setattr(settings, k, val)
-    factory = async_sessionmaker(engine, expire_on_commit=False)
+async def rig(original, engine, monkeypatch):
+    from alembic import command
+    from alembic.config import Config
+    import json
+    from app.services import standing_grant as g
+
+    factory, _, _, native, _ = original
+
+    def migrate(cx):
+        cfg = Config("alembic.ini")
+        cfg.attributes["connection"] = cx
+        command.upgrade(cfg, "head")
+
+    async with engine.begin() as cx:
+        await cx.run_sync(migrate)
+    monkeypatch.setattr(settings, "MOMENTUM_STANDING_PAPER", True)
     scope = settings.gate_scope
-    async with factory.begin() as db:
-        await db.execute(
-            text("""insert into accounts
-        (id,scope,type,name,sync_status,method,provider,broker_account_ref)
-        values('desk',:scope,'TAXABLE','fixture','SYNCED','BROKER_READ','ALPACA',:native)"""),
-            dict(scope=scope, native=native),
-        )
-        gid = await db.scalar(
-            text("""insert into trading_gates(environment,installation_id,gate_status)
-              values('test','validation-fixture','FROZEN') returning id""")
-        )
     at = datetime.now(UTC)
-    pin = v.LegacyHold(gid, 1, "a" * 64)
-    user = User("tester", None, scope)
-    obs = dict(
-        native=native,
-        at=at,
-        reconciled=True,
-        availableCash="30000",
-        accountEquity="40000",
-        externalAssets=["outside"],
-        openOrderIds=[],
-    )
-    end = at + timedelta(minutes=5)
-    ref = digest(v.terms("desk", native, end, pin))
+    expires = at + timedelta(minutes=1)
     async with factory.begin() as db:
-        with pytest.raises(ValueError, match="UNKNOWN_OR_SUPERSEDING"):
-            await v.activate(db, user, "desk", native, end, ref, obs, at)
-    monkeypatch.setitem(v.LEGACY_HOLDS, (scope, "desk", native), pin)
-    async with factory.begin() as db:
-        await v.activate(db, user, "desk", native, end, ref, obs, at)
+        policy = g.policy(scope, "testdesk", native, at)
+        ref = digest(policy)
+        await g.enable(
+            db,
+            User(settings.OWNER_SUBJECT, None, scope),
+            policy,
+            ref,
+            now=at,
+            snap=dict(
+                native=native,
+                at=at,
+                reconciled=True,
+                availableCash="40000",
+                bookedCash="40000",
+                accountEquity="40000",
+                externalAssets=[],
+                openOrderIds=[],
+            ),
+        )
         order = dict(
             kind="MECHANICAL",
-            symbol="EX",
+            symbol="AAPL",
             asset="held-by-no-one",
-            qty=2,
+            qty=1,
             limit="100",
             stop="95",
             target="110",
-            side="buy",
-            orderClass="bracket",
-            extendedHours=False,
-            tif="gtc",
             feeBound="1",
+            validFrom=at.isoformat(),
         )
-        expires = at + timedelta(minutes=1)
-        ident = digest(
-            dict(
-                activation=ref,
-                generation=pin.generation,
-                profile=v.PROFILE,
-                desk="desk",
-                native=native,
-                order=order,
-                scope=scope,
-                expires=expires.isoformat(),
-            )
+        terms = dict(
+            profile=v.PROFILE,
+            authorizationMode=g.MODE,
+            activation=ref,
+            generation=0,
+            scope=scope,
+            desk="testdesk",
+            native=native,
+            order=order,
+            expires=expires.isoformat(),
         )
-        await v.approve_ticket(db, user, "desk", native, order, ident, expires, at)
+        ident = digest(terms)
+        kw = dict(ref=ref, expires=expires, ident=ident, terms=json.dumps(terms), n=native)
+        await db.execute(
+            text(
+                "insert into paper_validation_gates select scope,desk,native,0,:expires,:ref,baseline,'PAPER_TEST_READY' from standing_sleeves"
+            ),
+            kw,
+        )
+        await db.execute(
+            text(
+                "insert into paper_validation_tickets(id,scope,desk,activation,generation,terms,expires) select :ident,scope,desk,:ref,0,cast(:terms as jsonb),:expires from standing_sleeves"
+            ),
+            kw,
+        )
+        await db.execute(text("insert into standing_probes values(:n,:ref,:ident)"), kw)
     book = dict(
         native=native,
         isOpen=True,
@@ -113,23 +117,23 @@ async def rig(engine, monkeypatch):
 async def test_emergency_refreeze_keeps_only_lookup_after_restart(rig):
     factory, n, at, i, b = rig
     async with factory.begin() as db:
-        client = await v.claim(db, "desk", n, i, at, b)
+        client = await v.claim(db, "testdesk", n, i, at, b)
     async with factory.begin() as db:
         with pytest.raises(ValueError):
-            await v.claim(db, "desk", n, i, at, b)
+            await v.claim(db, "testdesk", n, i, at, b)
         await db.execute(
             text(
                 "update trading_gates set gate_status='FROZEN' "
-                "where installation_id='validation-fixture'"
+                "where installation_id='local-strategy-shadow'"
             )
         )
     async with factory.begin() as db:
         assert (
             await db.scalar(text("select state from paper_validation_gates"))
         ) == "PAPER_TEST_PAUSED"
-        with pytest.raises(ValueError, match="SUPERSEDING_FREEZE"):
-            await v.claim(db, "desk", n, i, at, b)
-        assert await v.managing(db, "desk", n) == [client]
+        with pytest.raises(ValueError, match="STANDING_GATE_OR_ACCOUNT_CHANGED"):
+            await v.claim(db, "testdesk", n, i, at, b)
+        assert await v.managing(db, "testdesk", n) == [client]
         assert await db.scalar(text("select gate_status from trading_gates")) == "FROZEN"
 
 
@@ -137,9 +141,9 @@ async def test_invalid_ticket_or_worker(rig, monkeypatch):
     factory, n, at, i, b = rig
     async with factory.begin() as db:
         with pytest.raises(ValueError):
-            await v.claim(db, "desk", str(uuid4()), i, at, b)
+            await v.claim(db, "testdesk", str(uuid4()), i, at, b)
         with pytest.raises(ValueError):
-            await v.claim(db, "desk", n, i, at + timedelta(minutes=2), b)
+            await v.claim(db, "testdesk", n, i, at + timedelta(minutes=2), b)
         for change in [
             dict(quoteAt=at - timedelta(minutes=1)),
             dict(freeAccountCash="1"),
@@ -150,19 +154,19 @@ async def test_invalid_ticket_or_worker(rig, monkeypatch):
             dict(lossPaused=True),
         ]:
             with pytest.raises(ValueError):
-                await v.claim(db, "desk", n, i, at, b | change)
+                await v.claim(db, "testdesk", n, i, at, b | change)
         with monkeypatch.context() as patch:
             patch.setattr(settings, "TRADING_MODE", "LIVE")
             with pytest.raises(ValueError):
-                await v.claim(db, "desk", n, i, at, b)
+                await v.claim(db, "testdesk", n, i, at, b)
         with monkeypatch.context() as patch:
             patch.setattr(settings, "MOMENTUM_VALIDATION_WORKER", False)
             with pytest.raises(ValueError):
-                await v.claim(db, "desk", n, i, at, b)
+                await v.claim(db, "testdesk", n, i, at, b)
         await db.execute(text("update paper_validation_tickets set revoked=true"))
         with pytest.raises(ValueError):
-            await v.claim(db, "desk", n, i, at, b)
-        assert await v.managing(db, "desk", n) == []
+            await v.claim(db, "testdesk", n, i, at, b)
+        assert await v.managing(db, "testdesk", n) == []
 
 
 async def refreeze(factory):
@@ -184,13 +188,13 @@ async def test_stop_between_commit_and_final_handoff(rig, engine):
     async def forbidden(*_):
         pytest.fail("stale ticket reached transport")
 
-    with pytest.raises(ValueError, match="SUPERSEDING_FREEZE"):
+    with pytest.raises(ValueError, match="STANDING_GATE_OR_ACCOUNT_CHANGED"):
         await v.dispatch_once(
-            f, engine, "desk", n, i, sample=sample, send=forbidden, clock=lambda: at
+            f, engine, "testdesk", n, i, sample=sample, send=forbidden, clock=lambda: at
         )
     async with f.begin() as db:
-        assert await db.scalar(text("select generation from paper_validation_epochs")) == 2
-        assert await db.scalar(text("select generation from paper_validation_tickets")) == 1
+        assert await db.scalar(text("select generation from paper_validation_epochs")) == 1
+        assert await db.scalar(text("select generation from paper_validation_tickets")) == 0
         assert (
             await db.scalar(text("select client_id from paper_validation_stop_recovery"))
             == "pv-" + i[:40]
@@ -206,7 +210,7 @@ async def test_stop_serializes_with_handoff_and_restart_after_unknown_ack(rig, e
         return b
 
     async def transport(cid, terms):
-        assert terms["generation"] == 1
+        assert terms["generation"] == 0
         sent.append(cid)
         inside.set()
         await finish.wait()
@@ -214,7 +218,7 @@ async def test_stop_serializes_with_handoff_and_restart_after_unknown_ack(rig, e
 
     async def dispatch():
         return await v.dispatch_once(
-            f, engine, "desk", n, i, sample=sample, send=transport, clock=lambda: at
+            f, engine, "testdesk", n, i, sample=sample, send=transport, clock=lambda: at
         )
 
     writer = asyncio.create_task(dispatch())
@@ -249,7 +253,7 @@ async def test_stop_serializes_with_handoff_and_restart_after_unknown_ack(rig, e
     with pytest.raises(ValueError):
         await dispatch()
     async with f.begin() as db:
-        assert sent == await v.managing(db, "desk", n) == ["pv-" + i[:40]]
+        assert sent == await v.managing(db, "testdesk", n) == ["pv-" + i[:40]]
         assert await db.scalar(text("select count(*) from paper_validation_stop_recovery")) == 1
         assert (
             await db.scalar(text("select handoff_status from paper_validation_handoff_status"))

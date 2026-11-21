@@ -8,8 +8,6 @@ from datetime import UTC, datetime
 from app.config import settings
 from app.database import async_session_factory
 from app.services.activations import process_one
-from app.services.opening_jobs import consume_one
-from app.services.scheduled_intake import refresh_sec
 
 
 async def run(once=False):
@@ -21,13 +19,6 @@ async def run(once=False):
         raise RuntimeError("Configure the paper deployment and owner")
     while True:
         try:
-            async with async_session_factory.begin() as db:
-                if await consume_one(db, datetime.now(UTC), expired_only=True):
-                    continue
-            try:
-                await refresh_sec(async_session_factory, datetime.now(UTC))
-            except Exception:
-                logging.exception("SEC source intake failed")
             async with async_session_factory.begin() as db:
                 did_work = await process_one(db, datetime.now(UTC))
         except Exception:

@@ -11,7 +11,7 @@ from app.research.decisions import digest
 from app.services import standing_grant as g, standing_probe as probe
 from app.services import validation_exit_recovery as exits
 from tests.tickets.test_one_recovery_oco import sample_case
-from tests.tickets.test_paper_auto_once import original
+from tests.tickets.standing_fixture import original
 
 
 async def test_one_owner_consent_expiry_disable_and_renewal(original, engine, monkeypatch):

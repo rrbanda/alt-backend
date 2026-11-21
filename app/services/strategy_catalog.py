@@ -2,8 +2,7 @@
 
 from typing import Literal
 
-from app.research import day_breakout, sec_yoy
-from app.services import session_scan, strategy_agent
+from app.services import session_scan
 
 Horizon = Literal["DAY", "WEEK", "MONTH"]
 
@@ -30,14 +29,6 @@ def versions():
             ),
         ),
     ]
-
-
-def report_version(strategy_id):
-    for s in (*versions(), session_scan.REGISTRY, sec_yoy.REGISTRY, sec_yoy.BASIC_REGISTRY,
-              day_breakout.REGISTRY, strategy_agent.REGISTRY):
-        if s["strategyId"] == strategy_id:
-            return s["version"]
-    return None
 
 
 def discover(horizon: Horizon | None):

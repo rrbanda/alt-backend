@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.services import standing_grant as g
 from scripts import paper_admin as admin
-from tests.tickets.test_paper_auto_once import original  # noqa: F401
+from tests.tickets.standing_fixture import original  # noqa: F401
 
 
 async def test_explicit_admin_only_persisted_until_stop(original, engine, monkeypatch):  # noqa: F811

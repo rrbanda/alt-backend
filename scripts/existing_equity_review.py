@@ -17,7 +17,7 @@ from app.models.gate import TradingGate
 from app.models.momentum_risk import EquityDay
 from app.research.alt_mom import ET, schedule
 from app.research.decisions import digest
-from app.services.day_account_source import observe
+from app.services.paper_inventory import observe
 from app.services.momentum_risk import flows_and_inventory, position_marks
 from scripts.paper_funding_history import activities, save_evidence
 

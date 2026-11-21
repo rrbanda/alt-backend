@@ -7,7 +7,6 @@ from uuid import UUID
 import httpx
 
 from app.brokers import alpaca_paper as p
-from app.brokers import postfill
 from app.config import settings
 from app.services import bracket_certification as cert
 from app.services.momentum_lifecycle import whole
@@ -25,54 +24,11 @@ def verify_profile(plan, *, lookup=False):
         ):
             raise ValueError("STANDING_RANKED_AUTHORITY_REQUIRED")
         return
-    if plan.get("groupMode") == cert.EXECUTION:
-        from app.momentum_worker import RELEASES
-
-        if (
-            settings.TRADING_MODE != "PAPER"
-            or settings.ENVIRONMENT not in {"test", "paper"}
-            or settings.INSTALLATION_ID.startswith("momentum-native-")
-            or settings.MOMENTUM_NATIVE_ACCOUNT_ID
-            or plan["scope"] != settings.gate_scope
-            or not plan.get("authorizationId")
-            or (
-                not lookup
-                and (
-                    not plan.get("riskCertification")
-                    or plan["riskCertification"]
-                    != cert.reference(
-                        plan["scope"], plan["desk"], plan["account"], datetime.now(UTC)
-                    )
-                    or not plan.get("release")
-                    or plan["release"]
-                    != RELEASES.get((plan["scope"], plan["account"], cert.EXECUTION))
-                )
-            )
-        ):
-            raise ValueError("EXISTING_RANKED_AUTHORITY_REQUIRED")
-        return
-    if plan.get("groupMode") not in {"NATIVE_BRACKET_V1", "PER_FILL", "AGGREGATE"}:
-        # In particular, a preparation-only profile must never become a simple buy.
-        raise ValueError("UNRELEASED_MOMENTUM_PROCEDURE")
-    dedicated = settings.INSTALLATION_ID.startswith("momentum-native-")
-    bracket = plan.get("groupMode") == "NATIVE_BRACKET_V1"
-    if dedicated or bracket or settings.MOMENTUM_NATIVE_ACCOUNT_ID:
-        from app.services.native_equity import binding
-
-        if (
-            not dedicated
-            or not bracket
-            or plan["account"] != binding()
-            or plan["scope"] != settings.gate_scope
-            or not plan.get("authorizationId")
-        ):
-            raise ValueError("DEDICATED_RANKED_AUTHORITY_REQUIRED")
+    raise ValueError("STANDING_RANKED_AUTHORITY_REQUIRED")
 
 
 async def sample(plan, claims, now):
     verify_profile(plan, lookup=bool(claims))
-    if plan.get("groupMode") != cert.STANDING:
-        postfill.enabled()
     acct = await p.read("/account")
     p.check_identity(acct, plan["account"])
     clock = await p.read("/clock")
@@ -177,8 +133,6 @@ async def sample(plan, claims, now):
 
 async def send(plan, cmd, prewrite):
     verify_profile(plan)
-    if plan.get("groupMode") != cert.STANDING:
-        postfill.enabled()
     await p.identity(plan["account"])
     kind = cmd["kind"]
     if kind in {"CANCEL_PARENT", "CANCEL_GROUP"}:
@@ -217,13 +171,16 @@ async def send(plan, cmd, prewrite):
         trust_env=False, follow_redirects=False, timeout=settings.ALPACA_READ_TIMEOUT_SECONDS
     ) as client:
         await prewrite()
-        response = await client.request(
-            method,
-            p.PAPER + path,
-            **kw,
-            headers={
-                "APCA-API-KEY-ID": settings.ALPACA_KEY_ID,
-                "APCA-API-SECRET-KEY": settings.ALPACA_SECRET_KEY,
-            },
-        )
-        response.raise_for_status()
+        from app.services.incident_journal import handoff
+
+        with handoff():
+            response = await client.request(
+                method,
+                p.PAPER + path,
+                **kw,
+                headers={
+                    "APCA-API-KEY-ID": settings.ALPACA_KEY_ID,
+                    "APCA-API-SECRET-KEY": settings.ALPACA_SECRET_KEY,
+                },
+            )
+            response.raise_for_status()

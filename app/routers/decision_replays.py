@@ -1,7 +1,6 @@
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import TypeAdapter
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -10,7 +9,7 @@ from app.config import settings
 from app.database import get_db
 from app.models.replay import DecisionReplay
 from app.models.activity import ActivityEvent
-from app.research.decisions import Packet, evaluate
+from app.research.decisions import Household, evaluate
 from app.schemas.replays import ReplayDecision, ReplayExplanation, ReplayStored, ReplayVerification
 from app.services.desk_commands import IntentKey, run_command
 
@@ -19,7 +18,7 @@ router = APIRouter(prefix="/research/decision-replays", tags=["Research replay"]
 
 @router.post("", status_code=201, operation_id="evaluateResearchDecision", response_model=ReplayDecision)
 async def create(
-    body: Packet,
+    body: Household,
     key: IntentKey,
     user: User = Depends(require_auth),
     db: AsyncSession = Depends(get_db),
@@ -66,7 +65,10 @@ async def verify(
     decision_id: str, user: User = Depends(require_auth), db: AsyncSession = Depends(get_db)
 ):
     stored = await retrieve(decision_id, user, db)
-    packet = TypeAdapter(Packet).validate_python(stored.pop("packet"))
+    raw = stored.pop("packet")
+    if raw.get("kind") != "HOUSEHOLD":
+        raise HTTPException(410, {"error":"TRADING_REPLAY_RETIRED"})
+    packet = Household.model_validate(raw)
     stored.pop("decisionId")
     return dict(decisionId=decision_id, matches=evaluate(packet) == stored)
 
