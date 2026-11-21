@@ -151,6 +151,17 @@ async def test_durable_ioc_then_lost_oco_ack_restarts_lookup_only(engine, monkey
     monkeypatch.setattr(r, "engine", engine)
     monkeypatch.setattr(r, "sessions", factory)
     t, o, s, c, q, tr, now = sample_case()
+    # Scope validation has separate real-grant coverage; this case isolates
+    # durable recovery and ambiguous ACK ordering with an attributed ticket.
+    t["terms"]["authorizationMode"] = "ALT_MOM_STANDING_PAPER_V1"
+    t["id"] = digest(t["terms"])
+    t["client_id"] = o["client_order_id"] = "pv-" + t["id"][:40]
+    from app.services import standing_probe
+
+    async def original_grant(db, desk, native, ident, *, entry):
+        assert (desk, native, ident, entry) == (t["desk"], t["native"], t["id"], False)
+
+    monkeypatch.setattr(standing_probe, "check", original_grant)
     i = t["id"]
     n = t["native"]
     monkeypatch.setattr(settings, "MOMENTUM_VALIDATION_ACCOUNT_ID", n)
@@ -179,6 +190,14 @@ async def test_durable_ioc_then_lost_oco_ack_restarts_lookup_only(engine, monkey
             (:i,:s,'desk','activation',1,cast(:b as jsonb),now(),:cid)"""),
             ctx,
         )
+        await db.execute(text("insert into standing_sleeves values(:s,'desk',:n,'{}')"), ctx)
+        await db.execute(
+            text(
+                "insert into standing_grants(id,scope,desk,native,generation,issued,expires,policy) values('activation',:s,'desk',:n,0,now(),now()+interval '168 hours','{}')"
+            ),
+            ctx,
+        )
+        await db.execute(text("insert into standing_probes values(:n,'activation',:i)"), ctx)
     seen = {}
     sent = []
 

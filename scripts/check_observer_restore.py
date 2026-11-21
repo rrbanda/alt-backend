@@ -15,7 +15,10 @@ from datetime import UTC, datetime
 from tempfile import NamedTemporaryFile
 from uuid import uuid4
 
-from scripts.deploy_basic_observer import NAME, ROOT
+from pathlib import Path
+
+NAME = "alpharadar-basic-observe"
+ROOT = Path.home()/".local/share/alpharadar/alpaca-paper/basic-observer"
 
 SOURCE = NAME + "-db"
 

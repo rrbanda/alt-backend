@@ -32,11 +32,6 @@ class Settings(BaseSettings):
     WEALTH_COMPARISON_TTL_MINUTES: int = Field(default=15, ge=1, le=60)
     HERMES_API_URL: str = ""
     HERMES_MODEL: str = ""
-    STRATEGY_SERVICE_KEY: str = Field(default="", repr=False)
-    STRATEGY_RESULT_KEY: str = Field(default="", repr=False)
-    STRATEGY_AGENT_ORIGIN: str = ""
-    STRATEGY_NATIVE_CLAIM_KEY: str = Field(default="", repr=False)
-    STRATEGY_NATIVE_CONSUMER: bool = False
     HERMES_API_KEY: str = Field(default="", repr=False)
     HERMES_TIMEOUT_SECONDS: float = Field(default=5, gt=0, le=30)
     model_config = SettingsConfigDict(
@@ -82,12 +77,9 @@ class Settings(BaseSettings):
     ALPACA_BASE_URL: str = "https://paper-api.alpaca.markets"
     ALPACA_EXPECTED_ACCOUNT_NUMBER: str = ""
     # Dedicated operator-only paper conformance deployment. Zero disables submission.
-    PAPER_PROBE_MAX_USD: Decimal = Field(default=Decimal("0"), ge=0, le=1000)
-    PAPER_PROBE_SIGNER_PUBLIC_KEY: str = ""
     ALPACA_DATA_FEED: Literal["iex", "sip"] = "iex"
     PEAD_SCAN_ARCHIVE: str = ""  # operator-mounted point-in-time session exports
     ALT_MOM_SCAN_ARCHIVE: str = ""  # trusted, dated OHLCV + earnings/security-master bundles
-    MOMENTUM_OPENING_INBOX: str = ""  # private, scoped, fully signed Paper opening authorizations
     MOMENTUM_PAPER_SIGNING_FILE: str = ""  # approval service only; gateway receives public key only
     MOMENTUM_PAPER_VERIFY_KEY: str = ""
     MOMENTUM_NATIVE_ACCOUNT_ID: str = ""  # distinct, new Paper installation only
@@ -107,18 +99,7 @@ class Settings(BaseSettings):
     STRATEGY_POLL_SECONDS: int = Field(default=30, ge=1, le=300)
     STRATEGY_GRANT_PUBLIC_KEY: str = ""
     POSTFILL_PAPER_ENABLED: bool = False
-    PROTECTED_TEST_ALPACA_BALANCES: bool = False
-    PROTECTED_TEST_MAX_USD: Decimal = Field(default=Decimal("0"), ge=0, le=1000)
-    BASIC_OBSERVER_ENABLED: bool = False
-    PAPER_CLS_REVIEW_PUBLIC_KEY: str = ""
-    PAPER_CLS_RELEASE_FILE: str = ""
-    PAPER_DAY_REVIEW_PUBLIC_KEY: str = ""
-    PAPER_DAY_RELEASE_FILE: str = ""
-    OPENING_EVIDENCE_PUBLIC_KEY: str = ""
-    OPENING_EVIDENCE_DIR: str = ""
     POSTFILL_POLL_SECONDS: int = Field(default=2, ge=1, le=30)
-    SEC_USER_AGENT: str = ""
-    SEC_FILING_SOURCE: Literal["EDGAR", "NASDAQ_MIRROR"] = "EDGAR"
     PEAD_RESEARCH_ARCHIVE: str = ""  # content-addressed datasets for the offline worker
     ALPACA_CONNECT_TIMEOUT_SECONDS: float = Field(default=3, gt=0, le=60)
     ALPACA_READ_TIMEOUT_SECONDS: float = Field(default=8, gt=0, le=120)
@@ -137,19 +118,7 @@ class Settings(BaseSettings):
     # --- CONFIG.md parameters (exact fractions, do not alter units) ---
     AUTOPILOT_DRIFT_THRESHOLD_PCT: Decimal = Decimal("5.0")  # percentage points, not fraction
 
-    UNIVERSE_PRICE_MIN: Decimal = Decimal("10")
-    UNIVERSE_PRICE_MAX: Decimal = Decimal("10000")
-    UNIVERSE_AVG_VOLUME_MIN: int = 500_000
-    UNIVERSE_DOLLAR_VOLUME_MIN: int = 20_000_000
-    UNIVERSE_MARKET_CAP_MIN: int = 1_000_000_000
 
-    PEAD_SUE_MIN: Decimal = Decimal("0")
-    PEAD_CONFIRMATION_SESSIONS: int = 3
-    PEAD_ATR_MULTIPLIER: Decimal = Decimal("2.0")
-    PEAD_ATR_PERIOD: int = 14
-    PEAD_MAX_HOLD_SESSIONS: int = 20
-    PEAD_MAX_GAP_PCT: Decimal = Decimal("2.0")
-    PEAD_MAX_POSITIONS: int = 5
 
     @field_validator("PAPER_AUTO_APPROVE", mode="before")
     @classmethod

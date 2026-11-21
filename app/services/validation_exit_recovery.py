@@ -547,14 +547,8 @@ async def timed(t, *, read_sample=sample, clock=lambda: datetime.now(UTC)):
                     async with AsyncSession(bind=cx) as db:
                         await standing_check(db, t["desk"], t["native"], i, entry=False)
                         await db.commit()
-                elif "authorizationMode" in terms or settings.MOMENTUM_PAPER_AUTO:
-                    from sqlalchemy.ext.asyncio import AsyncSession
-
-                    from app.services.paper_auto import check
-
-                    async with AsyncSession(bind=cx) as db:
-                        await check(db, t["desk"], t["native"], i, lock=False)
-                        await db.commit()
+                else:
+                    raise ValueError("ORIGINATING_STANDING_GRANT_REQUIRED")
                 if (
                     row["native"] != settings.MOMENTUM_VALIDATION_ACCOUNT_ID
                     or row["native"] != t["native"]

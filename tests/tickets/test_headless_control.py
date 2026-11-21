@@ -19,7 +19,7 @@ from app.research.decisions import digest
 from app.routers import paper_backend, standing_controls
 from app.services import standing_grant as g
 from app.services.paper_credentials import local_owner
-from tests.tickets.test_paper_auto_once import original  # noqa: F401
+from tests.tickets.standing_fixture import original  # noqa: F401
 
 
 async def test_machine_reader_is_not_owner_and_terminal_grant_survives_restart(

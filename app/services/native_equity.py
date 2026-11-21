@@ -19,7 +19,7 @@ from app.models.native_ledger import NativeMinute, NativeOpening
 from app.models.risk import RiskSnapshot
 from app.research import alt_mom as m
 from app.research.decisions import digest
-from app.services.day_account_source import observe
+from app.services.paper_inventory import observe
 from app.services.momentum_risk import flows_and_inventory, money, position_marks
 from scripts.paper_funding_history import activities
 

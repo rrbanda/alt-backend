@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: AlphaRadar backend API
-  version: 0.26.0
+  version: 0.27.0
   description: "WP-1 contract candidate for AR-001–007. Reads and commands below are scoped\nto the authenticated\
     \ subject and authorized account. Mode is derived from the\ndeployment, never selected by a mutation. LIVE requires\
     \ separately qualified\nstrategy, broker, signer and operator authorization (Q1/Q2/Q5). Examples are\nfictional.\
@@ -82,153 +82,6 @@ paths:
       responses:
         '200': {description: Latest 30 authorizations and 150 trade projections., content: {application/json: {schema: {type: object, required: [openings,trades], properties: {openings: {type: array, items: {$ref: '#/components/schemas/RankedOpening'}}, trades: {type: array, items: {$ref: '#/components/schemas/MomentumTrade'}}}}}}}
         default: {$ref: '#/components/responses/Error'}
-    post:
-      operationId: draftRankedOpening
-      tags: [Trading]
-      x-required-grant: owner
-      summary: Freeze the prior close's exact ranking and derive maximum quantities for review
-      parameters: [{$ref: '#/components/parameters/IntentKey'}]
-      requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/RankedLimits'}}}}
-      responses:
-        '200': {description: Unsigned prior-close proposal., content: {application/json: {schema: {$ref: '#/components/schemas/RankedOpening'}}}}
-        default: {$ref: '#/components/responses/Error'}
-  /trading/accounts/{account_id}/ranked-openings/{ident}/approve:
-    post:
-      operationId: approveRankedOpening
-      tags: [Trading]
-      x-required-grant: owner
-      summary: Verify enrolled owner approval and countersign on the Paper approval server
-      parameters:
-      - {in: path, name: account_id, required: true, schema: {$ref: '#/components/schemas/Id'}}
-      - {in: path, name: ident, required: true, schema: {$ref: '#/components/schemas/Id'}}
-      - {$ref: '#/components/parameters/IntentKey'}
-      requestBody: {required: true, content: {application/json: {schema: {type: object, additionalProperties: false, required: [digest,keyId,signature], properties: {digest: {$ref: '#/components/schemas/Digest'}, keyId: {$ref: '#/components/schemas/Id'}, signature: {type: string, pattern: '^[a-fA-F0-9]{128}$'}}}}}}
-      responses:
-        '200': {description: Recorded signed ranked authorization., content: {application/json: {schema: {$ref: '#/components/schemas/RankedOpening'}}}}
-        default: {$ref: '#/components/responses/Error'}
-  /trading/accounts/{account_id}/ranked-openings/{ident}/revoke:
-    post:
-      operationId: revokeRankedOpening
-      tags: [Trading]
-      x-required-grant: owner
-      summary: Revoke entry authority while leaving existing broker-held protection intact
-      parameters:
-      - {in: path, name: account_id, required: true, schema: {$ref: '#/components/schemas/Id'}}
-      - {in: path, name: ident, required: true, schema: {$ref: '#/components/schemas/Id'}}
-      - {$ref: '#/components/parameters/IntentKey'}
-      responses:
-        '200': {description: Revoked authorization., content: {application/json: {schema: {$ref: '#/components/schemas/RankedOpening'}}}}
-        default: {$ref: '#/components/responses/Error'}
-  /trading/accounts/{account_id}/order-review:
-    get:
-      operationId: getAccountOrderReviewQueue
-      tags: [Trading]
-      x-required-grant: owner
-      summary: Read order dispositions for the selected strategy's published account watchlist
-      description: No stock selection or order terms in the request. This projection never funds, reserves, claims or submits. A READY_TO_APPROVE row contains previously prepared, still-valid terms. Approval must recheck authority and expiry. For pagination pass the returned strategyResult.itemsScanId as scanId with nextCursor.
-      parameters:
-      - {in: path, name: account_id, required: true, schema: {$ref: '#/components/schemas/Id'}}
-      - {$ref: '#/components/parameters/Cursor'}
-      - {in: query, name: scanId, schema: {$ref: '#/components/schemas/Id'}}
-      responses:
-        '200':
-          description: Strategy coverage and page of account-specific decisions in watchlist order.
-          content:
-            application/json:
-              schema: {$ref: '#/components/schemas/AccountOrderReview'}
-        default: {$ref: '#/components/responses/Error'}
-  /strategies/STRAT-003-ORB/forward-comparison:
-    get:
-      operationId: compareForwardStrategySignals
-      tags: [Strategy research]
-      summary: Compare scheduled breakout and issuer-event decisions over inclusive Eastern session dates (maximum 31 days)
-      x-required-grant: scoped-reader
-      parameters:
-      - {$ref: '#/components/parameters/Account'}
-      - {in: query, name: start, required: true, schema: {type: string, format: date}}
-      - {in: query, name: end, required: true, schema: {type: string, format: date}}
-      - {$ref: '#/components/parameters/Cursor'}
-      responses:
-        '200':
-          description: Full-range counts and up to 100 linked breakout outcomes. Net amounts cover modeled closes only.
-          content:
-            application/json:
-              schema: {$ref: '#/components/schemas/ForwardComparison'}
-        default: {$ref: '#/components/responses/Error'}
-  /strategy-runs/{runId}:
-    get:
-      operationId: getScheduledStrategyRun
-      tags: [Strategy research]
-      summary: Read immutable breakout baseline and recorded issuer-event evaluations
-      x-required-grant: scoped-reader
-      parameters: [{in: path, name: runId, required: true, schema: {$ref: '#/components/schemas/Id'}}]
-      responses:
-        '200':
-          description: Read-only research comparison; never an order.
-          content:
-            application/json:
-              schema:
-                type: object
-                required: [runId, strategyVersion, baseline, evaluations, executionAuthority]
-                properties:
-                  runId: {$ref: '#/components/schemas/Id'}
-                  strategyVersion: {const: STRAT-003-ORB.iex-event-v1}
-                  baseline: {type: object, description: Frozen rules-only scan; source failure carries reasonCodes and an empty items array.}
-                  evidencePackets: {type: array, items: {$ref: '#/components/schemas/StrategyAgentPacket'}}
-                  evaluations: {type: array, items: {$ref: '#/components/schemas/StrategyAgentReceipt'}}
-                  executionAuthority: {const: NONE}
-        default: {$ref: '#/components/responses/Error'}
-  /strategy-runs/{runId}/signals/{signalId}/agent-evaluation:
-    parameters: &agentSignalPath
-    - {in: path, name: runId, required: true, schema: {$ref: '#/components/schemas/Id'}}
-    - {in: path, name: signalId, required: true, schema: {$ref: '#/components/schemas/Id'}}
-    put:
-      operationId: queueStrategyAgentEvaluation
-      tags: [Strategy research]
-      summary: Queue the registered Hermes selection step for one scheduled signal
-      description: The strategy worker supplies existing run and signal IDs. FastAPI verifies ownership and membership, resolves the versioned agent policy and evidence, and commits one evaluation and outbox event before dispatch. No user-supplied prompt, facts or agent URL.
-      x-required-grant: strategy-worker
-      security: [{StrategyWorkerAssertion: []}]
-      parameters: [{$ref: '#/components/parameters/IntentKey'}]
-      responses:
-        '202': {description: Durable enqueue receipt; identical retries return the original receipt., content: {application/json: {schema: {$ref: '#/components/schemas/StrategyAgentReceipt'}}}}
-        '409': {description: Version has no registered agent step or run is closed., content: {application/json: {schema: {$ref: '#/components/schemas/ApiError'}}}}
-        default: {$ref: '#/components/responses/Error'}
-    get:
-      operationId: getStrategyAgentEvaluation
-      tags: [Strategy research]
-      summary: Read the stored evaluation status and accepted findings
-      x-required-grant: scoped-reader
-      responses:
-        '200': {description: Account-scoped evaluation for the referenced signal., content: {application/json: {schema: {$ref: '#/components/schemas/StrategyAgentReceipt'}}}}
-        default: {$ref: '#/components/responses/Error'}
-  /strategy-runs/{runId}/signals/{signalId}/agent-evaluation/result:
-    parameters: *agentSignalPath
-    post:
-      operationId: processStrategyAgentResult
-      tags: [Strategy research]
-      summary: Validate and record the Hermes result, then apply the registered strategy selection rule
-      description: The Hermes adapter wraps model output in the original evaluation binding. Verify the adapter principal, packet digest, expiry, version and allowed evidence references. Commit the accepted result and strategy decision handoff atomically. Matching duplicates replay the receipt; conflicting or late responses cannot advance a signal.
-      security: [{HermesResultAssertion: []}]
-      x-required-grant: strategy-agent-result
-      parameters: [{$ref: '#/components/parameters/IntentKey'}]
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              oneOf:
-              - {$ref: '#/components/schemas/StrategyAgentResult'}
-              - {$ref: '#/components/schemas/StrategyAgentFailure'}
-            example:
-              evaluationId: eval-example
-              packetDigest: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-              finding: {verdict: SUPPORTED, explanation: The cited filing identifies the catalyst and its issuer., evidenceRefs: [filing-excerpt-1]}
-      responses:
-        '200': {description: Processed receipt or identical replay., content: {application/json: {schema: {$ref: '#/components/schemas/StrategyAgentReceipt'}}}}
-        '409': {description: 'Conflicting result, superseded evidence, or expired evaluation.', content: {application/json: {schema: {$ref: '#/components/schemas/ApiError'}}}}
-        '422': {description: Invalid finding or evidence reference outside the frozen packet., content: {application/json: {schema: {$ref: '#/components/schemas/ApiError'}}}}
-        default: {$ref: '#/components/responses/Error'}
   /trading/accounts/{account_id}/strategy:
     parameters:
     - {in: path, name: account_id, required: true, schema: {$ref: '#/components/schemas/Id'}}
@@ -258,161 +111,9 @@ paths:
                 strategyVersion: {$ref: '#/components/schemas/Id'}
                 enabled: {type: boolean}
                 expectedRevision: {type: integer, minimum: 0}
-                requestedLimits: {anyOf: [{$ref: '#/components/schemas/BoundedPaperLimits'}, {type: 'null'}]}
+                requestedLimits: {type: 'null'}
       responses:
         '200': {description: Saved selection, content: {application/json: {schema: {$ref: '#/components/schemas/AccountStrategy'}}}}
-        default: {$ref: '#/components/responses/Error'}
-  /trading/accounts/{account_id}/strategy/grant:
-    post:
-      operationId: signAccountStrategyGrant
-      tags: [Trading]
-      x-required-grant: owner
-      summary: Record the owner's signature over bounded paper terms; eligibility remains independently gated
-      parameters:
-      - {in: path, name: account_id, required: true, schema: {$ref: '#/components/schemas/Id'}}
-      - {$ref: '#/components/parameters/IntentKey'}
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              additionalProperties: false
-              required: [revision,signatureHex]
-              properties:
-                revision: {type: integer, minimum: 1}
-                signatureHex: {type: string, pattern: '^[0-9a-fA-F]{128}$'}
-      responses:
-        '200': {description: Updated grant status, content: {application/json: {schema: {$ref: '#/components/schemas/AccountStrategy'}}}}
-        default: {$ref: '#/components/responses/Error'}
-  /protected-paper-orders/preview:
-    post:
-      operationId: previewProtectedPaperOrder
-      tags: [Tickets]
-      summary: Prepare an independently funded one-share protected paper ticket
-      x-required-grant: owner
-      parameters: [{$ref: '#/components/parameters/IntentKey'}]
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              additionalProperties: false
-              required: [accountId, assetId, symbol, limitUsd, stopUsd, maxFeeUsd]
-              properties:
-                accountId: {type: string, minLength: 1, maxLength: 128}
-                assetId: {type: string, format: uuid}
-                symbol: {type: string, pattern: '^[A-Z][A-Z0-9.-]{0,15}$'}
-                limitUsd: {type: string, pattern: '^(0|[1-9][0-9]{0,3})(\.[0-9]{1,4})?$'}
-                stopUsd: {type: string, pattern: '^(0|[1-9][0-9]{0,3})(\.[0-9]{1,4})?$'}
-                maxFeeUsd: {type: string, pattern: '^(0|[1-9][0-9]{0,3})(\.[0-9]{1,18})?$'}
-      responses:
-        '200':
-          description: Sign the exact UTF-8 canonicalManifest bytes before expiry.
-          content:
-            application/json:
-              schema:
-                type: object
-                required: [previewKey, ticketId, canonicalManifest, manifestDigest]
-                properties:
-                  previewKey: {type: string}
-                  ticketId: {type: string}
-                  canonicalManifest: {type: string}
-                  manifestDigest: {$ref: '#/components/schemas/Digest'}
-        default: {$ref: '#/components/responses/Error'}
-  /protected-paper-orders/authorize:
-    post:
-      operationId: authorizeProtectedPaperOrder
-      tags: [Tickets]
-      summary: Authorize the stored protected preview; use its ticketId as Idempotency-Key
-      x-required-grant: owner
-      parameters: [{$ref: '#/components/parameters/IntentKey'}]
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              additionalProperties: false
-              required: [previewKey, enrolledKeyId, signatureHex]
-              properties:
-                previewKey: {type: string, minLength: 1, maxLength: 128}
-                enrolledKeyId: {type: string, minLength: 1, maxLength: 128}
-                signatureHex: {type: string, pattern: '^[0-9a-fA-F]{128}$'}
-      responses:
-        '202':
-          description: Accepted by AlphaRadar; poll receiptUrl for broker evidence.
-          content:
-            application/json:
-              schema:
-                type: object
-                required: [ticketId, state, receiptUrl]
-                properties:
-                  ticketId: {type: string}
-                  state: {const: PENDING}
-                  receiptUrl: {type: string}
-        default: {$ref: '#/components/responses/Error'}
-  /paper-orders/preview:
-    post:
-      operationId: previewSimplePaperOrder
-      tags: [Trading]
-      summary: Preview one simple DAY limit buy in the dedicated paper sandbox
-      x-required-grant: owner
-      parameters: [{$ref: '#/components/parameters/IntentKey'}]
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              additionalProperties: false
-              required: [symbol, limitUsd]
-              properties:
-                symbol: {type: string, pattern: '^[A-Z][A-Z0-9.-]{0,15}$'}
-                limitUsd: {type: string, pattern: '^(0|[1-9][0-9]{0,3})(\.[0-9]{1,2})?$'}
-      responses:
-        '200':
-          description: Sign the exact UTF-8 canonicalManifest bytes.
-          content:
-            application/json:
-              schema:
-                type: object
-                required: [previewKey, canonicalManifest, clientOrderId]
-                properties:
-                  previewKey: {type: string}
-                  canonicalManifest: {type: string}
-                  clientOrderId: {type: string}
-        default: {$ref: '#/components/responses/Error'}
-  /paper-orders/submit:
-    post:
-      operationId: submitSimplePaperOrder
-      tags: [Trading]
-      summary: Submit a signed preview once; use its clientOrderId as Idempotency-Key
-      x-required-grant: owner
-      parameters: [{$ref: '#/components/parameters/IntentKey'}]
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              additionalProperties: false
-              required: [previewKey, signatureHex]
-              properties:
-                previewKey: {type: string, minLength: 1, maxLength: 128}
-                signatureHex: {type: string, pattern: '^[a-fA-F0-9]{128}$'}
-      responses:
-        '200': {description: Broker observation or unknown outcome, content: {application/json: {schema: {$ref: '#/components/schemas/SandboxOrderObservation'}}}}
-        default: {$ref: '#/components/responses/Error'}
-  /paper-orders/status:
-    get:
-      operationId: readSimplePaperOrder
-      tags: [Trading]
-      summary: Look up the dedicated account's claimed sandbox order
-      x-required-grant: owner
-      responses:
-        '200': {description: Broker observation or unknown outcome, content: {application/json: {schema: {$ref: '#/components/schemas/SandboxOrderObservation'}}}}
         default: {$ref: '#/components/responses/Error'}
   /accounts/{account_id}/imports:
     post:
@@ -759,89 +460,6 @@ paths:
         '503':
           $ref: '#/components/responses/Error'
       x-required-grant: scoped-reader
-  /tickets/{id}/claim-manual:
-    parameters:
-    - $ref: '#/components/parameters/Id'
-    - $ref: '#/components/parameters/IntentKey'
-    post:
-      operationId: claimManualPlacement
-      tags:
-      - Tickets
-      summary: Exclusively reserve this revision for external manual placement
-      description: Authorized account owner only. Return the exact claimed ticket. Never enqueue a broker write.
-      requestBody:
-        $ref: '#/components/requestBodies/Revision'
-      responses:
-        '200':
-          description: Manual instructions; receipt available at /tickets/{id}/receipt
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Ticket'
-        '409':
-          $ref: '#/components/responses/Error'
-        default:
-          $ref: '#/components/responses/Error'
-        '401':
-          $ref: '#/components/responses/Error'
-        '403':
-          $ref: '#/components/responses/Error'
-        '404':
-          $ref: '#/components/responses/Error'
-        '503':
-          $ref: '#/components/responses/Error'
-        '400':
-          $ref: '#/components/responses/Error'
-        '422':
-          $ref: '#/components/responses/Error'
-      x-required-grant: owner
-  /tickets/{id}/authorize:
-    parameters:
-    - $ref: '#/components/parameters/Id'
-    - $ref: '#/components/parameters/IntentKey'
-    post:
-      operationId: authorizeTicket
-      tags:
-      - Tickets
-      summary: Authorize an exact gateway action
-      description: 'Owner only. Compare grantKind with trusted deployment mode; a paper grant is invalid for LIVE.
-
-        Recheck snapshot, expiry, mandate, risk, funding, channel and signed terms.
-
-        Verify live signature against the enrolled, unrevoked key. Never accept an order body or a public key here.
-
-        Refuse unsupported signing profiles until Q1 is approved. A committed command is not a broker acknowledgment.
-
-        '
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              oneOf:
-              - $ref: '#/components/schemas/PaperGrant'
-              - $ref: '#/components/schemas/LiveGrant'
-              - $ref: '#/components/schemas/PaperReviewSignature'
-      responses:
-        '202':
-          $ref: '#/components/responses/Accepted'
-        '403':
-          $ref: '#/components/responses/Error'
-        '409':
-          $ref: '#/components/responses/Error'
-        '422':
-          $ref: '#/components/responses/Error'
-        default:
-          $ref: '#/components/responses/Error'
-        '401':
-          $ref: '#/components/responses/Error'
-        '404':
-          $ref: '#/components/responses/Error'
-        '503':
-          $ref: '#/components/responses/Error'
-        '400':
-          $ref: '#/components/responses/Error'
-      x-required-grant: enrolled-owner-signer
   /tickets/{id}/decline:
     parameters:
     - $ref: '#/components/parameters/Id'
@@ -2172,51 +1790,6 @@ paths:
           $ref: '#/components/responses/Error'
         '422':
           $ref: '#/components/responses/Error'
-  /trading/watchlist/{signalId}/tickets:
-    post:
-      tags:
-      - Tickets
-      operationId: prepareTicket
-      summary: Compute eligible terms from fresh next-session observations
-      x-required-grant: owner
-      description: Never accept client prices, units or risk. No actionable terms on stale, research-only, blocked
-        or ambiguous data.
-      parameters:
-      - name: signalId
-        in: path
-        required: true
-        schema:
-          $ref: '#/components/schemas/Id'
-      - $ref: '#/components/parameters/IntentKey'
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/PrepareTicketRequest'
-      responses:
-        '201':
-          description: Compute eligible terms from fresh next-session observations.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/StrategyReviewTicket'
-        default:
-          $ref: '#/components/responses/Error'
-        '401':
-          $ref: '#/components/responses/Error'
-        '403':
-          $ref: '#/components/responses/Error'
-        '404':
-          $ref: '#/components/responses/Error'
-        '503':
-          $ref: '#/components/responses/Error'
-        '400':
-          $ref: '#/components/responses/Error'
-        '409':
-          $ref: '#/components/responses/Error'
-        '422':
-          $ref: '#/components/responses/Error'
   /tickets:
     get:
       tags:
@@ -2346,21 +1919,6 @@ paths:
           $ref: '#/components/responses/Error'
         '503':
           $ref: '#/components/responses/Error'
-  /strategies/STRAT-003-ORB/intraday:
-    get:
-      tags: [Strategy research]
-      operationId: readIexOpeningRangeScan
-      x-required-grant: scoped-reader
-      summary: Evaluate the session's dynamically selected listed US equities for IEX opening-range breakouts
-      parameters:
-      - {in: query, name: asOf, schema: {type: string, format: date-time}, description: Past offset timestamp for a historical vendor-data replay. Omit for an on-demand observation.}
-      responses:
-        '200':
-          description: Per-symbol outcomes and evidence, valid only at the stated observation time.
-          content:
-            application/json:
-              schema: {$ref: '#/components/schemas/IntradayScan'}
-        default: {$ref: '#/components/responses/Error'}
   /strategies/{id}:
     get:
       tags:
@@ -2390,51 +1948,6 @@ paths:
         '404':
           $ref: '#/components/responses/Error'
         '503':
-          $ref: '#/components/responses/Error'
-  /strategies/{id}/backtests:
-    post:
-      tags:
-      - Strategy research
-      operationId: requestBacktest
-      summary: Request a registered reproducible backtest
-      x-required-grant: research-operator
-      description: Holdout access is single-use per registered freeze. Attempted trials persist; no research operation
-        has broker submission authority.
-      parameters:
-      - name: id
-        in: path
-        required: true
-        schema:
-          $ref: '#/components/schemas/Id'
-      - $ref: '#/components/parameters/IntentKey'
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/RunRequest'
-      responses:
-        '202':
-          description: Command accepted; use returned reference to poll.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Run'
-        default:
-          $ref: '#/components/responses/Error'
-        '401':
-          $ref: '#/components/responses/Error'
-        '403':
-          $ref: '#/components/responses/Error'
-        '404':
-          $ref: '#/components/responses/Error'
-        '503':
-          $ref: '#/components/responses/Error'
-        '400':
-          $ref: '#/components/responses/Error'
-        '409':
-          $ref: '#/components/responses/Error'
-        '422':
           $ref: '#/components/responses/Error'
   /backtests/{id}:
     get:
@@ -3623,21 +3136,6 @@ paths:
           $ref: '#/components/responses/Error'
         '422':
           $ref: '#/components/responses/Error'
-webhooks:
-  strategyAgentDispatch:
-    post:
-      operationId: dispatchStrategyAgentEvaluation
-      summary: FastAPI worker delivers the frozen evaluation packet to the configured Hermes adapter
-      security: [{StrategyWorkerAssertion: []}]
-      parameters: [{$ref: '#/components/parameters/IntentKey'}]
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: {$ref: '#/components/schemas/StrategyAgentPacket'}
-      responses:
-        '202': {description: Adapter accepted this evaluation ID for inference; it posts the typed result to processStrategyAgentResult.}
-        default: {$ref: '#/components/responses/Error'}
 components:
   securitySchemes:
     PaperServiceKey:
