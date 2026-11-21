@@ -2,36 +2,19 @@
 
 from typing import Literal
 
-from app.config import settings
 from app.research import day_breakout, sec_yoy
-from app.research.sec_basic_entry import POLICY as BASIC
-from app.services.session_scan import REGISTRY as PEAD
-from app.services.strategy_agent import REGISTRY as AGENT_DAY
+from app.services import session_scan, strategy_agent
 
 Horizon = Literal["DAY", "WEEK", "MONTH"]
 
 
 def versions():
-    common = dict(holdingHorizon="WEEK", overnight=True, exitPolicy="FIXED_STOP_OR_SESSION_LIMIT")
-    pead = dict(
-        **common,
-        maxHoldingSessions=settings.PEAD_MAX_HOLD_SESSIONS,
-        scanCadence="AFTER_SESSION_CLOSE",
-        universe="DATED_SESSION_EXPORT",
-        signalSource="CONSENSUS_EARNINGS_AND_DAILY_BARS",
-        entryWindow="NEXT_REGULAR_SESSION_AFTER_CONFIRMATION",
-    )
-    sec = dict(
-        **common,
-        maxHoldingSessions=BASIC["holdSessions"],
-        scanCadence="AFTER_FILING_DAY",
-        universe="DATED_ISSUER_UNIVERSE",
-        signalSource="ORIGINAL_10Q_QUARTERLY_EPS",
-    )
-    items = [
+    """Account strategy choices. Selection schedules scans, not orders."""
+    return [
         dict(
             strategyId="ALT-MOM-01",
-            version="ALT-MOM-01.1.0.0",
+            version=session_scan.MOMENTUM,
+            scheduledSelection=True,
             name="ALT-MOM-01 · Momentum breakout",
             status="RESEARCH_ONLY",
             evidenceId=None,
@@ -46,17 +29,15 @@ def versions():
                 exitPolicy="FIXED_2R_TARGET_ATR_STOP_OR_SESSION_15_OR_EARNINGS",
             ),
         ),
-        PEAD | dict(profile=pead),
-        sec_yoy.REGISTRY | dict(profile=sec | dict(entryWindow="NEXT_SESSION_FIRST_MINUTE_SIP")),
-        sec_yoy.BASIC_REGISTRY
-        | dict(profile=sec | dict(entryWindow="NEXT_SESSION_OPEN_PLUS_17_MINUTES_IEX")),
-        day_breakout.REGISTRY
-        | dict(
-            profile=day_breakout.REGISTRY["profile"] | dict(scanCadence="SCHEDULED_REGULAR_MINUTE")
-        ),
-        AGENT_DAY,
     ]
-    return [s | dict(scheduledSelection=True) for s in items]
+
+
+def report_version(strategy_id):
+    for s in (*versions(), session_scan.REGISTRY, sec_yoy.REGISTRY, sec_yoy.BASIC_REGISTRY,
+              day_breakout.REGISTRY, strategy_agent.REGISTRY):
+        if s["strategyId"] == strategy_id:
+            return s["version"]
+    return None
 
 
 def discover(horizon: Horizon | None):
