@@ -20,11 +20,8 @@ model names describe stored data; they are not strategy plug-ins.
 
 ## Rollout and rollback
 
-Do not apply the candidate to the shared installation until the **executor
-incident ACL** is resolved and tested under the actual executor role. The
-baseline incident transaction writes `trading_gates` first; that privileged
-write is denied to `alt_paper_executor`, so the alert/freeze can roll back.
-Do not grant broad gate update rights as a workaround.
+Do not deploy the cleanup alone. Include the [0048 stop interlock](executor-stop.md):
+the old incident transaction attempted a privileged gate write before the alert.
 
 After review, record actual pinned image IDs, gate generation, reservations,
 claims, account reconciliation and native working orders; take and restore-test

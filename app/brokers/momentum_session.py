@@ -171,13 +171,16 @@ async def send(plan, cmd, prewrite):
         trust_env=False, follow_redirects=False, timeout=settings.ALPACA_READ_TIMEOUT_SECONDS
     ) as client:
         await prewrite()
-        response = await client.request(
-            method,
-            p.PAPER + path,
-            **kw,
-            headers={
-                "APCA-API-KEY-ID": settings.ALPACA_KEY_ID,
-                "APCA-API-SECRET-KEY": settings.ALPACA_SECRET_KEY,
-            },
-        )
-        response.raise_for_status()
+        from app.services.incident_journal import handoff
+
+        with handoff():
+            response = await client.request(
+                method,
+                p.PAPER + path,
+                **kw,
+                headers={
+                    "APCA-API-KEY-ID": settings.ALPACA_KEY_ID,
+                    "APCA-API-SECRET-KEY": settings.ALPACA_SECRET_KEY,
+                },
+            )
+            response.raise_for_status()
