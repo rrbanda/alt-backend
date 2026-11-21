@@ -28,6 +28,8 @@ class Dataset(Frozen):
 
 
 def report(job, raw):
+    from app.research.sec_yoy import check_research_window
+    check_research_window(job.terms)
     data = Dataset.model_validate_json(raw)
     days = data.calendar
     if days != sorted(set(days)) or any(day.weekday() > 4 for day in days):

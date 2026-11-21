@@ -1,5 +1,6 @@
 """Scoped ticket review/claims. Only the isolated offline test profile is eligible."""
 
+import json
 from datetime import UTC, datetime
 from decimal import Decimal, localcontext
 from hashlib import sha256
@@ -88,7 +89,31 @@ def _utc(value: datetime | None) -> str | None:
 def canonical_manifest(t: Ticket, legs: list[TicketLeg]) -> bytes:
     return rfc8785.dumps(
         {
-            "profile": "offline-limit-stop-v1",
+            "profile": t.protection_policy or "offline-limit-stop-v1",
+            **({"dayCandidate": t.day_candidate} if t.day_candidate else {}),
+            **(
+                {"paperFunding": json.loads(t.broker_balance_terms)}
+                if t.broker_balance_terms
+                else {}
+            ),
+            **({"unrelatedInventoryDigest": t.inventory_digest} if t.inventory_digest else {}),
+            **({"quotePolicy": t.quote_policy} if t.quote_policy is not None else {}),
+            **(
+                {"qualificationDigest": t.qualification_digest}
+                if t.qualification_digest is not None
+                else {}
+            ),
+            **(
+                {
+                    "purpose": "ONE_USE_PROTECTED_PAPER_CONFORMANCE",
+                    "maxFeeUsd": _decimal(t.conformance_fee_usd),
+                    "protection": "GTC_SELL_STOP_PER_CONFIRMED_FILL",
+                    "coverageGap": "UNPROTECTED_UNTIL_WORKING",
+                    "timedExitAuthorized": False,
+                }
+                if t.conformance_fee_usd is not None
+                else {}
+            ),
             "ticket": t.id,
             "scope": t.scope,
             "mode": t.mode,
@@ -127,10 +152,10 @@ def canonical_manifest(t: Ticket, legs: list[TicketLeg]) -> bytes:
     )
 
 
-async def locked_gate(db: AsyncSession, scope: str) -> str | None:
+async def locked_gate(db: AsyncSession, scope: str, *, momentum_self=None) -> str | None:
     if not settings.INSTALLATION_ID or scope != settings.gate_scope:
         deny("INVALID_SCOPE", 403)
-    return await db.scalar(
+    state = await db.scalar(
         select(TradingGate.gate_status)
         .where(
             TradingGate.installation_id == settings.INSTALLATION_ID,
@@ -138,27 +163,95 @@ async def locked_gate(db: AsyncSession, scope: str) -> str | None:
         )
         .with_for_update()
     )
+    if state == "OPEN":
+        from app.models.momentum_worker import MomentumRunPosition
+
+        q = (
+            select(MomentumRunPosition.id)
+            .where(
+                MomentumRunPosition.scope == scope,
+                MomentumRunPosition.state.in_(
+                    ["DISPATCH_UNKNOWN", "RECONCILE", "RESIZE_PENDING", "EXIT_PENDING"]
+                ),
+            )
+            .limit(1)
+        )
+        if momentum_self:
+            q = q.where(MomentumRunPosition.id != momentum_self)
+        if await db.scalar(q):
+            return "FROZEN"
+        from app.models.momentum import MomentumOcoAttempt
+
+        if await db.scalar(
+            select(MomentumOcoAttempt.id)
+            .where(
+                MomentumOcoAttempt.scope == scope,
+                MomentumOcoAttempt.state.in_(["UNKNOWN", "RECONCILE"]),
+            )
+            .limit(1)
+        ):
+            return "FROZEN"
+    return state
 
 
 async def checked_manifest(db: AsyncSession, t: Ticket, legs: list[TicketLeg]) -> bytes:
-    """Q1/Q2/Q5: no external paper or live qualification. Test issuer must pre-reserve."""
-    allowed_modes = {"TEST", "PAPER"} if settings.ENVIRONMENT == "paper" else {"TEST"}
-    if settings.TRADING_MODE != "PAPER" or settings.ENVIRONMENT not in {"test", "paper"} or t.mode not in allowed_modes:
+    return await _check_manifest(db, t, legs, for_dispatch=False)
+
+
+async def checked_dispatch_manifest(db, t, legs):
+    """Consume a frozen underwriting release. No scanner or signal evaluation here."""
+    return await _check_manifest(db, t, legs, for_dispatch=True)
+
+
+async def _check_manifest(db, t, legs, *, for_dispatch):
+    from app.brokers.postfill import PROFILE
+    from app.services import protected_test
+
+    standalone = protected_test.direct(t)
+    if standalone:
+        protected_test.guard()
+        if (
+            not for_dispatch
+            or t.conformance_fee_usd is None
+            or t.proposed_shares != 1
+            or (t.bound_price + t.conformance_fee_usd > settings.PROTECTED_TEST_MAX_USD)
+        ):
+            deny("PROTECTED_TEST_TERMS_REQUIRED")
+
+    managed = (
+        settings.ENVIRONMENT == "paper"
+        and settings.BOT_MODE == "PAPER"
+        and settings.POSTFILL_PAPER_ENABLED
+        and t.protection_policy == PROFILE
+        and t.mode == "PAPER"
+    )
+    if settings.TRADING_MODE != "PAPER" or not (
+        managed or (settings.ENVIRONMENT == "test" and t.mode == "TEST")
+    ):
         deny("EXECUTION_PROFILE_UNQUALIFIED", 403)
     if len(legs) != 1 or not all(
         (
             t.manifest_digest,
             t.policy_version,
-            t.strategy_version,
+            t.strategy_version or standalone,
             t.source_revision,
             t.mandate_revision,
             t.snapshot_revision,
             t.risk_snapshot_id,
-            t.signal_id,
+            t.signal_id or standalone,
         )
     ):
         deny("TICKET_BINDINGS_MISSING")
     leg = legs[0]
+    from app.services.grant_budget import verify_charge
+
+    grant = await verify_charge(db, t, leg)
+    if (
+        managed
+        and not standalone
+        and (not grant or grant.requested_limits.get("protectionPolicy") != PROFILE)
+    ):
+        deny("POSTFILL_GRANT_REQUIRED", 403)
     if (
         not leg.broker_account_ref
         # This profile is a long entry only. A SELL exit needs owned-unit and
@@ -169,8 +262,7 @@ async def checked_manifest(db: AsyncSession, t: Ticket, legs: list[TicketLeg]) -
         or leg.quantity != leg.quantity.to_integral_value()
         or min(t.stop_price, t.bound_price) <= 0
         or t.stop_price >= t.bound_price
-        or t.entry_tif not in {"DAY", "GTC"}
-        or t.stop_tif not in {"DAY", "GTC"}
+        or (t.entry_tif, t.stop_tif) != ("DAY", "GTC")
     ):
         deny("INVALID_ORDER_TERMS")
     manifest = canonical_manifest(t, legs)
@@ -196,8 +288,11 @@ async def checked_manifest(db: AsyncSession, t: Ticket, legs: list[TicketLeg]) -
     )
     latest_risk = await db.scalar(
         select(RiskSnapshot)
-        .where(RiskSnapshot.scope == t.scope,
-               (RiskSnapshot.funded_account_id==leg.account_id) | RiskSnapshot.funded_account_id.is_(None))
+        .where(
+            RiskSnapshot.scope == t.scope,
+            (RiskSnapshot.funded_account_id == leg.account_id)
+            | RiskSnapshot.funded_account_id.is_(None),
+        )
         .order_by(RiskSnapshot.as_of_utc.desc(), RiskSnapshot.id.desc())
         .limit(1)
         .with_for_update(read=True)
@@ -224,26 +319,67 @@ async def checked_manifest(db: AsyncSession, t: Ticket, legs: list[TicketLeg]) -
         )
         .with_for_update(read=True)
     )
-    signal = await db.scalar(
-        select(Signal.id)
-        .join(ScanRun)
-        .join(Strategy)
-        .where(
-            Signal.id == t.signal_id,
-            Signal.instrument_id == t.instrument_id,
-            Signal.eligibility_status == "ELIGIBLE",
-            Signal.proposed_bound == t.bound_price,
-            Signal.stop_price == t.stop_price,
-            ScanRun.scope == t.scope,
-            ScanRun.id == t.source_revision,
-            ScanRun.status == "COMPLETED",
-            ScanRun.stale.is_(False),
-            ScanRun.completed_at.between(t.evidence_at, now),
-            Strategy.version == t.strategy_version,
-            Strategy.status == "PAPER_ELIGIBLE",
+    if standalone:
+        source_ok = (
+            t.source_revision
+            == sha256(
+                f"{_decimal(t.conformance_fee_usd)}:{latest_risk.funding_evidence_ref}".encode()
+            ).hexdigest()
+            if latest_risk
+            else False
         )
-        .with_for_update(read=True)
-    )
+        if t.policy_version in {protected_test.SHARED, protected_test.paper_balance.POLICY}:
+            from app.services.shared_paper_book import funding_digest, booked_inventory
+
+            matched = await db.get(BookSnapshot, verified_book) if verified_book else None
+            try:
+                source_ok = (
+                    latest_risk is not None
+                    and matched is not None
+                    and t.source_revision == funding_digest(latest_risk, t.conformance_fee_usd)
+                    and (
+                        (not latest_risk.gross_exposure_usd and not t.inventory_digest)
+                        or t.inventory_digest
+                        == await booked_inventory(db, matched, t.instrument_id)
+                    )
+                )
+            except (ValueError, TypeError, ArithmeticError):
+                source_ok = False
+    elif for_dispatch:
+        from app.models.protection import EntryRelease
+
+        source_ok = await db.scalar(
+            select(EntryRelease.ticket_id)
+            .where(
+                EntryRelease.ticket_id == t.id,
+                EntryRelease.manifest_digest == t.manifest_digest,
+                EntryRelease.revoked.is_(False),
+            )
+            .with_for_update(read=True)
+        )
+        if not source_ok:
+            deny("DISPATCH_RELEASE_MISSING_OR_REVOKED")
+    else:
+        source_ok = await db.scalar(
+            select(Signal.id)
+            .join(ScanRun)
+            .join(Strategy)
+            .where(
+                Signal.id == t.signal_id,
+                Signal.instrument_id == t.instrument_id,
+                Signal.eligibility_status == "ELIGIBLE",
+                Signal.proposed_bound == t.bound_price,
+                Signal.stop_price == t.stop_price,
+                ScanRun.scope == t.scope,
+                ScanRun.id == t.source_revision,
+                ScanRun.status == "COMPLETED",
+                ScanRun.stale.is_(False),
+                ScanRun.completed_at.between(t.evidence_at, now),
+                Strategy.version == t.strategy_version,
+                Strategy.status == "PAPER_ELIGIBLE",
+            )
+            .with_for_update(read=True)
+        )
     reserve = (
         await db.scalars(
             select(Reservation)
@@ -259,6 +395,25 @@ async def checked_manifest(db: AsyncSession, t: Ticket, legs: list[TicketLeg]) -
     with localcontext() as ctx:
         ctx.prec = 80
         notional = t.bound_price * leg.quantity
+        if standalone and (
+            not latest_risk
+            or latest_risk.funded_account_id != leg.account_id
+            or (
+                t.policy_version == protected_test.paper_balance.POLICY
+                and (not settings.PROTECTED_TEST_ALPACA_BALANCES or not t.broker_balance_terms)
+            )
+            or (
+                t.policy_version != protected_test.paper_balance.POLICY
+                and (
+                    latest_risk.settled_cash_usd is None
+                    or latest_risk.settled_cash_usd < notional + t.conformance_fee_usd
+                )
+            )
+            or (t.policy_version == protected_test.POLICY and latest_risk.gross_exposure_usd != 0)
+            or len(reserve) != 1
+            or reserve[0].fee_usd != t.conformance_fee_usd
+        ):
+            deny("PROTECTED_TEST_FUNDING_CHANGED")
     if (
         not account
         or not latest_risk
@@ -266,7 +421,7 @@ async def checked_manifest(db: AsyncSession, t: Ticket, legs: list[TicketLeg]) -
         or not t.evidence_at <= latest_risk.as_of_utc <= now
         or mandate != t.mandate_revision
         or verified_book != t.snapshot_revision
-        or not signal
+        or not source_ok
         or len(reserve) != 1
         or reserve[0].leg_id != leg.id
         or reserve[0].account_id != leg.account_id
@@ -322,8 +477,10 @@ async def claim(
     actor: str,
     key: str,
     command: RevisionIn | AuthorizeIn,
+    *,
+    bounded_grant: bool = False,
 ) -> TicketOut:
-    gateway = isinstance(command, AuthorizeIn)
+    gateway = isinstance(command, AuthorizeIn) or bounded_grant
     channel = "GATEWAY" if gateway else "MANUAL"
     gate = await locked_gate(db, scope)
     t = await get_ticket(db, ticket_id, scope, lock=True)
@@ -346,12 +503,40 @@ async def claim(
         deny("REVISION_CONFLICT")
     legs = await get_ticket_legs(db, t.id, scope, lock=True)
     manifest = await checked_manifest(db, t, legs)
-    if isinstance(command, AuthorizeIn):
-        if command.grant_kind != "TEST_SIGNATURE" or command.manifest_digest != t.manifest_digest:
-            deny("GRANT_MISMATCH", 403)
-        await verify_signer(
-            db, actor, scope, command.enrolled_key_id, command.signature_hex, manifest
-        )
+    grant_signature = None
+    if t.day_candidate:
+        from app.services import day_review
+
+        if not gateway:
+            deny("DAY_MANAGED_GATEWAY_REQUIRED")
+        await day_review.before_placement(db, t, legs, actor, bounded_grant)
+    if gateway:
+        if bounded_grant:
+            from app.services.grant_budget import verify_charge
+
+            a = await verify_charge(db, t, legs[0])
+            if (
+                not a
+                or a.actor != actor
+                or key != f"scheduled:{t.id}"
+                or a.requested_limits.get("entryApproval") == "OWNER_REVIEW"
+            ):
+                deny("BOUNDED_GRANT_REQUIRED", 403)
+            grant_signature = a.signed_grant["signature"]
+        elif isinstance(command, AuthorizeIn):
+            if (
+                command.grant_kind
+                != (
+                    "PAPER_SIGNATURE"
+                    if t.qualification_digest and t.protection_policy
+                    else "TEST_SIGNATURE"
+                )
+                or command.manifest_digest != t.manifest_digest
+            ):
+                deny("GRANT_MISMATCH", 403)
+            await verify_signer(
+                db, actor, scope, command.enrolled_key_id, command.signature_hex, manifest
+            )
         t.authorized_at = datetime.now(UTC)
         leg = legs[0]
         db.add(
@@ -380,11 +565,22 @@ async def claim(
             channel=channel,
             manifest=manifest.decode(),
             enrolled_key_id=command.enrolled_key_id if isinstance(command, AuthorizeIn) else None,
-            signature_hex=command.signature_hex if isinstance(command, AuthorizeIn) else None,
+            signature_hex=command.signature_hex
+            if isinstance(command, AuthorizeIn)
+            else grant_signature,
             result_json=result.model_dump_json(),
         )
     )
     await db.flush()
+    if gateway and not bounded_grant and t.qualification_digest and t.protection_policy:
+        from app.services import postfill_engine
+        from app.services.grant_budget import verify_charge
+        from app.auth import User
+
+        grant = await verify_charge(db, t, legs[0])
+        if not grant or grant.requested_limits.get("entryApproval") != "OWNER_REVIEW":
+            deny("OWNER_REVIEW_GRANT_REQUIRED", 403)
+        await postfill_engine.stage(db, t, legs[0], User(actor, None, scope))
     await append_audit_event(
         db,
         scope=scope,
@@ -393,6 +589,8 @@ async def claim(
         causal_refs=[ticket_id],
         payload_redacted={"digest": t.manifest_digest},
     )
+    if t.day_candidate and datetime.now(UTC) >= t.expires_at:
+        deny("TICKET_OR_EVIDENCE_EXPIRED")
     return result
 
 
@@ -412,6 +610,29 @@ async def transition(
         if t.channel or t.status != "OPEN":
             deny("TICKET_ALREADY_CLOSED")
         t.status = event
+        if t.qualification_digest:
+            from app.models.opening import OpeningJob
+
+            prepared = await db.scalar(
+                select(OpeningJob.id).where(
+                    OpeningJob.ticket_id == t.id,
+                    OpeningJob.state == "TICKET_REVIEWABLE",
+                    OpeningJob.scope == scope,
+                )
+            )
+            if prepared:
+                for reserve in (
+                    await db.scalars(
+                        select(Reservation)
+                        .where(
+                            Reservation.scope == scope,
+                            Reservation.ticket_id == t.id,
+                            Reservation.status == "ACTIVE",
+                        )
+                        .with_for_update()
+                    )
+                ).all():
+                    reserve.status = "CANCELLED"
     else:
         owner = await db.get(TicketClaim, t.id)
         if (

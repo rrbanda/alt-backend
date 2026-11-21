@@ -345,7 +345,9 @@ async def test_http_owner_authorization_and_replay(
             await client.post(path, headers=headers, json={**body, "signer": "owner"})
         ).status_code == 422
         result = await client.post(path, headers=headers, json=body)
-        assert result.status_code == 202 and result.json()["status"] == "AUTHORIZED"
+        assert result.status_code == 202 and result.json() == {
+            "operationId":"ticket","resourceId":"ticket","revision":1,"state":"PENDING",
+            "receiptUrl":"/api/v1/tickets/ticket/receipt"}
         assert (await client.post(path, headers=headers, json=body)).json() == result.json()
         receipt = await client.get("/tickets/ticket/receipt", headers=headers)
         assert receipt.json()["state"] == "PENDING"

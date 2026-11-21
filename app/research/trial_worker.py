@@ -192,6 +192,10 @@ def report(job):
     from app.research.decisions import POLICY, digest
 
     if job.terms["strategyVersion"] == sec_yoy.VERSION:
+        sec_yoy.check_research_window(job.terms)
+        from app.research import sec_portfolio
+        if job.terms["parameterDigest"]==digest(sec_portfolio.POLICY):
+            return sec_portfolio.report(job,read_dataset(job.terms["datasetDigest"]))
         if job.terms["parameterDigest"] != digest(sec_yoy.EVENT_POLICY):
             raise ValueError("Registered SEC study policy mismatch")
         return sec_study.report(job, read_dataset(job.terms["datasetDigest"]))

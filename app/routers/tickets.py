@@ -10,7 +10,6 @@ from app.schemas.tickets import (
     AuthorizeIn,
     DeclineIn,
     ManualObsIn,
-    ReceiptOut,
     RequestClearanceIn,
     RevisionIn,
     TicketResponse,
@@ -48,13 +47,14 @@ async def claim_manual(
     return TicketResponse.from_ticket(result)
 
 
-@router.post("/{ticket_id}/authorize", response_model=TicketResponse, status_code=202)
+@router.post("/{ticket_id}/authorize", operation_id="authorizeTicket", status_code=202)
 async def authorize_ticket(
     ticket_id: str, body: AuthorizeIn, key: IntentKey, user: Owner, db: Database
-) -> TicketResponse:
+) -> dict:
     result = await service.claim(db, ticket_id, user.scope, user.id, key, body)
     await db.commit()
-    return TicketResponse.from_ticket(result)
+    return dict(operationId=result.id,resourceId=result.id,revision=result.revision,state="PENDING",
+                receiptUrl=f"/api/v1/tickets/{result.id}/receipt")
 
 
 @router.post("/{ticket_id}/decline", response_model=TicketResponse)
@@ -85,7 +85,7 @@ async def request_clearance(
     return TicketResponse.from_ticket(result)
 
 
-@router.get("/{ticket_id}/receipt", operation_id="getTradeReceipt", response_model=ReceiptOut)
-async def get_receipt(ticket_id: str, user: Owner, db: Database) -> ReceiptOut:
+@router.get("/{ticket_id}/receipt", operation_id="getTradeReceipt")
+async def get_receipt(ticket_id: str, user: Owner, db: Database) -> dict:
     from app.services.trade_receipts import receipt
     return await receipt(db, user, ticket_id)

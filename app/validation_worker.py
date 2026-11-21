@@ -1,0 +1,374 @@
+"""One-shot Paper procedure worker. Polling can recover but cannot rearm a consumed ticket."""
+
+import asyncio
+import json
+import logging
+from datetime import UTC, datetime
+from decimal import Decimal as D
+from uuid import UUID
+
+import httpx
+from sqlalchemy import text
+
+from app.brokers import alpaca_paper as p
+from app.brokers import momentum_updates as ws
+from app.config import settings as s
+from app.database import async_session_factory as sessions
+from app.database import engine
+from app.research.decisions import digest
+from app.services.fill_evidence import observed_fills
+from app.services.momentum_pnl import settlement
+from app.services.validation_book import account_sample, first_entry_book
+from app.services.validation_gate import dispatch_once
+from app.services.validation_order_read import reconcile
+
+
+def wire(client, terms):
+    o = terms["order"]
+    from app.services.validation_exit_recovery import POLICY, exact
+
+    if o["exitPolicy"] == POLICY:
+        exact(o)
+    if (
+        o["kind"] != "MECHANICAL"
+        or o["qty"] != 1
+        or o["symbol"] == "AMZN"
+        or o["side"] != "buy"
+        or o["orderClass"] != "bracket"
+        or o["extendedHours"] is not False
+        or o["tif"] != "gtc"
+        or o["exitPolicy"] not in {POLICY, "NATIVE_STOP_TARGET_CANCEL_UNFILLED"}
+        or not 0 < D(o["stop"]) < D(o["limit"]) < D(o["target"])
+        or terms["profile"] != "ALT_MOM_PAPER_VALIDATION_V1"
+        or terms["native"] != s.MOMENTUM_VALIDATION_ACCOUNT_ID
+        or terms["scope"] != s.gate_scope
+        or client != "pv-" + digest(terms)[:40]
+    ):
+        raise ValueError("EXACT_PROBE_TERMS_REQUIRED")
+    return dict(
+        symbol=o["symbol"],
+        qty="1",
+        client_order_id=client,
+        side="buy",
+        type="limit",
+        limit_price=o["limit"],
+        order_class="bracket",
+        time_in_force="gtc",
+        extended_hours=False,
+        take_profit=dict(limit_price=o["target"]),
+        stop_loss=dict(stop_price=o["stop"]),
+    )
+
+
+def enabled():
+    p.configured()
+    if (
+        s.BOT_MODE != "PAPER"
+        or not s.MOMENTUM_VALIDATION_WORKER
+        or s.POSTFILL_PAPER_ENABLED
+        or not s.MOMENTUM_VALIDATION_ACCOUNT_ID
+    ):
+        raise ValueError("DEDICATED_VALIDATION_WORKER_REQUIRED")
+
+
+async def request(method, path, **kw):
+    enabled()
+    async with httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=2) as c:
+        res = await c.request(
+            method,
+            p.PAPER + "/v2/orders" + path,
+            headers={
+                "APCA-API-KEY-ID": s.ALPACA_KEY_ID,
+                "APCA-API-SECRET-KEY": s.ALPACA_SECRET_KEY,
+            },
+            **kw,
+        )
+        res.raise_for_status()
+
+
+def disposition(o, terms, snap):
+    """Corroborate native order IDs and quantities against executions and actual inventory."""
+    b = terms["order"]
+    asset = b["asset"]
+    kids = o.get("legs") or []
+    ids = set()
+    owned = sum(D(r["qty"]) for r in snap["positions"] if r["asset_id"] == asset)
+    fills = {}
+    gross = D(0)
+    for r in [o, *kids]:
+        oid = str(UUID(r["id"]))
+        if oid in ids or r["asset_id"] != asset or r["symbol"] != b["symbol"]:
+            raise ValueError("NATIVE_ORDER_CONFLICT")
+        ids.add(oid)
+        records = [
+            a
+            for a in snap["activities"]
+            if a.get("order_id") == oid and a["activity_type"] == "FILL"
+        ]
+        if D(r["filled_qty"]) or records:
+            _, _, _, gap = observed_fills(r, records)
+            if gap:
+                raise ValueError(gap)
+            for f in records:
+                gross += D(f["qty"]) * D(f["price"]) * (1 if f["side"] == "sell" else -1)
+                fills[f["id"]] = digest([oid, f["qty"], f["price"], f["transaction_time"]])
+    bought = D(o["filled_qty"])
+    sold = sum(D(k["filled_qty"]) for k in kids)
+    work = {r["id"] for r in snap["orders"] if r["asset_id"] == asset}
+    if owned != bought - sold or work - ids or bought > D(b["qty"]):
+        raise ValueError("BROKER_POSITION_CONFLICT")
+    if kids:
+        pair = {k["type"]: k for k in kids}
+        if (
+            len(kids) != 2
+            or set(pair) != {"stop", "limit"}
+            or any(
+                k["side"] != "sell"
+                or k["time_in_force"] != "gtc"
+                or k["extended_hours"] is not False
+                for k in kids
+            )
+            or D(pair["limit"]["limit_price"]) != D(b["target"])
+            or D(pair["stop"]["stop_price"]) != D(b["stop"])
+            or pair["stop"].get("limit_price") is not None
+        ):
+            raise ValueError("BRACKET_TERMS_CONFLICT")
+    terminal = {"filled", "expired", "canceled", "rejected"}
+    covered = bool(
+        owned
+        and o["status"] == "filled"
+        and len(kids) == 2
+        and work == {k["id"] for k in kids}
+        and all(
+            k["status"] in {"new", "partially_filled"} and D(k["qty"]) - D(k["filled_qty"]) == owned
+            for k in kids
+        )
+    )
+    if owned:
+        state = "PROTECTED" if covered else "UNPROTECTED_INCIDENT"
+    elif not work and o["status"] in terminal and all(k["status"] in terminal for k in kids):
+        state = "CLOSED" if bought else "NO_FILL"
+    elif (
+        not bought
+        and o["id"] in work
+        and o["status"] == "new"
+        and len(kids) == 2
+        and all(k["status"] == "held" for k in kids)
+    ):
+        state = "UNFILLED_PARENT"
+    else:
+        state = "RECONCILE"
+    fees = (
+        settlement(
+            dict(
+                scope=terms["scope"], desk=terms["desk"], account=terms["native"], id=digest(terms)
+            ),
+            fills,
+            gross,
+        )
+        if state == "CLOSED"
+        else {}
+    )
+    return dict(
+        state=state,
+        owned=str(owned),
+        covered=str(owned if covered else 0),
+        cash=snap["bookedCash"],
+        executions=fills,
+        grossUsd=str(gross) if state == "CLOSED" else None,
+        **fees,
+    )
+
+
+async def recover(t):
+    from app.services.validation_order_read import lookup
+
+    n = t["native"]
+    i = t["id"]
+    desk = t["desk"]
+    async with sessions.begin() as db:
+        seen = await reconcile(db, desk, n, i)
+    o = await lookup(n, t["client_id"])
+    if (
+        o["id"] != seen["parent"]
+        or o["filled_qty"] != seen["filled"]
+        or o["status"] != seen["state"]
+    ):
+        raise ValueError("ORDER_CHANGED_RECONCILE")
+    from app.services.validation_exit_recovery import POLICY, timed
+
+    if t["terms"]["order"]["exitPolicy"] == POLICY and (
+        D(o["filled_qty"]) or o["status"] in {"canceled", "expired", "rejected", "filled"}
+    ):
+        await timed(t)
+        return
+    snap = await account_sample(n)
+    receipt = disposition(o, t["terms"], snap)
+    async with sessions.begin() as db:
+        stmt = text("""insert into paper_validation_order_reads(ticket,evidence,body)
+            values(:i,:ref,cast(:b as jsonb)) on conflict do nothing returning evidence""")
+        await db.execute(stmt, dict(i=i, ref=digest(receipt), b=json.dumps(receipt)))
+        if receipt["state"] == "UNPROTECTED_INCIDENT":
+            from sqlalchemy.dialects.postgresql import insert
+
+            from app.models.alert import Alert
+
+            await db.execute(
+                insert(Alert)
+                .values(
+                    id=digest([i, "UNPROTECTED"]),
+                    scope=s.gate_scope,
+                    account_id=desk,
+                    severity="CRITICAL",
+                    alert_type="VALIDATION_UNPROTECTED",
+                    message="Validation fill requires immediate protection reconciliation.",
+                )
+                .on_conflict_do_nothing()
+            )
+        if receipt["state"] != "UNFILLED_PARENT" or (
+            datetime.now(UTC) < p.stamp(t["terms"]["order"]["cancelAt"])
+            and t["state"] != "PAPER_TEST_PAUSED"
+        ):
+            return
+        ref = digest([i, o["id"], "CANCEL_UNFILLED"])
+        won = await db.scalar(stmt, dict(i=i, ref=ref, b=json.dumps(dict(cancelIntent=o["id"]))))
+    if won:
+        # Only the authorized, still wholly unfilled parent with held children.
+        # A fill racing the DELETE can affect the group: next pass must verify coverage.
+        fresh = await lookup(n, t["client_id"])
+        if (
+            fresh["id"] == o["id"]
+            and disposition(fresh, t["terms"], await account_sample(n))["state"]
+            == "UNFILLED_PARENT"
+        ):
+            if t["terms"].get("authorizationMode") == "ALT_MOM_STANDING_PAPER_V1":
+                from app.services.standing_probe import cancel_parent
+
+                await cancel_parent(engine, t, request, o["id"])
+            elif "authorizationMode" in t["terms"]:
+                from app.services.paper_auto import cancel_under_fence
+
+                await cancel_under_fence(engine, t, request, o["id"])
+            else:
+                await request("DELETE", "/" + str(UUID(o["id"])))
+
+
+async def cycle():
+    try:
+        await probe_cycle()
+    finally:
+        if s.MOMENTUM_STANDING_PAPER:
+            enabled()
+            from app.services.standing_swing import tick
+
+            async with sessions() as db:
+                desk = await db.scalar(
+                    text("""select desk from standing_sleeves
+                    where scope=:s and native=:n"""),
+                    dict(s=s.gate_scope, n=s.MOMENTUM_VALIDATION_ACCOUNT_ID),
+                )
+            if desk:
+                await tick(desk, s.MOMENTUM_VALIDATION_ACCOUNT_ID)
+
+
+async def probe_cycle():
+    enabled()
+    if s.MOMENTUM_STANDING_PAPER:
+        from app.services.standing_probe import compile_once
+
+        # A denied entry (including expiry or disable) must not suppress exit recovery.
+        try:
+            await compile_once()
+        except ValueError as exc:
+            logging.info("Standing probe entry unavailable: %s", exc)
+    async with sessions() as db:
+        rows = (
+            (
+                await db.execute(
+                    text("""select t.*,g.native,g.state,g.baseline from paper_validation_tickets t
+            join paper_validation_gates g using(scope,desk) where t.scope=:s and g.native=:n
+            and (t.client_id is not null or (not t.revoked and t.expires>now()
+            and g.state='PAPER_TEST_READY' and g.activation=t.activation))"""),
+                    dict(s=s.gate_scope, n=s.MOMENTUM_VALIDATION_ACCOUNT_ID),
+                )
+            )
+            .mappings()
+            .all()
+        )
+    for t in rows:
+        if t["terms"].get("authorizationMode") == "ALT_MOM_STANDING_PAPER_V1":
+            if not s.MOMENTUM_STANDING_PAPER:
+                continue
+        elif (
+            s.MOMENTUM_STANDING_PAPER
+            or ("authorizationMode" in t["terms"]) != s.MOMENTUM_PAPER_AUTO
+        ):
+            continue
+        if t["client_id"]:
+            try:
+                await recover(t)
+            except Exception as exc:
+                from app.services.validation_exit_recovery import POLICY, mark
+
+                if t["terms"]["order"].get("exitPolicy") == POLICY:
+                    await mark(t, dict(state="EXIT_PENDING", reason=type(exc).__name__))
+                raise
+        elif len(rows) == 1 and t["terms"]["order"]["kind"] == "MECHANICAL":
+            gen = None
+
+            def clock():
+                return datetime.now(UTC)
+
+            async def sample():
+                nonlocal gen
+                async with sessions() as db:
+                    book = await first_entry_book(
+                        db,
+                        t["desk"],
+                        t["native"],
+                        t["id"],
+                        t["terms"]["order"],
+                        t["baseline"],
+                        stream=ws.updates,
+                    )
+                gen = book["streamGeneration"]
+                return book
+
+            async def send(cid, terms):
+                if not ws.updates.connected or ws.updates.generation != gen:
+                    raise ValueError("STREAM_CHANGED")
+                await request("POST", "", json=wire(cid, terms))
+
+            await dispatch_once(
+                sessions,
+                engine,
+                t["desk"],
+                t["native"],
+                t["id"],
+                sample=sample,
+                send=send,
+                clock=clock,
+            )
+
+
+async def run():
+    enabled()
+    if s.MOMENTUM_STANDING_PAPER:
+        from app.services.standing_worker_identity import verify
+
+        async with sessions() as db:
+            await verify(db)
+
+    async def loop():
+        while True:
+            try:
+                await cycle()
+            except Exception as e:
+                logging.error("validation reconciliation required: %s", type(e).__name__)
+            await ws.updates.wait(2)
+
+    await asyncio.gather(ws.listen(validation=True), loop())
+
+
+if __name__ == "__main__":
+    asyncio.run(run())

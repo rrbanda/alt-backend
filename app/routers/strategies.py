@@ -1,4 +1,5 @@
 from typing import Annotated
+from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -6,10 +7,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.auth import User, require_auth
 from app.database import get_db
 from app.models.backtest import ResearchTrial
-from app.research import sec_yoy
+from app.services import strategy_catalog
 from app.services import trial_registry as trials
 from app.services.desk_commands import IntentKey, run_command
-from app.services.session_scan import ID, REGISTRY
 
 router = APIRouter(tags=["strategies"])
 Owner = Annotated[User, Depends(require_auth)]
@@ -17,19 +17,27 @@ DB = Annotated[AsyncSession, Depends(get_db)]
 
 
 @router.get("/strategies", operation_id="listStrategies")
-async def list_strategies(user: Owner, cursor: str | None = None):
+async def list_strategies(
+    user: Owner, cursor: str | None = None, holdingHorizon: strategy_catalog.Horizon | None = None
+):
     if cursor is not None:
         raise HTTPException(400, {"error": "INVALID_CURSOR"})
-    return dict(items=[REGISTRY,sec_yoy.REGISTRY], nextCursor=None)
+    return strategy_catalog.discover(holdingHorizon)
 
 
 @router.get("/strategies/{strategy_id}", operation_id="getStrategy")
 async def get_strategy(strategy_id: str, user: Owner):
-    if strategy_id==sec_yoy.ID:
-        return sec_yoy.REGISTRY
-    if strategy_id != ID:
-        raise HTTPException(404, {"error": "STRATEGY_NOT_FOUND"})
-    return REGISTRY
+    for item in strategy_catalog.versions():
+        if strategy_id == item["strategyId"]:
+            return item
+    raise HTTPException(404, {"error": "STRATEGY_NOT_FOUND"})
+
+
+@router.get("/strategies/STRAT-003-ORB/intraday", operation_id="readIexOpeningRangeScan")
+async def day_scan(user: Owner, db: DB, asOf: datetime | None = None):
+    from app.research.day_breakout import scan
+
+    return await scan(db, user.scope, asOf)
 
 
 @router.post("/strategies/{strategy_id}/backtests", operation_id="requestBacktest", status_code=202)
@@ -57,10 +65,11 @@ async def get_backtest(backtest_id: str, user: Owner, db: DB):
 
 @router.get("/strategies/{strategy_id}/reports", operation_id="listResearchReports")
 async def list_research_reports(strategy_id: str, user: Owner, db: DB, cursor: str | None = None):
-    if strategy_id not in {ID,sec_yoy.ID}:
-        raise HTTPException(404, {"error": "STRATEGY_NOT_FOUND"})
-    version=sec_yoy.VERSION if strategy_id==sec_yoy.ID else REGISTRY["version"]
-    q = trials.scoped(user).where(ResearchTrial.state == "COMPLETE",ResearchTrial.terms["strategyVersion"].as_string()==version)
+    version = (await get_strategy(strategy_id, user))["version"]
+    q = trials.scoped(user).where(
+        ResearchTrial.state == "COMPLETE",
+        ResearchTrial.terms["strategyVersion"].as_string() == version,
+    )
     if cursor is not None:
         if not await db.scalar(q.where(ResearchTrial.id == cursor)):
             raise HTTPException(400, {"error": "INVALID_CURSOR"})
@@ -90,6 +99,9 @@ async def get_trial_trace(backtest_id: str, user: Owner, db: DB):
     )
     if not row or not row.trace:
         raise HTTPException(404, {"error": "TRIAL_TRACE_NOT_FOUND"})
-    if "registration" in row.terms:
+    if (
+        "registration" in row.terms
+        or row.trace.get("evidenceKind") != "SYNTHETIC_NAUTILUS_SIMULATION"
+    ):
         raise HTTPException(409, {"error": "READ_REGISTERED_WINDOW_REPORT"})
     return row.trace

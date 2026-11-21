@@ -20,6 +20,7 @@ from app.research.decisions import Frozen, MarketEvent, Ref, digest, setup
 
 ID = "STRAT-001-PEAD"
 VERSION = "STRAT-001-PEAD.reference-v1"
+MOMENTUM = "ALT-MOM-01.1.0.0"
 ET = ZoneInfo("America/New_York")
 REGISTRY = dict(
     strategyId=ID,
@@ -113,7 +114,7 @@ def evaluate_batch(batch, snapshot, scope, mode):
             if reasons:
                 continue
             sid = digest([scope, mode, VERSION, snapshot, event.instrument])
-            refs = [event.sourceRef, snapshot]
+            refs = [event.sourceRef, snapshot, "event:"+digest([VERSION,event.instrument,event.releaseAt.astimezone(UTC).isoformat()])]
             ref = ev["referenceClose"]
             close = event.bars[-1].close
             conditions = [
@@ -170,11 +171,16 @@ def evaluate_batch(batch, snapshot, scope, mode):
 
 async def scan(db, user, body):
     mode = settings.TRADING_MODE.value
-    if body.strategyVersion == sec_yoy.VERSION:
+    if body.strategyVersion in {sec_yoy.VERSION,sec_yoy.BASIC_VERSION}:
+        from app.services.sec_feed import scan_payload
+        payload=await scan_payload(db,user.scope,mode,body.session)
         selections, evidence, count, reasons = await run_in_threadpool(
-            sec_yoy.scan, body.session, user.scope, mode
+            sec_yoy.scan_bytes, body.session, user.scope, mode, payload,body.strategyVersion
         )
         incomplete = True
+    elif body.strategyVersion == MOMENTUM:
+        from app.services.momentum_archive import selections_for
+        selections,evidence,count,reasons,incomplete=await run_in_threadpool(selections_for,body.session)
     elif body.strategyVersion == VERSION:
         batch, snapshot = await run_in_threadpool(load, body.session)
         selections, evidence, incomplete = await run_in_threadpool(
@@ -198,6 +204,9 @@ async def scan(db, user, body):
         matched=len(selections),
         reasonCodes=reasons,
     )
+    if body.strategyVersion in {sec_yoy.VERSION, sec_yoy.BASIC_VERSION}:
+        from app.services.issuer_coverage import observed
+        result["issuerCoverage"] = await observed(db,user.scope,mode,body.session,now)
     db.add(
         DeskScan(
             id=id,

@@ -12,6 +12,7 @@ from sqlalchemy import (
     Numeric,
     String,
     Text,
+    UniqueConstraint,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -32,7 +33,7 @@ class Strategy(Base):
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     name: Mapped[str] = mapped_column(String(128), nullable=False)
-    version: Mapped[str] = mapped_column(String(32), nullable=False)
+    version: Mapped[str] = mapped_column(String(128), nullable=False)
     description: Mapped[str] = mapped_column(Text, nullable=False, default="")
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="RESEARCH_ONLY")
     created_at: Mapped[datetime] = mapped_column(
@@ -65,6 +66,7 @@ class ScanRun(Base):
 class Signal(Base):
     __tablename__ = "signals"
     __table_args__ = (
+        CheckConstraint("sue IS NOT NULL OR session_window='ORB_RANGE_STOP_15M_V1'",name="ck_sue_except_day_breakout"),
         CheckConstraint(
             "eligibility_status IN ('ELIGIBLE','INELIGIBLE','ENTRY_GAP_EXCEEDED',"
             "'DATA_UNAVAILABLE','INSUFFICIENT_HISTORY','PRE_ANNOUNCEMENT')",
@@ -78,7 +80,7 @@ class Signal(Base):
     )
     instrument_id: Mapped[str] = mapped_column(String(128), nullable=False)
     display_ticker: Mapped[str] = mapped_column(String(32), nullable=False)
-    sue: Mapped[object] = mapped_column(_NUMERIC, nullable=False)  # unit: std devs
+    sue: Mapped[object | None] = mapped_column(_NUMERIC, nullable=True)  # std devs; not applicable to DAY ORB
     entry_reference_price: Mapped[object] = mapped_column(
         _NUMERIC, nullable=False
     )  # unit: USD/share
@@ -99,3 +101,36 @@ class DeskScan(Base):
     result: Mapped[dict] = mapped_column(JSON)
     selections: Mapped[list] = mapped_column(JSON)
     evidence: Mapped[dict] = mapped_column(JSON)
+
+
+class StrategyActivation(Base):
+    __tablename__ = "strategy_activations"
+    __table_args__ = (
+        UniqueConstraint("scope", "actor", "mode", "account_id", name="uq_activation_account"),
+    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    scope: Mapped[str] = mapped_column(String(256))
+    actor: Mapped[str] = mapped_column(String(256))
+    mode: Mapped[str] = mapped_column(String(8))
+    account_id: Mapped[str] = mapped_column(ForeignKey("accounts.id"))
+    version: Mapped[str] = mapped_column(String(128))
+    revision: Mapped[int] = mapped_column()
+    active: Mapped[bool] = mapped_column()
+    requested_limits: Mapped[dict | None] = mapped_column(JSON)
+    signed_grant: Mapped[dict | None] = mapped_column(JSON)
+    next_check: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
+class ActivationRun(Base):
+    __tablename__ = "activation_runs"
+    __table_args__ = (
+        UniqueConstraint("activation_id", "revision", "session", name="uq_activation_slot"),
+    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    activation_id: Mapped[str] = mapped_column(ForeignKey("strategy_activations.id"), index=True)
+    version:Mapped[str]=mapped_column(String(128))
+    revision: Mapped[int] = mapped_column()
+    session: Mapped[date] = mapped_column(Date)
+    observed: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    scan_id: Mapped[str | None] = mapped_column(ForeignKey("desk_scans.id"))
+    result: Mapped[dict] = mapped_column(JSON)

@@ -4,6 +4,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 
 from sqlalchemy import (
+    JSON,
     CheckConstraint,
     DateTime,
     ForeignKey,
@@ -38,7 +39,7 @@ class Ticket(Base):
     signal_id: Mapped[str | None] = mapped_column(
         ForeignKey("signals.id", ondelete="RESTRICT"), nullable=True
     )
-    strategy_version: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    strategy_version: Mapped[str | None] = mapped_column(String(128), nullable=True)
     instrument_id: Mapped[str] = mapped_column(String(128), nullable=False)
     display_ticker: Mapped[str] = mapped_column(String(32), nullable=False)
     channel: Mapped[str | None] = mapped_column(String(16), nullable=True)
@@ -49,6 +50,13 @@ class Ticket(Base):
     revision: Mapped[int] = mapped_column(server_default="1")
     mode: Mapped[str | None] = mapped_column(String(16))
     policy_version: Mapped[str | None] = mapped_column(String(64))
+    protection_policy: Mapped[str | None] = mapped_column(String(32))
+    quote_policy: Mapped[str | None] = mapped_column(String(32))
+    qualification_digest: Mapped[str | None] = mapped_column(String(64))
+    day_candidate: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
+    inventory_digest: Mapped[str | None] = mapped_column(String(64))
+    broker_balance_terms: Mapped[str | None] = mapped_column(Text)
+    conformance_fee_usd: Mapped[Decimal | None] = mapped_column(_NUMERIC)
     entry_tif: Mapped[str | None] = mapped_column(String(8))
     stop_tif: Mapped[str | None] = mapped_column(String(8))
     # Only a trusted issuer may freeze the digest and certify its evidence interval.
