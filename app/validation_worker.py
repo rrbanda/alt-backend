@@ -63,7 +63,9 @@ def wire(client, terms):
 def enabled():
     p.configured()
     if (
-        not s.MOMENTUM_STANDING_PAPER or s.MOMENTUM_PAPER_AUTO or s.BOT_MODE != "PAPER"
+        not s.MOMENTUM_STANDING_PAPER
+        or s.MOMENTUM_PAPER_AUTO
+        or s.BOT_MODE != "PAPER"
         or not s.MOMENTUM_VALIDATION_WORKER
         or s.POSTFILL_PAPER_ENABLED
         or not s.MOMENTUM_VALIDATION_ACCOUNT_ID
@@ -73,6 +75,13 @@ def enabled():
 
 async def request(method, path, **kw):
     enabled()
+    from app.services.incident_journal import handoff
+
+    with handoff():
+        await _request(method, path, **kw)
+
+
+async def _request(method, path, **kw):
     async with httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=2) as c:
         res = await c.request(
             method,
@@ -350,8 +359,11 @@ async def run():
             await verify(db)
 
     async def loop():
+        from app.services.momentum_incident import flush
+
         while True:
             try:
+                await flush(sessions)
                 await cycle()
             except Exception as e:
                 logging.error("validation reconciliation required: %s", type(e).__name__)
