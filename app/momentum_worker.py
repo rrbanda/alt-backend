@@ -18,7 +18,8 @@ from app.research import alt_mom as m
 from app.research.decisions import digest
 from app.services import bracket_certification as cert
 from app.services.momentum_lifecycle import next_step
-from app.services.momentum_incident import incident
+from app.services.momentum_incident import latch
+from sqlalchemy.exc import SQLAlchemyError
 from app.services.ticket_service import locked_gate
 
 VERSION = "ALT-MOM-01.1.0.0"
@@ -247,7 +248,8 @@ async def cycle(
                 "BRACKET_PARTIAL_UNPROTECTED",
                 "BRACKET_CONTINGENCY_UNKNOWN",
             }:
-                await incident(db, ctx, "MOM_" + state)
+                await latch(ctx, "MOM_" + state, sessions)
+                return
             if not cmd:
                 return
             if p["groupMode"] == cert.EXECUTION and gate != "OPEN":
@@ -255,7 +257,7 @@ async def cycle(
             if (not standing and cmd["kind"] == "ENTRY" and gate != "OPEN") or not await allowed(
                 db, current, cmd["kind"]
             ):
-                await incident(db, ctx, "MOM_AUTHORITY_REQUIRED")
+                await latch(ctx, "MOM_AUTHORITY_REQUIRED", sessions)
                 return
             durable = dict(cmd)
             if cmd.get("purpose") == "GROW":
@@ -350,8 +352,10 @@ async def cycle(
         HTTPException,
         httpx.HTTPError,
         TimeoutError,
+        SQLAlchemyError,
     ):
+        # Record before the first recovery DB call, including when Postgres is down.
+        await latch(ctx, "MOM_BROKER_STATE_UNKNOWN", sessions)
         async with sessions.begin() as db:
             current = await db.get(Position, ident, with_for_update=True)
             current.state = "RECONCILE"
-            await incident(db, ctx, "MOM_BROKER_STATE_UNKNOWN")
