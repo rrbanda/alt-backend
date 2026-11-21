@@ -45,8 +45,12 @@ class Confirm(BaseModel):
 
 
 async def preview(db, user, plan, body):
+    return await preview_account(db,user,plan.account_id,body)
+
+
+async def preview_account(db,user,account_id,body):
     doc = await db.scalar(select(SourceDocument).where(SourceDocument.id == body.sourceRef,
-                                                        SourceDocument.account_id == plan.account_id))
+                                                        SourceDocument.account_id == account_id))
     if doc is None:
         raise HTTPException(404, {"error": "SOURCE_NOT_FOUND"})
     if (doc.digest != body.sourceDigest or doc.kind != "STATEMENT" or
@@ -70,18 +74,18 @@ async def preview(db, user, plan, body):
         observed = datetime.combine(doc.source_date, time.min, ZoneInfo(body.timezone))
         if observed > datetime.now(UTC):
             raise ValueError()
-        snapshot = await book_service.stage_import(db, user.scope, plan.account_id,
+        snapshot = await book_service.stage_import(db, user.scope, account_id,
                 "PARTICIPANT_JSON", doc.digest, body.kind, observed,
                 book_service._number(body.controlTotalUsd), rows)
     except (KeyError, TypeError, ValueError, ZoneInfoNotFoundError, ValidationError):
         raise HTTPException(422, {"error": "STATEMENT_TERMS_OR_CONTROL_TOTAL_INVALID"}) from None
     prior = await db.scalar(select(BookSnapshot).where(BookSnapshot.scope == user.scope,
-        BookSnapshot.account_id == plan.account_id, BookSnapshot.matched.is_(True),
+        BookSnapshot.account_id == account_id, BookSnapshot.matched.is_(True),
         BookSnapshot.superseded_by.is_(None)))
     if (prior.id if prior else None) != body.baseSnapshotId:
         raise HTTPException(409, {"error": "BASE_SNAPSHOT_CHANGED"})
     prior_rows = (await db.scalars(select(Holding.instrument_id).where(Holding.scope == user.scope,
-        Holding.account_id == plan.account_id, Holding.source_id == prior.id))).all() if prior else []
+        Holding.account_id == account_id, Holding.source_id == prior.id))).all() if prior else []
     ids = {r.fundId for r in body.rows}
     terms = await db.get(ImportTerms, snapshot.id)
     if terms and (terms.source_ref != doc.id or terms.base != body.baseSnapshotId):

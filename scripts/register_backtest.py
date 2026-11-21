@@ -62,7 +62,7 @@ async def main() -> None:
     study = Study(
         studyId=study_id,
         strategyVersion=SEC_VERSION,
-        parameterDigest=digest(EVENT_POLICY),
+        parameterDigest=manifest.get("parameterDigest",digest(EVENT_POLICY)),
         sourceEvidenceRef=args.source_ref,
         windows=windows,
     )

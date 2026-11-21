@@ -25,10 +25,21 @@ from app.schemas.accounts import (
     TaxLotOut,
 )
 from app.services import account_service
+from app.services import statement_intake as intake
 from app.services.audit import append_audit_event
 from app.services.desk_commands import IntentKey, run_command
 
 router = APIRouter(prefix="/accounts", tags=["accounts"])
+
+
+@router.post("/{account_id}/imports",status_code=201,operation_id="stageAccountImport")
+async def stage_import(account_id:str,body:intake.PlanImport,key:IntentKey,user:User=Depends(require_auth),
+                       db:AsyncSession=Depends(get_db)):
+    account=await account_service.require_account(db,account_id,user.scope)
+    if account.disconnected_at or account.type not in {"IRA_ROTH","IRA_TRADITIONAL","TAXABLE"}:
+        raise HTTPException(409,{"error":"ACTIVE_BROKERAGE_OR_IRA_REQUIRED"})
+    return await run_command(db,user,"stageAccountImport",account_id,key,body.model_dump(mode="json"),
+                             lambda:intake.preview_account(db,user,account_id,body))
 
 
 def view(a: Account) -> AccountOut:

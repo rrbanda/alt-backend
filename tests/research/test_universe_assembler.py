@@ -38,17 +38,26 @@ def _make_filing(accession: str, cik: str = "0000320193", filed: str = "2024-02-
 
 def test_pilot_accessions_are_excluded():
     """The four pilot accessions must be in EXCLUDED_ACCESSIONS."""
-    for acc in [
-        "0000320193-25-000057",
-        "0000789019-25-000012",
-        "0001652044-25-000038",
-        "0001018724-25-000025",
-    ]:
-        assert acc in EXCLUDED_ACCESSIONS, f"Pilot accession {acc} not excluded"
+    for source in ["examples/data/sec-yoy/2025-05-02.json","examples/data/sec-study/issuers-2025q1.json"]:
+        for filing in json.loads(Path(source).read_bytes())["filings"]:
+            assert filing["accession"] in EXCLUDED_ACCESSIONS
 
 
 def test_non_pilot_accession_not_excluded():
     assert "0000320193-24-000011" not in EXCLUDED_ACCESSIONS
+
+
+async def test_native_companyfacts_accn_fiscal_quarter_and_dropped_pilot():
+    import httpx
+    from app.research.sec_universe import fetch_eps_filings
+    row=dict(form="10-Q",fp="Q2",filed="2024-05-03",start="2023-12-31",end="2024-03-30",
+             val=1.53,accn="0000320193-24-000069")
+    facts=[row,row|dict(start="2023-01-01",end="2023-04-01",val=1.52)]
+    payload={"facts":{"us-gaap":{"EarningsPerShareDiluted":{"units":{"USD/shares":
+            facts+[r|{"accn":"0000320193-25-000057"} for r in facts]}}}}}
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _:httpx.Response(200,json=payload))) as client:
+        rows=await fetch_eps_filings(client,"0000320193","AAPL",date(2024,1,1),date(2024,12,31))
+    assert [(r.accession,r.quarter) for r in rows]==[(row["accn"],"Q2")]
 
 
 def test_load_sp500_ciks_returns_dict():

@@ -1,0 +1,558 @@
+"""AR-004: replay the original standing sleeve, using only observed account minutes.
+
+The append-only observation store is independent of grants and of ordinary risk
+snapshots. Capturing a minute requires no strategy or mechanical authorization.
+"""
+
+from datetime import UTC, datetime, time, timedelta
+from decimal import Decimal as D
+
+from sqlalchemy import select, text
+from sqlalchemy.dialects.postgresql import insert
+
+from app.brokers import alpaca_paper as paper
+from app.config import settings
+from app.database import async_session_factory
+from app.models.mandate import Mandate
+from app.models.momentum_risk import MomentumRiskRead as Raw
+from app.models.momentum_worker import MomentumRunPosition as Position
+from app.models.momentum_worker import MomentumWrite
+from app.models.risk import RiskSnapshot
+from app.research import alt_mom as m
+from app.research.decisions import digest
+from app.services import standing_grant as grant
+from app.services import standing_swing as swing
+from app.services.momentum_pnl import settlement
+from app.services import free_paper
+from app.services.sleeve_reservations import reservation_breakdown
+from app.services.validation_book import account_sample
+
+MIN = timedelta(minutes=1)
+
+
+def minute(at):
+    return at.astimezone(UTC).replace(second=0, microsecond=0)
+
+
+def expected(began, until):
+    result = set()
+    first = began.astimezone(m.ET).date()
+    last = until.astimezone(m.ET).date()
+    for day, close in m.schedule(first, last).items():
+        if first <= day <= last:
+            start = max(minute(began), datetime.combine(day, time(9, 30), m.ET).astimezone(UTC))
+            while start < close and start <= until:
+                result.add(start)
+                start += MIN
+    return result
+
+
+def raw_sample(snap, base, now):
+    at = snap["at"]
+    if (
+        snap["reconciled"] is not True
+        or not now - timedelta(seconds=5) <= snap["start"] <= at <= now
+        or minute(at) != minute(snap["start"])
+        or at < paper.stamp(base["at"])
+    ):
+        raise ValueError("SLEEVE_MINUTE_SAMPLE_STALE")
+    return dict(
+        baselineRef=digest(base),
+        native=snap["native"],
+        at=at.isoformat(),
+        holdings={
+            p["asset_id"]: [p["symbol"], str(p["qty"]), str(p["market_value"])]
+            for p in snap["positions"]
+        },
+        bookRef=swing.native_ref(snap),
+        activityRef=digest(sorted([r["id"], digest(r)] for r in snap["activities"])),
+    )
+
+
+def raw_id(scope, desk, native, base, at):
+    return digest(["STANDING_MINUTE_V1", scope, desk, native, digest(base), minute(at).isoformat()])
+
+
+async def baseline(db, desk, native):
+    base = await db.scalar(
+        text("""select baseline from standing_sleeves
+            where scope=:s and desk=:d and native=:n"""),
+        dict(s=settings.gate_scope, d=desk, n=native),
+    )
+    if not base or D(base["allocation"]) != 25000:
+        raise ValueError("ORIGINAL_SLEEVE_REQUIRED")
+    return base
+
+
+async def capture(
+    desk,
+    native,
+    *,
+    sessions=async_session_factory,
+    clock=lambda: datetime.now(UTC),
+    sample=account_sample,
+):
+    swing.worker_binding(native)
+    scope = settings.gate_scope
+    now = clock()
+    loc = now.astimezone(m.ET)
+    close = m.schedule(loc.date(), loc.date()).get(loc.date())
+    if not close or not datetime.combine(loc.date(), time(9, 30), m.ET) <= now < close:
+        return None
+    async with sessions() as db:
+        base = await baseline(db, desk, native)
+        ident = raw_id(scope, desk, native, base, now)
+        if await db.get(Raw, ident) and (loc.hour, loc.minute) != (9, 45):
+            return None
+    snap = await sample(native)
+    if snap["native"] != native:
+        raise ValueError("SLEEVE_MINUTE_BINDING_CHANGED")
+    body = raw_sample(snap, base, clock())
+    if minute(snap["at"]) != minute(now):
+        raise ValueError("SLEEVE_MINUTE_ROLLED")
+    async with sessions.begin() as db:
+        await db.execute(
+            insert(Raw)
+            .values(id=ident, scope=scope + ":standing-minutes", account_id=desk, body=body)
+            .on_conflict_do_nothing()
+        )
+    return snap
+
+
+def executions(snap, lot, began):
+    """Reconcile every journaled execution ID/hash against the independent activity page."""
+    receipts = lot["executions"]
+    found = []
+    for r in snap["activities"]:
+        if r["activity_type"] != "FILL" or r["id"] not in receipts:
+            continue
+        at = paper.stamp(r["transaction_time"])
+        side = r["side"]
+        qty, px = D(r["qty"]), D(r["price"])
+        if (
+            not began <= at <= snap["at"]
+            or side not in {"buy", "sell"}
+            or qty <= 0
+            or qty != int(qty)
+            or px <= 0
+            or r["symbol"] != lot["symbol"]
+            or r["order_id"] not in lot["ids"]
+            or digest([r["order_id"], str(r["qty"]), str(r["price"]), r["transaction_time"]])
+            != receipts[r["id"]]
+        ):
+            raise ValueError("SLEEVE_EXECUTION_CONFLICT")
+        found.append((at, r["id"], qty if side == "buy" else -qty, px))
+    if len(found) != len(receipts) or not found:
+        raise ValueError("SLEEVE_EXECUTION_MISSING")
+    return sorted(found)
+
+
+def replay(base, history, snap, lots):
+    """Revalue native inventory at each known minute. Fees must be statement-backed.
+
+    Until the final execution, an aggregate statement does not date individual
+    fee debits: use gross for the peak and net of the *entire* fee for downside.
+    """
+    began = paper.stamp(base["at"])
+    now = snap["at"]
+    if set(minute(paper.stamp(r["at"])) for r in history) != expected(began, now):
+        raise ValueError("INCOMPLETE_STANDING_SLEEVE_MINUTES")
+    rows = sorted(history, key=lambda r: paper.stamp(r["at"]))
+    used = set()
+    symbols = set()
+    for lot in lots:
+        ids = set(lot["executions"])
+        if used & ids or lot["asset"] in base["externalAssets"] or lot["symbol"] == "AMZN":
+            raise ValueError("AMBIGUOUS_SLEEVE_OWNERSHIP")
+        used.update(ids)
+        symbols.add(lot["symbol"])
+        lot["events"] = executions(snap, lot, began)
+        balance = D(0)
+        for _, _, n, _ in lot["events"]:
+            balance += n
+            if balance < 0:
+                raise ValueError("SLEEVE_SHORT_OR_AMBIGUOUS_EXECUTION")
+        gross = -sum(n * px for _, _, n, px in lot["events"])
+        if (
+            balance != lot["owned"]
+            or (not balance and gross != D(lot["gross"]))
+            or not lot["feeRef"]
+            or not D(lot["fee"]).is_finite()
+            or D(lot["fee"]) < 0
+        ):
+            raise ValueError("SLEEVE_CASHFLOW_OR_FEE_CONFLICT")
+    for r in snap["activities"]:
+        if r.get("symbol") not in symbols:
+            continue
+        if r["activity_type"] == "FILL":
+            if paper.stamp(r["transaction_time"]) >= began and r["id"] not in used:
+                raise ValueError("FOREIGN_EXECUTION_IN_SLEEVE_ASSET")
+        elif r["activity_type"] not in {"FEE", "FEE_TAF", "FEE_REG"} and r.get(
+            "date", "9999"
+        ) >= str(began.date()):
+            raise ValueError("UNATTRIBUTED_SLEEVE_ACTIVITY")
+    start = peak = last_hi = D(base["allocation"])
+    day = None
+    daily = latched = False
+    for r in rows:
+        at = paper.stamp(r["at"])
+        if (
+            r["baselineRef"] != digest(base)
+            or r["native"] != snap["native"]
+            or not began <= at <= now
+        ):
+            raise ValueError("SLEEVE_MINUTE_LINEAGE_CHANGED")
+        current = at.astimezone(m.ET).date()
+        if day != current:
+            start = last_hi
+            daily = False
+            day = current
+        cash = D(base["allocation"])
+        fee_uncertain = D(0)
+        quantities = {}
+        for lot in lots:
+            fills = [e for e in lot["events"] if e[0] <= at]
+            if not fills:
+                continue
+            n = sum(e[2] for e in fills)
+            cash -= sum(e[2] * e[3] for e in fills) + D(lot["fee"])
+            if n or lot.get("costPending"):
+                fee_uncertain += D(lot["fee"])
+            asset = lot["asset"]
+            quantities[asset] = quantities.get(asset, D(0)) + n
+        equity = cash
+        for asset, n in quantities.items():
+            pos = r["holdings"].get(asset)
+            if n != (D(pos[1]) if pos else 0):
+                raise ValueError("HISTORICAL_SLEEVE_HOLDINGS_MISMATCH")
+            if n:
+                if D(pos[2]) <= 0:
+                    raise ValueError("HISTORICAL_SLEEVE_VALUE_UNKNOWN")
+                equity += D(pos[2])
+        last_hi = equity + fee_uncertain
+        peak = max(peak, last_hi)
+        daily |= equity <= start * D(".98")
+        latched |= equity <= peak * D(".92")
+    # Today's sale proceeds are not spendable. This is only an extra hold,
+    # not a certification of the broker account's cash settlement.
+    unsettled = sum(
+        (
+            -n * px
+            for lot in lots
+            for at, _, n, px in lot["events"]
+            if n < 0 and at.astimezone(m.ET).date() == now.astimezone(m.ET).date()
+        ),
+        D(0),
+    )
+    return dict(
+        equity=str(equity),
+        sessionStartEquity=str(start),
+        peakEquity=str(peak),
+        freeSleeveCash=str(cash - unsettled),
+        dailyLossPaused=daily,
+        drawdownLatched=latched,
+    )
+
+
+async def portfolio(db, desk, native, proof, snap, base, *, free=False):
+    scope = settings.gate_scope
+    pair = (
+        (
+            await db.execute(
+                text("""select t.terms,s.body from standing_probes p
+        join paper_validation_tickets t on p.ticket=t.id
+        join standing_probe_samples s on s.ticket=t.id
+        where p.native=:n and t.scope=:s and t.desk=:d order by seq desc limit 1"""),
+                dict(n=native, s=scope, d=desk),
+            )
+        )
+        .mappings()
+        .one()
+    )
+    b = pair["body"]
+    pending = free and b["state"] == "FLAT_FEES_PENDING"
+    if b["state"] != "CLOSED_RECONCILED" and not pending:
+        raise ValueError("MECHANICAL_FINAL_COSTS_REQUIRED")
+    order = pair["terms"]["order"]
+    lots = [
+        dict(
+            asset=order["asset"],
+            symbol=order["symbol"],
+            owned=D(0),
+            ids=b["nativeIds"],
+            executions=b["executions"],
+            gross=b["grossUsd"],
+            fee=free_paper.conservative_cost(snap, base, order["feeBound"])
+            if pending
+            else b["feesUsd"],
+            feeRef=free_paper.VERSION if pending else b["feeEvidenceRef"],
+            costPending=pending,
+        )
+    ]
+    md = await db.scalar(
+        select(Mandate)
+        .where(Mandate.scope == scope + (":standing-free-v2" if free else ":standing-sleeve"))
+        .order_by(Mandate.revision.desc())
+        .limit(1)
+    )
+    if (
+        not md
+        or md.confirmed_by != settings.OWNER_SUBJECT
+        or md.desk_terms.get("instrumentTermsPolicy")
+        != (free_paper.VERSION if free else grant.DESK_TERMS["instrumentTermsPolicy"])
+        or D(md.desk_terms["cashReserveUsd"]) != 0
+    ):
+        raise ValueError("SLEEVE_SECTORS_UNKNOWN")
+    sectors = {}
+    occupied_terms = {}
+    all_pos = (
+        await db.scalars(
+            select(Position).where(
+                Position.scope == scope,
+                Position.account_id == desk,
+                Position.terms["plan"]["groupMode"].as_string() == swing.STANDING,
+            )
+        )
+    ).all()
+    prior = []
+    held = []
+    heat = D(0)
+    reserved = D(0)
+    owned_orders = set()
+    for x in all_pos:
+        o = x.observation or {}
+        p = x.terms["plan"]
+        if free and p["underwriting"].get("feePolicy") != free_paper.VERSION:
+            raise ValueError("MIXED_SLEEVE_POLICY")
+        prior.append([x.id, x.state, x.observation])
+        if x.state == "ENTRY_SKIPPED" or (
+            x.state == "CLOSED"
+            and o.get("filled") == "0"
+            and o.get("owned") == 0
+            and o.get("executions") == {}
+            and o.get("workingIds") == []
+        ):
+            continue
+        if (
+            x.state not in {"CLOSED", "PROTECTED", "AUTHORIZED", "ENTRY_WORKING"}
+            or p["account"] != native
+        ):
+            raise ValueError("STANDING_PRIOR_COMMITMENT_UNRESOLVED")
+        n = D(str(o.get("owned", 0)))
+        ids = set(o.get("nativeOrders", {}).values())
+        ids.update(k for legs in o.get("nativeChildren", {}).values() for k in legs)
+        claim = await db.scalar(
+            select(MomentumWrite.id).where(
+                MomentumWrite.position_id == x.id,
+                MomentumWrite.command["kind"].as_string() == "ENTRY",
+            )
+        )
+        parent = o.get("entryParent")
+        if (
+            not parent
+            and (claim or x.state != "AUTHORIZED")
+            or parent
+            and (parent["client_order_id"] != claim or o["nativeOrders"].get(claim) != parent["id"])
+        ):
+            raise ValueError("SLEEVE_PARENT_BINDING_UNKNOWN")
+        execution_ids = o.get("executions", {})
+        fills = [
+            f
+            for f in snap["activities"]
+            if f["activity_type"] == "FILL" and f["id"] in execution_ids
+        ]
+        debit = reservation_breakdown(
+            p,
+            parent,
+            [f for f in fills if f["side"] == "buy"],
+            sold_qty=sum(D(f["qty"]) for f in fills if f["side"] == "sell"),
+        )
+        if (
+            debit["ownedQty"] != n
+            or len(fills) != len(execution_ids)
+            or x.state not in {"CLOSED", "AUTHORIZED"}
+            and not snap["start"] - timedelta(seconds=15) <= paper.stamp(o["at"]) <= snap["at"]
+        ):
+            raise ValueError("SLEEVE_PRIOR_EXECUTIONS_OR_OBSERVATION_CHANGED")
+        if debit["reservedQty"]:
+            reserved += debit["reservedCash"]
+            heat += debit["reservedRisk"]
+            sector = p["underwriting"]["sector"]
+            if not p["underwriting"]["sectorRef"]:
+                raise ValueError("SLEEVE_SECTORS_UNKNOWN")
+            sectors.setdefault(sector, D(0))
+            sectors[sector] += debit["reservedQty"] * D(p["limit"])
+            occupied_terms[p["asset"]] = dict(symbol=p["symbol"], sector=sector)
+        if x.state in {"AUTHORIZED", "ENTRY_WORKING"}:
+            if n or fills or p["asset"] in held or p["asset"] in snap["externalAssets"]:
+                raise ValueError("SLEEVE_PENDING_OWNERSHIP_CHANGED")
+            if parent:
+                native_rows = [r for r in snap["orders"] if r["asset_id"] == p["asset"]]
+                match = [r for r in native_rows if r["id"] == parent["id"]]
+                if (
+                    len(match) != 1
+                    or any(match[0].get(k) != v for k, v in parent.items())
+                    or any(
+                        r["id"] not in ids
+                        or (
+                            r["id"] != parent["id"]
+                            and (r["status"] != "held" or r["side"] != "sell")
+                        )
+                        for r in native_rows
+                    )
+                ):
+                    raise ValueError("SLEEVE_WORKING_PARENT_OR_CONTINGENCIES_CHANGED")
+                owned_orders.update(r["id"] for r in native_rows)
+            held.append(p["asset"])
+            continue
+        cost_pending = False
+        if x.state == "CLOSED":
+            if (
+                n
+                or o["workingIds"]
+                or (not free and (o.get("realizedNetUsd") is None or not o.get("feeEvidenceRef")))
+            ):
+                raise ValueError("STANDING_ACTUAL_FINAL_FEES_REQUIRED")
+            if free and o.get("realizedNetUsd") is None and not o.get("feeEvidenceRef"):
+                fee, fee_ref = (
+                    free_paper.conservative_cost(snap, base, p["feeBoundUsd"]),
+                    free_paper.VERSION,
+                )
+                cost_pending = True
+            elif D(o["realizedGrossUsd"]) - D(o["feesUsd"]) != D(o["realizedNetUsd"]):
+                raise ValueError("STANDING_FINAL_ACCOUNTING_CHANGED")
+            else:
+                fee, fee_ref = o["feesUsd"], o["feeEvidenceRef"]
+        else:
+            asset = p["asset"]
+            native_orders = [r for r in snap["orders"] if r["asset_id"] == asset]
+            if debit["reservedQty"]:
+                parents = [r for r in native_orders if r["id"] == parent["id"]]
+                if len(parents) != 1 or any(parents[0].get(k) != v for k, v in parent.items()):
+                    raise ValueError("SLEEVE_PARTIAL_PARENT_CHANGED")
+                owned_orders.add(parent["id"])
+            legs = [r for r in native_orders if r["id"] != parent["id"]]
+            tp = [r for r in legs if r["type"] == "limit"]
+            sl = [r for r in legs if r["type"] == "stop"]
+            if (
+                asset in held
+                or n <= 0
+                or n != D(str(o["protected"]))
+                or len(legs) != 2
+                or len(tp) != 1
+                or len(sl) != 1
+                or set(o["workingIds"]) != {r["id"] for r in native_orders}
+                or not set(o["workingIds"]) <= ids
+                or any(
+                    r["symbol"] != p["symbol"]
+                    or r["side"] != "sell"
+                    or r["time_in_force"] != "gtc"
+                    or r["extended_hours"] is not False
+                    or r["status"] != "new"
+                    or D(r["qty"]) != n
+                    or D(r["filled_qty"]) != 0
+                    for r in legs
+                )
+                or sl[0].get("limit_price") is not None
+                or D(sl[0]["stop_price"]) != D(p["stop"])
+                or D(tp[0]["limit_price"]) != D(p["target"])
+            ):
+                raise ValueError("STANDING_NATIVE_COVERAGE_CHANGED")
+            fee_obs = settlement(p, o["executions"], "0")
+            if free and not fee_obs["feeEvidenceRef"]:
+                fee, fee_ref = (
+                    free_paper.conservative_cost(snap, base, p["feeBoundUsd"]),
+                    free_paper.VERSION,
+                )
+                cost_pending = True
+            elif not fee_obs["feeEvidenceRef"]:
+                raise ValueError("STANDING_ACTUAL_OPEN_FEES_REQUIRED")
+            else:
+                fee, fee_ref = fee_obs["feesUsd"], fee_obs["feeEvidenceRef"]
+            pos = [r for r in snap["positions"] if r["asset_id"] == asset]
+            if len(pos) != 1 or D(pos[0]["qty"]) != n or pos[0]["symbol"] != p["symbol"]:
+                raise ValueError("STANDING_NATIVE_POSITION_CHANGED")
+            held.append(asset)
+            owned_orders.update(o["workingIds"])
+            v = D(pos[0]["market_value"])
+            sector = p["underwriting"]["sector"]
+            if not p["underwriting"]["sectorRef"]:
+                raise ValueError("SLEEVE_SECTORS_UNKNOWN")
+            sectors[sector] = sectors.get(sector, D(0)) + v
+            occupied_terms[asset] = dict(symbol=p["symbol"], sector=sector)
+            heat += max(debit["openRisk"], v - n * D(p["stop"])) + (
+                D(0) if debit["reservedQty"] else D(p["feeBoundUsd"])
+            )
+        lots.append(
+            dict(
+                asset=p["asset"],
+                symbol=p["symbol"],
+                owned=n,
+                ids=ids,
+                executions=o["executions"],
+                gross=o.get("realizedGrossUsd"),
+                fee=fee,
+                feeRef=fee_ref,
+                costPending=cost_pending,
+            )
+        )
+    if set(snap["openOrderIds"]) != owned_orders:
+        raise ValueError("UNATTRIBUTED_OPEN_ORDER")
+    hist = (
+        await db.scalars(
+            select(Raw).where(Raw.scope == scope + ":standing-minutes", Raw.account_id == desk)
+        )
+    ).all()
+    if any(x.id != raw_id(scope, desk, native, base, paper.stamp(x.body["at"])) for x in hist):
+        raise ValueError("SLEEVE_MINUTE_ID_CHANGED")
+    current = raw_sample(snap, base, snap["at"])
+    sequence = [r.body for r in hist]
+    if current not in sequence:
+        sequence.append(current)
+    stats = replay(base, sequence, snap, lots)
+    stats["freeSleeveCash"] = str(D(stats["freeSleeveCash"]) - reserved)
+    stats["reservedAccountCash"] = str(reserved)
+    return dict(
+        sourcePolicy=swing.MARK,
+        native=native,
+        baselineRef=digest(base),
+        mechanicalReceipt=proof,
+        historyRef=digest(sorted(digest(v) for v in sequence)),
+        historyComplete=True,
+        blockers=[],
+        openAndReservedRisk=str(heat),
+        occupiedSleeveAssets=sorted(held),
+        sectorExposure={k: str(v) for k, v in sectors.items()},
+        occupiedTerms=occupied_terms,
+        nativeBookRef=swing.native_ref(snap),
+        positionLedgerRef=digest(sorted(prior)),
+        **stats,
+    )
+
+
+async def publish(db, desk, native, snap, now):
+    scope = settings.gate_scope
+    base = await baseline(db, desk, native)
+    raw_sample(snap, base, now)
+    if snap["native"] != native:
+        raise ValueError("SLEEVE_MINUTE_BINDING_CHANGED")
+    g = await grant.active(db, scope, desk, native, now)
+    free = g["policy"].get("riskPolicy") == free_paper.VERSION
+    proof = await grant.require_validation(
+        db, scope, desk, native, **({"free": True} if free else {})
+    )
+    mark = await portfolio(db, desk, native, proof, snap, base, free=free)
+    await db.execute(
+        insert(RiskSnapshot)
+        .values(
+            id=digest([scope, desk, snap["at"].isoformat(), mark]),
+            scope=scope + ":standing-sleeve",
+            funded_account_id=desk,
+            as_of_utc=snap["at"],
+            equity_usd=D(snap["accountEquity"]),
+            household_equity_usd=D(snap["accountEquity"]),
+            risk_fraction=D(".005"),
+            momentum_marks=mark,
+        )
+        .on_conflict_do_nothing()
+    )

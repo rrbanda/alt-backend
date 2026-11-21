@@ -14,13 +14,13 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from datetime import date, timedelta
+from datetime import date
 from pathlib import Path
 from typing import Any
 
 import httpx
 
-from app.research.sec_yoy import Export, Filing, Fact
+from app.research.sec_yoy import Fact, Filing
 
 log = logging.getLogger(__name__)
 
@@ -29,14 +29,14 @@ log = logging.getLogger(__name__)
 EXCLUDED_ACCESSIONS: frozenset[str] = frozenset(
     [
         "0000320193-25-000057",  # AAPL Q2 2025
-        "0000789019-25-000012",  # MSFT Q3 FY2025
-        "0001652044-25-000038",  # GOOGL Q1 2025
-        "0001018724-25-000025",  # AMZN Q1 2025
+        "0000950170-25-061046",  # MSFT Q3 FY2025
+        "0001652044-25-000043",  # GOOGL Q1 2025
+        "0001018724-25-000036",  # AMZN Q1 2025
     ]
 )
 
 _EDGAR_BASE = "https://data.sec.gov"
-_TICKERS_URL = f"{_EDGAR_BASE}/files/company_tickers.json"
+_TICKERS_URL = "https://www.sec.gov/files/company_tickers.json"
 _FACTS_URL = f"{_EDGAR_BASE}/api/xbrl/companyfacts/CIK{{cik}}.json"
 
 # EPS XBRL tag and unit we select
@@ -75,9 +75,10 @@ async def fetch_eps_filings(
     """
     try:
         data = await _get(client, _FACTS_URL.format(cik=cik))
-    except (httpx.HTTPStatusError, httpx.RequestError) as exc:
-        log.debug("EDGAR facts unavailable for CIK %s: %s", cik, exc)
-        return []
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code == 404:
+            return []
+        raise
 
     units = (
         data.get("facts", {})
@@ -93,7 +94,7 @@ async def fetch_eps_filings(
     by_accession: dict[str, list[dict[str, Any]]] = {}
     for entry in units:
         if entry.get("form") == "10-Q" and entry.get("filed"):
-            by_accession.setdefault(entry["accession"], []).append(entry)
+            by_accession.setdefault(entry["accn"], []).append(entry)
 
     filings: list[Filing] = []
     for accession, facts in by_accession.items():
@@ -108,9 +109,11 @@ async def fetch_eps_filings(
             continue
 
         # Identify the report quarter: the shortest-period fact is the quarter
-        quarters = sorted(facts, key=lambda f: (date.fromisoformat(f["end"]) - date.fromisoformat(f["start"])).days)
-        annual = [f for f in facts if (date.fromisoformat(f["end"]) - date.fromisoformat(f["start"])).days > 200]
-        qtrs = [f for f in facts if (date.fromisoformat(f["end"]) - date.fromisoformat(f["start"])).days <= 100]
+        qtrs = [
+            f
+            for f in facts
+            if 77 <= (date.fromisoformat(f["end"]) - date.fromisoformat(f["start"])).days + 1 <= 105
+        ]
 
         if not qtrs:
             continue
@@ -118,14 +121,9 @@ async def fetch_eps_filings(
         # Pick the most recent period-end quarter fact as the report period
         qtr = max(qtrs, key=lambda f: f["end"])
         report_end = date.fromisoformat(qtr["end"])
-        q_month = report_end.month
-        quarter: str
-        if q_month <= 3:
-            quarter = "Q1"
-        elif q_month <= 6:
-            quarter = "Q2"
-        else:
-            quarter = "Q3"
+        quarter = qtr["fp"]
+        if quarter not in {"Q1", "Q2", "Q3"}:
+            continue
 
         # Build the facts list: include the quarter and YOY comparisons
         fact_rows: list[Fact] = []
@@ -176,23 +174,30 @@ async def fetch_universe_filings(
 
     async def _fetch_one(client: httpx.AsyncClient, cik: str, ticker: str) -> None:
         async with sem:
-            await asyncio.sleep(_RATE_LIMIT_DELAY)
+            async with throttle:
+                await asyncio.sleep(_RATE_LIMIT_DELAY)
             filings = await fetch_eps_filings(client, cik, ticker, start, end)
             results.extend(filings)
             if filings:
                 log.info("  %s (%s): %d filings", ticker, cik, len(filings))
 
-    headers = {"User-Agent": "alt-backend research/0.1 (operator contact: operator@localhost)"}
+    from app.config import settings
+
+    if not settings.SEC_USER_AGENT:
+        raise ValueError("Set SEC_USER_AGENT with organization and contact information")
+    throttle = asyncio.Lock()
+    headers = {"User-Agent": settings.SEC_USER_AGENT}
     async with httpx.AsyncClient(headers=headers, timeout=30.0) as client:
-        tasks = [
-            _fetch_one(client, cik, ticker)
-            for cik, ticker in cik_tickers.items()
-        ]
+        tasks = [_fetch_one(client, cik, ticker) for cik, ticker in cik_tickers.items()]
         await asyncio.gather(*tasks)
 
     # Sort by filed date for reproducibility
     results.sort(key=lambda f: (f.filed, f.cik, f.accession))
-    log.info("Total filings fetched: %d (excluding %d pilot accessions)", len(results), len(EXCLUDED_ACCESSIONS))
+    log.info(
+        "Total filings fetched: %d (excluding %d pilot accessions)",
+        len(results),
+        len(EXCLUDED_ACCESSIONS),
+    )
     return results
 
 
@@ -236,7 +241,6 @@ def load_sp500_ciks(path: Path | None = None) -> dict[str, str]:
         "0001090472": "CRM",
         "0000080424": "JNJ",
         "0000037996": "FDX",
-        "0000012927": "MRK",
         "0000723254": "ORCL",
         "0001564590": "SNOW",
         "0001318605": "TSLA",

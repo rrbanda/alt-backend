@@ -47,7 +47,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--wf-end", type=_parse_date, action="append", dest="wf_ends", default=[])
     p.add_argument("--holdout-start", type=_parse_date, required=True)
     p.add_argument("--holdout-end", type=_parse_date, required=True)
-    p.add_argument("--cik-map", help="JSON file mapping CIK→ticker for the universe")
+    p.add_argument("--cik-map", required=True, help="Point-in-time membership manifest (sourceRef, intervals)")
     p.add_argument("--study-id", default="sec-eps-yoy-v1", help="Study identifier slug")
     p.add_argument("--out", help="Path to write the digest manifest JSON (default: stdout)")
     return p.parse_args()
@@ -65,10 +65,11 @@ async def main() -> None:
     if not alpaca_key or not alpaca_secret:
         sys.exit("Set ALPACA_KEY_ID and ALPACA_SECRET_KEY environment variables")
 
-    from app.research.sec_universe import load_sp500_ciks
+    from app.research.membership import Universe
     from app.research.dataset_assembler import assemble_and_save
 
-    cik_tickers = load_sp500_ciks(Path(args.cik_map) if args.cik_map else None)
+    universe=Universe.load(Path(args.cik_map))
+    cik_tickers={r.cik:r.symbol for r in universe.intervals}
     logging.getLogger().info("Universe: %d issuers", len(cik_tickers))
 
     windows: list[tuple[str, date, date]] = [("DEVELOPMENT", args.dev_start, args.dev_end)]
@@ -87,6 +88,7 @@ async def main() -> None:
             archive,
             alpaca_key=alpaca_key,
             alpaca_secret=alpaca_secret,
+            universe=universe,
         )
         manifest["windows"].append(
             {"phase": phase, "start": start.isoformat(), "end": end.isoformat(), "datasetDigest": digest}

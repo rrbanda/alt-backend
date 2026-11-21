@@ -1,0 +1,541 @@
+"""Standing Paper authority; a grant is never a signal, broker receipt, or fill."""
+
+import json
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal as D
+from uuid import UUID
+
+from sqlalchemy import select, text
+
+from app.brokers import alpaca_paper as p
+from app.config import settings as s
+from app.models.account import Account
+from app.models.gate import TradingGate
+from app.research.decisions import digest
+from app.services.audit import append_audit_event
+from app.services.standing_paper_window import entry_blockers
+from app.services.validation_gate import ACK, LIMITS, owner
+from app.services import free_paper
+
+MODE = "ALT_MOM_STANDING_PAPER_V1"
+ADMIN_PROFILE = "ALT_MOM_LOCAL_ADMIN_PAPER_V1"
+ADMIN_TERM = "LOCAL_ADMIN_UNTIL_STOPPED"
+DESK_TERMS = dict(
+    cashReserveUsd="0",
+    instrumentTermsPolicy="SOURCED_STRESS_RESERVE_V2",
+    feeModel="STRESS_2X_SELL_V1",
+    missingCandidateTerms="SKIP_AT_ORIGINAL_RANK",
+    reservation="LIMIT_NOTIONAL_PLUS_ROUND_TRIP_FEE",
+    actualCostsForNet=True,
+)
+
+
+def policy(
+    scope,
+    desk,
+    native,
+    issued,
+    swing=False,
+    market=False,
+    *,
+    until_disabled=False,
+    admin=False,
+    free=False,
+):
+    from app.services.aapl_public_reserve import ACCEPT
+
+    if issued.tzinfo is None or type(swing) is not bool or type(market) is not bool:
+        raise ValueError("EXPLICIT_SCOPES_AND_TIME_REQUIRED")
+    issued = issued.astimezone(UTC)
+    body = dict(
+        profile=MODE,
+        version="ALT-MOM-01.1.0.0",
+        scope=scope,
+        desk=desk,
+        account=native,
+        owner=s.OWNER_SUBJECT,
+        mode="PAPER",
+        gateId=1,
+        generation=0,
+        historicalCause="UNKNOWN",
+        strategyEnabled=swing,
+        swingProcedure="ALT_MOM_STANDING_RANKED_BRACKET_V1" if swing else None,
+        allowMarketFallback=market,
+        issued=issued.isoformat(),
+        expires=(issued + timedelta(days=7)).isoformat(),
+        limits=LIMITS,
+        deskMandate=DESK_TERMS.copy(),
+        exception=ACK,
+        mechanical="AAPL_ONE_SHARE_PRIOR_CLOSE_ATR_V1",
+        mechanicalReferenceException=ACCEPT.copy(),
+        exitPolicy="IOC_BID_MINUS_15BP_V1",
+        afterExpiry="ATTRIBUTABLE_EXITS_ONLY",
+        renewal="EXPLICIT_NO_SLEEVE_RESET",
+    )
+    if until_disabled:
+        body.update(
+            profile="ALT_MOM_BACKEND_PAPER_V1",
+            expires=None,
+            renewal="UNTIL_EXPLICITLY_DISABLED",
+            issuerChannel="OWNER_CLI_ONLY",
+        )
+    if admin:
+        body.update(
+            profile=ADMIN_PROFILE,
+            expires=None,
+            renewal="UNTIL_EXPLICITLY_DISABLED",
+            issuerChannel="LOCAL_PODMAN_ADMIN",
+            brokerEndpoint=p.PAPER,
+        )
+    if free:
+        if not admin or not swing:
+            raise ValueError("FREE_PAPER_SWING_SCOPE_REQUIRED")
+        body.update(
+            riskPolicy=free_paper.VERSION,
+            aggregateNotionalUsd="8750",
+            mechanicalGate="PROTECTED_TO_RECONCILED_FLAT_GROSS",
+            feesFinalOnlyForNet=True,
+        )
+        body["deskMandate"]["instrumentTermsPolicy"] = free_paper.VERSION
+    return body
+
+
+async def pinned(db, scope, desk, native, *, lock=False):
+    if (
+        not s.MOMENTUM_STANDING_PAPER
+        or s.MOMENTUM_PAPER_AUTO
+        or s.PAPER_AUTO_APPROVE
+        or s.TRADING_MODE != "PAPER"
+        or s.ENVIRONMENT != "paper"
+        or scope != s.gate_scope
+        or s.INSTALLATION_ID != "local-strategy-shadow"
+        or s.ALPACA_BASE_URL.rstrip("/") != p.PAPER
+        or not native
+        or s.MOMENTUM_VALIDATION_ACCOUNT_ID != native
+    ):
+        raise ValueError("STANDING_PAPER_ISOLATION_REQUIRED")
+    stmt = select(TradingGate).where(TradingGate.id == 1)
+    gate = await db.scalar(stmt.with_for_update() if lock else stmt)
+    acct = await db.get(Account, desk, with_for_update=lock)
+    epoch = await db.scalar(
+        text("select generation from paper_validation_epochs where scope=:s"), dict(s=scope)
+    )
+    from app.services.paper_auto import FREEZE_AT
+
+    if (
+        not acct
+        or acct.scope != scope
+        or acct.broker_account_ref != native
+        or epoch != 0
+        or not gate
+        or gate.environment != "paper"
+        or gate.installation_id != s.INSTALLATION_ID
+        or gate.gate_status != "FROZEN"
+        or gate.updated_at != p.stamp(FREEZE_AT)
+    ):
+        raise ValueError("STANDING_GATE_OR_ACCOUNT_CHANGED")
+    p.assert_binding(acct)
+
+
+async def active(db, scope, desk, native, now, *, for_entry=True, grant_id=None):
+    await pinned(db, scope, desk, native)
+    if not for_entry and not grant_id:
+        raise ValueError("ORIGINATING_GRANT_REQUIRED_FOR_EXIT")
+    where = "and id=:i" if grant_id else ""
+    row = (
+        (
+            await db.execute(
+                text(f"""select * from standing_grants where scope=:s and desk=:d
+        and native=:n {where} order by issued desc limit 1"""),
+                dict(s=scope, d=desk, n=native, i=grant_id),
+            )
+        )
+        .mappings()
+        .one_or_none()
+    )
+    if (
+        not row
+        or digest(row["policy"]) != row["id"]
+        or row["policy"]
+        != policy(
+            scope,
+            desk,
+            native,
+            row["issued"],
+            row["policy"]["strategyEnabled"],
+            row["policy"]["allowMarketFallback"],
+            until_disabled=row["term"] == "OWNER_CLI_UNTIL_DISABLED",
+            admin=row["term"] == ADMIN_TERM,
+            free=row["policy"].get("riskPolicy") == free_paper.VERSION,
+        )
+    ):
+        raise ValueError("STANDING_GRANT_REQUIRED")
+    if for_entry:
+        blockers = entry_blockers(
+            mode=s.TRADING_MODE,
+            endpoint=p.PAPER,
+            bound_account=native,
+            observed_account=row["native"],
+            issued=row["issued"],
+            expires=row["expires"],
+            now=now,
+            grant_epoch=row["generation"],
+            current_epoch=0,
+            revoked=row["disabled_at"] is not None,
+            incident_clear=not await db.scalar(
+                text("""select exists(select 1 from alerts
+              where scope=:s and severity='CRITICAL'
+              and (acknowledged_at is null or created_at>=:issued)
+              and alert_type<>'EXTERNAL_UNPROTECTED')"""),
+                dict(s=scope, issued=row["issued"]),
+            ),
+            until_disabled=row["term"] in ("OWNER_CLI_UNTIL_DISABLED", ADMIN_TERM),
+        )
+        if row["term"] == "OWNER_CLI_UNTIL_DISABLED" and not s.PAPER_CLI_UNTIL_DISABLED:
+            raise ValueError("BACKEND_OWNER_PROFILE_DISABLED")
+        if blockers:
+            raise ValueError(",".join(blockers))
+    return row
+
+
+async def enable(db, user, b, ref, *, snap, now, owner_cli=False, admin_uid=None):
+    owner(user)
+    scope, desk, native = b["scope"], b["desk"], b["account"]
+    await pinned(db, scope, desk, native, lock=True)
+    at = p.stamp(b["issued"])
+    continuous = b.get("profile") == "ALT_MOM_BACKEND_PAPER_V1"
+    admin = b.get("profile") == ADMIN_PROFILE
+    if admin:
+        if type(admin_uid) is not int or admin_uid < 0:
+            raise ValueError("LOCAL_ADMIN_ACTION_REQUIRED")
+        await require_control_login(db)
+    if continuous and (
+        not owner_cli or not s.PAPER_CLI_UNTIL_DISABLED or not s.PAPER_CLI_OWNER_VERIFIER
+    ):
+        raise ValueError("BACKEND_OWNER_PROFILE_NOT_AUTHORIZED")
+    if (
+        digest(b) != ref
+        or b
+        != policy(
+            scope,
+            desk,
+            native,
+            at,
+            b["strategyEnabled"],
+            b["allowMarketFallback"],
+            until_disabled=continuous,
+            admin=admin,
+            free=b.get("riskPolicy") == free_paper.VERSION,
+        )
+        or not (at <= now < at + timedelta(minutes=5))
+    ):
+        raise ValueError("STALE_OR_CHANGED_OWNER_CONSENT")
+    if (
+        snap["native"] != native
+        or not snap["reconciled"]
+        or not now - timedelta(seconds=5) <= snap["at"] <= now
+    ):
+        raise ValueError("STALE_STANDING_BOOK")
+    busy = await db.scalar(
+        text("""select exists(select 1 from standing_grants where native=:n
+        and disabled_at is null and (expires is null or expires>:t)
+        union all select 1 from paper_auto_once where native=:n
+        union all select 1 from alerts where scope=:s and severity='CRITICAL'
+        and acknowledged_at is null
+        and alert_type<>'EXTERNAL_UNPROTECTED')"""),
+        dict(n=native, t=now, s=scope),
+    )
+    if busy:
+        raise ValueError("ACTIVE_GRANT_OR_UNRESOLVED_INCIDENT")
+    # Same owner assertion and transaction as enablement. Isolated desk scope
+    # prevents strategy terms from changing a household rebalancing mandate.
+    from app.models.mandate import Mandate
+
+    md_scope = scope + (
+        ":standing-free-v2" if b.get("riskPolicy") == free_paper.VERSION else ":standing-sleeve"
+    )
+    md = await db.scalar(
+        select(Mandate).where(Mandate.scope == md_scope).order_by(Mandate.revision.desc()).limit(1)
+    )
+    expected = dict(accountIds=[desk], nativeAccount=native, **b["deskMandate"])
+    if md and (md.confirmed_by != user.id or md.desk_terms != expected):
+        raise ValueError("STANDING_DESK_MANDATE_CONFLICT")
+    if not md:
+        db.add(
+            Mandate(
+                id=digest([md_scope, desk, native, expected]),
+                scope=md_scope,
+                revision=1,
+                confirmed_at=now,
+                confirmed_by=user.id,
+                desk_terms=expected,
+                targets="{}",
+                drift_threshold_pct=s.AUTOPILOT_DRIFT_THRESHOLD_PCT,
+            )
+        )
+    baseline = await db.scalar(
+        text("select baseline from standing_sleeves where native=:n"), dict(n=native)
+    )
+    if baseline is None:
+        from app.services.validation_book import no_competing_reservations
+
+        await no_competing_reservations(db, desk, native)
+        if (
+            snap["openOrderIds"]
+            or D(snap["availableCash"]) < 25000
+            or await db.scalar(
+                text("select count(*) from paper_validation_gates where native=:n"), dict(n=native)
+            )
+        ):
+            raise ValueError("INITIAL_SLEEVE_CAPACITY_UNKNOWN")
+        baseline = dict(
+            allocation="25000",
+            externalAssets=snap["externalAssets"],
+            at=snap["at"].isoformat(),
+            initialCash=snap["bookedCash"],
+            accountEquity=snap["accountEquity"],
+        )
+        await db.execute(
+            text("insert into standing_sleeves values(:s,:d,:n,cast(:b as jsonb))"),
+            dict(s=scope, d=desk, n=native, b=json.dumps(baseline)),
+        )
+    await db.execute(
+        text("""insert into standing_grants
+        (id,scope,desk,native,generation,issued,expires,policy,term)
+        values(:i,:s,:d,:n,0,:a,:e,cast(:p as jsonb),:term)"""),
+        dict(
+            i=ref,
+            s=scope,
+            d=desk,
+            n=native,
+            a=at,
+            e=None if continuous or admin else p.stamp(b["expires"]),
+            p=json.dumps(b),
+            term=ADMIN_TERM
+            if admin
+            else "OWNER_CLI_UNTIL_DISABLED"
+            if continuous
+            else "SEVEN_DAYS",
+        ),
+    )
+    await append_audit_event(
+        db,
+        scope=scope,
+        actor=user.id,
+        event_type="STANDING_PAPER_ENABLED",
+        causal_refs=[ref],
+        payload_redacted=dict(
+            swing=b["strategyEnabled"],
+            marketFallback=b["allowMarketFallback"],
+            channel="LOCAL_PODMAN_ADMIN"
+            if admin
+            else "OWNER_CLI"
+            if owner_cli
+            else "AUTHENTICATED_DESK",
+            term="UNTIL_DISABLED" if admin or continuous else "SEVEN_DAYS",
+            **({"hostUid": admin_uid, "databasePrincipal": "alt_paper_control"} if admin else {}),
+        ),
+    )
+    return ref
+
+
+async def require_control_login(db):
+    if (
+        s.BOT_MODE != "DISABLED"
+        or s.MOMENTUM_VALIDATION_WORKER
+        or s.POSTFILL_PAPER_ENABLED
+        or s.PAPER_AUTO_APPROVE
+        or s.MOMENTUM_PAPER_AUTO
+        or not s.MOMENTUM_STANDING_PAPER
+        or s.TRADING_MODE != "PAPER"
+        or s.ENVIRONMENT != "paper"
+        or s.INSTALLATION_ID != "local-strategy-shadow"
+        or s.ALPACA_BASE_URL.rstrip("/") != p.PAPER
+        or not s.MOMENTUM_VALIDATION_ACCOUNT_ID
+        or not await db.scalar(
+            text("""select current_user=session_user and current_user='alt_paper_control'
+            and not (rolsuper or rolcreaterole or rolcreatedb or rolbypassrls or rolreplication)
+            and not exists(select 1 from pg_auth_members where member=r.oid)
+            from pg_roles r where rolname=current_user""")
+        )
+    ):
+        raise ValueError("LOCAL_CONTROL_LOGIN_REQUIRED")
+
+
+async def disable(db, user, desk, native, ref, now):
+    owner(user)
+    if user.scope != s.gate_scope:
+        raise ValueError("OWNER_SCOPE_REQUIRED")
+    # Same fence as final entry handoff; never cancel protection here.
+    await db.execute(
+        text("select pg_advisory_xact_lock(hashtextextended('pv-submit:'||:s,0))"),
+        dict(s=user.scope),
+    )
+    stopped = await db.scalar(
+        text("""update standing_grants set disabled_at=:t where id=:i and native=:n
+        and desk=:d and scope=:s and disabled_at is null returning id"""),
+        dict(t=now, i=ref, n=native, d=desk, s=user.scope),
+    )
+    if stopped:
+        await append_audit_event(
+            db,
+            scope=user.scope,
+            actor=user.id,
+            event_type="STANDING_PAPER_DISABLED",
+            causal_refs=[ref],
+        )
+    return stopped
+
+
+async def require_validation(db, scope, desk, native, *, free=False):
+    await pinned(db, scope, desk, native)
+    params = dict(s=scope, d=desk, n=native)
+    probe = (
+        (
+            await db.execute(
+                text("""select p.ticket,p.grant_id,t.client_id,t.terms,t.revoked
+        from standing_probes p join paper_validation_tickets t on t.id=p.ticket
+        where t.scope=:s and t.desk=:d and p.native=:n"""),
+                params,
+            )
+        )
+        .mappings()
+        .one_or_none()
+    )
+    if (
+        not probe
+        or probe["revoked"]
+        or digest(probe["terms"]) != probe["ticket"]
+        or probe["terms"].get("authorizationMode") != MODE
+        or probe["terms"]["activation"] != probe["grant_id"]
+        or probe["client_id"] != "pv-" + probe["ticket"][:40]
+    ):
+        raise ValueError("MECHANICAL_PROTECTION_AND_FINAL_ACCOUNTING_REQUIRED")
+    rows = (
+        await db.scalars(
+            text("""select body from standing_probe_samples
+        where ticket=:i order by seq"""),
+            dict(i=probe["ticket"]),
+        )
+    ).all()
+    return validation_chain(probe, rows, datetime.now(UTC), free=free)
+
+
+def validation_chain(probe, rows, now, *, free=False):
+    from app.services.validation_exit_recovery import ref
+
+    protected = None
+    final = None
+    last = None
+    previous_ids = {}
+    executions = {}
+    for b in rows:
+        proof = b.get("brokerProof")
+        if not proof:
+            if final:
+                raise ValueError("LATER_UNVERIFIED_OBSERVATION")
+            continue
+        stamp = p.stamp(proof["sampledAt"])
+        if last and stamp < last:
+            raise ValueError("OUT_OF_ORDER_PROBE_EVIDENCE")
+        last = stamp
+        if (
+            proof["source"] != "ALPACA_REST_ACTIVITY_V1"
+            or proof["ticket"] != probe["ticket"]
+            or proof["account"] != probe["terms"]["native"]
+            or proof["grant"] != probe["grant_id"]
+            or proof["client"] != probe["client_id"]
+        ):
+            raise ValueError("PROBE_PROVENANCE_MISMATCH")
+        orders = {o["role"]: o for o in proof["orders"]}
+        ids = {k: str(UUID(o["native"])) for k, o in orders.items()}
+        if (
+            len(ids) != len(proof["orders"])
+            or len(set(ids.values())) != len(ids)
+            or set(b["nativeIds"]) != set(ids.values())
+            or not previous_ids.items() <= ids.items()
+            or not executions.items() <= b["executions"].items()
+            or proof["parent"] != ids["entry"]
+            or proof["originalChildren"] != [ids["target"], ids["stop"]]
+            or orders["entry"]["client"] != probe["client_id"]
+        ):
+            raise ValueError("PROBE_NATIVE_LINEAGE_CHANGED")
+        previous_ids = ids
+        executions = b["executions"]
+        for role, kind in (("ioc", "IOC"), ("market", "MARKET"), ("ocoTarget", "RECOVERY_OCO")):
+            if role in orders and orders[role]["client"] != "vx-" + ref(probe["ticket"], kind)[:40]:
+                raise ValueError("PROBE_EXIT_CLIENT_ID_CHANGED")
+        if b["state"] in {"PROTECTED", "PROTECTED_OPEN"} and not final:
+            a, z = ("target", "stop") if b["state"] == "PROTECTED" else ("ocoTarget", "ocoStop")
+            if (
+                D(b["owned"]) == D(b["covered"]) == 1
+                and set(proof["openIds"]) == {ids[a], ids[z]}
+                and D(orders["entry"]["filled"]) == 1
+                and orders["entry"]["state"] == "filled"
+                and all(
+                    orders[k]["side"] == "sell"
+                    and orders[k]["state"] == "new"
+                    and D(orders[k]["qty"]) - D(orders[k]["filled"]) == 1
+                    for k in (a, z)
+                )
+                and executions
+            ):
+                protected = stamp
+        elif b["state"] == "CLOSED_RECONCILED" or free and b["state"] == "FLAT_FEES_PENDING":
+            pending = free and b["state"] == "FLAT_FEES_PENDING"
+            if (
+                not protected
+                or protected >= stamp
+                or D(b["owned"]) != 0
+                or proof["openIds"]
+                or orders["entry"]["state"] != "filled"
+                or D(orders["entry"]["filled"]) != 1
+                or not all(
+                    o["state"] in {"filled", "expired", "canceled", "rejected"}
+                    for o in orders.values()
+                )
+                or sum(D(o["filled"]) for o in orders.values() if o["side"] == "sell") != 1
+                or len(executions) < 2
+                or not D(b["grossUsd"]).is_finite()
+                or (
+                    pending
+                    and (
+                        b.get("realizedNetUsd") is not None
+                        or not b.get("paperPostings")
+                        or not D(b["cash"]).is_finite()
+                        or b.get("estimatedReserveUsd") != probe["terms"]["order"]["feeBound"]
+                    )
+                )
+                or (
+                    not pending
+                    and (
+                        not b["feeEvidenceRef"]
+                        or D(b["feesUsd"]) < 0
+                        or D(b["grossUsd"]) - D(b["feesUsd"]) != D(b["realizedNetUsd"])
+                    )
+                )
+            ):
+                raise ValueError("UNVERIFIED_PROBE_CLOSURE")
+            signature = digest(
+                [
+                    probe["ticket"],
+                    ids,
+                    executions,
+                    b["feeEvidenceRef"],
+                    b["grossUsd"],
+                    b["feesUsd"],
+                    b["realizedNetUsd"],
+                ]
+            )
+            if free:
+                signature = digest(
+                    [free_paper.VERSION, probe["ticket"], ids, executions, b["grossUsd"]]
+                )
+            if final and signature != final:
+                raise ValueError("PROBE_ACCOUNTING_CHANGED")
+            final = signature
+        elif final:
+            raise ValueError("LATER_CONFLICTING_BROKER_STATE")
+    if not final or not timedelta(0) <= now - last <= timedelta(seconds=30):
+        raise ValueError("FRESH_RECONCILED_PROBE_REQUIRED")
+    return final

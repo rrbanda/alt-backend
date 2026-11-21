@@ -2,12 +2,22 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from sqlalchemy import Boolean, CheckConstraint, DateTime, ForeignKey, Numeric, String, Text
+from sqlalchemy import JSON, Boolean, CheckConstraint, DateTime, ForeignKey, Numeric, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import Base
 
 _NUMERIC = Numeric(38, 18)
+
+
+class WealthDecision(Base):
+    """Immutable, owner-scoped, nonbinding comparison from confirmed sources."""
+    __tablename__ = "wealth_decisions"
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    scope: Mapped[str] = mapped_column(String(256))
+    actor: Mapped[str] = mapped_column(String(256))
+    mode: Mapped[str] = mapped_column(String(8))
+    record: Mapped[dict] = mapped_column(JSON)
 
 
 class RebalancePlan(Base):
