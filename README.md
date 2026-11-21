@@ -105,8 +105,8 @@ alt-backend/
 │   ├── prepare_backtest.py  # Step 1: assemble study window datasets
 │   ├── register_backtest.py # Step 2: pre-register windows in DB
 │   └── run_backtest.py      # Step 3: queue, run and report a trial
-├── tests/                   # 24 test files, 149 tests total
-├── contracts/openapi.yaml   # OpenAPI 3.1 contract (95 operations)
+├── tests/                   # Pytest suites, including disposable-DB integration tests
+├── contracts/openapi.yaml   # Versioned OpenAPI 3.1 contract
 ├── Dockerfile
 ├── docker-compose.yml
 └── .env.example
@@ -225,7 +225,7 @@ curl -H "X-API-Key: your-AGENT_API_KEY" \
 
 ## API overview
 
-**95 operations across 87 paths** — full contract in [`contracts/openapi.yaml`](contracts/openapi.yaml).
+Start with [How to connect a UI server to the backend](docs/api-first-client.md) for deployed routes, authentication and a positions example. The versioned contract is [`contracts/openapi.yaml`](contracts/openapi.yaml).
 
 | Group | Paths | Notes |
 |---|---|---|
@@ -278,45 +278,44 @@ alembic revision --autogenerate -m "describe_change"
 
 ## Running tests
 
-### Pure-function tests (no database required)
+### Run the same suite as CI
+
+From the repo root, use Python 3.12, `curl` on `PATH`, and a **disposable PostgreSQL 16 instance**. No Alpaca credentials, running API or trading worker are needed. The [CI workflow](.github/workflows/backend-tests.yml) installs both the development and research extras:
 
 ```bash
-pytest tests/ --ignore=tests/platform --ignore=tests/provider -v
-# 92 passed, 30 skipped
+python3.12 -m venv .venv
+source .venv/bin/activate
+python -m pip install -e '.[dev,research]'
 ```
 
-### Platform tests (require PostgreSQL)
+For a fresh local test database, start this fixture with Podman (Docker works with the same arguments). The example password is for this loopback-only disposable instance.
 
 ```bash
-export TEST_DATABASE_URL="postgresql+asyncpg://alt:alt@localhost:5432/alt_backend_test"
-createdb -U alt alt_backend_test
-pytest tests/platform/ -v
-# 19 tests covering: config fail-closed, liveness, auth gate, migrations,
-# flush/commit visibility, audit chain, job lease fencing, decimal precision
+podman run -d --rm --name alt-backend-docs-test-db \
+  -p 127.0.0.1:55432:5432 -e POSTGRES_DB=backend_ci_test \
+  -e POSTGRES_USER=ci -e POSTGRES_PASSWORD=ci-local-only postgres:16
+podman exec alt-backend-docs-test-db pg_isready -U ci -d backend_ci_test
 ```
 
-### Credentialed provider tests (require Alpaca paper credentials)
+Once `pg_isready` reports **accepting connections**, run:
 
 ```bash
-export ALPACA_KEY_ID=...
-export ALPACA_SECRET_KEY=...
-export ALPACA_EXPECTED_ACCOUNT_NUMBER=...
-pytest tests/provider/ -v
-# Tests Alpaca identity, positions, orders, fill observations
+export TEST_DATABASE_URL='postgresql+asyncpg://ci:ci-local-only@127.0.0.1:55432/backend_ci_test'
+unset ALPACA_READ_PROBE
+python -m pytest -q -ra
 ```
 
-### Test suites at a glance
+The [fixture](tests/conftest.py) accepts only a loopback `postgresql+asyncpg` URL with a database name ending in `_test`. It creates, migrates and drops sibling databases; role-isolation tests also create fixture roles. Never point it at the deployed database. If many DB tests skip, check `TEST_DATABASE_URL`. Use `python -m pytest -q tests/surface/test_curl_desk.py` for a focused HTTP contract check. When finished, `podman stop alt-backend-docs-test-db` removes the disposable container.
 
-| Suite | Tests | What it covers |
-|---|---|---|
-| `tests/platform/` | 19 | Config gates, liveness, migrations, audit chain, lease fencing |
-| `tests/research/` | 33 | PEAD oracles (S1 SUE, S4 net R), SEC study, registered windows |
-| `tests/risk/` | 9 | T1=49 shares, T2=20 shares, concurrent reservation race |
-| `tests/tickets/` | 36 | Order terms, ticket lifecycle, fill evidence, funded issuer |
-| `tests/plan/` | 12 | H1 household oracle, 401(k) plan integrity |
-| `tests/book/` | 8 | UNKNOWN classification, payroll evidence (BT2/K4-K8) |
-| `tests/surface/` | 24 | Auth enforcement, public boundaries, desk curl |
-| `tests/provider/` | 8 | Alpaca paper (skipped without credentials) |
+### Optional: verify real Alpaca Paper reads
+
+Keep the disposable database running and `TEST_DATABASE_URL` set. In a private test process, inject `ALPACA_KEY_ID`, `ALPACA_SECRET_KEY` and `ALPACA_EXPECTED_ACCOUNT_NUMBER` from your Paper secret store. Run only the opt-in provider check:
+
+```bash
+ALPACA_READ_PROBE=1 python -m pytest -q -ra tests/provider/test_alpaca_curl.py
+```
+
+Without opt-in, this check skips. It exercises account enrollment and sync in the **fixture database** and uses **GETs at Alpaca**. A pass verifies broker reads, not order execution.
 
 ---
 
