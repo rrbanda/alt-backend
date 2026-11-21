@@ -28,7 +28,12 @@ class Window(Frozen):
 
 class Study(Frozen):
     studyId: str = Field(pattern=r"^[A-Za-z0-9_-]{1,100}$")
-    strategyVersion: Literal["STRAT-001-PEAD.reference-v1", "STRAT-002-SEC-EPS-YOY.reference-v1"]
+    strategyVersion: Literal[
+        "STRAT-001-PEAD.reference-v1",
+        "STRAT-002-SEC-EPS-YOY.reference-v1",
+        "STRAT-002-SEC-EPS-YOY.basic-iex-v1",
+        "STRAT-003-ORB.iex-v2",
+    ]
     parameterDigest: Hash
     sourceEvidenceRef: str = Field(min_length=1, max_length=256)
     windows: list[Window] = Field(min_length=3, max_length=50)
@@ -46,9 +51,20 @@ class Study(Frozen):
             raise ValueError(
                 "Require distinct, ordered development, validation and final holdout windows"
             )
-        if self.parameterDigest != digest(
-            POLICY["PEAD"] if self.strategyVersion == VERSION else sec_yoy.EVENT_POLICY
-        ):
+        from app.research.sec_basic_entry import POLICY as BASIC
+        from app.research.sec_portfolio import POLICY as COSTED
+        from app.services.day_execution import STUDY_POLICY
+
+        accepted = (
+            {digest(POLICY["PEAD"])}
+            if self.strategyVersion == VERSION
+            else {digest(STUDY_POLICY)}
+            if self.strategyVersion == STUDY_POLICY["selection"]
+            else {digest(BASIC)}
+            if self.strategyVersion == sec_yoy.BASIC_VERSION
+            else {digest(sec_yoy.EVENT_POLICY), digest(COSTED)}
+        )
+        if self.parameterDigest not in accepted:
             raise ValueError("Policy does not match this evaluator")
         return self
 

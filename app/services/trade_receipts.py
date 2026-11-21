@@ -1,5 +1,6 @@
 """AR-002/003: observation-only projection. Never changes an intent or releases capacity."""
 
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
 
@@ -61,6 +62,66 @@ async def receipt(db, user, ticket_id):
         evidenceRefs=[],
     )
     result["legs"].append(line)
+    from app.models.protection import ManagedEntry, ProtectionLot
+
+    managed = await db.get(ManagedEntry, leg.id)
+    if managed and managed.scope == user.scope:
+        p = await db.scalar(select(OrderProjection).where(OrderProjection.leg_id == leg.id))
+        if not p:
+            return result
+        observed = managed.observation
+        qty = format(p.confirmed_quantity, "f") if p.confirmed_quantity > 0 else None
+        result.update(
+            state={
+                "INTENT": "PENDING",
+                "PARTIAL_FILL": "PARTIAL",
+                "ACKNOWLEDGED": "ACKNOWLEDGED",
+                "FILLED": "FILLED",
+                "CANCELLED": "CANCELLED",
+                "REJECTED": "REJECTED",
+            }.get(p.status, "UNKNOWN"),
+            observedAt=p.updated_at,
+            evidenceKind=(
+                "BROKER_PAPER" if observed and t.mode == "PAPER" else "LOCAL_DISPATCH_INTENT"
+            ),
+            brokerOrderId=p.broker_ref,
+            verifiedFilledUnits=qty,
+            protectionStatus=p.protection_status or "UNCONFIRMED",
+            reasonCodes=["POST_FILL_GTC_V1"]
+            + ([] if p.protection_status == "CONFIRMED" else ["CHECK_PROTECTION"]),
+        )
+        stops = (
+            await db.scalars(
+                select(ProtectionLot).where(
+                    ProtectionLot.scope == user.scope, ProtectionLot.leg_id == leg.id
+                )
+            )
+        ).all()
+        line.update(
+            verifiedFilledUnits=qty, evidenceRefs=[s.native_id for s in stops if s.native_id]
+        )
+        if p.reconciliation_status:
+            result["reasonCodes"].append(p.reconciliation_status)
+        if t.broker_balance_terms:
+            result["reasonCodes"].append("ALPACA_PAPER_BALANCES_SETTLEMENT_UNKNOWN")
+        if managed.state == "EXPIRED_UNSENT":
+            result["state"] = "EXPIRED"
+        if p.reconciliation_status == "STOP_CLOSED":
+            result.update(state="CLOSED", exitReason="STOP")
+        if observed and observed.get("auctionOrderId"):
+            line["evidenceRefs"].append(observed["auctionOrderId"])
+            if p.reconciliation_status == "CLS_CLOSED":
+                result.update(state="CLOSED", exitReason="SESSION_20")
+        if observed and observed.get("dayOrderId"):
+            line["evidenceRefs"].append(observed["dayOrderId"])
+            if p.reconciliation_status == "DAY_CLOSED":
+                result.update(state="CLOSED", exitReason="DAY_15M")
+        if result["protectionStatus"] in {"PARTIAL", "CONFIRMED"} and datetime.now(
+            UTC
+        ) - p.updated_at > timedelta(seconds=3 * settings.POSTFILL_POLL_SECONDS):
+            result["protectionStatus"] = "UNCONFIRMED"
+            result["reasonCodes"].append("STOP_OBSERVATION_STALE")
+        return result
     order = await db.scalar(select(OrderProjection).where(OrderProjection.leg_id == leg.id))
     if order is None:
         return result
@@ -85,7 +146,7 @@ async def receipt(db, user, ticket_id):
     ):
         return result
     try:
-        remote=await alpaca_paper.matched_order(account,leg.id,order.broker_ref)
+        remote = await alpaca_paper.matched_order(account, leg.id, order.broker_ref)
         obs = alpaca_paper.order_observation(
             remote,
             SimpleNamespace(

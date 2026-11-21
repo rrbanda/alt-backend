@@ -1,0 +1,68 @@
+"""Private control-container command. No HTTP route, broker write or automatic invocation."""
+
+import argparse
+import asyncio
+from datetime import UTC, datetime
+from sqlalchemy import text
+
+from app.auth import User
+from app.config import settings
+from app.database import async_session_factory
+from app.research.decisions import digest
+from app.routers.controls import freeze_entries
+from app.services import standing_grant as g
+from app.services.validation_book import account_sample
+
+
+async def perform(db, command, desk, uid, scope=None):
+    await g.require_control_login(db)
+    user = User(settings.OWNER_SUBJECT, None, settings.gate_scope)
+    if command == "stop-paper":
+        return await freeze_entries(user, db)
+    native = settings.MOMENTUM_VALIDATION_ACCOUNT_ID
+    if command == "pause-entries":
+        await g.pinned(db, user.scope, desk, native, lock=True)
+        ref = await db.scalar(
+            text("""select id from standing_grants where scope=:s and desk=:d and
+            native=:n and disabled_at is null and (expires is null or expires>now())
+            order by issued desc limit 1"""),
+            dict(s=user.scope, d=desk, n=native),
+        )
+        return dict(
+            pausedGrant=await g.disable(db, user, desk, native, ref, datetime.now(UTC))
+            if ref
+            else None
+        )
+    if command != "activate-paper" or scope not in ("mechanical", "swing"):
+        raise ValueError("EXPLICIT_ADMIN_ACTION_REQUIRED")
+    await g.pinned(db, user.scope, desk, native)
+    snap = await account_sample(native)
+    now = datetime.now(UTC)
+    b = g.policy(
+        user.scope,
+        desk,
+        native,
+        now,
+        swing=scope == "swing",
+        market=False,
+        admin=True,
+        free=scope == "swing",
+    )
+    ref = await g.enable(db, user, b, digest(b), snap=snap, now=now, admin_uid=uid)
+    return dict(
+        standingGrant=ref, term=g.ADMIN_TERM, accountEnding=native[-4:], procedureScope=scope
+    )
+
+
+async def main(args):
+    async with async_session_factory.begin() as db:
+        return await perform(db, args.command, args.desk, args.uid, args.scope)
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("command", choices=("activate-paper", "pause-entries", "stop-paper"))
+    p.add_argument("--scope", choices=("mechanical", "swing"))
+    p.add_argument("--desk", required=True)
+    p.add_argument("--uid", type=int, required=True)
+    print(asyncio.run(main(p.parse_args())))

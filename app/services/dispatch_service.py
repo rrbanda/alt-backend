@@ -12,6 +12,7 @@ from app.database import async_session_factory
 from app.models.order import OrderProjection, OrderWalEvent
 from app.models.ticket import TicketClaim, TicketLeg
 from app.services import ticket_service as tickets
+from app.services.strategy_execution_policy import ProtectedEntry
 
 
 async def dispatch_intent(
@@ -21,18 +22,8 @@ async def dispatch_intent(
     *,
     sessions: async_sessionmaker[AsyncSession] = async_session_factory,
 ) -> None:
-    # Allowlist concrete implementations only.  No adapter can self-certify.
-    # FakeBroker: test environment only.
-    # AlpacaPaper adapter: paper environment only, still gated by profile_vetoes()
-    #   which returns E04_PAPER_OBSERVATION_REQUIRED until E04 is recorded.
-    from app.brokers import alpaca_paper as _paper
-    _is_fake = settings.ENVIRONMENT == "test" and type(broker) is FakeBroker
-    _is_alpaca_paper = (
-        settings.ENVIRONMENT == "paper"
-        and settings.TRADING_MODE.value == "PAPER"
-        and broker is _paper
-    )
-    if not (_is_fake or _is_alpaca_paper):
+    # Allowlist a concrete offline implementation only. No adapter can self-certify.
+    if settings.ENVIRONMENT != "test" or type(broker) is not FakeBroker:
         tickets.deny("ADAPTER_UNQUALIFIED", 403)
     async with sessions.begin() as db:
         gate = await tickets.locked_gate(db, scope)
@@ -42,6 +33,8 @@ async def dispatch_intent(
         if not ticket_id:
             return
         t = await tickets.get_ticket(db, ticket_id, scope, lock=True)
+        if t.protection_policy:
+            tickets.deny("MANAGED_GATEWAY_REQUIRED", 403)
         legs = await tickets.get_ticket_legs(db, t.id, scope, lock=True)
         proj = await db.scalar(
             select(OrderProjection).where(OrderProjection.leg_id == intent_leg_id).with_for_update()
@@ -62,9 +55,21 @@ async def dispatch_intent(
         manifest = await tickets.checked_manifest(db, t, legs)
         if claim.manifest != manifest.decode():
             tickets.deny("MANIFEST_CHANGED")
-        await tickets.verify_signer(
-            db, claim.actor, scope, claim.enrolled_key_id, claim.signature_hex, manifest
-        )
+        if claim.enrolled_key_id is None:
+            from app.services.grant_budget import verify_charge
+
+            a = await verify_charge(db, t, legs[0])
+            if (
+                not a
+                or a.actor != claim.actor
+                or claim.command_key != f"scheduled:{t.id}"
+                or claim.signature_hex != a.signed_grant["signature"]
+            ):
+                tickets.deny("BOUNDED_GRANT_REQUIRED", 403)
+        else:
+            await tickets.verify_signer(
+                db, claim.actor, scope, claim.enrolled_key_id, claim.signature_hex, manifest
+            )
         leg = legs[0]
         history = (
             await db.scalars(select(OrderWalEvent).where(OrderWalEvent.leg_id == leg.id))
@@ -79,6 +84,12 @@ async def dispatch_intent(
             tickets.deny("INTENT_ALREADY_ATTEMPTED_OR_INVALID")
         if not (leg.broker_account_ref and t.entry_tif and t.stop_tif and t.manifest_digest):
             tickets.deny("TICKET_BINDINGS_MISSING")
+        # Apply the same order form used by the strategy before committing any
+        # dispatch attempt. An adapter cannot silently change signed lifetimes.
+        try:
+            ProtectedEntry(t.bound_price, t.stop_price, t.entry_tif, t.stop_tif)
+        except ValueError:
+            tickets.deny("ORDER_TERMS_OUTSIDE_STRATEGY")
         order = LimitWithStop(
             leg.id,
             scope,

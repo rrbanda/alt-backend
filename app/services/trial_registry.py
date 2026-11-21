@@ -58,8 +58,17 @@ async def queue(db, user, strategy, request):
     versions = {ID: (VERSION, POLICY["PEAD"]), sec_yoy.ID: (sec_yoy.VERSION, sec_yoy.EVENT_POLICY)}
     if strategy not in versions or request.strategyVersion != versions[strategy][0]:
         raise HTTPException(404, {"error": "STRATEGY_VERSION_NOT_FOUND"})
-    if request.parameterDigest != digest(versions[strategy][1]):
+    from app.research.sec_portfolio import POLICY as COSTED
+
+    accepted = {digest(versions[strategy][1])}
+    if strategy == sec_yoy.ID:
+        accepted.add(digest(COSTED))
+    if request.parameterDigest not in accepted:
         raise HTTPException(409, {"error": "REFERENCE_POLICY_DIGEST_MISMATCH"})
+    if strategy == sec_yoy.ID and request.window == "LOCKED_HOLDOUT":
+        # Neither a gross event study nor the development ledger has a qualified
+        # total-return benchmark and independent data review. Preserve the holdout.
+        raise HTTPException(409, {"error": "SEC_HOLDOUT_REVIEW_REQUIRED"})
     from app.research.register_study import lock_registry
 
     await lock_registry(db, user.scope, settings.TRADING_MODE.value)
