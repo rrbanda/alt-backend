@@ -20,3 +20,4 @@ GRANT SELECT, INSERT ON public.momentum_risk_reads, public.momentum_worker_obser
 GRANT INSERT ON public.momentum_writes, public.momentum_run_positions,
     public.momentum_ranked_openings, public.risk_snapshots TO alt_paper_executor;
 GRANT UPDATE (state,observation) ON public.momentum_run_positions TO alt_paper_executor;
+GRANT INSERT (alert_id,position_id), SELECT ON public.paper_executor_stops TO alt_paper_executor;
