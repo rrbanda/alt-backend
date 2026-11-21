@@ -65,7 +65,9 @@ async def get_backtest(backtest_id: str, user: Owner, db: DB):
 
 @router.get("/strategies/{strategy_id}/reports", operation_id="listResearchReports")
 async def list_research_reports(strategy_id: str, user: Owner, db: DB, cursor: str | None = None):
-    version = (await get_strategy(strategy_id, user))["version"]
+    version = strategy_catalog.report_version(strategy_id)
+    if version is None:
+        raise HTTPException(404, {"error": "STRATEGY_NOT_FOUND"})
     q = trials.scoped(user).where(
         ResearchTrial.state == "COMPLETE",
         ResearchTrial.terms["strategyVersion"].as_string() == version,

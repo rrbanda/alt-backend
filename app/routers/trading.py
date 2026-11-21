@@ -154,6 +154,8 @@ async def set_strategy(
     user: User = Depends(require_auth),
     db: AsyncSession = Depends(get_db),
 ):
+    if body.enabled and body.strategyVersion != scanner.MOMENTUM:
+        raise HTTPException(409, {"error": "STRATEGY_RETIRED"})
     return await run_command(
         db,
         user,
@@ -216,6 +218,9 @@ async def sign_grant(
     user: User = Depends(require_auth),
     db: AsyncSession = Depends(get_db),
 ):
+    selected = await activations.selected(db, user, account_id)
+    if selected and selected.version != scanner.MOMENTUM:
+        raise HTTPException(409, {"error": "STRATEGY_RETIRED"})
     return await run_command(
         db,
         user,

@@ -185,23 +185,18 @@ async def test_curl_desk(engine,tmp_path):
             await curl(ctx_url.replace("revision=1","revision=2"),"ApiError",409)
             # The browser selects once. A separate worker process performs a due
             # scan with no HTTP callback, no web session and no broker credentials.
-            from app.services.activations import slot
             from app.services.session_scan import VERSION
-            due,_=slot(datetime.now(UTC),VERSION)
-            (tmp_path/f"{due.isoformat()}.json").write_text(json.dumps(dict(source="offline",
-                evidenceClass="TEST_FIXTURE",session=due.isoformat(),universeComplete=True,events=[])))
             endpoint=f"/trading/accounts/{taxable}/strategy"
             change=dict(strategyVersion=VERSION,enabled=True,expectedRevision=0,requestedLimits={
                 "maxOrderUsd":"500","maxExposureUsd":"900","maxTotalUsd":"900","maxOrders":1,
                 "expiresAt":(datetime.now(UTC)+timedelta(hours=1)).isoformat(),"protectionPolicy":"POST_FILL_GTC_V1"})
+            retired=await curl(endpoint,"ApiError",409,change,"retired","PUT")
+            assert retired["error"]=="STRATEGY_RETIRED"
+            from app.services.session_scan import MOMENTUM
+            change=dict(strategyVersion=MOMENTUM,enabled=True,expectedRevision=0)
             selected=await curl(endpoint,"AccountStrategy",200,change,"activate","PUT")
             assert selected==await curl(endpoint,"AccountStrategy",200,change,"activate","PUT")
-            terms=json.loads(selected["canonicalGrant"])
-            assert terms["coverageGap"]=="UNPROTECTED_UNTIL_STOP_WORKING" and terms["accountId"]==taxable
-            signature=signer.sign(selected["canonicalGrant"].encode()).hex()
-            approved=await curl(endpoint+"/grant","AccountStrategy",200,
-                {"revision":selected["revision"],"signatureHex":signature},"signed")
-            assert approved["executionStatus"]=="QUALIFICATION_REQUIRED"
+            assert selected["canonicalGrant"] is None
             wenv={"PATH":os.environ["PATH"],"DATABASE_URL":engine.url.render_as_string(hide_password=False),
                   "ENVIRONMENT":"test","INSTALLATION_ID":"curl","TRADING_MODE":"PAPER","BOT_MODE":"DISABLED",
                   "OWNER_SUBJECT":"desk-test","PEAD_SCAN_ARCHIVE":str(tmp_path),"STRATEGY_MEMBERSHIP_FILE":"",
@@ -210,18 +205,18 @@ async def test_curl_desk(engine,tmp_path):
                 process=await asyncio.create_subprocess_exec(sys.executable,"-m","app.strategy_worker","--once",env=wenv)
                 assert await process.wait()==0
             readback=await curl(endpoint,"AccountStrategyStatus")
-            assert len(readback["runs"])==1 and readback["runs"][0]["matched"]==0
-            assert (await curl("/trading/watchlist?accountId="+taxable,"Watchlist"))["scanStatus"]=="COMPLETE"
+            assert readback["activation"]["strategyVersion"]==MOMENTUM
             await curl(endpoint,"ApiError",409,change|{"enabled":False},"bad-pause","PUT")
             paused=await curl(endpoint,"AccountStrategy",200,change|{"expectedRevision":1,"enabled":False},"pause","PUT")
             assert not paused["enabled"]
             from examples.decision_packets import household as household_packet, trading
             catalog=await curl("/strategies","StrategyPage")
-            for horizon in ("MONTH",):
+            assert [s["strategyId"] for s in catalog["items"]]==["ALT-MOM-01"]
+            for horizon in ("MONTH","DAY"):
                 filtered=await curl("/strategies?holdingHorizon="+horizon,"StrategyPage")
                 assert filtered==dict(items=[],nextCursor=None,requestedHorizon=horizon,discoveryStatus="NO_COMPATIBLE_STRATEGY")
             swing=await curl("/strategies?holdingHorizon=WEEK","StrategyPage")
-            assert len(swing["items"])==4 and swing["items"][0]["strategyId"]=="ALT-MOM-01"
+            assert swing["items"]==catalog["items"]
             from tests.research.test_alt_mom import batch as momentum_batch
             mb=momentum_batch()
             mv=swing["items"][0]["version"]
@@ -230,8 +225,6 @@ async def test_curl_desk(engine,tmp_path):
             mw=await curl("/trading/watchlist?accountId="+a["accountId"]+"&scanId="+mr["scanId"],"Watchlist")
             assert [i["symbol"] for i in mw["items"]]==["AA","ZZ"]
             assert mw["items"][0]["evidence"]["strategyVersion"]==mv
-            day_list=await curl("/strategies?holdingHorizon=DAY","StrategyPage")
-            assert [s["version"] for s in day_list["items"]]==["STRAT-003-ORB.iex-v2","STRAT-003-ORB.iex-event-v1"]
             from app.services.day_universe import DayUniverse,VERSION as ORB_VERSION
             replay_path="/strategies/STRAT-003-ORB/intraday?asOf="
             assert (await curl(replay_path+"2026-11-19T09:40:00-05:00","ApiError",409))["error"]=="NO_POINT_IN_TIME_DAY_UNIVERSE"
@@ -245,22 +238,11 @@ async def test_curl_desk(engine,tmp_path):
             assert all(r["state"]=="WATCHING" and r["signalId"] is None for r in forming["items"])
             assert all(row["profile"]["overnight"] and row["status"]=="RESEARCH_ONLY" for row in swing["items"])
             await curl("/strategies?holdingHorizon=INVALID","ApiError",400)
-            yoy=next(s for s in catalog["items"] if s["strategyId"]=="STRAT-002-SEC-EPS-YOY")
-            exit_change=change|dict(expectedRevision=paused["revision"],strategyVersion=yoy["version"],
-                requestedLimits=change["requestedLimits"]|dict(timedExitPolicy="CURRENT_GRANT_SESSION20_V1"))
-            timed=await curl(endpoint,"AccountStrategy",200,exit_change,"exit-review","PUT")
-            terms=json.loads(timed["canonicalGrant"])["timedExit"]
-            assert terms["onAuthorityLoss"]=="FREEZE_ALERT_RECONCILE_REQUIRE_FRESH_SCOPED_APPROVAL"
-            await curl(endpoint+"/grant","ApiError",403,
-                dict(revision=timed["revision"],signatureHex=signature),"old-sig")
-            fresh=signer.sign(timed["canonicalGrant"].encode()).hex()
-            signed=await curl(endpoint+"/grant","AccountStrategy",200,
-                dict(revision=timed["revision"],signatureHex=fresh),"signed-exit")
-            assert signed["executionStatus"]=="QUALIFICATION_REQUIRED"
-            basic=next(s for s in catalog["items"] if s["version"].endswith(".basic-iex-v1"))
-            assert await curl("/strategies/"+basic["strategyId"],"Strategy")==basic
-            await curl(endpoint,"ApiError",409,exit_change|dict(strategyVersion=basic["version"],
-                expectedRevision=timed["revision"]),"basic-cannot-sign","PUT")
+            from app.research import sec_yoy
+            yoy,basic=sec_yoy.REGISTRY,sec_yoy.BASIC_REGISTRY
+            await curl("/strategies/"+basic["strategyId"],"ApiError",404)
+            await curl(endpoint,"ApiError",409,change|dict(strategyVersion=basic["version"],
+                expectedRevision=paused["revision"]),"basic-cannot-enable","PUT")
             bs=await curl("/trading/scans","Scan",202,dict(strategyVersion=basic["version"],session="2025-05-02"),"basic-scan")
             bw=await curl("/trading/watchlist?accountId="+a["accountId"]+"&scanId="+bs["scanId"],"Watchlist")
             assert bs["matched"]==1 and bw["items"][0]["eligibility"]=="RESEARCH_ONLY"
@@ -278,8 +260,8 @@ async def test_curl_desk(engine,tmp_path):
             await curl(sy+"/tickets","ApiError",409,dict(accountId=a["accountId"],signalRevision=1),"sec-ticket")
             await curl(sy+"/tickets","ApiError",400,dict(accountId=a["accountId"],signalRevision=1,
                          bidUsd="1.00",sector="test"),"untrusted-terms")
-            strategy=next(s for s in catalog["items"] if s["strategyId"]=="STRAT-001-PEAD")
-            assert await curl("/strategies/"+strategy["strategyId"],"Strategy")==strategy
+            from app.services.session_scan import REGISTRY as strategy
+            await curl("/strategies/"+strategy["strategyId"],"ApiError",404)
             req=dict(strategyVersion=strategy["version"],session="2026-05-06")
             await curl("/trading/scans","ApiError",503,req,"before-source")
             packet=trading(p1=True)
@@ -442,14 +424,13 @@ async def test_curl_desk(engine,tmp_path):
             # The scheduled scan for the due day has no input batch. Use the real worker.
             endpoint=f"/trading/accounts/{taxable}/strategy"
             latest=(await curl(endpoint,"AccountStrategyStatus"))["activation"]
-            await curl(endpoint,"AccountStrategy",200,dict(strategyVersion=BASIC_VERSION,enabled=True,
+            await curl(endpoint,"AccountStrategy",200,dict(strategyVersion=MOMENTUM,enabled=True,
                 expectedRevision=latest["revision"]),"missing-source","PUT")
             process=await asyncio.create_subprocess_exec(sys.executable,"-m","app.strategy_worker","--once",env=wenv)
             assert await process.wait()==0
             failed=(await curl("/trading/watchlist?accountId="+taxable,"Watchlist"))["strategyResult"]
             assert failed["outcome"]=="UNAVAILABLE" and failed["matched"] is None
-            assert "SEC_FILING_BATCH_MISSING" in failed["reasonCodes"]
-            assert failed["issuerCoverage"]["expected"]==issuers and failed["issuerCoverage"]["checked"] is None
+            assert "MOMENTUM_ARCHIVE_NOT_CONFIGURED" in failed["reasonCodes"]
         finally:
             proc.terminate()
             await proc.wait()
