@@ -63,7 +63,7 @@ def wire(client, terms):
 def enabled():
     p.configured()
     if (
-        s.BOT_MODE != "PAPER"
+        not s.MOMENTUM_STANDING_PAPER or s.MOMENTUM_PAPER_AUTO or s.BOT_MODE != "PAPER"
         or not s.MOMENTUM_VALIDATION_WORKER
         or s.POSTFILL_PAPER_ENABLED
         or not s.MOMENTUM_VALIDATION_ACCOUNT_ID
@@ -245,12 +245,8 @@ async def recover(t):
                 from app.services.standing_probe import cancel_parent
 
                 await cancel_parent(engine, t, request, o["id"])
-            elif "authorizationMode" in t["terms"]:
-                from app.services.paper_auto import cancel_under_fence
-
-                await cancel_under_fence(engine, t, request, o["id"])
             else:
-                await request("DELETE", "/" + str(UUID(o["id"])))
+                raise ValueError("STANDING_INTENT_REQUIRED")
 
 
 async def cycle():
@@ -296,13 +292,7 @@ async def probe_cycle():
             .all()
         )
     for t in rows:
-        if t["terms"].get("authorizationMode") == "ALT_MOM_STANDING_PAPER_V1":
-            if not s.MOMENTUM_STANDING_PAPER:
-                continue
-        elif (
-            s.MOMENTUM_STANDING_PAPER
-            or ("authorizationMode" in t["terms"]) != s.MOMENTUM_PAPER_AUTO
-        ):
+        if t["terms"].get("authorizationMode") != "ALT_MOM_STANDING_PAPER_V1":
             continue
         if t["client_id"]:
             try:

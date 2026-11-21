@@ -120,7 +120,7 @@ async def pinned(db, scope, desk, native, *, lock=False):
     epoch = await db.scalar(
         text("select generation from paper_validation_epochs where scope=:s"), dict(s=scope)
     )
-    from app.services.paper_auto import FREEZE_AT
+    FREEZE_AT = "2026-11-21T03:03:05.821536Z"
 
     if (
         not acct

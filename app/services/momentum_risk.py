@@ -16,7 +16,7 @@ from app.models.momentum_risk import EquityDay, MomentumRiskRead
 from app.models.risk import RiskSnapshot
 from app.research import alt_mom as strategy
 from app.research.decisions import digest
-from app.services.day_account_source import observe
+from app.services.paper_inventory import observe
 from scripts.paper_funding_history import activities
 
 POLICY = "ALT_MOM_EXTERNAL_HOLDING_RISK_V1"

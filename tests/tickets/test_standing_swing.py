@@ -28,7 +28,7 @@ from app.services import standing_swing as swing
 from tests.research.test_alt_mom import batch
 from tests.tickets.fee_fixture import fixture_card
 from tests.tickets.test_one_recovery_oco import sample_case
-from tests.tickets.test_paper_auto_once import original  # noqa: F401
+from tests.tickets.standing_fixture import original  # noqa: F401
 
 
 async def _replay_free_processes(positions,engine,native,now,settings):
