@@ -6,6 +6,7 @@ WORKDIR /app
 # The reference scaffold in intelligence api/Dockerfile has the wrong order.
 COPY pyproject.toml .
 COPY app/ app/
+COPY scripts/ scripts/
 COPY migrations/ migrations/
 COPY alembic.ini .
 
