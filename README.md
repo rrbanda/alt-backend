@@ -44,7 +44,7 @@ Every proposed size is derived from your real account balances, risk fraction, s
 A signal becomes a ticket. You claim it manually or authorize the gateway. Manual instructions never create a broker order. Gateway authorization requires your enrolled signing key, checks mode and identity, and commits an audit event before any broker call. Lost acknowledgments are recovered by querying the broker directly — never by resubmitting.
 
 **Alpaca paper integration**
-Connect your Alpaca paper account to read live positions, orders, and fills. When you're ready to submit, the platform uses a bracket order (DAY entry limit + automatic GTC stop-loss) so protection is in place from the moment your entry fills.
+Connect your Alpaca paper account to read positions, orders, and fills. Strategy-driven submission requires a qualified stop-only order form with independently verified protection after partial fills. Paper submission is currently blocked.
 
 **Immutable audit chain**
 Every material action — authorization, dispatch, fill, clearance — is appended to an RFC 8785 hash chain. The chain can be verified independently. No row is ever updated or deleted by the application.
@@ -66,7 +66,7 @@ Ask questions about your open tickets and signals. The assistant cites only stor
 | Auth | HS256 JWT (desk assertion), API key (`secrets.compare_digest`) |
 | Cryptography | Ed25519 via pyca/cryptography, RFC 8785 audit chain |
 | Research sim | NautilusTrader (optional `research` extra) |
-| Broker (paper) | alpaca-py 0.45, bracket order class |
+| Broker (paper) | alpaca-py 0.45, scoped read adapter |
 | Containerisation | Docker, Docker Compose |
 
 ---
@@ -83,7 +83,7 @@ alt-backend/
 │   ├── brokers/
 │   │   ├── port.py          # BrokerPort protocol (LimitWithStop)
 │   │   ├── fake.py          # FakeBroker — offline test adapter
-│   │   ├── alpaca_paper.py  # Alpaca paper read + submit_order (bracket)
+│   │   ├── alpaca_paper.py  # Alpaca paper observations and order lookup
 │   │   └── alpaca_order_terms.py  # Order-term vetoes and E04 gate
 │   ├── models/              # 22 SQLAlchemy ORM models (numeric(38,18) for money)
 │   ├── schemas/             # 13 Pydantic V2 schema files
@@ -387,7 +387,7 @@ Gates:
 | STRAT-002 SEC EPS YOY event study | ✅ Complete |
 | STRAT-001 PEAD NautilusTrader replay (single-event) | ✅ Complete |
 | Broad-universe backtest pipeline (scripts) | ✅ Complete |
-| Paper order submission (bracket: DAY entry + GTC stop) | 🔒 Gated by E04 |
+| Paper order submission (stop-only: DAY entry + GTC stop) | Blocked: exact form and partial-fill coverage unqualified |
 | STRAT-001 broad-universe costed sim | 🔒 Needs analyst consensus data |
 | Live trading (IBKR) | 🔒 Gated by Q1, E05, E06 |
 
@@ -402,7 +402,7 @@ Outstanding evidence required before capabilities can be promoted:
 | E01 | Claiming endpoints are production-ready | Clean build, lock, migration, file-map recorded by owner |
 | E02 | `PAPER_ELIGIBLE` for STRAT-001 | Validated historical and forward PEAD signals |
 | E03 | Actionable PEAD tickets | Follows E02 |
-| E04 | Paper order submission | One full bracket round-trip observed (entry → fill → GTC stop active → reconciled). Remove `E04_PAPER_OBSERVATION_REQUIRED` from `alpaca_order_terms.profile_vetoes()` after recording. |
+| E04 | Paper order submission | Qualify exact signed parent/stop terms, observe partials, overnight protection, restart and independent reconciliation. A bracket with an additional profit target does not satisfy the strategy. |
 | E05 | Live broker connection | Connected IBKR action observed |
 | E06 | Gateway signer acceptance | Ed25519 signer and gateway acceptance |
 | E07 | Production account / paycheck workflow | Real statement support verified |

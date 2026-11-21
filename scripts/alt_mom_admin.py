@@ -1,0 +1,75 @@
+"""Explicit local administrator operations for the existing Podman Paper installation."""
+
+import argparse
+import json
+import os
+import stat
+import subprocess
+from uuid import UUID
+
+from scripts.local_standing_control import ROOT, args_for, capture
+
+
+def private(path, directory=False):
+    s = path.lstat()
+    if (
+        s.st_uid != os.geteuid()
+        or s.st_mode & 0o077
+        or not (stat.S_ISDIR if directory else stat.S_ISREG)(s.st_mode)
+    ):
+        raise ValueError("PRIVATE_OWNER_PROFILE_REQUIRED")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=("activate-paper", "pause-entries", "stop-paper"))
+    parser.add_argument("--scope", choices=("mechanical", "swing"))
+    parsed = parser.parse_args()
+    action = parsed.action
+    if (action == "activate-paper") != bool(parsed.scope):
+        parser.error("Select --scope mechanical or --scope swing for activation only.")
+    private(ROOT, True)
+    file = ROOT / "admin-binding.json"
+    private(file)
+    b = json.loads(file.read_text())
+    image = b["image"]
+    native = str(UUID(b["native"]))
+    worker = "alpharadar-standing-paper-worker"
+    if (
+        action == "activate-paper"
+        and "sha256:" + capture("inspect", worker, "--format", "{{.Image}}") != image
+    ):
+        raise ValueError("EXECUTOR_RELEASE_CHANGED")
+    # The protected host profile and existing Podman control secret are the
+    # administrative boundary. The UID is audit metadata, not a credential.
+    args = args_for("control", native, image, admin=True, stop=action != "activate-paper")
+    subprocess.run(
+        [
+            "podman",
+            "run",
+            "--rm",
+            *args,
+            image,
+            "python",
+            "-m",
+            "scripts.paper_admin",
+            action,
+            "--desk",
+            b["desk"],
+            "--uid",
+            str(os.geteuid()),
+            *(["--scope", parsed.scope] if parsed.scope else []),
+        ],
+        check=True,
+    )
+    if action == "activate-paper":
+        try:
+            subprocess.run(["podman", "start", worker], check=True)
+        except subprocess.CalledProcessError:
+            parser.exit(
+                1, "Authority committed; worker start unconfirmed. Inspect before retrying.\n"
+            )
+
+
+if __name__ == "__main__":
+    main()

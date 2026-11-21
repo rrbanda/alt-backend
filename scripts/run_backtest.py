@@ -58,36 +58,44 @@ def parse_args() -> argparse.Namespace:
         required=True,
         choices=["DEVELOPMENT", "WALK_FORWARD", "LOCKED_HOLDOUT"],
     )
-    p.add_argument("--report-only", action="store_true", help="Print existing report without queuing")
+    p.add_argument(
+        "--report-only", action="store_true", help="Print existing report without queuing"
+    )
+    p.add_argument(
+        "--fold", type=int, default=1, help="1-based occurrence within the selected phase"
+    )
     return p.parse_args()
 
 
-async def _queue_trial(manifest: dict, window_phase: str) -> str:
+def _window(manifest, phase, fold):
+    choices = [(i + 1, w) for i, w in enumerate(manifest["windows"]) if w["phase"] == phase]
+    if not 1 <= fold <= len(choices):
+        sys.exit(f"No such registered fold: {phase} {fold}")
+    index, w = choices[fold - 1]
+    return f"{manifest['studyId']}:{index}", w
+
+
+async def _queue_trial(manifest: dict, window_phase: str, fold: int) -> str:
     """Queues the trial for the given window and returns the registry_id."""
     from app.database import async_session_factory
-    from app.research.sec_yoy import EVENT_POLICY, VERSION as SEC_VERSION
     from app.research.decisions import digest
-    from app.services.trial_registry import queue, Request
+    from app.research.sec_yoy import EVENT_POLICY
+    from app.research.sec_yoy import VERSION as SEC_VERSION
+    from app.services.trial_registry import Request, queue
 
-    windows = {w["phase"]: w for w in manifest["windows"]}
-    if window_phase not in windows:
-        sys.exit(f"Phase {window_phase!r} not in manifest")
-    w = windows[window_phase]
-
-    # registry_id is studyId:window_number
-    phase_index = {p: i + 1 for i, p in enumerate(w["phase"] for w in manifest["windows"])}
-    registry_id = f"{manifest['studyId']}:{phase_index[window_phase]}"
+    registry_id, w = _window(manifest, window_phase, fold)
 
     request = Request(
         strategyVersion=SEC_VERSION,
         datasetDigest=w["datasetDigest"],
-        parameterDigest=digest(EVENT_POLICY),
+        parameterDigest=manifest.get("parameterDigest", digest(EVENT_POLICY)),
         trialRegistryId=registry_id,
         window=window_phase,
     )
 
     # Fake user with the deployment scope
     from app.config import settings
+
     user = SimpleNamespace(scope=settings.gate_scope)
 
     strategy_id = "STRAT-002-SEC-EPS-YOY"
@@ -101,20 +109,23 @@ async def _queue_trial(manifest: dict, window_phase: str) -> str:
 async def _run_one_trial() -> bool:
     """Processes one QUEUED trial. Returns True if processed."""
     from app.research.trial_worker import process_one
+
     await process_one()
     return True
 
 
 async def _get_report(registry_id: str) -> dict | None:
     from sqlalchemy import select
+
+    from app.config import settings
     from app.database import async_session_factory
     from app.models.backtest import ResearchTrial
-    from app.config import settings
 
     async with async_session_factory() as db:
         trial = await db.scalar(
             select(ResearchTrial).where(
                 ResearchTrial.scope == settings.gate_scope,
+                ResearchTrial.mode == settings.TRADING_MODE.value,
                 ResearchTrial.registry_id == registry_id,
             )
         )
@@ -133,7 +144,7 @@ def _print_report(report: dict | None, registry_id: str) -> None:
         print(f"Trial {registry_id}: state={state}, no report yet")
         return
 
-    print(f"\n{'='*60}")
+    print(f"\n{'=' * 60}")
     print(f"Study: {r.get('trialRegistryId')}  strategy: {r.get('strategyVersion')}")
     print(f"Generated: {r.get('generatedAt')}")
     print(f"Status: {r.get('assignedStatus')}")
@@ -149,11 +160,13 @@ def _print_report(report: dict | None, registry_id: str) -> None:
     for g in r.get("gates", []):
         status = g.get("status", "?")
         marker = "✓" if status == "PASS" else "✗" if status == "FAIL" else "?"
-        print(f"  {marker} {g['name']}: {g.get('value', 'N/A')} (threshold {g.get('comparator','?')} {g.get('threshold','?')})")
+        print(
+            f"  {marker} {g['name']}: {g.get('value', 'N/A')} (threshold {g.get('comparator', '?')} {g.get('threshold', '?')})"
+        )
     print()
     for w in r.get("warnings", []):
         print(f"  WARNING: {w}")
-    print(f"{'='*60}\n")
+    print(f"{'=' * 60}\n")
 
 
 async def main() -> None:
@@ -164,22 +177,21 @@ async def main() -> None:
         sys.exit("Unset ALPACA_KEY_ID and ALPACA_SECRET_KEY before running the research worker")
 
     manifest = json.loads(Path(args.manifest).read_bytes())
-    phase_to_index = {w["phase"]: i + 1 for i, w in enumerate(manifest["windows"])}
-    registry_id = f"{manifest['studyId']}:{phase_to_index.get(args.window, '?')}"
+    registry_id, _ = _window(manifest, args.window, args.fold)
 
     if args.report_only:
         report = await _get_report(registry_id)
         _print_report(report, registry_id)
         return
 
-    await _queue_trial(manifest, args.window)
+    await _queue_trial(manifest, args.window, args.fold)
     logging.getLogger().info("Processing trial %s ...", registry_id)
     await _run_one_trial()
 
     report = await _get_report(registry_id)
     _print_report(report, registry_id)
 
-    r = (report or {}).get("report", {})
+    r = (report or {}).get("report") or {}
     gates = r.get("gates", [])
     all_pass = all(g.get("status") == "PASS" for g in gates) if gates else False
     if all_pass and args.window == "DEVELOPMENT":

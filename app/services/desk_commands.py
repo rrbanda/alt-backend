@@ -14,10 +14,14 @@ from app.models.account import CommandResult
 IntentKey = Annotated[str, Header(alias="Idempotency-Key", min_length=1, max_length=128)]
 
 
+def command_binding(user,operation,resource,key):
+    return sha256(rfc8785.dumps([user.scope, settings.TRADING_MODE.value, user.id, operation,
+                                    resource, key])).hexdigest()
+
+
 async def run_command(db: AsyncSession, user: User, operation: str, resource: str, key: str,
                       terms: dict, work: Callable[[], Awaitable[dict]]) -> dict:
-    binding = sha256(rfc8785.dumps([user.scope, settings.TRADING_MODE.value, user.id, operation,
-                                    resource, key])).hexdigest()
+    binding=command_binding(user,operation,resource,key)
     digest = sha256(rfc8785.dumps(terms)).hexdigest()
     created = await db.scalar(insert(CommandResult).values(binding=binding, digest=digest)
                               .on_conflict_do_nothing().returning(CommandResult.binding))

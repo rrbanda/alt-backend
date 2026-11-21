@@ -115,7 +115,7 @@ async def test_watchlist_distinguishes_no_scan_from_completed_empty_scan(db: Asy
     await db.flush()
     with pytest.raises(HTTPException) as missing:
         await trading.list_strategy_watchlist("example", user, db)
-    assert missing.value.status_code == 503
+    assert missing.value.status_code == 409
     db.add(Strategy(id="strategy", name="test", version="v1"))
     await db.flush()
     run = ScanRun(
@@ -129,12 +129,12 @@ async def test_watchlist_distinguishes_no_scan_from_completed_empty_scan(db: Asy
     )
     db.add(run)
     await db.flush()
-    page = await trading.list_strategy_watchlist("example", user, db)
+    page = await trading.list_strategy_watchlist("example", user, db,scanId="run")
     assert page["items"] == [] and page["scanStatus"] == "COMPLETE"
     run.stale = True
     await db.flush()
     with pytest.raises(HTTPException) as stale:
-        await trading.list_strategy_watchlist("example", user, db)
+        await trading.list_strategy_watchlist("example", user, db,scanId="run")
     assert stale.value.status_code == 503
 
 

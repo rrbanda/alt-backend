@@ -60,10 +60,8 @@ def stamp(value):
         fail()
 
 
-def _fetch(path, params, origin, version):
-    from alpaca.common.exceptions import APIError
+def _client(origin, version):
     from alpaca.common.rest import RESTClient
-    from requests import RequestException
 
     client = RESTClient(
         api_key=settings.ALPACA_KEY_ID,
@@ -73,14 +71,24 @@ def _fetch(path, params, origin, version):
     )
     client._session.trust_env = False
     client._retry = 0
-    client._session.request = partial(client._session.request, timeout=(
-        settings.ALPACA_CONNECT_TIMEOUT_SECONDS, settings.ALPACA_READ_TIMEOUT_SECONDS))
+    client._session.request = partial(
+        client._session.request,
+        allow_redirects=False,
+        timeout=(settings.ALPACA_CONNECT_TIMEOUT_SECONDS, settings.ALPACA_READ_TIMEOUT_SECONDS),
+    )
 
     def decode_exact(response, **_):
         response.json = partial(response.json, parse_float=Decimal)
         return response
 
     client._session.hooks["response"].append(decode_exact)
+    return client
+
+
+def _get(client, path, params):
+    from alpaca.common.exceptions import APIError
+    from requests import ConnectionError, Timeout, RequestException
+
     try:
         return client.get(path, params)
     except APIError as exc:
@@ -92,10 +100,43 @@ def _fetch(path, params, origin, version):
                 404: "ALPACA_RESOURCE_UNAVAILABLE",
             }.get(exc.status_code, "ALPACA_UNAVAILABLE")
         )
+    except (ConnectionError, Timeout):
+        fail("ALPACA_READ_TRANSPORT_UNAVAILABLE")
     except (RequestException, ValueError):
         fail("ALPACA_UNAVAILABLE")
+
+
+def _fetch(path, params, origin, version):
+    client = _client(origin, version)
+    try:
+        return _get(client, path, params)
     finally:
         client._session.close()
+
+
+class BookReader:
+    """One sequential HTTPS session, restricted to the broker book GETs."""
+
+    def __init__(self):
+        configured()
+        self.client = _client(PAPER, "v2")
+
+    async def __call__(self, path, params=None, *, shape=dict):
+        if path not in (
+            "/account",
+            "/account/configurations",
+            "/positions",
+            "/orders",
+            "/account/activities",
+        ):
+            raise ValueError("BOOK_GET_REQUIRED")
+        result = await run_in_threadpool(_get, self.client, path, params or {})
+        if not isinstance(result, shape):
+            fail()
+        return result
+
+    def close(self):
+        self.client._session.close()
 
 
 async def read(path, params=None, *, market=False, version="v2", shape=dict):
@@ -176,7 +217,9 @@ async def positions(account):
 
 async def history(account):
     await verify_account(account)
-    data = await read("/account/portfolio/history", {"period": settings.ALPACA_HISTORY_PERIOD, "timeframe": "1D"})
+    data = await read(
+        "/account/portfolio/history", {"period": settings.ALPACA_HISTORY_PERIOD, "timeframe": "1D"}
+    )
     times, values = data.get("timestamp"), data.get("equity")
     if not isinstance(times, list) or not isinstance(values, list) or len(times) != len(values):
         fail()
@@ -216,7 +259,11 @@ async def instrument(identifier):
 
 
 async def recent_orders():
-    data = await read("/orders", {"status": "all", "nested": "true", "limit": settings.ALPACA_ORDER_LIMIT}, shape=list)
+    data = await read(
+        "/orders",
+        {"status": "all", "nested": "true", "limit": settings.ALPACA_ORDER_LIMIT},
+        shape=list,
+    )
     result = {}
     for parent in data:
         if not isinstance(parent, dict):
@@ -228,19 +275,23 @@ async def recent_orders():
     return result
 
 
-async def matched_order(account,leg_id,broker_ref):
+async def matched_order(account, leg_id, broker_ref):
     """Recover a lost acknowledgment by its precommitted client ID, even off the recent page."""
     await verify_account(account)
-    found=await read("/orders:by_client_order_id",{"client_order_id":leg_id})
-    native=found.get("id")
-    if not isinstance(native,str) or found.get("client_order_id")!=leg_id or (broker_ref and native!=broker_ref):
+    found = await read("/orders:by_client_order_id", {"client_order_id": leg_id})
+    native = found.get("id")
+    if (
+        not isinstance(native, str)
+        or found.get("client_order_id") != leg_id
+        or (broker_ref and native != broker_ref)
+    ):
         fail("ALPACA_ORDER_BINDING_MISMATCH")
     try:
-        identifier=UUID(native)
+        identifier = UUID(native)
     except ValueError:
         fail()
-    nested=await read(f"/orders/{identifier}",{"nested":"true"})
-    if nested.get("id")!=native or nested.get("client_order_id")!=leg_id:
+    nested = await read(f"/orders/{identifier}", {"nested": "true"})
+    if nested.get("id") != native or nested.get("client_order_id") != leg_id:
         fail("ALPACA_ORDER_BINDING_MISMATCH")
     return nested
 
@@ -295,96 +346,12 @@ async def observations(account, cursor=None):
                 )
                 for f in fills
             ],
-            nextFillCursor=fills[-1]["id"] if len(fills) == settings.ALPACA_FILL_PAGE_SIZE else None,
+            nextFillCursor=fills[-1]["id"]
+            if len(fills) == settings.ALPACA_FILL_PAGE_SIZE
+            else None,
         )
     except (KeyError, TypeError):
         fail()
-
-
-def _post(path, body, origin=PAPER, version="v2"):
-    """Synchronous POST to Alpaca.  Reuses the same session pattern as _fetch."""
-    from alpaca.common.exceptions import APIError
-    from alpaca.common.rest import RESTClient
-    from requests import RequestException
-
-    client = RESTClient(
-        api_key=settings.ALPACA_KEY_ID,
-        secret_key=settings.ALPACA_SECRET_KEY,
-        base_url=origin,
-        api_version=version,
-    )
-    client._session.trust_env = False
-    client._retry = 0
-    client._session.request = partial(
-        client._session.request,
-        timeout=(settings.ALPACA_CONNECT_TIMEOUT_SECONDS, settings.ALPACA_READ_TIMEOUT_SECONDS),
-    )
-    try:
-        return client.post(path, body)
-    except APIError as exc:
-        fail(
-            {
-                403: "ALPACA_PERMISSION_DENIED",
-                401: "ALPACA_AUTH_FAILED",
-                422: "ALPACA_ORDER_REJECTED",
-                429: "ALPACA_RATE_LIMITED",
-            }.get(exc.status_code, "ALPACA_UNAVAILABLE")
-        )
-    except (RequestException, ValueError):
-        fail("ALPACA_UNAVAILABLE")
-    finally:
-        client._session.close()
-
-
-async def submit_order(order) -> str:
-    """
-    AR-002: submit a bracket limit order and return the Alpaca order UUID.
-
-    Uses order_class='bracket' so the entry TIF is DAY and the stop-loss child
-    is automatically GTC — resolving the OTO single-TIF constraint.
-
-    Blocked by E04_PAPER_OBSERVATION_REQUIRED until a full paper round-trip
-    has been observed and recorded.  Callers must check profile_vetoes() first.
-
-    The Alpaca bracket payload:
-        {
-          "symbol": "<instrument>",
-          "qty": "<whole shares>",
-          "side": "buy",
-          "type": "limit",
-          "time_in_force": "day",           ← entry leg only
-          "limit_price": "<bound>",
-          "order_class": "bracket",
-          "stop_loss": {"stop_price": "<stop>"}  ← child is always GTC
-        }
-
-    The client_order_id is set to leg_id so a lost ACK can be recovered via
-    matched_order().
-    """
-    from app.brokers.alpaca_order_terms import ORDER_CLASS, ENTRY_TIF, profile_vetoes
-
-    configured()
-    remaining = profile_vetoes()
-    if remaining:
-        fail("SUBMISSION_VETOED_" + remaining[0], 503)
-
-    body = {
-        "symbol": order.instrument_id,
-        "qty": str(int(order.quantity)),
-        "side": order.side.lower(),
-        "type": "limit",
-        "time_in_force": ENTRY_TIF.lower(),
-        "limit_price": str(order.limit_price),
-        "order_class": ORDER_CLASS,
-        "stop_loss": {"stop_price": str(order.stop_price)},
-        "client_order_id": order.leg_id,
-        "extended_hours": False,
-    }
-
-    result = await run_in_threadpool(_post, "/orders", body)
-    if not isinstance(result, dict) or not isinstance(result.get("id"), str):
-        fail("ALPACA_ORDER_RESPONSE_INVALID")
-    return str(UUID(result["id"]))
 
 
 def order_observation(row, item):

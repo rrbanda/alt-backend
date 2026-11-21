@@ -208,7 +208,7 @@ class RevisionIn(BaseModel):
 
 class AuthorizeIn(RevisionIn):
     # Sandbox profile only; never treat this signature as live authorization.
-    grant_kind: Literal["TEST_SIGNATURE", "LIVE_SIGNATURE"] = Field(alias="grantKind")
+    grant_kind: Literal["TEST_SIGNATURE", "LIVE_SIGNATURE","PAPER_SIGNATURE"] = Field(alias="grantKind")
     manifest_digest: str = Field(alias="manifestDigest", pattern=r"^[0-9a-f]{64}$")
     enrolled_key_id: str = Field(alias="enrolledKeyId", min_length=1, max_length=128)
     signature_hex: str = Field(alias="signatureHex", pattern=r"^[0-9a-fA-F]{128}$")

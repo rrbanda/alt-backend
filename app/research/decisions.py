@@ -7,6 +7,7 @@ from typing import Annotated, Literal
 
 import rfc8785
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
+from app.services.strategy_execution_policy import bounded_entry, within_bounds, size_limits
 
 Amount = Annotated[str, Field(pattern=r"^(0|[1-9][0-9]{0,15})(\.[0-9]{1,8})?$")]
 Signed = Annotated[str, Field(pattern=r"^-?(0|[1-9][0-9]{0,15})(\.[0-9]{1,8})?$")]
@@ -291,16 +292,13 @@ def trading(p):
         or (p.asOf - p.book.at).total_seconds() > policy["maxObservationAgeSeconds"]
     ):
         return blocked("ENTRY_OR_BOOK_EXPIRED", **evidence)
-    from decimal import ROUND_FLOOR
-
-    bound = (close * (1 + D(policy["maxGapFraction"]))).quantize(
-        D(policy["tickUsd"]), rounding=ROUND_FLOOR
-    )
-    stop = (close - D(policy["atrMultiplier"]) * atr).quantize(
-        D(policy["tickUsd"]), rounding=ROUND_FLOOR
-    )
+    try:
+        entry=bounded_entry(close,atr,gap=D(policy["maxGapFraction"]),multiple=D(policy["atrMultiplier"]),tick=D(policy["tickUsd"]))
+    except ValueError:
+        return blocked("ENTRY_OUTSIDE_BOUNDS",**evidence)
+    bound,stop=entry.limit,entry.stop
     evidence.update(atr14=text(atr), entryLimit=text(bound), stop=text(stop))
-    if not 0 < stop < min(D(p.openingPrice), D(p.ask)) or max(D(p.openingPrice), D(p.ask)) > bound:
+    if not within_bounds(entry,D(p.openingPrice),D(p.ask),D(p.ask)):
         return blocked("ENTRY_OUTSIDE_BOUNDS", **evidence)
     b = p.book
     if not (
@@ -315,11 +313,7 @@ def trading(p):
         D(b.householdEquity) * D(b.sectorCapFraction) - D(b.sectorHeld) - D(b.sectorBuyReserved),
     )
     fees = D(b.roundTripFeeReserveUsd)
-    limits = dict(
-        STOP_RISK=int(max(D(0), budget - fees) / (bound - stop)),
-        SECTOR=int(capacity / bound),
-        SETTLED_CASH=int(max(D(0), D(b.settledUnreservedCash) - fees) / bound),
-    )
+    limits=size_limits(entry,cash=D(b.settledUnreservedCash),sector=capacity,risk=budget,fees=fees)
     units = min(limits.values())
     return dict(
         outcome="SIZED_SCENARIO" if units else "BLOCKED",

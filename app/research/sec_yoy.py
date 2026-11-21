@@ -17,6 +17,7 @@ from app.research.decisions import Frozen, Signed, digest
 
 ID = "STRAT-002-SEC-EPS-YOY"
 VERSION = ID + ".reference-v1"
+BASIC_VERSION = ID + ".basic-iex-v1"
 REGISTRY = dict(
     strategyId=ID,
     version=VERSION,
@@ -33,7 +34,19 @@ EVENT_POLICY = dict(
     measure="PAIRED_PRICE_RETURN",
     executionAuthority="NONE",
 )
+BASIC_REGISTRY = dict(REGISTRY, strategyId=BASIC_VERSION, version=BASIC_VERSION,
+                      name="Filed quarterly diluted EPS growth · Alpaca Basic")
 ET = ZoneInfo("America/New_York")
+
+
+def check_research_window(terms):
+    """Check before accessing dataset bytes, including recovery of queued work."""
+    phase=terms.get("window")
+    registered=terms.get("registration")
+    if phase not in {"DEVELOPMENT","WALK_FORWARD"} or (
+        registered is not None and registered.get("phase")!=phase
+    ) or (phase=="WALK_FORWARD" and not registered):
+        raise ValueError("SEC_HOLDOUT_REVIEW_REQUIRED")
 
 
 class Fact(Frozen):
@@ -56,7 +69,7 @@ class Filing(Frozen):
 
 
 class Export(Frozen):
-    filings: list[Filing] = Field(min_length=1, max_length=4096)
+    filings: list[Filing] = Field(max_length=4096)
 
 
 def comparison(f: Filing):
@@ -79,12 +92,9 @@ def comparison(f: Filing):
     return c[2], prior[0][2]
 
 
-def scan(day, scope, mode):
-    if not settings.SEC_YOY_ARCHIVE:
-        raise HTTPException(503, {"error": "SEC_YOY_ARCHIVE_NOT_CONFIGURED"})
+def scan_bytes(day, scope, mode, data, version=VERSION):
+    if version not in {VERSION,BASIC_VERSION}:raise ValueError("Unknown SEC strategy version")
     try:
-        with (Path(settings.SEC_YOY_ARCHIVE) / (day.isoformat() + ".json")).open("rb") as fp:
-            data = fp.read(16 * 1024 * 1024 + 1)
         if len(data) > 16 * 1024 * 1024:
             raise ValueError()
         archive = Export.model_validate_json(data)
@@ -93,8 +103,6 @@ def scan(day, scope, mode):
         available = datetime.combine(day + timedelta(days=1), time.min, ET)
         if available > datetime.now(UTC) or any(f.filed != day for f in archive.filings):
             raise ValueError()
-    except FileNotFoundError:
-        raise HTTPException(503, {"error": "SEC_YOY_EXPORT_MISSING"}) from None
     except (OSError, ValueError, OverflowError):
         raise HTTPException(422, {"error": "INVALID_SEC_YOY_EXPORT"}) from None
     snapshot = sha256(data).hexdigest()
@@ -110,13 +118,13 @@ def scan(day, scope, mode):
         if actual <= year_ago:
             continue
         instrument = "CIK:" + f.cik
-        sid = digest([scope, mode, VERSION, snapshot, instrument])
+        sid = digest([scope, mode, version, snapshot, instrument])
         url = f"https://www.sec.gov/Archives/edgar/data/{int(f.cik)}/{f.accession.replace('-', '')}/{f.accession}-index.htm"
         refs = [url, snapshot]
         evidence[sid] = dict(
             signalId=sid,
             snapshotId=snapshot,
-            strategyVersion=VERSION,
+            strategyVersion=version,
             observedAt=available.isoformat(),
             conditions=[
                 dict(
@@ -153,6 +161,7 @@ def scan(day, scope, mode):
         evidence,
         len(archive.filings),
         ["SEC_FILED_EPS", "PARTIAL_ISSUER_UNIVERSE", "RESEARCH_ONLY"]
+        + (["NO_ORIGINAL_10Q_IN_SOURCE_BATCH"] if not archive.filings else [])
         + (["COMPARABLE_QUARTER_MISSING"] if missing else []),
     )
 

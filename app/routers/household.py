@@ -1,17 +1,15 @@
 from __future__ import annotations
 
-import json
-
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth import User, require_auth
 from app.database import get_db
-from app.models.rebalance import PlanReceipt, RebalancePlan
-from app.schemas.plan import MandateOut, PlanReceiptOut, RebalanceLegOut, RebalancePlanOut
-from app.services import plan_service
-from app.services import desk_household
+from app.models.rebalance import PlanReceipt, RebalancePlan, WealthDecision
+from app.schemas.plan import PlanReceiptOut, RebalanceLegOut, RebalancePlanOut
+from app.services import desk_household, plan_service
+from app.services import wealth_decisions as wealth
 from app.services.desk_commands import IntentKey, run_command
 
 router = APIRouter(prefix="/household", tags=["household"])
@@ -44,9 +42,10 @@ async def list_allocations(user: User = Depends(require_auth)) -> None:
     raise HTTPException(503, {"error": "HISTORICAL_ALLOCATION_OBSERVATIONS_UNAVAILABLE"})
 
 
-@router.post("/plans", response_model=RebalancePlanOut, status_code=201)
-async def propose_rebalance(user: User = Depends(require_auth)) -> None:
-    raise HTTPException(503, {"error": "QUALIFIED_HOUSEHOLD_BOOK_AND_MANDATE_REQUIRED"})
+@router.post("/plans", operation_id="proposeRebalance", status_code=201)
+async def propose_rebalance(body:wealth.Request,key:IntentKey,user:User=Depends(require_auth),db:AsyncSession=Depends(get_db)):
+    return await run_command(db,user,"proposeRebalance",body.mandateId,key,body.model_dump(),
+                             lambda:wealth.compare(db,user,body))
 
 
 async def _plan_out(db: AsyncSession, plan: RebalancePlan) -> RebalancePlanOut:
@@ -67,28 +66,24 @@ async def _plan_out(db: AsyncSession, plan: RebalancePlan) -> RebalancePlanOut:
     )
 
 
-@router.get("/plans", response_model=list[RebalancePlanOut])
+@router.get("/plans", operation_id="listRebalancePlans")
 async def list_rebalance_plans(
-    user: User = Depends(require_auth), db: AsyncSession = Depends(get_db)
-) -> list[RebalancePlanOut]:
-    plans = await db.scalars(
-        select(RebalancePlan)
-        .where(RebalancePlan.scope == user.scope)
-        .order_by(RebalancePlan.created_at.desc(), RebalancePlan.id)
-    )
-    return [await _plan_out(db, p) for p in plans]
+    user:User=Depends(require_auth), db:AsyncSession=Depends(get_db),cursor:str|None=None
+):
+    q=wealth.scoped(user)
+    if cursor is not None:
+        if not await db.scalar(q.where(WealthDecision.id==cursor)):
+            raise HTTPException(400,{"error":"INVALID_CURSOR"})
+        q=q.where(WealthDecision.id>cursor)
+    rows=(await db.scalars(q.order_by(WealthDecision.id).limit(101))).all()
+    return dict(items=[r.record["plan"] for r in rows[:100]],nextCursor=rows[99].id if len(rows)>100 else None)
 
 
-@router.get("/plans/{plan_id}", response_model=RebalancePlanOut)
+@router.get("/plans/{plan_id}", operation_id="getRebalancePlan")
 async def get_rebalance_plan(
     plan_id: str, user: User = Depends(require_auth), db: AsyncSession = Depends(get_db)
-) -> RebalancePlanOut:
-    p = await db.scalar(
-        select(RebalancePlan).where(RebalancePlan.scope == user.scope, RebalancePlan.id == plan_id)
-    )
-    if not p:
-        raise HTTPException(404, {"error": "PLAN_NOT_FOUND"})
-    return await _plan_out(db, p)
+):
+    return (await wealth.get(db,user,plan_id))["plan"]
 
 
 @router.post("/plans/{plan_id}/authorize", response_model=dict)

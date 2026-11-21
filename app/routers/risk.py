@@ -47,6 +47,7 @@ async def get_risk(
 
     from app.brokers import alpaca_paper as alpaca
     from app.services.account_service import require_account
+    from app.services.funding_evidence import account_blockers
 
     account = await require_account(db, accountId, user.scope)
     alpaca.assert_binding(account)
@@ -64,7 +65,7 @@ async def get_risk(
         coverage="PARTIAL",
         decision="BLOCK",
         regime="UNKNOWN",
-        reasons=["SETTLED_CASH_UNCONFIRMED", "EXPOSURE_AND_REGIME_UNQUALIFIED"],
+        reasons=account_blockers(balance),
         fundedEquityUsd=equity,
         settledCashUsd=None,
         reservedUsd=None,

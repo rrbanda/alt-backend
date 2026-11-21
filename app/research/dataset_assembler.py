@@ -14,23 +14,19 @@ No data is read back; the pipeline pre-registers before inspecting results.
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
-from datetime import date, timedelta
+from datetime import date
 from hashlib import sha256
 from pathlib import Path
 
 import httpx
 
-from app.research.sec_universe import fetch_universe_filings
 from app.research.sec_study import Dataset, Prices
-from app.research.sec_yoy import Export
+from app.research.sec_universe import fetch_universe_filings
 
 log = logging.getLogger(__name__)
 
-_EDGAR_HEADERS = {
-    "User-Agent": "alt-backend research/0.1 (operator contact: operator@localhost)"
-}
+_EDGAR_HEADERS = {"User-Agent": "alt-backend research/0.1 (operator contact: operator@localhost)"}
 
 
 async def _fetch_alpaca_calendar(
@@ -106,16 +102,32 @@ async def assemble_dataset(
     alpaca_data_url: str = "https://data.alpaca.markets",
     source_ref: str = "SEC_EDGAR_10Q",
     market_source_ref: str = "ALPACA:IEX:RAW_DAILY",
+    universe=None,
 ) -> Dataset:
     """
     Builds a Dataset for STRAT-002-SEC-EPS-YOY covering [start, end].
     Fetches from SEC EDGAR (free) and Alpaca IEX (paper credentials).
     """
     # Fetch window slightly wider to get enough bars after the last filing
-    price_end = min(end + timedelta(days=40), date.today())
+    # Window boundaries include outcomes. Trailing immature events are purged below.
+    price_end = end
+    if (
+        alpaca_base_url != "https://paper-api.alpaca.markets"
+        or alpaca_data_url != "https://data.alpaca.markets"
+    ):
+        raise ValueError("Unapproved market data origin")
 
     log.info("Fetching 10-Q filings for %d issuers, %s → %s", len(cik_tickers), start, end)
     filings = await fetch_universe_filings(cik_tickers, start, end)
+    if universe is not None:
+        filings = [
+            f.model_copy(update={"symbol": symbol})
+            for f in filings
+            if (symbol := universe.at(f.cik, f.filed))
+        ]
+        source_ref = f"{source_ref}:{universe.sourceRef}:{sha256(universe.model_dump_json().encode()).hexdigest()}"
+    if len({(f.cik, f.symbol) for f in filings}) != len({f.cik for f in filings}):
+        raise ValueError("Historical symbol change requires a qualified price crosswalk")
     if not filings:
         raise ValueError(f"No filings found for window {start}–{end}")
 
@@ -124,6 +136,9 @@ async def assemble_dataset(
         calendar = await _fetch_alpaca_calendar(
             client, alpaca_base_url, alpaca_key, alpaca_secret, start, price_end
         )
+        filings = [f for f in filings if sum(d > f.filed for d in calendar) >= 20]
+        if not filings:
+            raise ValueError("No complete event horizon inside registered window")
 
         # Collect unique symbols needed: all filing symbols + SPY
         symbols = sorted({"SPY", *(f.symbol for f in filings)})
@@ -147,8 +162,8 @@ async def assemble_dataset(
 
     # Build price rows: for each (cik, session_date) in calendar
     prices: list[Prices] = []
-    for filing in filings:
-        sym_tape = tapes.get(filing.symbol, {})
+    for cik, symbol in sorted({(f.cik, f.symbol) for f in filings}):
+        sym_tape = tapes[symbol]
         for d in calendar:
             stock = sym_tape.get(d)
             spy = tapes.get("SPY", {}).get(d)
@@ -156,7 +171,7 @@ async def assemble_dataset(
                 try:
                     prices.append(
                         Prices(
-                            cik=filing.cik,
+                            cik=cik,
                             session=d,
                             open=stock["open"],
                             close=stock["close"],
@@ -164,8 +179,8 @@ async def assemble_dataset(
                             benchmarkClose=spy["close"],
                         )
                     )
-                except Exception as exc:
-                    log.debug("Invalid price row %s %s: %s", filing.symbol, d, exc)
+                except ValueError as exc:
+                    raise ValueError(f"Invalid price observation: {symbol} {d}") from exc
 
     log.info(
         "Assembled: %d filings, %d sessions, %d price rows",
@@ -189,9 +204,12 @@ def save_dataset(dataset: Dataset, archive_dir: Path) -> tuple[str, Path]:
     digest = sha256(raw).hexdigest()
     out = archive_dir / f"{digest}.json"
     if not out.exists():
-        out.write_bytes(raw)
+        with out.open("xb") as f:
+            f.write(raw)
         log.info("Saved dataset %s (%d bytes)", digest[:16], len(raw))
     else:
+        if sha256(out.read_bytes()).hexdigest() != digest:
+            raise ValueError("Existing dataset bytes do not match content address")
         log.info("Dataset %s already exists, skipping write", digest[:16])
     return digest, out
 
