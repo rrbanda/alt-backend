@@ -7,11 +7,9 @@ from app.auth import User, require_auth
 from app.database import get_db
 from app.models.ticket import Ticket
 from app.schemas.tickets import (
-    AuthorizeIn,
     DeclineIn,
     ManualObsIn,
     RequestClearanceIn,
-    RevisionIn,
     TicketResponse,
 )
 from app.services import ticket_service as service
@@ -38,23 +36,8 @@ async def get_ticket(ticket_id: str, user: Owner, db: Database) -> TicketRespons
     return _respond(t, await service.get_ticket_legs(db, t.id, user.scope))
 
 
-@router.post("/{ticket_id}/claim-manual", response_model=TicketResponse)
-async def claim_manual(
-    ticket_id: str, body: RevisionIn, key: IntentKey, user: Owner, db: Database
-) -> TicketResponse:
-    result = await service.claim(db, ticket_id, user.scope, user.id, key, body)
-    await db.commit()
-    return TicketResponse.from_ticket(result)
 
 
-@router.post("/{ticket_id}/authorize", operation_id="authorizeTicket", status_code=202)
-async def authorize_ticket(
-    ticket_id: str, body: AuthorizeIn, key: IntentKey, user: Owner, db: Database
-) -> dict:
-    result = await service.claim(db, ticket_id, user.scope, user.id, key, body)
-    await db.commit()
-    return dict(operationId=result.id,resourceId=result.id,revision=result.revision,state="PENDING",
-                receiptUrl=f"/api/v1/tickets/{result.id}/receipt")
 
 
 @router.post("/{ticket_id}/decline", response_model=TicketResponse)

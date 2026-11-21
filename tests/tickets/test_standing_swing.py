@@ -28,57 +28,131 @@ from app.services import standing_swing as swing
 from tests.research.test_alt_mom import batch
 from tests.tickets.fee_fixture import fixture_card
 from tests.tickets.test_one_recovery_oco import sample_case
-from tests.tickets.test_paper_auto_once import original  # noqa: F401
+from tests.tickets.standing_fixture import original  # noqa: F401
 
 
-async def _replay_free_processes(positions,engine,native,now,settings):
+async def _replay_free_processes(positions, engine, native, now, settings):
     """Simulated exchange, one new interpreter on every dispatch/reconciliation."""
     import os
     import sys
     from uuid import uuid4
+
     assert engine.url.database.startswith("alt_test_")
-    env={k:os.environ[k] for k in ("PATH","PYTHONPATH") if k in os.environ}
-    env.update(DATABASE_URL=engine.url.render_as_string(hide_password=False),
-        TRADING_MODE="PAPER",BOT_MODE="PAPER",ENVIRONMENT="paper",MOMENTUM_VALIDATION_WORKER="true",
-        MOMENTUM_STANDING_PAPER="true",INSTALLATION_ID=settings.INSTALLATION_ID,
-        OWNER_SUBJECT=settings.OWNER_SUBJECT,MOMENTUM_VALIDATION_ACCOUNT_ID=native)
-    async def step(pos,t,book,entry=False,statement=False):
-        proc=await asyncio.create_subprocess_exec(sys.executable,"-m","tests.tickets.isolated_swing_step",
-            stdin=asyncio.subprocess.PIPE,stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.PIPE,env=env)
-        out,err=await proc.communicate(json.dumps(dict(position=pos.id,now=t.isoformat(),book=book,
-            entry=entry,statement=statement,accountBook=dict(orders=[],positions=[]))).encode())
-        assert proc.returncode==0,err.decode()
+    env = {k: os.environ[k] for k in ("PATH", "PYTHONPATH") if k in os.environ}
+    env.update(
+        DATABASE_URL=engine.url.render_as_string(hide_password=False),
+        TRADING_MODE="PAPER",
+        BOT_MODE="PAPER",
+        ENVIRONMENT="paper",
+        MOMENTUM_VALIDATION_WORKER="true",
+        MOMENTUM_STANDING_PAPER="true",
+        INSTALLATION_ID=settings.INSTALLATION_ID,
+        OWNER_SUBJECT=settings.OWNER_SUBJECT,
+        MOMENTUM_VALIDATION_ACCOUNT_ID=native,
+    )
+
+    async def step(pos, t, book, entry=False, statement=False):
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-m",
+            "tests.tickets.isolated_swing_step",
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=env,
+        )
+        out, err = await proc.communicate(
+            json.dumps(
+                dict(
+                    position=pos.id,
+                    now=t.isoformat(),
+                    book=book,
+                    entry=entry,
+                    statement=statement,
+                    accountBook=dict(orders=[], positions=[]),
+                )
+            ).encode()
+        )
+        assert proc.returncode == 0, err.decode()
         return json.loads(out)
+
     # Both allocated plans count against exposure at the first handoff.
-    for j,pos in enumerate(sorted(positions,key=lambda x:x.terms["plan"]["rank"])):
-        p=pos.terms["plan"];t=now+timedelta(seconds=j*3);n=p["units"]
-        book=dict(owned=0,orders={},workingIds=[],activities=[])
-        result=await step(pos,t,book,entry=True)
-        assert len(result["sent"])==1,result
-        cid=result["sent"][0]
-        qty=1 if j==0 else n
-        partial=qty<n
-        base=dict(asset_id=p["asset"],symbol=p["symbol"],qty=str(qty),filled_qty="0",
-                  side="sell",time_in_force="gtc",extended_hours=False,status="new")
-        tp=base|dict(id=str(uuid4()),type="limit",limit_price=p["target"])
-        sl=base|dict(id=str(uuid4()),type="stop",stop_price=p["stop"])
-        parent=base|dict(id=str(uuid4()),client_order_id=cid,side="buy",type="limit",limit_price=p["limit"],
-            order_class="bracket",legs=[tp,sl],qty=str(n),filled_qty=str(qty),
-            status="partially_filled" if partial else "filled")
-        buy=dict(id=str(uuid4()),order_id=parent["id"],activity_type="FILL",symbol=p["symbol"],
-                 side="buy",qty=str(qty),price=p["limit"],transaction_time=t.isoformat())
-        book.update(owned=qty,orders={cid:parent},workingIds=[tp["id"],sl["id"]]+([parent["id"]] if partial else []),activities=[buy])
-        protected=await step(pos,t+timedelta(seconds=1),book)
-        assert protected["state"]=="PROTECTED" and not protected["sent"],protected
-        if partial:parent["status"]="canceled"
-        exit_leg,sibling,px=(tp,sl,p["target"]) if partial else (sl,tp,p["stop"])
-        exit_leg.update(status="filled",filled_qty=str(qty));sibling["status"]="canceled"
-        book.update(owned=0,workingIds=[],activities=[buy,buy|dict(id=str(uuid4()),side="sell",
-            order_id=exit_leg["id"],price=px,transaction_time=(t+timedelta(seconds=2)).isoformat())])
-        flat=await step(pos,t+timedelta(seconds=2),book)
-        assert flat["state"]=="CLOSED" and flat["observation"]["realizedNetUsd"] is None
-        net=await step(pos,t+timedelta(seconds=2),book,statement=True)
-        assert D(net["observation"]["realizedNetUsd"])==qty*(D(px)-D(p["limit"]))-D(".03")
+    for j, pos in enumerate(sorted(positions, key=lambda x: x.terms["plan"]["rank"])):
+        p = pos.terms["plan"]
+        t = now + timedelta(seconds=j * 3)
+        n = p["units"]
+        book = dict(owned=0, orders={}, workingIds=[], activities=[])
+        result = await step(pos, t, book, entry=True)
+        assert len(result["sent"]) == 1, result
+        cid = result["sent"][0]
+        qty = 1 if j == 0 else n
+        partial = qty < n
+        base = dict(
+            asset_id=p["asset"],
+            symbol=p["symbol"],
+            qty=str(qty),
+            filled_qty="0",
+            side="sell",
+            time_in_force="gtc",
+            extended_hours=False,
+            status="new",
+        )
+        tp = base | dict(id=str(uuid4()), type="limit", limit_price=p["target"])
+        sl = base | dict(id=str(uuid4()), type="stop", stop_price=p["stop"])
+        parent = base | dict(
+            id=str(uuid4()),
+            client_order_id=cid,
+            side="buy",
+            type="limit",
+            limit_price=p["limit"],
+            order_class="bracket",
+            legs=[tp, sl],
+            qty=str(n),
+            filled_qty=str(qty),
+            status="partially_filled" if partial else "filled",
+        )
+        buy = dict(
+            id=str(uuid4()),
+            order_id=parent["id"],
+            activity_type="FILL",
+            symbol=p["symbol"],
+            side="buy",
+            qty=str(qty),
+            price=p["limit"],
+            transaction_time=t.isoformat(),
+        )
+        book.update(
+            owned=qty,
+            orders={cid: parent},
+            workingIds=[tp["id"], sl["id"]] + ([parent["id"]] if partial else []),
+            activities=[buy],
+        )
+        protected = await step(pos, t + timedelta(seconds=1), book)
+        assert protected["state"] == "PROTECTED" and not protected["sent"], protected
+        if partial:
+            parent["status"] = "canceled"
+        exit_leg, sibling, px = (tp, sl, p["target"]) if partial else (sl, tp, p["stop"])
+        exit_leg.update(status="filled", filled_qty=str(qty))
+        sibling["status"] = "canceled"
+        book.update(
+            owned=0,
+            workingIds=[],
+            activities=[
+                buy,
+                buy
+                | dict(
+                    id=str(uuid4()),
+                    side="sell",
+                    order_id=exit_leg["id"],
+                    price=px,
+                    transaction_time=(t + timedelta(seconds=2)).isoformat(),
+                ),
+            ],
+        )
+        flat = await step(pos, t + timedelta(seconds=2), book)
+        assert flat["state"] == "CLOSED" and flat["observation"]["realizedNetUsd"] is None
+        net = await step(pos, t + timedelta(seconds=2), book, statement=True)
+        assert D(net["observation"]["realizedNetUsd"]) == qty * (D(px) - D(p["limit"])) - D(".03")
 
 
 @pytest.mark.parametrize(
@@ -92,11 +166,15 @@ async def _replay_free_processes(positions,engine,native,now,settings):
     ],
 )
 async def test_shared_sleeve_to_committed_bracket(
-    original, engine, monkeypatch, stop_after_claim, scenario
+    original, engine, monkeypatch, stop_after_claim, scenario, tmp_path
 ):  # noqa: F811
     f, _, manifest, native, now = original
     desk = manifest["desk"]
     scope = settings.gate_scope
+    from app.services import incident_journal
+
+    incident_journal.provision(tmp_path, native)
+    monkeypatch.setattr(settings, "PAPER_INCIDENT_DIR", str(tmp_path))
     monkeypatch.setattr(settings, "MOMENTUM_STANDING_PAPER", True)
     monkeypatch.setattr(settings, "MOMENTUM_PAPER_AUTO", False)
 

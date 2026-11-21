@@ -130,7 +130,7 @@ def install(ev):
             image,
             "alembic",
             "upgrade",
-            "0046",
+            "0048",
         ],
         check=True,
     )
@@ -155,6 +155,11 @@ def install(ev):
     for d in ("owner", "review", "readers"):
         (ROOT / d).mkdir(mode=0o700)
     (ROOT / "image").write_text(image + "\n")
+    from app.services.incident_journal import provision
+
+    spool = ROOT / "executor-incidents"
+    spool.mkdir(mode=0o700)
+    provision(spool, native)
     # Do not start the worker to test credentials or privilege separation.
     code = (
         "import asyncio\nfrom app.database import async_session_factory as f\n"

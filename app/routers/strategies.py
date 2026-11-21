@@ -1,5 +1,4 @@
 from typing import Annotated
-from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -8,8 +7,7 @@ from app.auth import User, require_auth
 from app.database import get_db
 from app.models.backtest import ResearchTrial
 from app.services import strategy_catalog
-from app.services import trial_registry as trials
-from app.services.desk_commands import IntentKey, run_command
+from app.services import historical_trials as trials
 
 router = APIRouter(tags=["strategies"])
 Owner = Annotated[User, Depends(require_auth)]
@@ -33,28 +31,6 @@ async def get_strategy(strategy_id: str, user: Owner):
     raise HTTPException(404, {"error": "STRATEGY_NOT_FOUND"})
 
 
-@router.get("/strategies/STRAT-003-ORB/intraday", operation_id="readIexOpeningRangeScan")
-async def day_scan(user: Owner, db: DB, asOf: datetime | None = None):
-    from app.research.day_breakout import scan
-
-    return await scan(db, user.scope, asOf)
-
-
-@router.post("/strategies/{strategy_id}/backtests", operation_id="requestBacktest", status_code=202)
-async def request_backtest(
-    strategy_id: str, body: trials.Request, key: IntentKey, user: Owner, db: DB
-):
-    return await run_command(
-        db,
-        user,
-        "requestBacktest",
-        strategy_id,
-        key,
-        body.model_dump(),
-        lambda: trials.queue(db, user, strategy_id, body),
-    )
-
-
 @router.get("/backtests/{backtest_id}", operation_id="getBacktest")
 async def get_backtest(backtest_id: str, user: Owner, db: DB):
     row = await db.scalar(trials.scoped(user).where(ResearchTrial.id == backtest_id))
@@ -65,7 +41,9 @@ async def get_backtest(backtest_id: str, user: Owner, db: DB):
 
 @router.get("/strategies/{strategy_id}/reports", operation_id="listResearchReports")
 async def list_research_reports(strategy_id: str, user: Owner, db: DB, cursor: str | None = None):
-    version = strategy_catalog.report_version(strategy_id)
+    version = next(
+        (s["version"] for s in strategy_catalog.versions() if s["strategyId"] == strategy_id), None
+    )
     if version is None:
         raise HTTPException(404, {"error": "STRATEGY_NOT_FOUND"})
     q = trials.scoped(user).where(

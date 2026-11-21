@@ -43,7 +43,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-research = ["nautilus-trader==1.231.0"]
+research = []  # Kept for existing CI and developer install commands.
 dev = [
     "jsonschema[format]>=4.25",
     "PyYAML>=6",

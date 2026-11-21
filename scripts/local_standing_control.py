@@ -94,6 +94,12 @@ def args_for(role, native, image, *, admin=False, stop=False):
         args += ["-v", f"{ROOT / 'readers'}:/readers:ro", "-e", "PAPER_SERVICE_KEY_DIR=/readers"]
     else:
         archive = ROOT.parent.parent / "momentum-archive"
+        args += [
+            "-v",
+            f"{ROOT / 'executor-incidents'}:/executor-incidents:rw",
+            "-e",
+            "PAPER_INCIDENT_DIR=/executor-incidents",
+        ]
         # Readers of these mounts cannot publish or certify reference material.
         args += [
             "-v",

@@ -34,11 +34,8 @@ from app.routers import (
     market,
     ops,
     orders,
-    paper_orders,
-    protected_paper_orders,
     risk,
     strategies,
-    strategy_agent,
     tickets,
     trading,
 )
@@ -55,7 +52,7 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
 def create_app() -> FastAPI:
     app = FastAPI(
         title="alt-backend",
-        version="0.26.0",
+        version="0.27.0",
         lifespan=lifespan,
         docs_url="/docs",
         redoc_url=None,
@@ -88,10 +85,7 @@ def create_app() -> FastAPI:
         trading.router,
         tickets.router,
         orders.router,
-        paper_orders.router,
-        protected_paper_orders.router,
         strategies.router,
-        strategy_agent.router,
         risk.router,
         controls.router,
         standing_controls.router,

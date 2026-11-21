@@ -8,7 +8,7 @@ from sqlalchemy import text
 from app.config import TradingMode, settings
 from app.database import get_db
 from app.routers import standing_controls as controls
-from tests.tickets.test_paper_auto_once import original  # noqa: F401
+from tests.tickets.standing_fixture import original  # noqa: F401
 
 
 async def test_authenticated_desk_preview_enable_disable(original, engine, monkeypatch):  # noqa: F811

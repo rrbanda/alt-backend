@@ -14,12 +14,11 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
       POSTGRES_DB: ${POSTGRES_DB:-alt_backend}
       DATABASE_URL: ${DATABASE_URL:-}
-      SEC_USER_AGENT: ${SEC_USER_AGENT:-}
-      STRATEGY_GRANT_PUBLIC_KEY: ${STRATEGY_GRANT_PUBLIC_KEY:-}
       STRATEGY_POLL_SECONDS: ${STRATEGY_POLL_SECONDS:-30}
-      PEAD_SCAN_ARCHIVE: /feeds/pead
+      BOT_MODE: DISABLED
+      ALT_MOM_SCAN_ARCHIVE: /feeds/momentum
     volumes:
-      - "${WORKER_FEEDS_DIR:-./strategy-feeds}:/feeds"
+      - "${WORKER_FEEDS_DIR:-./strategy-feeds}:/feeds:ro"
     depends_on:
       postgres:
         condition: service_healthy

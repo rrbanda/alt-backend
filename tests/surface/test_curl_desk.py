@@ -19,17 +19,13 @@ from jsonschema import Draft202012Validator, FormatChecker
 @pytest.mark.asyncio
 async def test_curl_desk(engine,tmp_path):
     raw = Path("contracts/openapi.yaml").read_bytes()
-    assert sha256(raw).hexdigest() == "4de488d0f4c8c27885dcf26cfe0b087758c5602dc21a59af906bdae53f60ce40"
+    assert sha256(raw).hexdigest() == "f0b25ecf476388d1a14eb410d845556e2a8bc9416d1a30aec8ed7481c8a57539"
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
     signer=Ed25519PrivateKey.generate()
     pk=signer.public_key().public_bytes_raw().hex()
     spec = yaml.safe_load(raw)
     from datetime import date
     from sqlalchemy.ext.asyncio import async_sessionmaker
-    from app.services.sec_feed import publish
-    async with async_sessionmaker(engine).begin() as feed_db:
-        await publish(feed_db,"test:curl","PAPER",date(2025,5,2),"offline-sec-fixture",
-                      Path("examples/data/sec-yoy/2025-05-02.json").read_bytes())
     secret = secrets.token_urlsafe(40)
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -185,11 +181,9 @@ async def test_curl_desk(engine,tmp_path):
             await curl(ctx_url.replace("revision=1","revision=2"),"ApiError",409)
             # The browser selects once. A separate worker process performs a due
             # scan with no HTTP callback, no web session and no broker credentials.
-            from app.services.session_scan import VERSION
+            VERSION="STRAT-001-PEAD.reference-v1"
             endpoint=f"/trading/accounts/{taxable}/strategy"
-            change=dict(strategyVersion=VERSION,enabled=True,expectedRevision=0,requestedLimits={
-                "maxOrderUsd":"500","maxExposureUsd":"900","maxTotalUsd":"900","maxOrders":1,
-                "expiresAt":(datetime.now(UTC)+timedelta(hours=1)).isoformat(),"protectionPolicy":"POST_FILL_GTC_V1"})
+            change=dict(strategyVersion=VERSION,enabled=True,expectedRevision=0)
             retired=await curl(endpoint,"ApiError",409,change,"retired","PUT")
             assert retired["error"]=="STRATEGY_RETIRED"
             from app.services.session_scan import MOMENTUM
@@ -209,7 +203,7 @@ async def test_curl_desk(engine,tmp_path):
             await curl(endpoint,"ApiError",409,change|{"enabled":False},"bad-pause","PUT")
             paused=await curl(endpoint,"AccountStrategy",200,change|{"expectedRevision":1,"enabled":False},"pause","PUT")
             assert not paused["enabled"]
-            from examples.decision_packets import household as household_packet, trading
+            from examples.decision_packets import household as household_packet
             catalog=await curl("/strategies","StrategyPage")
             assert [s["strategyId"] for s in catalog["items"]]==["ALT-MOM-01"]
             for horizon in ("MONTH","DAY"):
@@ -225,67 +219,13 @@ async def test_curl_desk(engine,tmp_path):
             mw=await curl("/trading/watchlist?accountId="+a["accountId"]+"&scanId="+mr["scanId"],"Watchlist")
             assert [i["symbol"] for i in mw["items"]]==["AA","ZZ"]
             assert mw["items"][0]["evidence"]["strategyVersion"]==mv
-            from app.services.day_universe import DayUniverse,VERSION as ORB_VERSION
-            replay_path="/strategies/STRAT-003-ORB/intraday?asOf="
-            assert (await curl(replay_path+"2026-11-19T09:40:00-05:00","ApiError",409))["error"]=="NO_POINT_IN_TIME_DAY_UNIVERSE"
-            async with async_sessionmaker(engine).begin() as db:
-                stamp=datetime.fromisoformat("2026-11-19T09:35:00-05:00")
-                db.add(DayUniverse(id="a"*64,scope="test:curl",version=ORB_VERSION,day=stamp.date(),
-                    captured=stamp,observed=stamp,source_count=2,members=[{"symbol":"TESTA","volume":123,"assetId":"fixture"}]))
-            assert (await curl(replay_path+"2026-11-19T09:34:59-05:00","ApiError",409))["error"]=="NO_POINT_IN_TIME_DAY_UNIVERSE"
-            forming=await curl("/strategies/STRAT-003-ORB/intraday?asOf=2026-11-19T09:40:00-05:00","IntradayScan")
-            assert forming["universe"]==["TESTA"] and forming["universeSnapshot"]["sourceCount"]==2
-            assert all(r["state"]=="WATCHING" and r["signalId"] is None for r in forming["items"])
-            assert all(row["profile"]["overnight"] and row["status"]=="RESEARCH_ONLY" for row in swing["items"])
+            for legacy in (VERSION,"STRAT-002-SEC-EPS-YOY.basic-iex-v1","STRAT-003-ORB.iex-v2"):
+                await curl("/trading/scans","ApiError",404,dict(strategyVersion=legacy,session=str(mb.session)),"retire-"+legacy)
+            await curl("/strategies/STRAT-003-ORB/intraday","ApiError",404)
             await curl("/strategies?holdingHorizon=INVALID","ApiError",400)
-            from app.research import sec_yoy
-            yoy,basic=sec_yoy.REGISTRY,sec_yoy.BASIC_REGISTRY
-            await curl("/strategies/"+basic["strategyId"],"ApiError",404)
-            await curl(endpoint,"ApiError",409,change|dict(strategyVersion=basic["version"],
-                expectedRevision=paused["revision"]),"basic-cannot-enable","PUT")
-            bs=await curl("/trading/scans","Scan",202,dict(strategyVersion=basic["version"],session="2025-05-02"),"basic-scan")
-            bw=await curl("/trading/watchlist?accountId="+a["accountId"]+"&scanId="+bs["scanId"],"Watchlist")
-            assert bs["matched"]==1 and bw["items"][0]["eligibility"]=="RESEARCH_ONLY"
-            assert bw["strategyResult"]["outcome"]=="MATCHES" and bw["strategyResult"]["itemsScanId"]==bs["scanId"]
-            assert bw["items"][0]["evidence"]["conditions"][0]["measuredValue"]=="1.65"
-            assert bw["strategyResult"]["issuerCoverage"]["checked"] is None  # imported fixture, unknown search universe
-            yy=await curl("/trading/scans","Scan",202,dict(strategyVersion=yoy["version"],session="2025-05-02"),"sec-yoy")
-            assert yy["matched"]==1 and yy["coverage"]=="PARTIAL"
-            wy=await curl("/trading/watchlist?accountId="+a["accountId"]+"&scanId="+yy["scanId"],"Watchlist")
-            sy="/trading/watchlist/"+wy["items"][0]["signalId"]
-            assert bw["items"][0]["signalId"]!=wy["items"][0]["signalId"]
-            ey=await curl(sy+"/evidence?accountId="+a["accountId"],"Evidence")
-            assert ey["conditions"][0]["measuredValue"]=="1.65" and ey["conditions"][0]["threshold"]=="1.53"
-            assert "0000320193-25-000057" in ey["citations"][0]
-            await curl(sy+"/tickets","ApiError",409,dict(accountId=a["accountId"],signalRevision=1),"sec-ticket")
-            await curl(sy+"/tickets","ApiError",400,dict(accountId=a["accountId"],signalRevision=1,
-                         bidUsd="1.00",sector="test"),"untrusted-terms")
-            from app.services.session_scan import REGISTRY as strategy
-            await curl("/strategies/"+strategy["strategyId"],"ApiError",404)
-            req=dict(strategyVersion=strategy["version"],session="2026-05-06")
-            await curl("/trading/scans","ApiError",503,req,"before-source")
-            packet=trading(p1=True)
-            event={k:packet[k] for k in ("instrument","sourceRef","releaseAt","actual","consensus",
-                "priorSurprises","bars","marketCapAtRelease")}
-            event.update(symbol="A",asOf="2026-05-06T21:00:00Z",comparableBasis=True,eligibleCommonEquity=True)
-            archive=dict(source="offline acceptance",evidenceClass="TEST_FIXTURE",session=req["session"],
-                         universeComplete=True,events=[event])
-            (tmp_path/"2026-05-06.json").write_text(json.dumps(archive))
-            run=await curl("/trading/scans","Scan",202,req,"scan")
-            assert run["evaluated"]==run["matched"]==1
-            assert run==await curl("/trading/scans","Scan",202,req,"scan")
-            assert [v["scanId"] for v in (await curl("/trading/scans","ScanPage"))["items"]][:2]==[run["scanId"],yy["scanId"]]
-            watch=await curl("/trading/watchlist?accountId="+a["accountId"]+"&scanId="+run["scanId"],"Watchlist")
-            candidate=watch["items"][0]
-            assert candidate["eligibility"]=="RESEARCH_ONLY"
-            sig="/trading/watchlist/"+candidate["signalId"]
-            facts=await curl(sig+"/evidence?accountId="+a["accountId"],"Evidence")
-            assert len(facts["conditions"])==5 and all(f["result"]=="PASS" for f in facts["conditions"])
-            reject=await curl(sig+"/tickets","ApiError",409,dict(accountId=a["accountId"],signalRevision=1),"prepare")
-            assert reject["error"]=="STRATEGY_NOT_PAPER_ELIGIBLE"
             endpoint="/research/decision-replays"
             schema="ReplayDecision"
-            for i,packet in enumerate([household_packet(),trading(),trading(True)]):
+            for i,packet in enumerate([household_packet()]):
                 key=f"replay-{i}"
                 r=await curl(endpoint,schema,201,packet,key)
                 assert r["executionAuthority"]=="NONE"
@@ -302,135 +242,14 @@ async def test_curl_desk(engine,tmp_path):
                 assert set(explanation)=={"evidenceKind","policyVersion","outcome","reasonCodes",
                                           "binding","conditions","executionAuthority"}
                 assert explanation["outcome"]==r["result"]["outcome"]
-            stale=trading()
-            stale["quoteAt"]="2026-05-06T13:31:00Z"
-            blocked=await curl(endpoint,schema,201,stale,"stale-quote")
-            assert blocked["result"]["outcome"]=="BLOCKED"
-            assert "QUOTE_STALE_OR_UNAVAILABLE" in blocked["result"]["reasons"]
-            did=blocked["decisionId"]
+            # Household replay explanations and linked chat history remain available.
+            did=r["decisionId"]
             source=f"/research/decision-replays/{did}/explanation"
-            original=await curl(source,"ReplayExplanation")
             events=await curl("/activity?decisionId="+did,"ActivityPage")
             assert [(e["kind"],e["resourceId"]) for e in events["items"]]==[("RESEARCH_REPLAY",did)]
-            t=await curl("/threads","Thread",201,{"title":"Why blocked?","decisionId":did},"explain")
-            thread_url="/threads/"+t["threadId"]
-            assert t==await curl(thread_url,"Thread")
-            assert t in (await curl("/threads","ThreadPage"))["items"]
-            question={"expectedRevision":t["revision"],"text":"Why was this decision blocked?"}
-            msg_url=thread_url+"/messages"
-            answer=await curl(msg_url,"Message",200,question,"why")
-            assert answer["citations"]==["/api/v1"+source] and answer["decisionRevision"]==1
-            assert original["reasonCodes"][0] in answer["text"]
-            assert answer==await curl(msg_url,"Message",200,question,"why")
-            await curl(msg_url,"ApiError",409,question|{"expectedRevision":2},"wrong-revision")
-            await curl(msg_url,"ApiError",503,question|{"text":"Forecast my returns"},"unavailable")
-            assert original==await curl(source,"ReplayExplanation")
-            history=await curl(msg_url,"MessagePage")
-            assert [m["role"] for m in history["items"]]==["USER","ASSISTANT"]
-            assert history["items"][-1]==answer
-            import importlib.util
-            if importlib.util.find_spec("nautilus_trader"):
-                from app.research.decisions import Trading
-                from app.research.nautilus_replay import Tick, run
-                p1=trading(p1=True)
-                api=await curl(endpoint,schema,201,p1,"sim-parity")
-                tape=[Tick.model_validate(t) for t in json.loads(Path("examples/replay-quotes.json").read_text())]
-                simulated=run(Trading.model_validate(p1),tape)
-                assert simulated["decision"]=={k:v for k,v in api.items() if k!="decisionId"}
-                bundle=json.dumps(dict(packet=p1,ticks=json.loads(Path("examples/replay-quotes.json").read_text()))).encode()
-                d=sha256(bundle).hexdigest()
-                (tmp_path/(d+".json")).write_bytes(bundle)
-                trial=dict(datasetDigest=d,parameterDigest=api["policyDigest"],strategyVersion=strategy["version"],
-                           window="DEVELOPMENT",trialRegistryId="development-1")
-                prefix="/strategies/"+strategy["strategyId"]
-                registration=await curl(prefix+"/backtests","Run",202,trial,"trial")
-                await curl(prefix+"/backtests","ApiError",409,trial|{"window":"LOCKED_HOLDOUT"},"holdout")
-                worker=await asyncio.create_subprocess_exec(sys.executable,"-m","app.research.trial_worker",
-                    env={**os.environ,"DATABASE_URL":engine.url.render_as_string(hide_password=False),
-                    "ENVIRONMENT":"test","INSTALLATION_ID":"curl","TRADING_MODE":"PAPER","BOT_MODE":"DISABLED",
-                    "ALPACA_KEY_ID":"","ALPACA_SECRET_KEY":"","PEAD_RESEARCH_ARCHIVE":str(tmp_path)})
-                assert await worker.wait()==0
-                completed=await curl("/backtests/"+registration["runId"],"Run")
-                assert completed["status"]=="COMPLETE"
-                report=await curl("/research-reports/"+completed["evidenceId"],"ResearchReport")
-                from decimal import Decimal
-                assert Decimal(report["windows"][0]["netPnlUsd"])==Decimal("-268.50")
-                assert (await curl(prefix+"/reports","ResearchReportPage"))["items"]==[report]
-                trace=await curl("/backtests/"+completed["runId"]+"/trace","DevelopmentTrace")
-                assert trace==simulated and trace["endingUnits"]=="0"
-                from app.research.sec_yoy import EVENT_POLICY
-                from app.research.decisions import digest
-                from datetime import date,timedelta
-                filing=json.loads(Path("examples/data/sec-yoy/2025-05-02.json").read_text())["filings"][0]
-                day=date.fromisoformat(filing["filed"])
-                calendar=[]
-                while len(calendar)<21:
-                    if day.weekday()<5 and day.isoformat()!="2025-05-26":
-                        calendar.append(day.isoformat())
-                    day+=timedelta(days=1)
-                raw=json.dumps(dict(filings=[filing],sourceRef=filing["accession"],marketSourceRef="TEST_PRICES",
-                    calendar=calendar,prices=[dict(cik=filing["cik"],session=day,open="100",close="102",
-                    benchmarkOpen="200",benchmarkClose="202") for day in calendar])).encode()
-                sha=sha256(raw).hexdigest()
-                (tmp_path/(sha+".json")).write_bytes(raw)
-                path="/strategies/"+yoy["strategyId"]
-                terms=dict(strategyVersion=yoy["version"],datasetDigest=sha,parameterDigest=digest(EVENT_POLICY),
-                           trialRegistryId="sec-development",window="DEVELOPMENT")
-                accepted=await curl(path+"/backtests","Run",202,terms,"sec-trial")
-                worker=await asyncio.create_subprocess_exec(sys.executable,"-m","app.research.trial_worker",
-                    env={**os.environ,"DATABASE_URL":engine.url.render_as_string(hide_password=False),
-                    "ENVIRONMENT":"test","INSTALLATION_ID":"curl","TRADING_MODE":"PAPER","BOT_MODE":"DISABLED",
-                    "ALPACA_KEY_ID":"","ALPACA_SECRET_KEY":"","PEAD_RESEARCH_ARCHIVE":str(tmp_path)})
-                assert await worker.wait()==0
-                result=await curl("/backtests/"+accepted["runId"],"Run")
-                study=await curl("/research-reports/"+result["evidenceId"],"ResearchReport")
-                assert Decimal(study["gates"][0]["value"])==Decimal("0.01")
-                assert (await curl(path+"/reports","ResearchReportPage"))["items"]==[study]
-                assert (await curl(prefix+"/reports","ResearchReportPage"))["items"]==[report]
-                from app.research.sec_portfolio import Bundle,POLICY as cost_policy
-                from tests.research.test_sec_portfolio import sample
-                raw=Bundle.model_validate(sample()).model_dump_json().encode()
-                sha=sha256(raw).hexdigest()
-                (tmp_path/(sha+".json")).write_bytes(raw)
-                run=await curl(path+"/backtests","Run",202,terms|dict(datasetDigest=sha,
-                        parameterDigest=digest(cost_policy),trialRegistryId="account-ledger"),"costed")
-                worker=await asyncio.create_subprocess_exec(sys.executable,"-m","app.research.trial_worker",
-                    env={**os.environ,"DATABASE_URL":engine.url.render_as_string(hide_password=False),
-                    "ENVIRONMENT":"test","INSTALLATION_ID":"curl","TRADING_MODE":"PAPER","BOT_MODE":"DISABLED",
-                    "ALPACA_KEY_ID":"","ALPACA_SECRET_KEY":"","PEAD_RESEARCH_ARCHIVE":str(tmp_path)})
-                assert await worker.wait()==0
-                result=await curl("/backtests/"+run["runId"],"Run")
-                costed=await curl("/research-reports/"+result["evidenceId"],"ResearchReport")
-                assert costed["assignedStatus"]=="INSUFFICIENT_DATA" and costed["windows"][0]["trades"]==1
-            from app.models.job_lease import JobLease
-            from app.services.sec_feed import register_universe
-            from app.research.sec_yoy import BASIC_VERSION
-            # One completed mirror batch with two checked issuers and no filings.
-            day=date(2025,5,5)
-            issuers=[dict(cik="0000320193",symbol="AAPL"),dict(cik="0000789019",symbol="MSFT")]
-            async with async_sessionmaker(engine).begin() as db:
-                uid=await register_universe(db,"test:curl","PAPER",day,json.dumps(dict(
-                    sourceRef="test:membership",intervals=[dict(i,start="2025-05-05",knownAt="2025-05-05",
-                    through="2099-01-01") for i in issuers])).encode())
-                at=datetime.now(UTC)
-                bid=await publish(db,"test:curl","PAPER",day,"NASDAQ_QUOTEMEDIA:"+uid+":"+"a"*64,b'{"filings":[]}')
-                db.add(JobLease(scope="test:curl",job_kind="sec_intake",session_window=day.isoformat(),
-                    cursor=bid,acquired_at=at,completed_at=datetime.now(UTC)))
-            scan=await curl("/trading/scans","Scan",202,dict(strategyVersion=BASIC_VERSION,session=day.isoformat()),"empty-coverage")
-            zero=(await curl(f"/trading/watchlist?accountId={a['accountId']}&scanId={scan['scanId']}","Watchlist"))["strategyResult"]
-            assert (zero["outcome"],zero["evaluated"],zero["matched"])==("NO_MATCHES",0,0)
-            assert zero["issuerCoverage"]["expected"]==zero["issuerCoverage"]["checked"]==issuers
-            assert zero["issuerCoverage"]["universeRevision"]==uid
-            # The scheduled scan for the due day has no input batch. Use the real worker.
-            endpoint=f"/trading/accounts/{taxable}/strategy"
-            latest=(await curl(endpoint,"AccountStrategyStatus"))["activation"]
-            await curl(endpoint,"AccountStrategy",200,dict(strategyVersion=MOMENTUM,enabled=True,
-                expectedRevision=latest["revision"]),"missing-source","PUT")
-            process=await asyncio.create_subprocess_exec(sys.executable,"-m","app.strategy_worker","--once",env=wenv)
-            assert await process.wait()==0
-            failed=(await curl("/trading/watchlist?accountId="+taxable,"Watchlist"))["strategyResult"]
-            assert failed["outcome"]=="UNAVAILABLE" and failed["matched"] is None
-            assert "MOMENTUM_ARCHIVE_NOT_CONFIGURED" in failed["reasonCodes"]
+            t=await curl("/threads","Thread",201,{"title":"Explain this plan","decisionId":did},"explain")
+            answer=await curl("/threads/"+t["threadId"]+"/messages","Message",200,{"expectedRevision":t["revision"],"text":"Explain this decision"},"explain-plan")
+            assert answer["citations"]==["/api/v1"+source]
         finally:
             proc.terminate()
             await proc.wait()
