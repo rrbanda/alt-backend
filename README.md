@@ -2,7 +2,7 @@
 
 **Active investing, made deliberate.** alt-backend is the API server for a personal trading platform that connects your household's investment accounts, identifies post-earnings momentum opportunities, sizes them against your actual risk budget, and walks you through every step from signal to placed order — with a full audit trail.
 
-It is designed for a single enrolled investor who wants to run a systematic, evidence-based approach to active investing alongside their retirement savings, without handing control to an algorithm. Every trade requires a human decision. Every number is derived from your actual account balances. The platform never guesses and never acts without you.
+**ALT-MOM-01 is the only selectable trading strategy.** Selecting it schedules a momentum scan. Alpaca Paper execution requires separate owner authorization under the [Paper runbook](docs/headless-standing.md). The one-share AAPL check validates broker execution; it is not another strategy. PEAD, SEC EPS and opening-range breakout references below are for historical research.
 
 ---
 
@@ -235,7 +235,7 @@ Start with [How to connect a UI server to the backend](docs/api-first-client.md)
 | Household | `/household`, `/household/mandate`, `/household/plans` + 5 sub-routes | Rebalancing planner |
 | Employer plans | `/employer-plans/{id}/imports`, `/plan-imports/{id}/confirm`, + 6 more | 401(k) paycheck import |
 | Accounts | `/accounts` + 6 sub-routes | Enroll, sync, disconnect, evidence |
-| Strategies / Research | `/strategies`, `/backtests`, `/research-reports` | STRAT-001 PEAD, STRAT-002 SEC EPS |
+| Strategies / Research | `/strategies`, `/backtests`, `/research-reports` | ALT-MOM-01 discovery; historical research reports |
 | Risk / Controls | `/risk`, `/risk/history`, `/risk/what-if`, `/controls`, `/controls/freeze`, `/controls/reopen` | Sizing, gate, kill switch |
 | Market data | `/market/clock`, `/market/quotes`, `/market/bars`, `/market/regime` + 3 more | Alpaca IEX (read-only) |
 | Alerts / Briefings | `/alerts`, `/briefings`, `/notification-preferences` | Publisher-keyed write |
