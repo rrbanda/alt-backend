@@ -11,11 +11,12 @@ from app.brokers import alpaca_paper as p
 from app.config import settings as s
 from app.models.account import Account
 from app.models.gate import TradingGate
+from app.research import entry_timing as timing
 from app.research.decisions import digest
+from app.services import free_paper
 from app.services.audit import append_audit_event
 from app.services.standing_paper_window import entry_blockers
 from app.services.validation_gate import ACK, LIMITS, owner
-from app.services import free_paper
 
 MODE = "ALT_MOM_STANDING_PAPER_V1"
 ADMIN_PROFILE = "ALT_MOM_LOCAL_ADMIN_PAPER_V1"
@@ -41,6 +42,7 @@ def policy(
     until_disabled=False,
     admin=False,
     free=False,
+    at_open=False,
 ):
     from app.services.aapl_public_reserve import ACCEPT
 
@@ -97,6 +99,14 @@ def policy(
             feesFinalOnlyForNet=True,
         )
         body["deskMandate"]["instrumentTermsPolicy"] = free_paper.VERSION
+    if at_open:
+        if not admin:
+            raise ValueError("OPEN_TIMING_ADMIN_REQUIRED")
+        body.update(
+            entryTiming=timing.OPEN,
+            entryWindowET="09:30:00/09:31:00_EXCLUSIVE",
+            procedureScope="swing" if swing else "mechanical",
+        )
     return body
 
 
@@ -166,6 +176,7 @@ async def active(db, scope, desk, native, now, *, for_entry=True, grant_id=None)
             row["policy"]["allowMarketFallback"],
             until_disabled=row["term"] == "OWNER_CLI_UNTIL_DISABLED",
             admin=row["term"] == ADMIN_TERM,
+            at_open=row["policy"].get("entryTiming") == timing.OPEN,
             free=row["policy"].get("riskPolicy") == free_paper.VERSION,
         )
     ):
@@ -225,6 +236,7 @@ async def enable(db, user, b, ref, *, snap, now, owner_cli=False, admin_uid=None
             b["allowMarketFallback"],
             until_disabled=continuous,
             admin=admin,
+            at_open=b.get("entryTiming") == timing.OPEN,
             free=b.get("riskPolicy") == free_paper.VERSION,
         )
         or not (at <= now < at + timedelta(minutes=5))
@@ -387,7 +399,7 @@ async def disable(db, user, desk, native, ref, now):
     return stopped
 
 
-async def require_validation(db, scope, desk, native, *, free=False):
+async def require_validation(db, scope, desk, native, *, free=False, at_open=False):
     await pinned(db, scope, desk, native)
     params = dict(s=scope, d=desk, n=native)
     probe = (
@@ -411,6 +423,16 @@ async def require_validation(db, scope, desk, native, *, free=False):
         or probe["client_id"] != "pv-" + probe["ticket"][:40]
     ):
         raise ValueError("MECHANICAL_PROTECTION_AND_FINAL_ACCOUNTING_REQUIRED")
+    if at_open:
+        origin = await active(
+            db, scope, desk, native, datetime.now(UTC), for_entry=False, grant_id=probe["grant_id"]
+        )
+        if (
+            origin["policy"].get("procedureScope") != "mechanical"
+            or origin["policy"].get("entryTiming") != timing.OPEN
+            or probe["terms"]["order"].get("entryTiming") != timing.OPEN
+        ):
+            raise ValueError("OPEN_MECHANICAL_RECEIPT_REQUIRED")
     rows = (
         await db.scalars(
             text("""select body from standing_probe_samples

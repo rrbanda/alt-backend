@@ -3,7 +3,7 @@
 import asyncio
 import json
 import logging
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal as D
 from uuid import UUID
 
@@ -81,8 +81,10 @@ async def request(method, path, **kw):
         await _request(method, path, **kw)
 
 
-async def _request(method, path, **kw):
+async def _request(method, path, *, deadline=None, **kw):
     async with httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=2) as c:
+        if deadline is not None and datetime.now(UTC) >= deadline:
+            raise ValueError("OPEN_HANDOFF_EXPIRED")
         res = await c.request(
             method,
             p.PAPER + "/v2/orders" + path,
@@ -314,12 +316,13 @@ async def probe_cycle():
                 raise
         elif len(rows) == 1 and t["terms"]["order"]["kind"] == "MECHANICAL":
             gen = None
+            quote_deadline = None
 
             def clock():
                 return datetime.now(UTC)
 
             async def sample():
-                nonlocal gen
+                nonlocal gen, quote_deadline
                 async with sessions() as db:
                     book = await first_entry_book(
                         db,
@@ -331,12 +334,14 @@ async def probe_cycle():
                         stream=ws.updates,
                     )
                 gen = book["streamGeneration"]
+                quote_deadline = book["quoteAt"] + timedelta(seconds=10)
                 return book
 
             async def send(cid, terms):
                 if not ws.updates.connected or ws.updates.generation != gen:
                     raise ValueError("STREAM_CHANGED")
-                await request("POST", "", json=wire(cid, terms))
+                deadline = min(p.stamp(terms["expires"]), quote_deadline)
+                await request("POST", "", deadline=deadline, json=wire(cid, terms))
 
             await dispatch_once(
                 sessions,

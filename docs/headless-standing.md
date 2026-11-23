@@ -67,3 +67,22 @@ switching the caller, then using `python -m scripts.paper_credentials
 --dir "$READERS" revoke-read "$OLD_ID"`. Revocation applies on the next
 request, without restarting. Never put token values on command lines,
 in access logs, shell history, browser JavaScript or version control.
+
+## Versioned first regular-session quote (AR-001/002/003/004)
+
+On a release supporting `--entry-time`, the administrator explicitly selects
+`activate-paper --scope mechanical --entry-time 09:30` for the AAPL procedure.
+A separate `activate-paper --scope swing --entry-time 09:30` grant requires
+broker proof from the 09:30 mechanical scope before swing entries. Pause the
+previous grant before issuing another. Existing one-attempt and sleeve-history
+fences still apply. Omitting the timing flag retains 09:45. Never infer the
+new time from the installation, restart, or presence of broker credentials.
+
+`ALT_MOM_PAPER_RTH_0930_V1` is a one-minute handoff window, not an auction or
+a guaranteed fill. Confirmed regular-session clock and quote timestamps must
+both be at/after 09:30; cease new submissions at 09:31. Existing orders can
+fill later. The prior-close signal decision and all price/risk thresholds are
+unchanged. Wider opening spreads can skip a trade that passes at 09:45; a
+later price above the cap can yield the reverse. Evaluate performance on paired
+prospective quote/size and execution observations for genuine signals, retaining
+skips in both cohorts. An empty ranking gives no evidence of a return difference.

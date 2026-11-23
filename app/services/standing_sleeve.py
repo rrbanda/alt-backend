@@ -19,11 +19,12 @@ from app.models.momentum_worker import MomentumRunPosition as Position
 from app.models.momentum_worker import MomentumWrite
 from app.models.risk import RiskSnapshot
 from app.research import alt_mom as m
+from app.research import entry_timing as timing
 from app.research.decisions import digest
+from app.services import free_paper
 from app.services import standing_grant as grant
 from app.services import standing_swing as swing
 from app.services.momentum_pnl import settlement
-from app.services import free_paper
 from app.services.sleeve_reservations import reservation_breakdown
 from app.services.validation_book import account_sample
 
@@ -102,7 +103,7 @@ async def capture(
     async with sessions() as db:
         base = await baseline(db, desk, native)
         ident = raw_id(scope, desk, native, base, now)
-        if await db.get(Raw, ident) and (loc.hour, loc.minute) != (9, 45):
+        if await db.get(Raw, ident) and not timing.possible(now):
             return None
     snap = await sample(native)
     if snap["native"] != native:
@@ -539,7 +540,12 @@ async def publish(db, desk, native, snap, now):
     g = await grant.active(db, scope, desk, native, now)
     free = g["policy"].get("riskPolicy") == free_paper.VERSION
     proof = await grant.require_validation(
-        db, scope, desk, native, **({"free": True} if free else {})
+        db,
+        scope,
+        desk,
+        native,
+        **({"free": True} if free else {}),
+        **({"at_open": True} if timing.fields(g["policy"]) else {}),
     )
     mark = await portfolio(db, desk, native, proof, snap, base, free=free)
     await db.execute(
