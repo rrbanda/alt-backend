@@ -12,15 +12,40 @@ from app.services.paper_balance import capacity
 from scripts.paper_funding_history import activities
 
 
+class _ValuationMoved(ValueError):
+    def __init__(self, identity):
+        super().__init__("BROKER_BOOK_CHANGED")
+        self.identity = identity
+
+
+def _economic_identity(a, positions, orders, activities):
+    # Mark-dependent fields may move with quotes. A new attempt still must
+    # independently pass *all* checks, and keep the same ownership and cash.
+    return (
+        a["cash"],
+        sorted(
+            tuple(row[k] for k in ("asset_id", "symbol", "side", "qty", "cost_basis"))
+            for row in positions
+        ),
+        sorted(orders, key=lambda row: row["id"]),
+        sorted(activities, key=lambda row: row["id"]),
+    )
+
+
 async def account_sample(native, *, read=None, clock=lambda: datetime.now(UTC)):
     if read is not None and read is not p.read:
         return await _sample(native, read, clock)
     from fastapi import HTTPException
 
+    prior = None
     for attempt in range(2):
         session = p.BookReader()
         try:
-            return await _sample(native, session, clock)
+            return await _sample(native, session, clock, prior)
+        except _ValuationMoved as exc:
+            if attempt:
+                raise
+            prior = exc.identity
         except HTTPException as exc:
             if attempt or exc.detail != {"error": "ALPACA_READ_TRANSPORT_UNAVAILABLE"}:
                 raise
@@ -28,7 +53,7 @@ async def account_sample(native, *, read=None, clock=lambda: datetime.now(UTC)):
             session.close()
 
 
-async def _sample(native, read, clock):
+async def _sample(native, read, clock, prior=None):
     start = clock()
     first = await read("/account")
     p.check_identity(first, native)
@@ -42,7 +67,7 @@ async def _sample(native, read, clock):
     if (
         len(orders) >= 500
         or cfg["suspend_trade"] is not False
-        or any(a[k] != first[k] for k in ("cash", "equity", "buying_power"))
+        or a["cash"] != first["cash"]
         or not start <= now <= start + timedelta(seconds=5)
     ):
         raise ValueError("BROKER_BOOK_CHANGED")
@@ -54,6 +79,13 @@ async def _sample(native, read, clock):
     if gross > D(a["equity"]):
         raise ValueError("LEVERAGED_ACCOUNT")
     available = capacity(a, D(0))
+    moved = any(a[k] != first[k] for k in ("equity", "buying_power"))
+    if moved or prior is not None:
+        identity = _economic_identity(a, positions, orders, rows)
+        if prior is not None and identity != prior:
+            raise ValueError("BROKER_BOOK_CHANGED")
+        if moved:
+            raise _ValuationMoved(identity)
     return dict(
         native=native,
         at=now,
