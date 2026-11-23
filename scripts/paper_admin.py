@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 from datetime import UTC, datetime
+
 from sqlalchemy import text
 
 from app.auth import User
@@ -14,7 +15,7 @@ from app.services import standing_grant as g
 from app.services.validation_book import account_sample
 
 
-async def perform(db, command, desk, uid, scope=None):
+async def perform(db, command, desk, uid, scope=None, entry_time="09:45"):
     await g.require_control_login(db)
     user = User(settings.OWNER_SUBJECT, None, settings.gate_scope)
     if command == "stop-paper":
@@ -36,6 +37,8 @@ async def perform(db, command, desk, uid, scope=None):
     if command != "activate-paper" or scope not in ("mechanical", "swing"):
         raise ValueError("EXPLICIT_ADMIN_ACTION_REQUIRED")
     await g.pinned(db, user.scope, desk, native)
+    if entry_time not in ("09:30", "09:45"):
+        raise ValueError("INVALID_ENTRY_TIMING")
     snap = await account_sample(native)
     now = datetime.now(UTC)
     b = g.policy(
@@ -47,21 +50,27 @@ async def perform(db, command, desk, uid, scope=None):
         market=False,
         admin=True,
         free=scope == "swing",
+        at_open=entry_time == "09:30",
     )
     ref = await g.enable(db, user, b, digest(b), snap=snap, now=now, admin_uid=uid)
     return dict(
-        standingGrant=ref, term=g.ADMIN_TERM, accountEnding=native[-4:], procedureScope=scope
+        standingGrant=ref,
+        term=g.ADMIN_TERM,
+        accountEnding=native[-4:],
+        procedureScope=scope,
+        entryTimeET=entry_time,
     )
 
 
 async def main(args):
     async with async_session_factory.begin() as db:
-        return await perform(db, args.command, args.desk, args.uid, args.scope)
+        return await perform(db, args.command, args.desk, args.uid, args.scope, args.entry_time)
 
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("command", choices=("activate-paper", "pause-entries", "stop-paper"))
+    p.add_argument("--entry-time", choices=("09:30", "09:45"), default="09:45")
     p.add_argument("--scope", choices=("mechanical", "swing"))
     p.add_argument("--desk", required=True)
     p.add_argument("--uid", type=int, required=True)

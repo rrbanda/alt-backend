@@ -140,7 +140,10 @@ async def first_entry_book(
 
     local = now.astimezone(ET)
     day = local.date()
-    opening = datetime.combine(day, time(9, 45), ET)
+    from app.research import entry_timing as timing
+
+    opening = timing.start(now, order)
+    timing.check_open(order, now, p.stamp(broker["timestamp"]), p.stamp(quote["t"]))
     cutoff = datetime.combine(day, time(10, 0), ET)
     if (
         day not in schedule(day, day)
