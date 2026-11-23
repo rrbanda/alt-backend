@@ -546,14 +546,18 @@ def allocate(
     *,
     regime_confirmed: bool,
     quote_cutoff: datetime | None = None,
+    entry_policy=None,
 ):
-    """One portfolio, one T+1 09:45 decision. Creates plans, not fills."""
+    """One portfolio, one T+1 decision at the policy minute. Plans, not fills."""
+    from app.research import entry_timing as timing
+
+    entry_policy = entry_policy or {}
     result = scan(batch)
     local = at.astimezone(ET)
     if (
         at.utcoffset() is None
         or local.date().isoformat() != result["entrySession"]
-        or (local.hour, local.minute, local.second, local.microsecond) != (9, 45, 0, 0)
+        or at != timing.start(at, entry_policy)
     ):
         raise ValueError("NEXT_SESSION_0945_REQUIRED")
     by_asset = {q.assetId: q for q in quotes}
@@ -588,6 +592,7 @@ def allocate(
             not q
             or not q.asOf <= q.receivedAt <= observed < q.validUntil
             or q.asOf.astimezone(ET).date() != local.date()
+            or (timing.fields(entry_policy) and q.asOf < at)
         ):
             why = "EXECUTABLE_QUOTE_UNKNOWN"
         elif q.sector not in sector:
@@ -629,6 +634,7 @@ def allocate(
                 why = str(exc)
         decisions.append(item | dict(state="SKIPPED", reason=why))
     return dict(
+        **timing.fields(entry_policy),
         protocol="ALT-MOM-01_OPENING_REPLAY_V1",
         executionProfile=EXECUTION_PROFILE,
         sourceDigest=result["sourceDigest"],

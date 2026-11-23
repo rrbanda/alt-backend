@@ -24,10 +24,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("activate-paper", "pause-entries", "stop-paper"))
     parser.add_argument("--scope", choices=("mechanical", "swing"))
+    parser.add_argument(
+        "--entry-time",
+        choices=("09:30", "09:45"),
+        help="Paper entry minute in New York time (legacy default 09:45)",
+    )
     parsed = parser.parse_args()
     action = parsed.action
     if (action == "activate-paper") != bool(parsed.scope):
         parser.error("Select --scope mechanical or --scope swing for activation only.")
+    if parsed.entry_time and action != "activate-paper":
+        parser.error("entry time is for activation only")
     private(ROOT, True)
     file = ROOT / "admin-binding.json"
     private(file)
@@ -58,6 +65,7 @@ def main():
             b["desk"],
             "--uid",
             str(os.geteuid()),
+            *(["--entry-time", parsed.entry_time] if parsed.entry_time else []),
             *(["--scope", parsed.scope] if parsed.scope else []),
         ],
         check=True,

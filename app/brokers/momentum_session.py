@@ -8,6 +8,7 @@ import httpx
 
 from app.brokers import alpaca_paper as p
 from app.config import settings
+from app.research import entry_timing as timing
 from app.services import bracket_certification as cert
 from app.services.momentum_lifecycle import whole
 
@@ -115,6 +116,7 @@ async def sample(plan, claims, now):
         )
         v = q["quote"]
         at = p.stamp(v["t"])
+        timing.check_open(plan, datetime.now(UTC), book["clockAt"], at)
         if (
             q["symbol"] != plan["symbol"]
             or v.get("c") != ["R"]
@@ -174,6 +176,12 @@ async def send(plan, cmd, prewrite):
         from app.services.incident_journal import handoff
 
         with handoff():
+            if (
+                kind == "ENTRY"
+                and timing.fields(plan)
+                and not datetime.now(UTC) < plan["entryDeadline"]
+            ):
+                raise ValueError("OPEN_HANDOFF_EXPIRED")
             response = await client.request(
                 method,
                 p.PAPER + path,

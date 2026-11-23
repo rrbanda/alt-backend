@@ -3,8 +3,8 @@
 import asyncio
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal as D
-import httpx
 
+import httpx
 from sqlalchemy import select, text
 
 from app.brokers import alpaca_paper as paper
@@ -18,11 +18,12 @@ from app.models.ranked_opening import RankedOpening
 from app.models.risk import RiskSnapshot
 from app.models.strategy import ActivationRun, DeskScan, StrategyActivation
 from app.research import alt_mom as m
+from app.research import entry_timing as timing
 from app.research.decisions import digest
+from app.services import free_paper
 from app.services import momentum_morning as morning
 from app.services import ranked_opening as ranked
 from app.services import standing_grant as grant
-from app.services import free_paper
 from app.services.bracket_certification import STANDING
 from app.services.validation_book import account_sample
 
@@ -72,7 +73,14 @@ async def authority(db, desk, native, now, *, origin=None, entry=True):
         raise ValueError("ORIGINATING_SWING_GRANT_REQUIRED")
     free = policy.get("riskPolicy") == free_paper.VERSION
     ref = (
-        await grant.require_validation(db, s, desk, native, **({"free": True} if free else {}))
+        await grant.require_validation(
+            db,
+            s,
+            desk,
+            native,
+            **({"free": True} if free else {}),
+            **({"at_open": True} if timing.fields(policy) else {}),
+        )
         if entry
         else None
     )
@@ -144,7 +152,7 @@ def compile_rank(batch, published, md, policy, now, evidence):
     local = now.astimezone(m.ET)
     if (
         scan["entrySession"] != str(local.date())
-        or (local.hour, local.minute) != (9, 45)
+        or not timing.due(local, policy)
         or [(r["signalId"], r["assetId"], r["ticker"]) for r in scan["ranked"]]
         != [(r["signalId"], r["instrumentId"], r["symbol"]) for r in published.selections]
         or any(
@@ -196,6 +204,12 @@ def compile_rank(batch, published, md, policy, now, evidence):
         (candidate,) = ranked.ranked_terms({"ranked": [r]}, stub, caps)
         rows.append(candidate | dict(rank=rank, underwriting=meta))
     return dict(
+        **timing.fields(policy),
+        **(
+            {"timingConfigDigest": digest([scan["configDigest"], timing.OPEN])}
+            if timing.fields(policy)
+            else {}
+        ),
         source=scan["sourceDigest"],
         config=scan["configDigest"],
         ranked=rows,
@@ -440,10 +454,12 @@ async def opening(
 ):
     now = clock()
     local = now.astimezone(m.ET)
-    if (local.hour, local.minute) != (9, 45):
+    if not timing.possible(now):
         return
     async with sessions() as db:
         g, proof = await authority(db, desk, native, now)
+        if not timing.due(now, g["policy"]):
+            return
         free = g["policy"].get("riskPolicy") == free_paper.VERSION
         a, run, published, md = await sources(db, desk, now, free)
         if await db.scalar(
@@ -610,6 +626,7 @@ async def opening(
                 authorizationId=gid,
                 authorizationDigest=digest(body),
                 allocation=ref,
+                **timing.fields(b),
                 entryAt=at.isoformat(),
                 entryDeadline=min(
                     [
@@ -663,7 +680,7 @@ async def permitted(db, row, kind, now):
     entry = kind == "ENTRY"
     if kind not in {"ENTRY", "CANCEL_PARENT", "CANCEL_GROUP", "CLOSE", "OCO"}:
         return False
-    _, proof = await authority(
+    origin, proof = await authority(
         db, row.account_id, p["account"], now, origin=p["standingGrant"], entry=entry
     )
     g = await db.get(RankedOpening, row.terms["standingOpening"])
@@ -714,6 +731,13 @@ async def permitted(db, row, kind, now):
                 )
             )
         )
+    if (
+        timing.fields(p) != timing.fields(origin["policy"])
+        or timing.fields(g.body) != timing.fields(p)
+        or not timing.due(now, origin["policy"])
+        or paper.stamp(p["entryAt"]) != timing.start(now, origin["policy"])
+    ):
+        return False
     if not paper.stamp(p["entryAt"]) <= now < paper.stamp(p["entryDeadline"]):
         return False
     if (
@@ -833,7 +857,7 @@ async def tick(desk, native, *, sessions=async_session_factory, clock=lambda: da
     from app.services import standing_sleeve
 
     snap = await standing_sleeve.capture(desk, native, sessions=sessions, clock=clock)
-    if snap is None or clock().astimezone(m.ET).strftime("%H:%M") != "09:45":
+    if snap is None or not timing.possible(clock()):
         return
     # Do not change the mark consumed by an already allocated batch during handoff.
     async with sessions.begin() as db:
@@ -846,7 +870,9 @@ async def tick(desk, native, *, sessions=async_session_factory, clock=lambda: da
             )
         ):
             return
-        await authority(db, desk, native, clock())
+        grant_row, _ = await authority(db, desk, native, clock())
+        if not timing.due(clock(), grant_row["policy"]):
+            return
         await standing_sleeve.publish(db, desk, native, snap, clock())
 
     async def captured(account):

@@ -24,7 +24,7 @@ def versions():
                 scanCadence="AFTER_SESSION_CLOSE",
                 universe="DATED_US_LISTED_COMMON_STOCKS",
                 signalSource="DAILY_MOMENTUM_BREAKOUT_AND_EARNINGS_CALENDAR",
-                entryWindow="NEXT_SESSION_0945_ET",
+                entryWindow="NEXT_SESSION_AUTHORIZED_0930_OR_0945_ET",
                 exitPolicy="FIXED_2R_TARGET_ATR_STOP_OR_SESSION_15_OR_EARNINGS",
             ),
         ),

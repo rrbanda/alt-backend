@@ -1,7 +1,7 @@
 """Generate the mechanical intent from prior-session evidence and current quote only."""
 
 import json
-from datetime import UTC, datetime, time, timedelta
+from datetime import UTC, datetime, timedelta
 from decimal import ROUND_CEILING
 from decimal import Decimal as D
 from uuid import UUID
@@ -12,6 +12,7 @@ from app.brokers import alpaca_paper as p
 from app.config import settings
 from app.database import async_session_factory
 from app.research import alt_mom as m
+from app.research import entry_timing as timing
 from app.research.decisions import digest
 from app.services import standing_grant as grants
 from app.services.validation_gate import PROFILE, LegacyHold
@@ -28,9 +29,10 @@ def ioc_price(bid, tick):
     return format(price, "f")
 
 
-async def order_at(at, allow_market, read=p.read, *, native=None, resolver=None):
+async def order_at(at, allow_market, read=p.read, *, native=None, resolver=None, policy=None):
     day = at.astimezone(m.ET).date()
-    opening = datetime.combine(day, time(9, 45), m.ET)
+    policy = policy or {}
+    opening = timing.start(at, policy)
     if not opening <= at < opening + timedelta(minutes=1):
         raise ValueError("OUTSIDE_OPENING")
     cal = m.schedule(day - timedelta(days=430), day)
@@ -87,6 +89,7 @@ async def order_at(at, allow_market, read=p.read, *, native=None, resolver=None)
     v = q["quote"]
     clock = await read("/clock")
     now = p.stamp(clock["timestamp"])
+    timing.check_open(policy, now, now, p.stamp(v["t"]))
     if (
         q["symbol"] != "AAPL"
         or v.get("c") != ["R"]
@@ -116,6 +119,7 @@ async def order_at(at, allow_market, read=p.read, *, native=None, resolver=None)
         raise ValueError("PROBE_BUDGET")
     due, cut = m.exit_window(day)
     return dict(
+        **timing.fields(policy),
         kind="MECHANICAL",
         asset=str(UUID(asset["id"])),
         symbol="AAPL",
@@ -156,7 +160,7 @@ async def compile_once():
     scope = settings.gate_scope
     n = settings.MOMENTUM_VALIDATION_ACCOUNT_ID
     now = datetime.now(UTC)
-    if now.astimezone(m.ET).strftime("%H:%M") != "09:45":
+    if not timing.possible(now):
         return
     async with async_session_factory() as db:
         desk = await db.scalar(
@@ -168,7 +172,9 @@ async def compile_once():
         ):
             return
         g = await grants.active(db, scope, desk, n, now)
-    order = await order_at(now, g["policy"]["allowMarketFallback"], native=n)
+    if not timing.due(now, g["policy"]) or g["policy"].get("procedureScope") == "swing":
+        return
+    order = await order_at(now, g["policy"]["allowMarketFallback"], native=n, policy=g["policy"])
     async with async_session_factory.begin() as db:
         await grants.pinned(db, scope, desk, n, lock=True)
         row = await grants.active(db, scope, desk, n, datetime.now(UTC), grant_id=g["id"])
@@ -214,9 +220,23 @@ async def check(db, desk, native, ident, *, lock=False, entry=True):
     )
     if not key:
         raise ValueError("ATTRIBUTED_PROBE_REQUIRED")
-    await grants.active(
+    g = await grants.active(
         db, settings.gate_scope, desk, native, datetime.now(UTC), for_entry=entry, grant_id=key
     )
+    if entry:
+        order = await db.scalar(
+            text("select terms->'order' from paper_validation_tickets where id=:i"), dict(i=ident)
+        )
+        now = datetime.now(UTC)
+        if timing.fields(order) != timing.fields(g["policy"]):
+            raise ValueError("PROBE_TIMING_CHANGED")
+        if timing.fields(order) and (
+            g["policy"].get("procedureScope") != "mechanical"
+            or order.get("entryTiming") != timing.OPEN
+            or p.stamp(order["validFrom"]) != timing.start(now, g["policy"])
+            or not timing.due(now, g["policy"])
+        ):
+            raise ValueError("OPEN_PROBE_GRANT_MISMATCH")
     return LegacyHold(1, 0, key, "STANDING_PAPER_PROBE")
 
 
