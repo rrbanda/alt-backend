@@ -71,6 +71,7 @@ def args_for(role, native, image, *, admin=False, stop=False):
         MOMENTUM_VALIDATION_ACCOUNT_ID=native,
         INSTALLATION_ID="local-strategy-shadow",
         OWNER_SUBJECT="local-shadow-owner",
+        PAPER_EXECUTOR_IMAGE=image,
         POSTGRES_HOST=DB,
         POSTGRES_DB="observer",
         POSTGRES_USER="alt_paper_" + role,

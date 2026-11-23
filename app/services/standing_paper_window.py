@@ -21,6 +21,7 @@ def entry_blockers(
     revoked: bool,
     incident_clear: bool,
     until_disabled: bool = False,
+    dated: bool = False,
 ) -> tuple[str, ...]:
     if any(
         t.tzinfo is None or t.utcoffset() is None
@@ -35,6 +36,7 @@ def entry_blockers(
     if (
         (expires is None) != until_disabled
         or expires is not None
+        and not dated
         and expires.timestamp() - issued.timestamp() != timedelta(days=7).total_seconds()
     ):
         reasons.append("INVALID_TERM")
