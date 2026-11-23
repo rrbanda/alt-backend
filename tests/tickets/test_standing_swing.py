@@ -27,8 +27,8 @@ from app.services import standing_grant as grant
 from app.services import standing_swing as swing
 from tests.research.test_alt_mom import batch
 from tests.tickets.fee_fixture import fixture_card
-from tests.tickets.test_one_recovery_oco import sample_case
 from tests.tickets.standing_fixture import original  # noqa: F401
+from tests.tickets.test_one_recovery_oco import sample_case
 
 
 async def _replay_free_processes(positions, engine, native, now, settings):
@@ -163,12 +163,16 @@ async def _replay_free_processes(positions, engine, native, now, settings):
         (False, "missing"),
         (False, "no_signal"),
         (False, "free"),
+        (False, "open0930"),
     ],
 )
 async def test_shared_sleeve_to_committed_bracket(
     original, engine, monkeypatch, stop_after_claim, scenario, tmp_path
 ):  # noqa: F811
     f, _, manifest, native, now = original
+    at_open = scenario == "open0930"
+    if at_open:
+        now = now.replace(minute=30)
     desk = manifest["desk"]
     scope = settings.gate_scope
     from app.services import incident_journal
@@ -223,7 +227,7 @@ async def test_shared_sleeve_to_committed_bracket(
         )
     scan = m.scan(b)
 
-    free = scenario == "free"
+    free = scenario in ("free", "open0930")
 
     async def fixture_terms(n, selections, at, **kwargs):
         assert n == native
@@ -247,7 +251,9 @@ async def test_shared_sleeve_to_committed_bracket(
         "archive",
         lambda day, *, complete: b if complete != free and day == b.session else None,
     )
-    g = grant.policy(scope, desk, native, now - timedelta(days=1), True, admin=free, free=free)
+    g = grant.policy(
+        scope, desk, native, now - timedelta(days=1), True, admin=free, free=free, at_open=at_open
+    )
     if free:
 
         async def fixture_login(db):
@@ -255,7 +261,21 @@ async def test_shared_sleeve_to_committed_bracket(
 
         monkeypatch.setattr(grant, "require_control_login", fixture_login)
         snap["availableCash"] = snap["bookedCash"] = "20000"
+    probe_grant = g
     async with f.begin() as db:
+        if at_open:
+            issued = now - timedelta(days=1, minutes=1)
+            probe_grant = grant.policy(scope, desk, native, issued, False, admin=True, at_open=True)
+            await grant.enable(
+                db,
+                user,
+                probe_grant,
+                digest(probe_grant),
+                admin_uid=501,
+                now=issued,
+                snap=snap | dict(at=issued, availableCash="50000", bookedCash="50000"),
+            )
+            await grant.disable(db, user, desk, native, digest(probe_grant), issued)
         await grant.enable(
             db,
             user,
@@ -323,17 +343,28 @@ async def test_shared_sleeve_to_committed_bracket(
         desk=desk,
         native=native,
         scope=scope,
-        activation=digest(g),
+        activation=digest(probe_grant),
         generation=0,
         authorizationMode=grant.MODE,
     )
     terms["order"].update(standingPricing="ATR14_2R", tick=".01")
+    if at_open:
+        terms["order"].update(
+            entryTiming=swing.timing.OPEN, validFrom=now.replace(second=0).isoformat()
+        )
     if free:
         terms["order"]["underwriting"] = {"accountFeePlan": "UNVERIFIED"}
     terms["order"]["timeExit"].update(minPrice=".01", allowMarketFallback=False)
     tid = digest(terms)
     cid = "pv-" + tid[:40]
-    t.update(id=tid, desk=desk, native=native, activation=digest(g), generation=0, client_id=cid)
+    t.update(
+        id=tid,
+        desk=desk,
+        native=native,
+        activation=digest(probe_grant),
+        generation=0,
+        client_id=cid,
+    )
     parent["client_order_id"] = cid
     first = now - timedelta(seconds=2)
     broker_book.update(native=native, start=first)
@@ -373,7 +404,16 @@ async def test_shared_sleeve_to_committed_bracket(
 
     monkeypatch.setattr(grant, "datetime", ProofClock)
     async with f.begin() as db:
-        kw = dict(s=scope, d=desk, n=native, g=digest(g), i=tid, c=cid, b=json.dumps(terms), at=now)
+        kw = dict(
+            s=scope,
+            d=desk,
+            n=native,
+            g=digest(probe_grant),
+            i=tid,
+            c=cid,
+            b=json.dumps(terms),
+            at=now,
+        )
         await db.execute(
             text("""insert into paper_validation_gates
             select scope,desk,native,0,:at,:g,baseline,'DISABLED'
@@ -393,7 +433,7 @@ async def test_shared_sleeve_to_committed_bracket(
                 values(:i,cast(:b as jsonb))"""),
                 dict(i=tid, b=json.dumps(evidence)),
             )
-        proof = await grant.require_validation(db, scope, desk, native, free=free)
+        proof = await grant.require_validation(db, scope, desk, native, free=free, at_open=at_open)
         if free:
             with pytest.raises(ValueError):
                 await grant.require_validation(db, scope, desk, native)
@@ -428,10 +468,11 @@ async def test_shared_sleeve_to_committed_bracket(
     with pytest.raises(ValueError, match="CURRENT_SHARED_SLEEVE_HISTORY_REQUIRED"):
         await opening()
     snap["activities"] = broker_book["activities"]
-    with pytest.raises(ValueError, match="INCOMPLETE_STANDING_SLEEVE_MINUTES"):
-        async with f.begin() as db:
-            await standing_sleeve.publish(db, desk, native, snap, now)
-    for i in range(15, -1, -1):
+    if not at_open:
+        with pytest.raises(ValueError, match="INCOMPLETE_STANDING_SLEEVE_MINUTES"):
+            async with f.begin() as db:
+                await standing_sleeve.publish(db, desk, native, snap, now)
+    for i in range(0 if at_open else 15, -1, -1):
         at = now - timedelta(minutes=i)
 
         async def sample_minute(n):
@@ -534,6 +575,7 @@ async def test_shared_sleeve_to_committed_bracket(
         # Fresh workers see only the committed entry and broker fixtures. A
         # partial buy cannot be counted as flat or submitted again on restart.
         from uuid import uuid4
+
         from sqlalchemy.ext.asyncio import async_sessionmaker
 
         p = pos.terms["plan"]

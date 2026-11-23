@@ -12,11 +12,12 @@ from app.services import ranked_opening as auth
 from app.services.momentum_calendar import earnings_due
 
 
-
-
 async def opening_quotes(b):
     quotes, _ = await opening_observations(b)
     return quotes
+
+
+from app.research import entry_timing as timing
 
 
 async def opening_observations(b):
@@ -46,6 +47,7 @@ async def opening_observations(b):
             q = data["quote"]
             received = datetime.now(UTC)
             at = paper.stamp(q["t"])
+            timing.check_open(b, received, paper.stamp(clock["timestamp"]), at)
             if (
                 data["symbol"] != r["symbol"]
                 or q.get("c") != ["R"]
@@ -74,8 +76,6 @@ async def opening_observations(b):
             skipped[r["asset"]] = "QUOTE_SOURCE_UNAVAILABLE"
             continue
     return quotes, skipped
-
-
 
 
 def order_identity(rows):
@@ -138,6 +138,7 @@ def bounded(b, batch, quotes, book, now, *, charge_fees_to_risk=False):
             adjusted,
             regime_confirmed=batch.spy[-1].close * 200 > sum(x.close for x in batch.spy[-200:]),
             quote_cutoff=now,
+            entry_policy=b,
         )
         item = next(i for i in out["decisions"] if i["signalId"] == r["signalId"])
         qty = 0
