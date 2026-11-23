@@ -74,10 +74,6 @@ async def _sample(native, read, clock, prior=None):
     _, net, cash = flows_and_inventory(rows)
     if D(a["cash"]) != cash or cash < 0:
         raise ValueError("CASH_NOT_RECONCILED")
-    obs = dict(native=native, start=start, end=now, account=a, positions=positions, orders=orders)
-    marks, gross, _ = position_marks(obs, net, {}, now)
-    if gross > D(a["equity"]):
-        raise ValueError("LEVERAGED_ACCOUNT")
     available = capacity(a, D(0))
     moved = any(a[k] != first[k] for k in ("equity", "buying_power"))
     if moved or prior is not None:
@@ -86,6 +82,12 @@ async def _sample(native, read, clock, prior=None):
             raise ValueError("BROKER_BOOK_CHANGED")
         if moved:
             raise _ValuationMoved(identity)
+    # The prior attempt was discarded, not revalued. Only a fresh stable
+    # attempt may reach the independent position/ledger/equity tie-out.
+    obs = dict(native=native, start=start, end=now, account=a, positions=positions, orders=orders)
+    marks, gross, _ = position_marks(obs, net, {}, now)
+    if gross > D(a["equity"]):
+        raise ValueError("LEVERAGED_ACCOUNT")
     return dict(
         native=native,
         at=now,
