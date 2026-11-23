@@ -1,6 +1,7 @@
 """Paper trade_updates are wakeups. REST owns all financial state transitions."""
 
 import asyncio
+import json
 
 from app.brokers import alpaca_paper as paper
 from app.config import settings
@@ -69,6 +70,12 @@ async def listen(*, validation=False):
             updates.changed(False)
             await paper.identity(native)
             await super()._start_ws()
+            async with asyncio.timeout(5):
+                ack = json.loads(await self._ws.recv())
+            if ack.get("stream") != "listening" or ack.get("data", {}).get("streams") != [
+                "trade_updates"
+            ]:
+                raise ValueError("TRADE_UPDATES_SUBSCRIPTION_NOT_CONFIRMED")
             updates.changed(True, native)
 
         async def close(self):
