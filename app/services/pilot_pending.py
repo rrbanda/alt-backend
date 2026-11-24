@@ -71,7 +71,8 @@ async def accept(db, body, now, *, host_uid):
         await grant.signed_pilot(db, body)
     ref = digest(body)
     if await db.scalar(
-        text("""select exists(select 1 from pilot_pending_consents c where native=:n and ref<>:r
+        text("""select exists(select 1 from pilot_pending_consents c
+       join paper_validation_epochs e on e.scope=c.scope and e.generation=c.generation where native=:n and ref<>:r
        and (body->>'activateBefore')::timestamptz>clock_timestamp() and not exists(
        select 1 from pilot_pending_revocations v where v.ref=c.ref))"""),
         dict(n=body["account"], r=ref),

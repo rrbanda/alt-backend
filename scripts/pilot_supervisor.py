@@ -52,6 +52,8 @@ def supervise(cfg, bound, podman):
         )
     )
     if result.get("state") not in {"ACTIVATED", "ALREADY_CONSUMED"}:
+        if result.get("state") == "INCIDENT":
+            raise ValueError(result.get("reason") or "QUALIFICATION_FAILED")
         return result["state"]
     if not re.fullmatch(r"[0-9a-f]{64}", result.get("ref", "")):
         raise ValueError("COMMITTED_RECEIPT_REQUIRED")
