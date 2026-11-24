@@ -340,13 +340,24 @@ def verify_native(row, parent, direct):
             raise ValueError("SPY_CHILD_CHANGED")
 
 
-async def corroborate(sessions, scope, desk, native, snap, clock):
+async def corroborate(sessions, scope, desk, native, snap, clock, *, hold=None):
     """Paper GETs outside the DB transaction. Tie independent orders to the same fresh book."""
     async with sessions() as db:
         row = await terminal(db, scope, desk, native)
     reader = ReceiptReader()
     try:
         paper.check_identity(await reader("/account"), native)
+        if hold is not None:
+            if hold["account"] != native or await reader.parent(hold["client"]) is not None:
+                raise ValueError("HISTORICAL_AAPL_ORDER_IDENTIFIED")
+            if any(
+                x.get("symbol") == "AAPL"
+                and x.get("activity_type") == "FILL"
+                and stamp(x["transaction_time"]) >= stamp(hold["entryFrom"])
+                for x in snap["activities"]
+            ):
+                raise ValueError("HISTORICAL_AAPL_EXECUTION_IDENTIFIED")
+            snap = snap | {"checkedHistoricalHold": digest(hold)}
         parent = await reader.parent(row[2]["client"])
         direct = [await reader.order(i) for i in row[-1]["checkedChildren"]]
         paper.check_identity(await reader("/account"), native)
@@ -358,7 +369,7 @@ async def corroborate(sessions, scope, desk, native, snap, clock):
     return snap
 
 
-async def admission(db, scope, desk, native, now, caps, own=None, *, snap):
+async def admission(db, scope, desk, native, now, caps, own=None, *, snap, hold=None):
     if caps != CAPS:
         raise ValueError("AUTO_PAPER_POLICY_CHANGED")
     row = await terminal(db, scope, desk, native)
@@ -366,7 +377,18 @@ async def admission(db, scope, desk, native, now, caps, own=None, *, snap):
     # Absence, revocation and even BROKER_ORDER_IDENTIFIED alone cannot release
     # the original cash/risk reservation. A missing receipt consumes the sole slot.
     original = row[1]["original"]
-    if not await db.scalar(
+    if hold is not None:
+        if (
+            not native.endswith("7e7f")
+            or hold != await original_hold(db, scope, desk, native)
+            or hold["ticket"] != original
+            or snap.get("checkedHistoricalHold") != digest(hold)
+            or [(x["symbol"], x["side"], D(x["qty"])) for x in snap["positions"]]
+            != [("AMZN", "long", D(74))]
+            or D(snap["availableCash"]) < D(hold["combinedCashCapUsd"])
+        ):
+            raise ValueError("HISTORICAL_AAPL_RESERVATION_NOT_QUALIFIED")
+    elif not await db.scalar(
         text("""select exists(select 1 from standing_probes p join
         paper_validation_handoff_status h on h.id=p.ticket
         join lateral (select body from standing_probe_samples s where s.ticket=p.ticket
@@ -407,3 +429,67 @@ async def admission(db, scope, desk, native, now, caps, own=None, *, snap):
 
 def receipt(row):
     return digest([POLICY, row[0], row[-1]])
+
+
+def reserve_terms(ticket, client, terms):
+    """One contingent AAPL buy, not a fill and not a ranked position."""
+    o = terms["order"]
+    if (
+        ticket != digest(terms)
+        or client != "pv-" + ticket[:40]
+        or o["symbol"] != "AAPL"
+        or o["qty"] != 1
+        or o["kind"] != "MECHANICAL"
+        or o["side"] != "buy"
+        or o["orderClass"] != "bracket"
+    ):
+        raise ValueError("HISTORICAL_RESERVATION_BINDING_CHANGED")
+    limit, stop, fee = (D(o[k]) for k in ("limit", "stop", "feeBound"))
+    if not all(v.is_finite() for v in (limit, stop, fee)) or not 0 < stop < limit or fee < 0:
+        raise ValueError("HISTORICAL_RESERVATION_INVALID")
+    return dict(
+        ticket=ticket,
+        client=client,
+        account=terms["native"],
+        entryFrom=o["validFrom"],
+        historicalShares=1,
+        pilotSlots=1,
+        maxCombinedShares=2,
+        limitUsd=str(limit),
+        stopUsd=str(stop),
+        feeReserveUsd=str(fee),
+        cashHoldUsd=str(limit + fee),
+        plannedRiskHoldUsd=str(limit - stop + fee),
+        combinedNotionalCapUsd=str(limit + D(CAPS["positionNotional"])),
+        combinedCashCapUsd=str(limit + fee + D(CAPS["positionNotional"])),
+        combinedPlannedRiskCapUsd=str(limit - stop + fee + D(CAPS["riskPerTrade"])),
+    )
+
+
+async def original_hold(db, scope, desk, native):
+    result = (
+        await db.execute(
+            text("""select t.id,t.client_id,t.terms from standing_probes p
+        join paper_validation_tickets t on t.id=p.ticket join standing_grants g on g.id=p.grant_id
+        join paper_validation_handoff_status h on h.id=t.id
+        where p.native=:n and g.native=:n and t.scope=:s and t.desk=:d and g.id=t.activation
+        and g.term='DATED_MECHANICAL_PREFLIGHT_V1' and h.handoff_status='UNKNOWN_IN_FLIGHT'"""),
+            dict(n=native, s=scope, d=desk),
+        )
+    ).one_or_none()
+    if not result or result[2]["native"] != native:
+        raise ValueError("HISTORICAL_RESERVATION_REQUIRED")
+    return reserve_terms(*result)
+
+
+def budget(hold, plan, available, other_cash=D(0), other_risk=D(0)):
+    check_plan(plan, CAPS)
+    cost = D(plan["limit"]) + D(plan["feeBoundUsd"])
+    risk = D(plan["limit"]) - D(plan["stop"]) + D(plan["feeBoundUsd"])
+    if (
+        min(other_cash, other_risk) < 0
+        or cost + D(hold["cashHoldUsd"]) + other_cash
+        > min(D(available), D(hold["combinedCashCapUsd"]))
+        or risk + D(hold["plannedRiskHoldUsd"]) + other_risk > D(hold["combinedPlannedRiskCapUsd"])
+    ):
+        raise ValueError("AUTO_PAPER_COMBINED_CAPACITY")

@@ -97,7 +97,15 @@ async def cycle(
 
             if snap is None:
                 snap = await account_sample(p["account"])
-            return await corroborate(sessions, row.scope, row.account_id, p["account"], snap, clock)
+            return await corroborate(
+                sessions,
+                row.scope,
+                row.account_id,
+                p["account"],
+                snap,
+                clock,
+                hold=p.get("historicalReservation"),
+            )
 
         async def inspect(claims):
             now = clock()

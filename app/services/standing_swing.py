@@ -497,7 +497,15 @@ async def opening(
     snap = await sample(native)
     scope = settings.gate_scope
     if g["policy"].get("pilotPolicy") == pilot.POLICY and not snap.get("pilotTerminalRef"):
-        snap = await pilot.corroborate(sessions, scope, desk, native, snap, clock)
+        snap = await pilot.corroborate(
+            sessions,
+            scope,
+            desk,
+            native,
+            snap,
+            clock,
+            hold=g["policy"].get("historicalReservation"),
+        )
     async with sessions.begin() as db:
         await db.execute(FENCE, dict(s=scope))
         now = clock()
@@ -522,7 +530,14 @@ async def opening(
         await commitments(db, desk, native, mark, now)
         if g["policy"].get("automation") == pilot.VERSION:
             await pilot.admission(
-                db, scope, desk, native, now, g["policy"]["pilotLimits"], snap=snap
+                db,
+                scope,
+                desk,
+                native,
+                now,
+                g["policy"]["pilotLimits"],
+                snap=snap,
+                hold=g["policy"].get("historicalReservation"),
             )
         for asset, prior_terms in mark["occupiedTerms"].items():
             if free:
@@ -537,6 +552,9 @@ async def opening(
             ):
                 raise ValueError("OCCUPIED_SECTOR_EVIDENCE_CHANGED")
         reserve = D(md.desk_terms["cashReserveUsd"])
+        hold = g["policy"].get("historicalReservation")
+        if hold:
+            reserve += D(hold["cashHoldUsd"])
         book = opening_book(mark, ref, base, snap, reserve, now, native)
         for r in b["ranked"]:
             if "underwriting" in r and paper.stamp(r["underwriting"]["validUntil"]) <= now:
@@ -645,6 +663,7 @@ async def opening(
                 activation=a.id,
                 revision=a.revision,
                 standingGrant=g["id"],
+                **({"historicalReservation": hold} if hold else {}),
                 **(
                     {"automation": pilot.VERSION}
                     if g["policy"].get("automation") == pilot.VERSION
@@ -701,6 +720,14 @@ async def opening(
             )
             if g["policy"].get("automation") == pilot.VERSION:
                 pilot.check_plan(p, g["policy"]["pilotLimits"])
+                if hold:
+                    pilot.budget(
+                        hold,
+                        p,
+                        snap["availableCash"],
+                        D(mark["reservedAccountCash"]),
+                        D(mark["openAndReservedRisk"]),
+                    )
         await db.flush()
         return gid
 
@@ -772,6 +799,11 @@ async def permitted(db, row, kind, now, *, snap=None):
             raise ValueError("PILOT_FRESH_HANDOFF_BOOK_REQUIRED")
         if D(snap["availableCash"]) < D(p["limit"]) * p["units"] + D(p["feeBoundUsd"]):
             raise ValueError("PILOT_CASH_PLUS_FEES_UNAVAILABLE")
+        hold = origin["policy"].get("historicalReservation")
+        if p.get("historicalReservation") != hold:
+            raise ValueError("PILOT_RESERVATION_CHANGED")
+        if hold:
+            pilot.budget(hold, p, snap["availableCash"], D(p["otherReservedUsd"]))
         await pilot.admission(
             db,
             row.scope,
@@ -781,6 +813,7 @@ async def permitted(db, row, kind, now, *, snap=None):
             origin["policy"]["pilotLimits"],
             own=row.id,
             snap=snap,
+            hold=hold,
         )
     if (
         timing.fields(p) != timing.fields(origin["policy"])
@@ -913,7 +946,15 @@ async def tick(desk, native, *, sessions=async_session_factory, clock=lambda: da
     async with sessions() as db:
         g = await grant.active(db, settings.gate_scope, desk, native, clock())
     if g["policy"].get("pilotPolicy") == pilot.POLICY:
-        snap = await pilot.corroborate(sessions, settings.gate_scope, desk, native, snap, clock)
+        snap = await pilot.corroborate(
+            sessions,
+            settings.gate_scope,
+            desk,
+            native,
+            snap,
+            clock,
+            hold=g["policy"].get("historicalReservation"),
+        )
     # Do not change the mark consumed by an already allocated batch during handoff.
     async with sessions.begin() as db:
         await db.execute(FENCE, dict(s=settings.gate_scope))

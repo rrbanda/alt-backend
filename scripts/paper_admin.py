@@ -119,6 +119,20 @@ async def perform(
     if entry_time not in ("09:30", "09:45"):
         raise ValueError("INVALID_ENTRY_TIMING")
     snap = await account_sample(native)
+    hold = None
+    if pilot:
+        from app.services import auto_ranked_pilot as ranked_pilot
+
+        hold = await ranked_pilot.original_hold(db, user.scope, desk, native)
+        snap = await ranked_pilot.corroborate(
+            async_session_factory,
+            user.scope,
+            desk,
+            native,
+            snap,
+            lambda: datetime.now(UTC),
+            hold=hold,
+        )
     now = datetime.now(UTC)
     b = g.policy(
         user.scope,
@@ -133,6 +147,7 @@ async def perform(
         dated_image=settings.PAPER_EXECUTOR_IMAGE if dated else None,
         ranked_pilot=pilot,
         pilot_epoch=epoch,
+        historical_reservation=hold,
     )
     ref = await g.enable(db, user, b, digest(b), snap=snap, now=now, admin_uid=uid)
     return dict(
