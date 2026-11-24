@@ -9,7 +9,7 @@ description = "alt-backend — Python FastAPI trading platform backend."
 requires-python = ">=3.12"
 dependencies = [
     # Web framework
-    "fastapi>=0.115",
+    "fastapi>=0.121",
     "uvicorn[standard]>=0.30",
 
     # Database
