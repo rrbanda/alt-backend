@@ -1,6 +1,7 @@
 """AR-001/002/004: narrower entry admission for the existing standing swing path."""
 
 from decimal import Decimal as D
+from collections import Counter
 
 from sqlalchemy import text
 
@@ -17,6 +18,37 @@ CAPS = dict(
     entriesPerSession=1,
     dailyRealizedLossUsd="25",
 )
+
+
+def size_reason(candidate, caps):
+    """One-share feasibility only, after the canonical tick/ATR plan exists."""
+    if candidate.get("termsSkip"):
+        return candidate["termsSkip"]
+    if candidate.get("stop") is None:
+        return "ATR_OR_PRICE_PLAN_INVALID"
+    limit, stop, fee = (D(candidate[k]) for k in ("limit", "stop", "fee"))
+    if limit + fee > D(caps["positionNotional"]):
+        return "PILOT_NOTIONAL_PLUS_FEES"
+    if limit - stop + fee > D(caps["riskPerTrade"]):
+        return "PILOT_STOP_RISK_PLUS_FEES"
+    return None
+
+
+def funnel(rows):
+    """Count decisions, not fills. Preserve failed candidates at their original ranks."""
+    sized = [r for r in rows if not r.get("termsSkip")]
+    return dict(
+        ranked=len(rows),
+        withEligibleTerms=len(sized),
+        allocated=sum(r["units"] > 0 for r in rows),
+        skipped=dict(
+            Counter(
+                r.get("termsSkip") or r.get("reason") or "UNSPECIFIED"
+                for r in rows
+                if not r["units"]
+            )
+        ),
+    )
 
 
 def check_plan(p, caps):

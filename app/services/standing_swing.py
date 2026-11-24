@@ -204,6 +204,10 @@ def compile_rank(batch, published, md, policy, now, evidence):
             continue
         stub = SimpleNamespace(desk_terms={"dayInstrumentTerms": {r["assetId"]: meta}})
         (candidate,) = ranked.ranked_terms({"ranked": [r]}, stub, caps)
+        if policy.get("automation") == pilot.VERSION:
+            skip = pilot.size_reason(candidate, policy["pilotLimits"])
+            if skip:
+                candidate.update(termsSkip=skip, maxQty=0)
         rows.append(candidate | dict(rank=rank, underwriting=meta))
     return dict(
         **timing.fields(policy),
@@ -589,7 +593,12 @@ async def opening(
                 revoked=False,
                 state="STANDING_ALLOCATED",
                 body=body,
-                result=dict(decisions=rows),
+                result=dict(decisions=rows)
+                | (
+                    {"pilotFunnel": pilot.funnel(rows)}
+                    if g["policy"].get("automation") == pilot.VERSION
+                    else {}
+                ),
             )
         )
         total = sum((r["units"] * D(r["limit"]) + D(r["fee"]) for r in rows if r["units"]), D(0))
