@@ -10,9 +10,9 @@ from app.brokers.alpaca_paper import stamp
 from app.config import settings
 from app.database import async_session_factory
 from app.research.decisions import digest
-from app.services import auto_ranked_pilot as pilot, standing_grant as grant
+from app.services import auto_ranked_pilot as pilot
+from app.services import standing_grant as grant
 from app.services.validation_book import account_sample
-
 
 LOCAL = "MAC_OWNER_AUTO_PAPER_V1"
 

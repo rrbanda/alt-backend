@@ -20,7 +20,8 @@ from app.models.strategy import ActivationRun, DeskScan, StrategyActivation
 from app.research import alt_mom as m
 from app.research import entry_timing as timing
 from app.research.decisions import digest
-from app.services import free_paper, auto_ranked_pilot as pilot
+from app.services import auto_ranked_pilot as pilot
+from app.services import free_paper
 from app.services import momentum_morning as morning
 from app.services import ranked_opening as ranked
 from app.services import standing_grant as grant

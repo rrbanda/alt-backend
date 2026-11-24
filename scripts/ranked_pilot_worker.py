@@ -4,9 +4,11 @@ import asyncio
 import logging
 
 from sqlalchemy import text
+
 from app.brokers import momentum_updates as ws
 from app.config import settings
-from app.database import async_session_factory as sessions, engine
+from app.database import async_session_factory as sessions
+from app.database import engine
 from app.services import standing_swing as swing
 from app.services.momentum_incident import flush
 from app.services.standing_worker_identity import verify

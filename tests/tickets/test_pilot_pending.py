@@ -10,13 +10,13 @@ import rfc8785
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi import HTTPException
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.config import settings
 from app.models.ticket import EnrolledSigner
-from app.services import pilot_pending as pending
-from app.services import auto_ranked_pilot as pilot
 from app.research.decisions import digest
+from app.services import auto_ranked_pilot as pilot
+from app.services import pilot_pending as pending
 
 
 @pytest.mark.parametrize("local", [False, True])
@@ -72,7 +72,11 @@ async def test_pending_is_not_executable_and_is_single_use(engine, db, monkeypat
     await db.commit()
     e = create_async_engine(engine.url.set(username="alt_paper_control", password="fixture"))
     factory = async_sessionmaker(e)
+    from scripts import pilot_eligibility
+
+    monkeypatch.setattr(pilot_eligibility, "async_session_factory", factory)
     try:
+        assert await pilot_eligibility.step(desk) == {"state": "DISABLED"}
         hold = {
             "account": n,
             "ticket": "original",
@@ -159,10 +163,49 @@ async def test_pending_is_not_executable_and_is_single_use(engine, db, monkeypat
             await db.scalar(text("select count(*) from standing_grants where id=:r"), {"r": ref})
             == 1
         )
+        if local:
+            # A new process must distinguish a durable pause from a stopped
+            # epoch. Neither may contact the broker or restart entry.
+            async with factory.begin() as ctl:
+                await perform(ctl, "pause-entries", desk, 501)
+            assert await pilot_eligibility.step(desk) == {"state": "PAUSED"}
+            from app.models.momentum_worker import MomentumRunPosition, MomentumWrite
+
+            plan = {"standingGrant": ref, "account": n, "automation": pilot.VERSION}
+            db.add(
+                MomentumRunPosition(
+                    id="test-owned",
+                    scope=scope,
+                    account_id=desk,
+                    terms={"plan": plan},
+                    state="ENTRY_PENDING",
+                )
+            )
+            await db.commit()
+            assert await pilot_eligibility.step(desk) == {"state": "PAUSED"}
+            db.add(
+                MomentumWrite(
+                    id="test-entry-claim", position_id="test-owned", command={"kind": "ENTRY"}
+                )
+            )
+            await db.commit()
+            assert await pilot_eligibility.step(desk) == {"state": "PAUSED", "recoveryRef": ref}
         await db.execute(text("update trading_gates set gate_status='FROZEN' where id=1"))
         await db.commit()
+        assert await pilot_eligibility.step(desk) == (
+            {"state": "DISABLED", "recoveryRef": ref} if local else {"state": "DISABLED"}
+        )
+        assert (
+            await pending.grant.active(db, scope, desk, n, later, for_entry=False, grant_id=ref)
+        )["id"] == ref
         with pytest.raises(ValueError, match="STANDING_GATE_OR_ACCOUNT_CHANGED"):
-            await pending.activate(ref, sessions=factory, clock=lambda: later)
+            if local:
+                assert (
+                    await pending.activate(ref, sessions=factory, clock=lambda: later) == "PAUSED"
+                )
+                await pending.grant.pinned(db, scope, desk, n, pilot_epoch=body["generation"])
+            else:
+                await pending.activate(ref, sessions=factory, clock=lambda: later)
     finally:
         await e.dispose()
         await db.rollback()

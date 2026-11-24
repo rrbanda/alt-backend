@@ -330,6 +330,7 @@ async def test_scoped_latest_terminal_and_missing_original_on_migrated_db(db, sm
 
 async def test_signed_pilot_active_at_current_epoch_only(engine, monkeypatch):
     from sqlalchemy.ext.asyncio import async_sessionmaker
+
     from app.config import settings
 
     scope, desk, n = "paper:local-strategy-shadow", "fixture-desk", str(uuid4())

@@ -51,17 +51,18 @@ def supervise(cfg, bound, podman):
             desk,
         )
     )
-    if result.get("state") not in {"ACTIVATED", "ALREADY_CONSUMED"}:
+    recovery = result.get("state") in {"PAUSED", "DISABLED"} and "recoveryRef" in result
+    if not recovery and result.get("state") not in {"ACTIVATED", "ALREADY_CONSUMED"}:
         if result.get("state") == "INCIDENT":
             raise ValueError(result.get("reason") or "QUALIFICATION_FAILED")
         return result["state"]
-    if not re.fullmatch(r"[0-9a-f]{64}", result.get("ref", "")):
+    if not re.fullmatch(r"[0-9a-f]{64}", result.get("recoveryRef" if recovery else "ref", "")):
         raise ValueError("COMMITTED_RECEIPT_REQUIRED")
     if podman("inspect", ident, "--format", "{{.State.Running}}") == "false":
         podman("start", ident)
     if podman("inspect", ident, "--format", "{{.State.Running}}") != "true":
         raise ValueError("WORKER_START_UNCONFIRMED")
-    return "AUTO_PAPER_RUNNING"
+    return result["state"] + "_RECONCILING" if recovery else "AUTO_PAPER_RUNNING"
 
 
 def main():

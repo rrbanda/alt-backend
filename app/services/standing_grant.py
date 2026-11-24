@@ -257,9 +257,18 @@ async def active(db, scope, desk, native, now, *, for_entry=True, grant_id=None)
     from app.services import auto_ranked_pilot as pilot
 
     isolated = bool(row and row["policy"].get("pilotPolicy") == pilot.POLICY)
-    epoch = await pinned(
-        db, scope, desk, native, pilot_epoch=row["generation"] if isolated else None
-    )
+    epoch_to_check = row["generation"] if isolated else None
+    if isolated and not for_entry:
+        # Stop invalidates entry authority, not broker attribution. Only the
+        # original pinned release can recover its positions after an epoch change.
+        if row["policy"].get("releaseImage") != s.PAPER_EXECUTOR_IMAGE:
+            raise ValueError("PILOT_RELEASE_CHANGED")
+        epoch_to_check = await db.scalar(
+            text("select generation from paper_validation_epochs where scope=:s"), dict(s=scope)
+        )
+        if type(epoch_to_check) is not int or epoch_to_check < row["generation"]:
+            raise ValueError("PILOT_EPOCH_MISMATCH")
+    epoch = await pinned(db, scope, desk, native, pilot_epoch=epoch_to_check)
     if (
         not row
         or digest(row["policy"]) != row["id"]

@@ -7,6 +7,7 @@ import httpx
 from fastapi import HTTPException
 from sqlalchemy import select, text
 from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.brokers import momentum_session as broker
 from app.brokers.alpaca_paper import stamp
@@ -18,9 +19,8 @@ from app.models.momentum_worker import MomentumWrite as Write
 from app.research import alt_mom as m
 from app.research.decisions import digest
 from app.services import bracket_certification as cert
-from app.services.momentum_lifecycle import next_step
 from app.services.momentum_incident import latch
-from sqlalchemy.exc import SQLAlchemyError
+from app.services.momentum_lifecycle import next_step
 from app.services.ticket_service import locked_gate
 
 VERSION = "ALT-MOM-01.1.0.0"
