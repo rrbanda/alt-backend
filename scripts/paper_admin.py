@@ -86,13 +86,22 @@ async def perform(
             else None
         )
     dated = command == "approve-nov24-mechanical"
+    pilot = command == "enable-auto-paper"
+    if pilot:
+        if scope is not None or entry_time != "09:45":
+            raise ValueError("FIXED_RANKED_PILOT_REQUIRED")
+        scope = "swing"
     if dated:
         if scope is not None or entry_time != "09:45":
             raise ValueError("FIXED_DATED_SCOPE")
         scope, entry_time = "mechanical", "09:30"
         if not settings.PAPER_EXECUTOR_IMAGE:
             raise ValueError("DATED_RELEASE_PIN_REQUIRED")
-    if command not in ("activate-paper", "approve-nov24-mechanical") or scope not in (
+    if command not in (
+        "activate-paper",
+        "approve-nov24-mechanical",
+        "enable-auto-paper",
+    ) or scope not in (
         "mechanical",
         "swing",
     ):
@@ -113,6 +122,7 @@ async def perform(
         free=scope == "swing",
         at_open=entry_time == "09:30",
         dated_image=settings.PAPER_EXECUTOR_IMAGE if dated else None,
+        ranked_pilot=pilot,
     )
     ref = await g.enable(db, user, b, digest(b), snap=snap, now=now, admin_uid=uid)
     return dict(
@@ -145,6 +155,7 @@ if __name__ == "__main__":
         "command",
         choices=(
             "activate-paper",
+            "enable-auto-paper",
             "approve-nov24-mechanical",
             "approve-successor",
             "pause-entries",
