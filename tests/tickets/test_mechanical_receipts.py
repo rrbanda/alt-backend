@@ -222,7 +222,18 @@ async def set_fixture_db_clock(db, at):
 
 @pytest.mark.parametrize(
     "fault",
-    [None, "wrong_account", "truncated", "preflight_503", "crash", "committed_entry_restart"],
+    [
+        None,
+        "wrong_account",
+        "truncated",
+        "preflight_503",
+        "crash",
+        "committed_entry_restart",
+        "paired_exit",
+        "original_gap",
+        "cancel_fill_race",
+        "lost_ioc_ack",
+    ],
 )
 async def test_committed_chain_and_restart_with_restricted_login(engine, db, monkeypatch, fault):
     native = str(uuid4())
@@ -275,7 +286,8 @@ async def test_committed_chain_and_restart_with_restricted_login(engine, db, mon
         review = await r.owner_review(db, old)
         assert not review["authorized"] and review["terms"]["cashIncludingFees"] == "200.2"
         assert review["terms"]["closeReceipt"] == close and review["ref"] == digest(review["terms"])
-        if fault == "committed_entry_restart":
+        exit_cases = ("paired_exit", "original_gap", "cancel_fill_race", "lost_ioc_ack")
+        if fault in ("committed_entry_restart", *exit_cases):
             # Only this fixture's administrator can set historical DB timestamps.
             await db.execute(
                 text("""insert into mechanical_authority_v2
@@ -317,7 +329,7 @@ async def test_committed_chain_and_restart_with_restricted_login(engine, db, mon
                 await r.chain(db, old, NEXT)
             return
         assert await r.chain(db, old, NEXT) == (close, pre)
-        if fault == "committed_entry_restart":
+        if fault in ("committed_entry_restart", *exit_cases):
             from app.services import mechanical_gateway as gateway
             from app.services.validation_exit_recovery import action
 
@@ -350,6 +362,13 @@ async def test_committed_chain_and_restart_with_restricted_login(engine, db, mon
             with pytest.raises(DBAPIError):
                 async with db.begin_nested():
                     await claim(entry, NEXT)
+            await db.commit()
+
+            if fault in exit_cases:
+                from tests.tickets.paired_exit_fixture import restart_exit
+
+                await restart_exit(engine, db, monkeypatch, mock, old, proposal, fault)
+                return
 
             async def recovered():
                 mock.at = NEXT

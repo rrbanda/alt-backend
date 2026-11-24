@@ -205,7 +205,17 @@ async def test_migrated_unknown_pair_replay_latches_across_sessions(db, db2):
         missing["latched"] and missing["receipt"]["executions"] == filled["receipt"]["executions"]
     )
     assert missing["receipt"]["unknownSells"] == [new]
-    assert missing["receipt"]["blockers"] == ["TRIAL_HISTORY_REGRESSED"]
+    assert missing["receipt"]["blockers"] == [
+        "TRIAL_HISTORY_REGRESSED",
+        "ORIGINAL_PROTECTION_UNVERIFIED",
+    ]
+    assert (
+        await db2.scalar(
+            text("""select count(*) from alerts where severity='CRITICAL'
+        and alert_type='ORIGINAL_PROTECTION_UNVERIFIED'""")
+        )
+        == 1
+    )
     assert await db2.scalar(text("select count(*) from paper_validation_tickets")) == 1
     assert (
         await db2.scalar(text("select pinned_disposition from mechanical_pairs_v2"))
