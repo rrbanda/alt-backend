@@ -43,6 +43,7 @@ async def sample(plan, claims, now):
     if len(owned) > 1 or any(r["side"] != "long" for r in owned):
         raise ValueError("MOM_POSITION_CONFLICT")
     observed = {}
+    direct_children = {}
     for c in claims.values():
         if c["kind"] in {"ENTRY", "OCO", "CLOSE"}:
             row = await p.read("/orders:by_client_order_id", dict(client_order_id=c["id"]))
@@ -53,6 +54,12 @@ async def sample(plan, claims, now):
                     raise ValueError("MOM_ORDER_ID_CONFLICT")
             if row["client_order_id"] != c["id"]:
                 raise ValueError("MOM_ORDER_ID_CONFLICT")
+            if plan.get("automation") and c["kind"] == "ENTRY" and row["status"] == "filled":
+                for child in row.get("legs") or []:
+                    oid = str(UUID(child["id"]))
+                    if oid in direct_children or len(direct_children) >= 2:
+                        raise ValueError("MOM_CHILD_ID_CONFLICT")
+                    direct_children[oid] = await p.read("/orders/" + oid)
             observed[c["id"]] = row
     fills = (
         await p.read(
@@ -69,6 +76,8 @@ async def sample(plan, claims, now):
         owned=whole(owned[0]["qty"]) if owned else 0,
         workingIds=[r["id"] for r in orders if r["asset_id"] == plan["asset"]],
         orders=observed,
+        directChildren=direct_children,
+        openRows=orders,
         activities=fills,
         sessionClose=p.stamp(clock["next_close"]),
         clockAt=p.stamp(clock["timestamp"]),
