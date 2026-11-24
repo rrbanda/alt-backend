@@ -34,7 +34,7 @@ router = APIRouter(prefix="/accounts", tags=["accounts"])
 
 @router.post("/{account_id}/imports",status_code=201,operation_id="stageAccountImport")
 async def stage_import(account_id:str,body:intake.PlanImport,key:IntentKey,user:User=Depends(require_auth),
-                       db:AsyncSession=Depends(get_db)):
+                       db:AsyncSession=Depends(get_db, scope="function")):
     account=await account_service.require_account(db,account_id,user.scope)
     if account.disconnected_at or account.type not in {"IRA_ROTH","IRA_TRADITIONAL","TAXABLE"}:
         raise HTTPException(409,{"error":"ACTIVE_BROKERAGE_OR_IRA_REQUIRED"})
