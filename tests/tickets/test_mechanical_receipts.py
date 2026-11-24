@@ -83,6 +83,7 @@ class MockPaper:
         (401, {"code": 40410000, "message": "order not found"}),
         (429, {"code": 40410000, "message": "order not found"}),
         (404, {"code": 40410000, "message": "endpoint not found"}),
+        (404, {"code": 40410000, "message": "order not found for pv-" + "b" * 40}),
         (404, {"code": "40410000", "message": "order not found"}),
         (503, {}),
         (302, {}),
@@ -105,6 +106,17 @@ async def test_nested_404_is_not_parent_absence(monkeypatch):
     with pytest.raises(ValueError, match="PAPER_GET_UNVERIFIED"):
         await reader.parent(client)
     await reader.close()
+
+
+async def test_echoed_client_exact_absence(monkeypatch):
+    mock = MockPaper(str(uuid4()), monkeypatch)
+    cid = "pv-" + "a" * 40
+    mock.status, mock.error = 404, dict(code=40410000, message="order not found for " + cid)
+    reader = mock.reader()
+    try:
+        assert await reader.parent(cid) is None
+    finally:
+        await reader.close()
 
 
 async def setup_original(db, monkeypatch, native):

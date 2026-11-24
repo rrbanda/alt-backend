@@ -51,7 +51,10 @@ class ReceiptReader:
             and response.status_code == 404
             and isinstance(body, dict)
             and type(body.get("code")) is int
-            and body == {"code": 40410000, "message": "order not found"}
+            and body in (
+                {"code": 40410000, "message": "order not found"},
+                {"code": 40410000, "message": "order not found for " + params["client_order_id"]},
+            )
         ):
             return None
         if response.status_code != 200 or not isinstance(body, shape):
