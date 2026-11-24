@@ -3,9 +3,10 @@
 import asyncio
 import json
 import logging
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal as D
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import httpx
 from sqlalchemy import text
@@ -81,13 +82,70 @@ async def request(method, path, **kw):
         await _request(method, path, **kw)
 
 
-async def _request(method, path, *, deadline=None, **kw):
+class EntryTrace:
+    """Per-attempt diagnostics only; never consulted for dispatch or recovery."""
+
+    def __init__(self):
+        self.started = False
+        self.ref = uuid4().hex
+
+    def record(self, outcome):
+        logging.warning("Paper entry: %s trace=%s", outcome, self.ref)
+
+    @contextmanager
+    def observe(self):
+        try:
+            yield
+        finally:
+            if not self.started:
+                self.record("BLOCKED_BEFORE_SUBMISSION")
+
+    def start(self):
+        self.started = True
+        self.record("SUBMISSION_OUTCOME_UNKNOWN")
+
+    def response(self, res, order):
+        # An error envelope (including a duplicate client ID), proxy status,
+        # or bare 2xx cannot establish the disposition of the exact parent.
+        if not res.is_success or len(res.content) > 65536:
+            return
+        try:
+            body = res.json()
+            if not isinstance(body, dict) or not UUID(body["id"]).int:
+                return
+            if any(
+                body[k] != order[k]
+                for k in (
+                    "client_order_id",
+                    "symbol",
+                    "side",
+                    "type",
+                    "order_class",
+                    "time_in_force",
+                )
+            ):
+                return
+            if body["extended_hours"] is not False or any(
+                D(str(body[k])) != D(str(order[k])) for k in ("qty", "limit_price")
+            ):
+                return
+            status = body["status"]
+            if status == "rejected" and D(str(body["filled_qty"])) != 0:
+                return
+        except (ValueError, KeyError, TypeError, AttributeError, ArithmeticError, RecursionError):
+            return
+        if status == "rejected":
+            self.record("REJECTED")
+        elif status in ("accepted", "pending_new", "new", "partially_filled", "filled"):
+            self.record("SUBMITTED_ACKNOWLEDGED")
+
+
+async def _request(method, path, *, deadline=None, entry_trace=None, **kw):
     async with httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=2) as c:
         if deadline is not None and datetime.now(UTC) >= deadline:
             raise ValueError("OPEN_HANDOFF_EXPIRED")
-        entry = method == "POST" and path == "" and kw.get("json", {}).get("side") == "buy"
-        if entry:
-            logging.warning("Paper entry: starting broker HTTP call; acknowledgment unknown")
+        if entry_trace is not None:
+            entry_trace.start()
         res = await c.request(
             method,
             p.PAPER + "/v2/orders" + path,
@@ -97,10 +155,8 @@ async def _request(method, path, *, deadline=None, **kw):
             },
             **kw,
         )
-        if entry:
-            logging.warning(
-                "Paper entry: broker HTTP response %d; reconcile exact ID", res.status_code
-            )
+        if entry_trace is not None:
+            entry_trace.response(res, kw["json"])
         res.raise_for_status()
 
 
@@ -348,18 +404,22 @@ async def probe_cycle():
                 if not ws.updates.connected or ws.updates.generation != gen:
                     raise ValueError("STREAM_CHANGED")
                 deadline = min(p.stamp(terms["expires"]), quote_deadline)
-                await request("POST", "", deadline=deadline, json=wire(cid, terms))
+                await request(
+                    "POST", "", deadline=deadline, json=wire(cid, terms), entry_trace=trace
+                )
 
-            await dispatch_once(
-                sessions,
-                engine,
-                t["desk"],
-                t["native"],
-                t["id"],
-                sample=sample,
-                send=send,
-                clock=clock,
-            )
+            trace = EntryTrace()
+            with trace.observe():
+                await dispatch_once(
+                    sessions,
+                    engine,
+                    t["desk"],
+                    t["native"],
+                    t["id"],
+                    sample=sample,
+                    send=send,
+                    clock=clock,
+                )
 
 
 async def run():
