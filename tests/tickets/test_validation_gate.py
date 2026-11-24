@@ -303,7 +303,36 @@ async def test_stop_between_commit_and_final_handoff(rig, engine):
         )
 
 
-async def test_stop_serializes_with_handoff_and_restart_after_unknown_ack(rig, engine):
+async def test_final_book_failure_is_distinct_from_unknown_transport(rig, engine, caplog):
+    factory, native, at, ticket, book = rig
+    snapshots = iter([book])
+
+    async def sample():
+        if snap := next(snapshots, None):
+            return snap
+        raise ValueError("private fixture detail")
+
+    async def forbidden(*_):
+        pytest.fail("failed final sample reached transport")
+
+    with pytest.raises(ValueError):
+        await v.dispatch_once(
+            factory,
+            engine,
+            "testdesk",
+            native,
+            ticket,
+            sample=sample,
+            send=forbidden,
+            clock=lambda: at,
+        )
+    assert "final book failed before transport" in caplog.text
+    assert "private fixture detail" not in caplog.text
+    async with factory() as db:
+        assert await v.managing(db, "testdesk", native) == ["pv-" + ticket[:40]]
+
+
+async def test_stop_serializes_with_handoff_and_restart_after_unknown_ack(rig, engine, caplog):
     f, n, at, i, b = rig
     inside, finish = asyncio.Event(), asyncio.Event()
     sent = []
@@ -351,6 +380,7 @@ async def test_stop_serializes_with_handoff_and_restart_after_unknown_ack(rig, e
     finish.set()
     with pytest.raises(TimeoutError, match="lost ACK"):
         await writer
+    assert "send callback failed; reconcile exact ID" in caplog.text
     await stopping
     with pytest.raises(ValueError):
         await dispatch()
