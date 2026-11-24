@@ -58,7 +58,7 @@ async def rig(original, engine, monkeypatch):
         order = dict(
             kind="MECHANICAL",
             symbol="AAPL",
-            asset="held-by-no-one",
+            asset="00000000-0000-4000-8000-000000000001",
             qty=1,
             limit="100",
             stop="95",
@@ -308,7 +308,7 @@ async def test_lost_ack_then_late_broker_observation_updates_report(rig, engine,
     async def broker_get(path, params=None):
         if path == "/account":
             return dict(id=native, account_number="fixture-paper")
-        base = dict(id=oid, client_order_id=cid, asset_id="held-by-no-one")
+        base = dict(id=oid, client_order_id=cid, asset_id="00000000-0000-4000-8000-000000000001")
         if path == "/orders:by_client_order_id":
             assert params == {"client_order_id": cid}
             return base
@@ -345,7 +345,7 @@ async def test_invalid_ticket_or_worker(rig, monkeypatch):
         for change in [
             dict(quoteAt=at - timedelta(minutes=1)),
             dict(freeAccountCash="1"),
-            dict(occupiedAssets=["held-by-no-one"]),
+            dict(occupiedAssets=["00000000-0000-4000-8000-000000000001"]),
             dict(openAndReservedRisk="495"),
             dict(slots=5),
             dict(protected=False),
@@ -462,6 +462,35 @@ async def test_stop_serializes_with_handoff_and_restart_after_unknown_ack(rig, e
 
     writer = asyncio.create_task(dispatch())
     await asyncio.wait_for(inside.wait(), 3)
+    # A different worker process on the same DB cannot enter either fence
+    # while the parent send callback is in flight (even after claim commit).
+    import os
+    import sys
+
+    probe = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        """
+import asyncio, asyncpg, os
+async def main():
+    c = await asyncpg.connect(os.environ['FIXTURE_DSN'])
+    try:
+        for k in ('pv-submit:'+os.environ['SCOPE'], 'pv-exit:'+os.environ['NATIVE']+':00000000-0000-4000-8000-000000000001'):
+            assert not await c.fetchval('select pg_try_advisory_lock(hashtextextended($1,0))', k)
+    finally:
+        await c.close()
+asyncio.run(main())
+""",
+        env=os.environ
+        | dict(
+            FIXTURE_DSN=engine.url.set(drivername="postgresql").render_as_string(
+                hide_password=False
+            ),
+            SCOPE=settings.gate_scope,
+            NATIVE=n,
+        ),
+    )
+    assert await asyncio.wait_for(probe.wait(), 2) == 0
     async with f.begin() as db:
         assert not await db.scalar(
             text("select pg_try_advisory_xact_lock(hashtextextended(:s,0))"),
