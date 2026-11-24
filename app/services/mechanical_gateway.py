@@ -189,7 +189,7 @@ async def _recover(original, successor, sessions, reader_factory, clock):
                 {},
                 {},
                 clock(),
-                unknown_sells={i for i, _ in unresolved},
+                unknown_claims=unresolved,
                 recovery_errors=[type(exc).__name__],
             )
         try:
@@ -233,7 +233,7 @@ async def _recover(original, successor, sessions, reader_factory, clock):
             snap,
             clock(),
             exits=exits,
-            unknown_sells={i for i, _ in unresolved},
+            unknown_claims=unresolved,
             recovery_errors=errors,
         )
     return result

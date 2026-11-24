@@ -360,6 +360,11 @@ async def test_committed_chain_and_restart_with_restricted_login(engine, db, mon
                 mock.paths.count(("/orders:by_client_order_id", {"client_order_id": ioc["client"]}))
                 == 1
             )
+            await claim(action(ticket, "RECOVERY_OCO", legs), NEXT + timedelta(hours=6, minutes=1))
+            await db.commit()
+            result = await recovered()
+            assert result["receipt"]["lots"][ticket]["sellHold"] == "2"
+            assert result["receipt"]["lots"][old]["sellHold"] == "0"
             return
         monkeypatch.setattr(r.dated_trial, "BOOT", "restarted")
         with pytest.raises(ValueError, match="INVALIDATED"):
