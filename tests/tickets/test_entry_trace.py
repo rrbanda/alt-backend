@@ -30,6 +30,7 @@ from app import validation_worker as worker
                 "unrelated",
                 "filled_reject",
                 "wrong_qty",
+                "wrong_asset",
                 "missing_id",
                 "lost",
                 "cancelled",
@@ -51,7 +52,7 @@ async def test_entry_outcomes(monkeypatch, caplog, case, expected):
             records.append(params.copy())
             return params["ref"]
 
-    trace = worker.EntryTrace("fixture-ticket", factory=Sink())
+    trace = worker.EntryTrace("fixture-ticket", asset=str(UUID(int=2)), factory=Sink())
 
     def recheck():
         if case == "stale_after_commit" and records:
@@ -80,13 +81,17 @@ async def test_entry_outcomes(monkeypatch, caplog, case, expected):
         if case == "malformed":
             return httpx.Response(200, content=b"fixture-private")
         errors = dict(duplicate=422, forbidden=403, rate_limit=429, server_error=503)
-        body = dict(order, id=str(UUID(int=1)), status="rejected", filled_qty="0")
+        body = dict(
+            order, id=str(UUID(int=1)), asset_id=str(UUID(int=2)), status="rejected", filled_qty="0"
+        )
         if case == "ack":
             body["status"] = "new"
         elif case == "unrelated":
             body["client_order_id"] = "unrelated"
         elif case == "wrong_qty":
             body["qty"] = "2"
+        elif case == "wrong_asset":
+            body["asset_id"] = str(UUID(int=3))
         elif case == "missing_id":
             del body["id"]
         elif case == "filled_reject":
@@ -133,3 +138,16 @@ async def test_entry_outcomes(monkeypatch, caplog, case, expected):
             "HTTP_NO_RESPONSE" if case in ("lost", "cancelled") else "HTTP_RESPONSE"
         )
     assert "fixture-private" not in caplog.text
+
+
+async def test_cancellation_survives_diagnostic_failure():
+    trace = worker.EntryTrace("fixture")
+
+    async def failed(*args):
+        raise TimeoutError
+
+    trace.record = failed
+    with pytest.raises(asyncio.CancelledError):
+        async with trace.observe():
+            trace.start()
+            raise asyncio.CancelledError
