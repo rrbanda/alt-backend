@@ -635,6 +635,11 @@ async def opening(
                 activation=a.id,
                 revision=a.revision,
                 standingGrant=g["id"],
+                **(
+                    {"automation": pilot.VERSION}
+                    if g["policy"].get("automation") == pilot.VERSION
+                    else {}
+                ),
                 mechanicalReceipt=proof,
                 authorizationId=gid,
                 authorizationDigest=digest(body),
