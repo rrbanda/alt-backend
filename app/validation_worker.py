@@ -369,6 +369,9 @@ async def run():
         while True:
             try:
                 await flush(sessions)
+                from app.services import dated_trial
+
+                await dated_trial.poll(sessions)
                 await cycle()
             except Exception as e:
                 logging.error("validation reconciliation required: %s", type(e).__name__)

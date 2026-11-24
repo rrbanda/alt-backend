@@ -29,12 +29,8 @@ def ioc_price(bid, tick):
     return format(price, "f")
 
 
-async def order_at(at, allow_market, read=p.read, *, native=None, resolver=None, policy=None):
+async def reference_inputs(at, read):
     day = at.astimezone(m.ET).date()
-    policy = policy or {}
-    opening = timing.start(at, policy)
-    if not opening <= at < opening + timedelta(minutes=1):
-        raise ValueError("OUTSIDE_OPENING")
     cal = m.schedule(day - timedelta(days=430), day)
     days = sorted(d for d in cal if d < day)[-252:]
     if day not in cal or len(days) != 252:
@@ -85,6 +81,16 @@ async def order_at(at, allow_market, read=p.read, *, native=None, resolver=None,
         for r in raw["bars"]
     )
     m.check_bars(bars, days, cal, at)
+    return asset, bars, cal
+
+
+async def order_at(at, allow_market, read=p.read, *, native=None, resolver=None, policy=None):
+    day = at.astimezone(m.ET).date()
+    policy = policy or {}
+    opening = timing.start(at, policy)
+    if not opening <= at < opening + timedelta(minutes=1):
+        raise ValueError("OUTSIDE_OPENING")
+    asset, bars, cal = await reference_inputs(at, read)
     q = await read("/stocks/AAPL/quotes/latest", dict(feed="iex"), market=True)
     v = q["quote"]
     clock = await read("/clock")

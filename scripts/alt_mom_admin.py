@@ -22,7 +22,10 @@ def private(path, directory=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("activate-paper", "pause-entries", "stop-paper"))
+    parser.add_argument(
+        "action",
+        choices=("activate-paper", "approve-nov24-mechanical", "pause-entries", "stop-paper"),
+    )
     parser.add_argument("--scope", choices=("mechanical", "swing"))
     parser.add_argument(
         "--entry-time",
@@ -43,13 +46,19 @@ def main():
     native = str(UUID(b["native"]))
     worker = "alpharadar-standing-paper-worker"
     if (
-        action == "activate-paper"
+        action in ("activate-paper", "approve-nov24-mechanical")
         and "sha256:" + capture("inspect", worker, "--format", "{{.Image}}") != image
     ):
         raise ValueError("EXECUTOR_RELEASE_CHANGED")
     # The protected host profile and existing Podman control secret are the
     # administrative boundary. The UID is audit metadata, not a credential.
-    args = args_for("control", native, image, admin=True, stop=action != "activate-paper")
+    args = args_for(
+        "control",
+        native,
+        image,
+        admin=True,
+        stop=action not in ("activate-paper", "approve-nov24-mechanical"),
+    )
     subprocess.run(
         [
             "podman",
@@ -70,7 +79,7 @@ def main():
         ],
         check=True,
     )
-    if action == "activate-paper":
+    if action in ("activate-paper", "approve-nov24-mechanical"):
         try:
             subprocess.run(["podman", "start", worker], check=True)
         except subprocess.CalledProcessError:

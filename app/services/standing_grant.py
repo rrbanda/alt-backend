@@ -13,6 +13,7 @@ from app.models.account import Account
 from app.models.gate import TradingGate
 from app.research import entry_timing as timing
 from app.research.decisions import digest
+from app.services import dated_trial as dated
 from app.services import free_paper
 from app.services.audit import append_audit_event
 from app.services.standing_paper_window import entry_blockers
@@ -43,6 +44,7 @@ def policy(
     admin=False,
     free=False,
     at_open=False,
+    dated_image=None,
 ):
     from app.services.aapl_public_reserve import ACCEPT
 
@@ -107,6 +109,10 @@ def policy(
             entryWindowET="09:30:00/09:31:00_EXCLUSIVE",
             procedureScope="swing" if swing else "mechanical",
         )
+    if dated_image is not None:
+        if not admin or swing or not at_open or market or issued >= dated.START:
+            raise ValueError("DATED_MECHANICAL_ONLY")
+        body.update(dated.terms(dated_image))
     return body
 
 
@@ -175,13 +181,21 @@ async def active(db, scope, desk, native, now, *, for_entry=True, grant_id=None)
             row["policy"]["strategyEnabled"],
             row["policy"]["allowMarketFallback"],
             until_disabled=row["term"] == "OWNER_CLI_UNTIL_DISABLED",
-            admin=row["term"] == ADMIN_TERM,
+            admin=row["term"] in (ADMIN_TERM, dated.TERM),
+            dated_image=row["policy"]["releaseImage"] if row["term"] == dated.TERM else None,
             at_open=row["policy"].get("entryTiming") == timing.OPEN,
             free=row["policy"].get("riskPolicy") == free_paper.VERSION,
         )
     ):
         raise ValueError("STANDING_GRANT_REQUIRED")
     if for_entry:
+        is_dated = row["term"] == dated.TERM
+        if is_dated and (
+            row["policy"]["releaseImage"] != s.PAPER_EXECUTOR_IMAGE
+            or row["expires"] != dated.END
+            or not await dated.ready(db, row["id"], now)
+        ):
+            raise ValueError("DATED_PREFLIGHT_OR_WINDOW_REQUIRED")
         blockers = entry_blockers(
             mode=s.TRADING_MODE,
             endpoint=p.PAPER,
@@ -189,6 +203,7 @@ async def active(db, scope, desk, native, now, *, for_entry=True, grant_id=None)
             observed_account=row["native"],
             issued=row["issued"],
             expires=row["expires"],
+            dated=is_dated,
             now=now,
             grant_epoch=row["generation"],
             current_epoch=0,
@@ -216,6 +231,14 @@ async def enable(db, user, b, ref, *, snap, now, owner_cli=False, admin_uid=None
     at = p.stamp(b["issued"])
     continuous = b.get("profile") == "ALT_MOM_BACKEND_PAPER_V1"
     admin = b.get("profile") == ADMIN_PROFILE
+    is_dated = b.get("advancePolicy") == dated.TERM
+    if is_dated and (
+        not admin
+        or not s.PAPER_EXECUTOR_IMAGE
+        or b.get("releaseImage") != s.PAPER_EXECUTOR_IMAGE
+        or now >= dated.START
+    ):
+        raise ValueError("DATED_OWNER_APPROVAL_REQUIRED")
     if admin:
         if type(admin_uid) is not int or admin_uid < 0:
             raise ValueError("LOCAL_ADMIN_ACTION_REQUIRED")
@@ -236,6 +259,7 @@ async def enable(db, user, b, ref, *, snap, now, owner_cli=False, admin_uid=None
             b["allowMarketFallback"],
             until_disabled=continuous,
             admin=admin,
+            dated_image=s.PAPER_EXECUTOR_IMAGE if is_dated else None,
             at_open=b.get("entryTiming") == timing.OPEN,
             free=b.get("riskPolicy") == free_paper.VERSION,
         )
@@ -321,9 +345,11 @@ async def enable(db, user, b, ref, *, snap, now, owner_cli=False, admin_uid=None
             d=desk,
             n=native,
             a=at,
-            e=None if continuous or admin else p.stamp(b["expires"]),
+            e=dated.END if is_dated else None if continuous or admin else p.stamp(b["expires"]),
             p=json.dumps(b),
-            term=ADMIN_TERM
+            term=dated.TERM
+            if is_dated
+            else ADMIN_TERM
             if admin
             else "OWNER_CLI_UNTIL_DISABLED"
             if continuous
@@ -344,7 +370,11 @@ async def enable(db, user, b, ref, *, snap, now, owner_cli=False, admin_uid=None
             else "OWNER_CLI"
             if owner_cli
             else "AUTHENTICATED_DESK",
-            term="UNTIL_DISABLED" if admin or continuous else "SEVEN_DAYS",
+            term=dated.TERM
+            if is_dated
+            else "UNTIL_DISABLED"
+            if admin or continuous
+            else "SEVEN_DAYS",
             **({"hostUid": admin_uid, "databasePrincipal": "alt_paper_control"} if admin else {}),
         ),
     )
