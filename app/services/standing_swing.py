@@ -72,8 +72,12 @@ async def authority(db, desk, native, now, *, origin=None, entry=True):
     ):
         raise ValueError("ORIGINATING_SWING_GRANT_REQUIRED")
     free = policy.get("riskPolicy") == free_paper.VERSION
-    ref = (
-        await grant.require_validation(
+    ref = None
+    if entry and policy.get("pilotPolicy") == pilot.POLICY:
+        row = await pilot.terminal(db, s, desk, native)
+        ref = pilot.receipt(row)
+    elif entry:
+        ref = await grant.require_validation(
             db,
             s,
             desk,
@@ -81,9 +85,6 @@ async def authority(db, desk, native, now, *, origin=None, entry=True):
             **({"free": True} if free else {}),
             **({"at_open": True} if timing.fields(policy) else {}),
         )
-        if entry
-        else None
-    )
     if entry and (not isinstance(ref, str) or len(ref) != 64):
         raise ValueError("MECHANICAL_RECEIPT_REQUIRED")
     return g, ref
@@ -289,7 +290,7 @@ async def risk_mark(db, desk, native, now, receipt):
         or not now - timedelta(seconds=60) <= risk.as_of_utc <= now
         or mark.get("baselineRef") != digest(baseline)
         or mark.get("native") != native
-        or mark.get("mechanicalReceipt") != receipt
+        or mark.get("spyTerminalReceipt", mark.get("mechanicalReceipt")) != receipt
         or mark.get("historyComplete") is not True
         or mark.get("dailyLossPaused") is not False
         or mark.get("drawdownLatched") is not False
@@ -495,6 +496,8 @@ async def opening(
             qs = await quotes(b)
     snap = await sample(native)
     scope = settings.gate_scope
+    if g["policy"].get("pilotPolicy") == pilot.POLICY and not snap.get("pilotTerminalRef"):
+        snap = await pilot.corroborate(sessions, scope, desk, native, snap, clock)
     async with sessions.begin() as db:
         await db.execute(FENCE, dict(s=scope))
         now = clock()
@@ -518,7 +521,9 @@ async def opening(
         mark, ref, base = await risk_mark(db, desk, native, now, proof)
         await commitments(db, desk, native, mark, now)
         if g["policy"].get("automation") == pilot.VERSION:
-            await pilot.admission(db, native, now, g["policy"]["pilotLimits"])
+            await pilot.admission(
+                db, scope, desk, native, now, g["policy"]["pilotLimits"], snap=snap
+            )
         for asset, prior_terms in mark["occupiedTerms"].items():
             if free:
                 if prior_terms["sector"] != free_paper.BUCKET:
@@ -571,10 +576,15 @@ async def opening(
         if free:
             free_paper.check_batch(book, rows)
         gid = digest([STANDING, scope, desk, str(local.date()), g["id"]])
+        proof_key = (
+            "spyTerminalReceipt"
+            if g["policy"].get("pilotPolicy") == pilot.POLICY
+            else "mechanicalReceipt"
+        )
         body = b | dict(
             profile=STANDING,
             standingGrant=g["id"],
-            mechanicalReceipt=proof,
+            **{proof_key: proof},
             owner=settings.OWNER_SUBJECT,
             scope=scope,
             desk=desk,
@@ -640,7 +650,7 @@ async def opening(
                     if g["policy"].get("automation") == pilot.VERSION
                     else {}
                 ),
-                mechanicalReceipt=proof,
+                **{proof_key: proof},
                 authorizationId=gid,
                 authorizationDigest=digest(body),
                 allocation=ref,
@@ -695,7 +705,7 @@ async def opening(
         return gid
 
 
-async def permitted(db, row, kind, now):
+async def permitted(db, row, kind, now, *, snap=None):
     p = row.terms["plan"]
     entry = kind == "ENTRY"
     if kind not in {"ENTRY", "CANCEL_PARENT", "CANCEL_GROUP", "CLOSE", "OCO"}:
@@ -704,6 +714,11 @@ async def permitted(db, row, kind, now):
         db, row.account_id, p["account"], now, origin=p["standingGrant"], entry=entry
     )
     g = await db.get(RankedOpening, row.terms["standingOpening"])
+    proof_key = (
+        "spyTerminalReceipt"
+        if origin["policy"].get("pilotPolicy") == pilot.POLICY
+        else "mechanicalReceipt"
+    )
     if (
         not g
         or g.state != "STANDING_ALLOCATED"
@@ -717,8 +732,8 @@ async def permitted(db, row, kind, now):
         or g.body["profile"] != p["groupMode"]
         or p["groupMode"] != STANDING
         or g.body["standingGrant"] != p["standingGrant"]
-        or g.body["mechanicalReceipt"] != p["mechanicalReceipt"]
-        or (entry and p["mechanicalReceipt"] != proof)
+        or g.body[proof_key] != p[proof_key]
+        or (entry and p[proof_key] != proof)
         or p["symbol"] == "AMZN"
         or not paper.stamp(p["approvedFrom"]) <= now < paper.stamp(p["expires"])
     ):
@@ -753,7 +768,20 @@ async def permitted(db, row, kind, now):
         )
     if origin["policy"].get("automation") == pilot.VERSION:
         pilot.check_plan(p, origin["policy"]["pilotLimits"])
-        await pilot.admission(db, p["account"], now, origin["policy"]["pilotLimits"], own=row.id)
+        if snap is None or p.get("automation") != pilot.VERSION:
+            raise ValueError("PILOT_FRESH_HANDOFF_BOOK_REQUIRED")
+        if D(snap["availableCash"]) < D(p["limit"]) * p["units"] + D(p["feeBoundUsd"]):
+            raise ValueError("PILOT_CASH_PLUS_FEES_UNAVAILABLE")
+        await pilot.admission(
+            db,
+            row.scope,
+            row.account_id,
+            p["account"],
+            now,
+            origin["policy"]["pilotLimits"],
+            own=row.id,
+            snap=snap,
+        )
     if (
         timing.fields(p) != timing.fields(origin["policy"])
         or timing.fields(g.body) != timing.fields(p)
@@ -882,6 +910,10 @@ async def tick(desk, native, *, sessions=async_session_factory, clock=lambda: da
     snap = await standing_sleeve.capture(desk, native, sessions=sessions, clock=clock)
     if snap is None or not timing.possible(clock()):
         return
+    async with sessions() as db:
+        g = await grant.active(db, settings.gate_scope, desk, native, clock())
+    if g["policy"].get("pilotPolicy") == pilot.POLICY:
+        snap = await pilot.corroborate(sessions, settings.gate_scope, desk, native, snap, clock)
     # Do not change the mark consumed by an already allocated batch during handoff.
     async with sessions.begin() as db:
         await db.execute(FENCE, dict(s=settings.gate_scope))
