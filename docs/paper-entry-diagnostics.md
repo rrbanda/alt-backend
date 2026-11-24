@@ -1,7 +1,8 @@
 # AR-002 / BT1: reading a Paper entry attempt
 
 Use a restricted database session. `paper_entry_diagnostics` is an append-only
-diagnostic table keyed by ticket, attempt and stage. No API, role grant, raw
+diagnostic table keyed by ticket, attempt and stage. The executor can insert the
+six receipt fields and read back only its attempt reference. No API, raw
 request, response body, exception message or credential is added. Do not export
 ticket/client identifiers or account evidence to issue trackers or logs.
 

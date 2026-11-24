@@ -85,8 +85,9 @@ async def request(method, path, **kw):
 class EntryTrace:
     """Per-attempt diagnostics only; never consulted for dispatch or recovery."""
 
-    def __init__(self, ticket, *, factory=sessions):
+    def __init__(self, ticket, *, asset=None, factory=sessions):
         self.ticket = ticket
+        self.asset = asset
         self.factory = factory
         self.recheck = None
         self.ref = uuid4().hex
@@ -120,7 +121,13 @@ class EntryTrace:
     async def observe(self):
         try:
             yield
-        finally:
+        except BaseException:
+            try:
+                await self.record(self.stage, self.outcome)
+            except Exception as exc:
+                logging.error("Final entry diagnostic unavailable: %s", type(exc).__name__)
+            raise
+        else:
             await self.record(self.stage, self.outcome)
 
     def start(self):
@@ -135,6 +142,8 @@ class EntryTrace:
         try:
             body = res.json()
             if not isinstance(body, dict) or not UUID(body["id"]).int:
+                return
+            if not self.asset or body.get("asset_id") != self.asset:
                 return
             if any(
                 body[k] != order[k]
@@ -457,7 +466,7 @@ async def probe_cycle():
                     recheck=stream_check,
                 )
 
-            trace = EntryTrace(t["id"])
+            trace = EntryTrace(t["id"], asset=t["terms"]["order"]["asset"])
             async with trace.observe():
                 await dispatch_once(
                     sessions,

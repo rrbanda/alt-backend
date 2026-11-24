@@ -178,6 +178,67 @@ async def test_handoff_requires_correlated_parent_read(rig):
         assert await status() == "BROKER_ORDER_IDENTIFIED"
 
 
+async def test_executor_commits_handoff_before_mock_broker_post(rig, engine, monkeypatch):
+    from pathlib import Path
+
+    import httpx
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    from app import validation_worker as worker
+
+    f, n, at, ticket, book = rig
+    async with f.begin() as db:
+        client_id = await v.claim(db, "testdesk", n, ticket, at, book)
+    async with engine.connect() as cx:
+        await cx.execute(text("create role alt_paper_executor login noinherit"))
+        for stmt in Path("scripts/standing_executor_acl.sql").read_text().split(";"):
+            if stmt.strip():
+                await cx.execute(text(stmt))
+        await cx.execute(text("set local session authorization alt_paper_executor"))
+        asset = str(uuid4())
+        trace = worker.EntryTrace(ticket, asset=asset, factory=async_sessionmaker(cx))
+        trace.recheck = lambda: None
+        calls = []
+
+        async def broker(req):
+            calls.append((req.method, req.url.path))
+            return httpx.Response(
+                200, json=dict(order, id=str(uuid4()), asset_id=asset, status="new")
+            )
+
+        order = dict(
+            client_order_id=client_id,
+            symbol="AAPL",
+            side="buy",
+            type="limit",
+            order_class="bracket",
+            time_in_force="gtc",
+            qty="1",
+            limit_price="100",
+            extended_hours=False,
+        )
+        http = httpx.AsyncClient(transport=httpx.MockTransport(broker))
+        monkeypatch.setattr(worker.httpx, "AsyncClient", lambda **_: http)
+        async with trace.observe():
+            await worker._request(
+                "POST",
+                "",
+                deadline=at + timedelta(minutes=1),
+                recheck=lambda: None,
+                entry_trace=trace,
+                json=order,
+            )
+        assert calls == [("POST", "/v2/orders")]
+        await cx.execute(text("reset session authorization"))
+        assert (
+            await cx.execute(
+                text("""select outcome from paper_entry_diagnostics
+                 where ticket=:i order by recorded_at"""),
+                dict(i=ticket),
+            )
+        ).scalars().all() == ["SUBMISSION_OUTCOME_UNKNOWN", "SUBMITTED_ACKNOWLEDGED"]
+
+
 async def test_lost_ack_then_late_broker_observation_updates_report(rig, engine, monkeypatch):
     import httpx
     from app import validation_worker as worker
@@ -197,9 +258,13 @@ async def test_lost_ack_then_late_broker_observation_updates_report(rig, engine,
     async def fake(req):
         # Separate connection must see intent before even the fake HTTP call.
         async with factory() as db:
-            sent.append(await db.scalar(text(
-                "select client_id from paper_entry_diagnostics where stage='FINAL_CHECKS_HANDOFF_INTENT'"
-            )))
+            sent.append(
+                await db.scalar(
+                    text(
+                        "select client_id from paper_entry_diagnostics where stage='FINAL_CHECKS_HANDOFF_INTENT'"
+                    )
+                )
+            )
         raise httpx.ReadTimeout("fixture lost ACK")
 
     http = httpx.AsyncClient(transport=httpx.MockTransport(fake))
@@ -208,20 +273,37 @@ async def test_lost_ack_then_late_broker_observation_updates_report(rig, engine,
     monkeypatch.setattr(settings, "ALPACA_SECRET_KEY", "")
 
     async def lost_response(client, terms):
-        await worker._request("POST", "", json=dict(client_order_id=client), entry_trace=trace,
-                              recheck=lambda: None, deadline=at + timedelta(minutes=1))
+        await worker._request(
+            "POST",
+            "",
+            json=dict(client_order_id=client),
+            entry_trace=trace,
+            recheck=lambda: None,
+            deadline=at + timedelta(minutes=1),
+        )
 
     with pytest.raises(httpx.ReadTimeout):
         async with trace.observe():
             await v.dispatch_once(
-                factory, engine, "testdesk", native, ticket, sample=sample, send=lost_response,
-                clock=lambda: at, trace=trace,
+                factory,
+                engine,
+                "testdesk",
+                native,
+                ticket,
+                sample=sample,
+                send=lost_response,
+                clock=lambda: at,
+                trace=trace,
             )
     status = text("select handoff_status from paper_validation_handoff_status where id=:id")
     async with factory() as db:
         assert await db.scalar(status, {"id": ticket}) == "UNKNOWN_IN_FLIGHT"
-        assert await db.scalar(text("select outcome from paper_entry_diagnostics "
-                                    "where stage='HTTP_NO_RESPONSE'")) == "SUBMISSION_OUTCOME_UNKNOWN"
+        assert (
+            await db.scalar(
+                text("select outcome from paper_entry_diagnostics where stage='HTTP_NO_RESPONSE'")
+            )
+            == "SUBMISSION_OUTCOME_UNKNOWN"
+        )
 
     async def broker_get(path, params=None):
         if path == "/account":
@@ -335,19 +417,27 @@ async def test_final_book_failure_is_distinct_from_unknown_transport(rig, engine
     with pytest.raises(ValueError, match="private fixture detail"):
         async with trace.observe():
             await v.dispatch_once(
-                factory, engine, "testdesk", native, ticket, sample=sample, send=forbidden,
-                clock=lambda: at, trace=trace,
+                factory,
+                engine,
+                "testdesk",
+                native,
+                ticket,
+                sample=sample,
+                send=forbidden,
+                clock=lambda: at,
+                trace=trace,
             )
     assert "final book failed before transport" in caplog.text
     assert "private fixture detail" not in caplog.text
     async with factory() as db:
         assert await v.managing(db, "testdesk", native) == ["pv-" + ticket[:40]]
-        assert (await db.execute(text(
-            "select client_id,stage,outcome from paper_entry_diagnostics"
-        ))).one() == ("pv-" + ticket[:40], "FINAL_BOOK", "BLOCKED_BEFORE_SUBMISSION")
-        assert await db.scalar(text(
-            "select handoff_status from paper_validation_handoff_status"
-        )) == "UNKNOWN_IN_FLIGHT"
+        assert (
+            await db.execute(text("select client_id,stage,outcome from paper_entry_diagnostics"))
+        ).one() == ("pv-" + ticket[:40], "FINAL_BOOK", "BLOCKED_BEFORE_SUBMISSION")
+        assert (
+            await db.scalar(text("select handoff_status from paper_validation_handoff_status"))
+            == "UNKNOWN_IN_FLIGHT"
+        )
 
 
 async def test_stop_serializes_with_handoff_and_restart_after_unknown_ack(rig, engine, caplog):
