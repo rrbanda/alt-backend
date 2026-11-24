@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 import json
+import re
 from datetime import UTC, datetime
 
 from sqlalchemy import text
@@ -14,30 +15,68 @@ from app.services import pilot_pending as pending, standing_grant as grant
 
 
 async def step(desk):
+    args = {
+        "s": settings.gate_scope,
+        "d": desk,
+        "n": settings.MOMENTUM_VALIDATION_ACCOUNT_ID,
+        "image": settings.PAPER_EXECUTOR_IMAGE,
+    }
     async with async_session_factory() as db:
         await grant.require_control_login(db)
         refs = (
             await db.scalars(
                 text("""select c.ref from pilot_pending_consents c
+            join paper_validation_epochs e on e.scope=c.scope and e.generation=c.generation
             left join standing_grants g on g.id=c.ref
             where c.scope=:s and c.desk=:d and c.native=:n and c.body->>'releaseImage'=:image
             and not exists(select 1 from pilot_pending_revocations v where v.ref=c.ref)
             and (g.disabled_at is null and
                 (g.id is not null or clock_timestamp()<(c.body->>'activateBefore')::timestamptz))
             limit 2"""),
-                {
-                    "s": settings.gate_scope,
-                    "d": desk,
-                    "n": settings.MOMENTUM_VALIDATION_ACCOUNT_ID,
-                    "image": settings.PAPER_EXECUTOR_IMAGE,
-                },
+                args,
             )
         ).all()
-    if not refs:
-        return {"state": "DISABLED"}
+        if not refs:
+            paused = await db.scalar(
+                text("""select exists(select 1 from pilot_pending_consents c
+                join pilot_pending_revocations v using(ref)
+                join paper_validation_epochs e on e.scope=c.scope and e.generation=c.generation
+                where c.scope=:s and c.desk=:d and c.native=:n and c.body->>'releaseImage'=:image)"""),
+                args,
+            )
+            return {"state": "PAUSED" if paused else "DISABLED"}
     if len(refs) != 1:
         raise ValueError("AMBIGUOUS_PENDING_AUTHORIZATION")
-    return {"state": await pending.activate(refs[0]), "ref": refs[0]}
+    ref = refs[0]
+    try:
+        state = await pending.activate(ref)
+    except ValueError as exc:
+        reason = str(exc)
+        if reason == "SPY_TERMINAL_CASH_RECONCILIATION_REQUIRED":
+            # A historic protected read can explain why we are waiting, never
+            # qualify the book. A later read failure takes precedence.
+            async with async_session_factory() as db:
+                waiting = await db.scalar(
+                    text("""select exists(select 1 from spy_smoke_approval a
+                    join lateral (select body,at from spy_smoke_events where ref=a.ref
+                        and event like 'READ:%' order by at desc limit 1) r on true
+                    where a.native=:n and a.body->>'scope'=:s and a.body->>'desk'=:d
+                    and a.issuer='alt_paper_control' and r.body->>'state'='PROTECTED'
+                    and r.body->'cashTied'='true'::jsonb
+                    and r.body->>'owned'='1' and not exists(select 1 from spy_smoke_events i
+                        where i.ref=a.ref and i.at>=r.at and (i.event='HALT' or i.event like 'INCIDENT:%')))"""),
+                    args,
+                )
+            if waiting:
+                return {"state": "WAITING_FOR_SPY_EXIT", "reason": reason, "ref": ref}
+        return {
+            "state": "INCIDENT",
+            "reason": reason
+            if re.fullmatch("[A-Z0-9_]{1,100}", reason)
+            else "QUALIFICATION_FAILED",
+            "ref": ref,
+        }
+    return {"state": state, "ref": ref}
 
 
 async def main(args):
