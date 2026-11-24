@@ -11,7 +11,31 @@ from sqlalchemy import text
 from app.config import settings
 from app.database import async_session_factory
 from app.research.decisions import digest
-from app.services import pilot_pending as pending, standing_grant as grant
+from app.services import pilot_pending as pending
+from app.services import standing_grant as grant
+from app.services.auto_ranked_pilot import VERSION
+
+
+async def recovery_ref(db, args):
+    """Exact prior grant and durable ENTRY claim; an unused consent owns no position."""
+    refs = (
+        await db.scalars(
+            text("""select distinct g.id from standing_grants g
+        join pilot_pending_consents c on c.ref=g.id and c.body=g.policy
+        join momentum_run_positions p on p.scope=g.scope and p.account_id=g.desk
+        and p.terms->'plan'->>'standingGrant'=g.id
+        and p.terms->'plan'->>'automation'=:version
+        and p.terms->'plan'->>'account'=g.native
+        join momentum_writes w on w.position_id=p.id and w.command->>'kind'='ENTRY'
+        where g.scope=:s and g.desk=:d and g.native=:n
+        and g.policy->>'releaseImage'=:image and g.policy->>'automation'=:version
+        and p.state not in ('CLOSED','ENTRY_SKIPPED') limit 2"""),
+            args | {"version": VERSION},
+        )
+    ).all()
+    if len(refs) > 1:
+        raise ValueError("AMBIGUOUS_RECOVERY_GRANT")
+    return refs[0] if refs else None
 
 
 async def step(desk):
@@ -44,7 +68,11 @@ async def step(desk):
                 where c.scope=:s and c.desk=:d and c.native=:n and c.body->>'releaseImage'=:image)"""),
                 args,
             )
-            return {"state": "PAUSED" if paused else "DISABLED"}
+            result = {"state": "PAUSED" if paused else "DISABLED"}
+            origin = await recovery_ref(db, args)
+            if origin:
+                result["recoveryRef"] = origin
+            return result
     if len(refs) != 1:
         raise ValueError("AMBIGUOUS_PENDING_AUTHORIZATION")
     ref = refs[0]

@@ -21,8 +21,8 @@ from app.models.risk import RiskSnapshot
 from app.research import alt_mom as m
 from app.research import entry_timing as timing
 from app.research.decisions import digest
-from app.services import free_paper
 from app.services import auto_ranked_pilot as pilot
+from app.services import free_paper
 from app.services import standing_grant as grant
 from app.services import standing_swing as swing
 from app.services.momentum_pnl import settlement

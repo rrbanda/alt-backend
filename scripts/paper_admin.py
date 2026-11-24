@@ -37,6 +37,7 @@ async def perform(
     native = settings.MOMENTUM_VALIDATION_ACCOUNT_ID
     if command in ("enable-auto-paper", "accept-local-review"):
         from pathlib import Path
+
         from app.services import pilot_pending as pending
 
         if scope is not None or entry_time != "09:45":
@@ -58,8 +59,9 @@ async def perform(
         ref = await pending.accept(db, body, datetime.now(UTC), host_uid=uid)
         return dict(pendingConsent=ref, state="WAITING_FOR_QUALIFICATION")
     if command == "approve-successor":
-        from app.services import mechanical_gateway as gateway
         import re
+
+        from app.services import mechanical_gateway as gateway
 
         if (
             not accept_unknown
