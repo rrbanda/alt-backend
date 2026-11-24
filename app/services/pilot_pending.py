@@ -109,6 +109,25 @@ async def activate(ref, *, sessions=async_session_factory, clock=lambda: datetim
         if not pending:
             raise ValueError("PENDING_CONSENT_REQUIRED")
         b, uid = pending
+        # The grant commit can outlive the supervisor process that made it.
+        # Observing it on restart does not require a second clean (flat) book.
+        # A disabled grant may still own exits; it cannot authorize entry.
+        existing = (
+            await db.execute(
+                text("select policy,disabled_at from standing_grants where id=:r"), {"r": ref}
+            )
+        ).one_or_none()
+        if existing:
+            if (
+                existing.policy != b
+                or digest(b) != ref
+                or b.get("releaseImage") != settings.PAPER_EXECUTOR_IMAGE
+            ):
+                raise ValueError("CONSUMED_POLICY_CHANGED")
+            if existing.disabled_at is not None:
+                return "PAUSED"
+            await grant.active(db, b["scope"], b["desk"], b["account"], clock(), grant_id=ref)
+            return "ALREADY_CONSUMED"
         await require_pending(db, b, ref, clock())
         await grant.signed_pilot(db, b)
         await grant.pinned(db, b["scope"], b["desk"], b["account"], pilot_epoch=b["generation"])
