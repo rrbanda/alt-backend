@@ -352,6 +352,8 @@ async def enable(db, user, b, ref, *, snap, now, owner_cli=False, admin_uid=None
     ):
         raise ValueError("BACKEND_OWNER_PROFILE_NOT_AUTHORIZED")
     pending = isolated and "activateBefore" in b
+    if isolated and not pending:
+        raise ValueError("PENDING_CONSENT_REQUIRED")
     if pending:
         from app.services.pilot_pending import require_pending
 
