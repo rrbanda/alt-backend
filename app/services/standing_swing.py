@@ -57,6 +57,10 @@ async def authority(db, desk, native, now, *, origin=None, entry=True):
         db, s, desk, native, now, **({} if entry else dict(for_entry=False, grant_id=origin))
     )
     policy = g["policy"]
+    if entry and (
+        settings.PAPER_RANKED_PILOT_WORKER != (policy.get("pilotPolicy") == pilot.POLICY)
+    ):
+        raise ValueError("RANKED_PILOT_WORKER_SCOPE_CHANGED")
     account = await db.get(Account, desk)
     if (
         not account
@@ -919,6 +923,7 @@ async def tick(desk, native, *, sessions=async_session_factory, clock=lambda: da
 
     async def outstanding():
         async with sessions() as db:
+            kind = Position.terms["plan"]["automation"].as_string()
             return (
                 await db.scalars(
                     select(Position.id)
@@ -926,6 +931,9 @@ async def tick(desk, native, *, sessions=async_session_factory, clock=lambda: da
                         Position.scope == settings.gate_scope,
                         Position.account_id == desk,
                         Position.terms["plan"]["groupMode"].as_string() == STANDING,
+                        kind == pilot.VERSION
+                        if settings.PAPER_RANKED_PILOT_WORKER
+                        else kind.is_(None),
                         Position.state.not_in(["CLOSED", "ENTRY_SKIPPED"]),
                     )
                     .order_by(
