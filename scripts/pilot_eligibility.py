@@ -9,6 +9,7 @@ from sqlalchemy import text
 
 from app.config import settings
 from app.database import async_session_factory
+from app.research.decisions import digest
 from app.services import pilot_pending as pending, standing_grant as grant
 
 
@@ -44,7 +45,8 @@ async def main(args):
         if args.activate_before:
             raise ValueError("LOCAL_PILOT_FIXED_VALIDITY")
         async with async_session_factory() as db:
-            return await pending.review(db, args.desk, datetime.now(UTC), "infinity", local=True)
+            policy = await pending.review(db, args.desk, datetime.now(UTC), "infinity", local=True)
+            return {"policy": policy, "ref": digest(policy)}
     if args.command == "review":
         if not args.activate_before:
             raise ValueError("OWNER_ACTIVATION_DEADLINE_REQUIRED")
