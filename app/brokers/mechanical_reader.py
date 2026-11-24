@@ -71,7 +71,7 @@ class ReceiptReader:
         return await self._get(path, params or {}, shape)
 
     async def parent(self, client):
-        if not re.fullmatch(r"pv2?-[0-9a-f]{40}", client):
+        if not re.fullmatch(r"(?:pv2?|vx)-[0-9a-f]{40}", client):
             raise ValueError("IMMUTABLE_CLIENT_REQUIRED")
         row = await self._get(
             "/orders:by_client_order_id", dict(client_order_id=client), dict, exact=True
