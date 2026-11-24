@@ -235,6 +235,9 @@ async def test_direct_roles_restart_and_halt(engine, original, monkeypatch, mode
                 assert key == cid
                 return deepcopy(parent) or None
 
+            async def order(self, oid):
+                return deepcopy(next(k for k in parent["legs"] if k["id"] == oid))
+
             async def close(self):
                 pass
 

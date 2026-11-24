@@ -88,3 +88,11 @@ class ReceiptReader:
         if nested["id"] != oid or nested["client_order_id"] != client:
             raise ValueError("NESTED_PARENT_MISMATCH")
         return nested
+
+    async def order(self, oid):
+        if str(UUID(oid)) != oid:
+            raise ValueError("EXACT_NATIVE_ID_REQUIRED")
+        row = await self._get("/orders/" + oid, {}, dict)
+        if row.get("id") != oid:
+            raise ValueError("NATIVE_ORDER_MISMATCH")
+        return row
