@@ -51,6 +51,45 @@ def test_final_handoff_caps(delta):
         pilot.check_plan(p | delta, pilot.CAPS)
 
 
+def test_contingent_buy_charges_cash_and_risk_without_claiming_ranked_slot():
+    from decimal import Decimal as D
+
+    terms = dict(
+        native="fixture",
+        order=dict(
+            kind="MECHANICAL",
+            symbol="AAPL",
+            side="buy",
+            qty=1,
+            orderClass="bracket",
+            limit="300",
+            stop="285",
+            feeBound=".25",
+            validFrom=NOW.isoformat(),
+        ),
+    )
+    ticket = digest(terms)
+    hold = pilot.reserve_terms(ticket, "pv-" + ticket[:40], terms)
+    assert hold["maxCombinedShares"] == 2 and hold["pilotSlots"] == 1
+    assert D(hold["cashHoldUsd"]) == D("300.25") and D(hold["plannedRiskHoldUsd"]) == D("15.25")
+    assert D(hold["combinedNotionalCapUsd"]) == 1300 and D(hold["combinedPlannedRiskCapUsd"]) == D(
+        "25.25"
+    )
+    plan = dict(
+        symbol="FIXTURE", units=1, limit="200", stop="190.25", target="219.50", feeBoundUsd=".25"
+    )
+    pilot.budget(hold, plan, D("500.50"))
+    for cash, other, risk in [
+        (D("500.49"), 0, 0),
+        (D("500.50"), D(".01"), 0),
+        (D("500.50"), 0, D(".01")),
+    ]:
+        with pytest.raises(ValueError, match="COMBINED_CAPACITY"):
+            pilot.budget(hold, plan, cash, other, risk)
+    with pytest.raises(ValueError, match="RESERVATION_BINDING"):
+        pilot.reserve_terms(ticket, "unrelated", terms)
+
+
 def test_daily_loss_exit_session_and_consumed_slot():
     previous = dict(
         id="old",

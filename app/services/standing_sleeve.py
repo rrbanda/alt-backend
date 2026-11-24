@@ -302,7 +302,7 @@ def no_fill_lot(pair, snap):
         raise ValueError("AAPL_UNKNOWN_RESERVES_POSITION_SLOT")
 
 
-async def portfolio(db, desk, native, proof, snap, base, *, free=False, isolated=False):
+async def original_lots(db, desk, native, snap, base, free, isolated):
     scope = settings.gate_scope
     pair = (
         (
@@ -329,7 +329,7 @@ async def portfolio(db, desk, native, proof, snap, base, *, free=False, isolated
         # accept weaker fee/protection evidence just because the grant changed.
         await grant.require_validation(db, scope, desk, native, free=free)
     order = pair["terms"]["order"]
-    lots = (
+    return (
         []
         if no_fill
         else [
@@ -348,6 +348,36 @@ async def portfolio(db, desk, native, proof, snap, base, *, free=False, isolated
             )
         ]
     )
+
+
+async def portfolio(db, desk, native, proof, snap, base, *, free=False, isolated=False, hold=None):
+    scope = settings.gate_scope
+    if hold is None:
+        lots = await original_lots(db, desk, native, snap, base, free, isolated)
+    else:
+        if not isolated or not free or snap.get("checkedHistoricalHold") != digest(hold):
+            raise ValueError("HISTORICAL_RESERVATION_BINDING_CHANGED")
+        row = await pilot.terminal(db, scope, desk, native)
+        if proof != pilot.receipt(row) or hold != await pilot.original_hold(
+            db, scope, desk, native
+        ):
+            raise ValueError("PILOT_PROOF_CHANGED")
+        # Replay actual smoke executions, not a fictitious AAPL zero-fill lot.
+        # Account fees are a conservative downside hold, never final net P&L.
+        flat = row[-1]
+        lots = [
+            dict(
+                asset=row[1]["asset"],
+                symbol="SPY",
+                owned=D(0),
+                ids=[flat["parent"], *flat["checkedChildren"]],
+                executions=flat["executions"],
+                gross=flat["gross"],
+                fee=free_paper.conservative_cost(snap, base, "0"),
+                feeRef=proof,
+                costPending=True,
+            )
+        ]
     md = await db.scalar(
         select(Mandate)
         .where(Mandate.scope == scope + (":standing-free-v2" if free else ":standing-sleeve"))
@@ -569,7 +599,9 @@ async def portfolio(db, desk, native, proof, snap, base, *, free=False, isolated
     if current not in sequence:
         sequence.append(current)
     stats = replay(base, sequence, snap, lots)
-    stats["freeSleeveCash"] = str(D(stats["freeSleeveCash"]) - reserved)
+    stats["freeSleeveCash"] = str(
+        D(stats["freeSleeveCash"]) - reserved - (D(hold["cashHoldUsd"]) if hold else 0)
+    )
     stats["reservedAccountCash"] = str(reserved)
     return dict(
         sourcePolicy=swing.MARK,
@@ -600,7 +632,14 @@ async def publish(db, desk, native, snap, now):
     isolated = g["policy"].get("pilotPolicy") == pilot.POLICY
     if isolated:
         proof = await pilot.admission(
-            db, scope, desk, native, now, g["policy"]["pilotLimits"], snap=snap
+            db,
+            scope,
+            desk,
+            native,
+            now,
+            g["policy"]["pilotLimits"],
+            snap=snap,
+            hold=g["policy"].get("historicalReservation"),
         )
     else:
         proof = await grant.require_validation(
@@ -611,7 +650,17 @@ async def publish(db, desk, native, snap, now):
             **({"free": True} if free else {}),
             **({"at_open": True} if timing.fields(g["policy"]) else {}),
         )
-    mark = await portfolio(db, desk, native, proof, snap, base, free=free, isolated=isolated)
+    mark = await portfolio(
+        db,
+        desk,
+        native,
+        proof,
+        snap,
+        base,
+        free=free,
+        isolated=isolated,
+        hold=g["policy"].get("historicalReservation"),
+    )
     await db.execute(
         insert(RiskSnapshot)
         .values(

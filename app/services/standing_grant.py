@@ -49,6 +49,7 @@ def policy(
     ranked_pilot=False,
     legacy_pilot=False,
     pilot_epoch=None,
+    historical_reservation=None,
 ):
     from app.services.aapl_public_reserve import ACCEPT
 
@@ -145,6 +146,13 @@ def policy(
                 entryWindowET="09:45:00/09:46:00_EXCLUSIVE",
                 entryAuthorization="RECURRING_RANKED_ONLY_NO_PER_TRADE_APPROVAL",
             )
+            if historical_reservation is not None:
+                if historical_reservation["account"] != native or not native.endswith("7e7f"):
+                    raise ValueError("PILOT_RESERVE_ACCOUNT_CHANGED")
+                body.update(
+                    historicalReservation=historical_reservation,
+                    unresolvedExposure="RESERVE_PINNED_AAPL_BLOCK_OTHER_UNKNOWNS",
+                )
     return body
 
 
@@ -246,6 +254,7 @@ async def active(db, scope, desk, native, now, *, for_entry=True, grant_id=None)
             ranked_pilot="automation" in row["policy"],
             legacy_pilot="pilotPolicy" not in row["policy"],
             pilot_epoch=row["generation"] if isolated else None,
+            historical_reservation=row["policy"].get("historicalReservation"),
         )
     ):
         raise ValueError("STANDING_GRANT_REQUIRED")
@@ -339,6 +348,7 @@ async def enable(db, user, b, ref, *, snap, now, owner_cli=False, admin_uid=None
             free=b.get("riskPolicy") == free_paper.VERSION,
             ranked_pilot="automation" in b,
             pilot_epoch=b["generation"] if isolated else None,
+            historical_reservation=b.get("historicalReservation"),
         )
         or not (at <= now < at + timedelta(minutes=5))
     ):
@@ -374,7 +384,16 @@ async def enable(db, user, b, ref, *, snap, now, owner_cli=False, admin_uid=None
         )
         if b["generation"] != epoch:
             raise ValueError("PILOT_EPOCH_MISMATCH")
-        await pilot.admission(db, scope, desk, native, now, b["pilotLimits"], snap=snap)
+        await pilot.admission(
+            db,
+            scope,
+            desk,
+            native,
+            now,
+            b["pilotLimits"],
+            snap=snap,
+            hold=b.get("historicalReservation"),
+        )
     # Same owner assertion and transaction as enablement. Isolated desk scope
     # prevents strategy terms from changing a household rebalancing mandate.
     from app.models.mandate import Mandate
