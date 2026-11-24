@@ -28,14 +28,10 @@ def main():
             "activate-paper",
             "enable-auto-paper",
             "approve-nov24-mechanical",
-            "approve-successor",
             "pause-entries",
             "stop-paper",
         ),
     )
-    parser.add_argument("--original")
-    parser.add_argument("--review-ref")
-    parser.add_argument("--accept-original-unknown", action="store_true")
     parser.add_argument("--scope", choices=("mechanical", "swing"))
     parser.add_argument(
         "--entry-time",
@@ -44,13 +40,6 @@ def main():
     )
     parsed = parser.parse_args()
     action = parsed.action
-    successor = action == "approve-successor"
-    if successor != all((parsed.original, parsed.review_ref, parsed.accept_original_unknown)) or (
-        not successor and any((parsed.original, parsed.review_ref, parsed.accept_original_unknown))
-    ):
-        parser.error(
-            "Successor approval requires its exact original, review digest and uncertainty acceptance."
-        )
     if (action == "activate-paper") != bool(parsed.scope):
         parser.error("Select --scope mechanical or --scope swing for activation only.")
     if parsed.entry_time and action != "activate-paper":
@@ -62,32 +51,10 @@ def main():
     image = b["image"]
     native = str(UUID(b["native"]))
     worker = "alpharadar-standing-paper-worker"
-    legacy_worker = worker
-    if successor or action in ("pause-entries", "stop-paper") and b.get("successorImage"):
+    if action in ("pause-entries", "stop-paper") and b.get("successorImage"):
         image = b["successorImage"]
-    if successor:
-        if "sha256:" + capture("inspect", legacy_worker, "--format", "{{.Image}}") != b["image"]:
-            raise ValueError("LEGACY_RELEASE_CHANGED")
-        worker = "alpharadar-successor-paper-worker"
-        collector = "alpharadar-successor-preflight"
-        if (
-            "sha256:" + capture("inspect", collector, "--format", "{{.Image}}") != image
-            or json.loads(capture("inspect", collector, "--format", "{{json .Config.Cmd}}"))
-            != [
-                "python",
-                "-B",
-                "-m",
-                "scripts.mechanical_close_receipt",
-                parsed.original,
-                "--wait-for-preflight",
-            ]
-            or capture("inspect", collector, "--format", "{{.State.Status}}") != "created"
-            or capture("inspect", worker, "--format", "{{.State.Status}}") != "created"
-        ):
-            raise ValueError("QUALIFIED_SUCCESSOR_INSTALLATION_REQUIRED")
     if (
-        action
-        in ("activate-paper", "approve-nov24-mechanical", "approve-successor", "enable-auto-paper")
+        action in ("activate-paper", "approve-nov24-mechanical", "enable-auto-paper")
         and "sha256:" + capture("inspect", worker, "--format", "{{.Image}}") != image
     ):
         raise ValueError("EXECUTOR_RELEASE_CHANGED")
@@ -117,37 +84,12 @@ def main():
             str(os.geteuid()),
             *(["--entry-time", parsed.entry_time] if parsed.entry_time else []),
             *(["--scope", parsed.scope] if parsed.scope else []),
-            *(
-                [
-                    "--original",
-                    parsed.original,
-                    "--review-ref",
-                    parsed.review_ref,
-                    "--accept-original-unknown",
-                ]
-                if successor
-                else []
-            ),
         ],
         check=True,
     )
-    if action in (
-        "activate-paper",
-        "approve-nov24-mechanical",
-        "approve-successor",
-        "enable-auto-paper",
-    ):
+    if action in ("activate-paper", "approve-nov24-mechanical", "enable-auto-paper"):
         try:
-            if successor:
-                # The account's existing recovery worker is kept until consent
-                # commits. The local Run action transfers execution; no morning
-                # command and no second stream consumer. Never rearm its ticket.
-                subprocess.run(["podman", "stop", legacy_worker], check=True)
-                if capture("inspect", legacy_worker, "--format", "{{.State.Running}}") != "false":
-                    raise ValueError("LEGACY_WRITER_STILL_RUNNING")
             subprocess.run(["podman", "start", worker], check=True)
-            if successor:
-                subprocess.run(["podman", "start", collector], check=True)
         except subprocess.CalledProcessError:
             parser.exit(
                 1, "Authority committed; worker start unconfirmed. Inspect before retrying.\n"
