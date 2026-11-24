@@ -3,9 +3,10 @@
 import asyncio
 import json
 import logging
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal as D
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import httpx
 from sqlalchemy import text
@@ -81,10 +82,117 @@ async def request(method, path, **kw):
         await _request(method, path, **kw)
 
 
-async def _request(method, path, *, deadline=None, **kw):
+class EntryTrace:
+    """Per-attempt diagnostics only; never consulted for dispatch or recovery."""
+
+    def __init__(self, ticket, *, asset=None, factory=sessions):
+        self.ticket = ticket
+        self.asset = asset
+        self.factory = factory
+        self.recheck = None
+        self.ref = uuid4().hex
+        self.stage = "GATE"
+        self.status = None
+        self.outcome = "BLOCKED_BEFORE_SUBMISSION"
+
+    async def record(self, stage, outcome, *, client=None):
+        async with asyncio.timeout(2), self.factory.begin() as db:
+            saved = await db.scalar(
+                text("""INSERT INTO paper_entry_diagnostics
+                    (ticket,attempt,client_id,stage,outcome,http_status)
+                    SELECT id,:ref,client_id,:stage,:outcome,:status
+                    FROM paper_validation_tickets WHERE id=:ticket
+                    AND (cast(:client AS text) IS NULL OR client_id=:client)
+                    RETURNING attempt"""),
+                dict(
+                    ticket=self.ticket,
+                    ref=self.ref,
+                    client=client,
+                    stage=stage,
+                    outcome=outcome,
+                    status=self.status,
+                ),
+            )
+            if not saved:
+                raise ValueError("ENTRY_DIAGNOSTIC_CORRELATION_FAILED")
+        logging.warning("Paper entry: %s trace=%s", outcome, self.ref)
+
+    @asynccontextmanager
+    async def observe(self):
+        try:
+            yield
+        except BaseException:
+            try:
+                await self.record(self.stage, self.outcome)
+            except Exception as exc:
+                logging.error("Final entry diagnostic unavailable: %s", type(exc).__name__)
+            raise
+        else:
+            await self.record(self.stage, self.outcome)
+
+    def start(self):
+        self.stage = "HTTP_NO_RESPONSE"
+        self.outcome = "SUBMISSION_OUTCOME_UNKNOWN"
+
+    def response(self, res, order):
+        # An error envelope (including a duplicate client ID), proxy status,
+        # or bare 2xx cannot establish the disposition of the exact parent.
+        if not res.is_success or len(res.content) > 65536:
+            return
+        try:
+            body = res.json()
+            if not isinstance(body, dict) or not UUID(body["id"]).int:
+                return
+            if not self.asset or body.get("asset_id") != self.asset:
+                return
+            if any(
+                body[k] != order[k]
+                for k in (
+                    "client_order_id",
+                    "symbol",
+                    "side",
+                    "type",
+                    "order_class",
+                    "time_in_force",
+                )
+            ):
+                return
+            if body["extended_hours"] is not False or any(
+                D(str(body[k])) != D(str(order[k])) for k in ("qty", "limit_price")
+            ):
+                return
+            status = body["status"]
+            if status == "rejected" and D(str(body["filled_qty"])) != 0:
+                return
+        except (ValueError, KeyError, TypeError, AttributeError, ArithmeticError, RecursionError):
+            return
+        if status == "rejected":
+            self.outcome = "REJECTED"
+        elif status in ("accepted", "pending_new", "new", "partially_filled", "filled"):
+            self.outcome = "SUBMITTED_ACKNOWLEDGED"
+
+
+async def _request(method, path, *, deadline=None, entry_trace=None, recheck=None, **kw):
     async with httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=2) as c:
+        if entry_trace is not None:
+            entry_trace.stage = "FINAL_DEADLINE"
+            if deadline is None or datetime.now(UTC) >= deadline:
+                raise ValueError("OPEN_HANDOFF_EXPIRED")
+            entry_trace.recheck()
+            recheck()
+            # Fail closed on audit failure. Re-check the volatile inputs after
+            # this await, still inside both submission fences.
+            await entry_trace.record(
+                "FINAL_CHECKS_HANDOFF_INTENT",
+                "SUBMISSION_OUTCOME_UNKNOWN",
+                client=kw["json"]["client_order_id"],
+            )
+            entry_trace.recheck()
+            recheck()
         if deadline is not None and datetime.now(UTC) >= deadline:
             raise ValueError("OPEN_HANDOFF_EXPIRED")
+        if entry_trace is not None:
+            entry_trace.start()
         res = await c.request(
             method,
             p.PAPER + "/v2/orders" + path,
@@ -94,6 +202,10 @@ async def _request(method, path, *, deadline=None, **kw):
             },
             **kw,
         )
+        if entry_trace is not None:
+            entry_trace.stage = "HTTP_RESPONSE"
+            entry_trace.status = res.status_code
+            entry_trace.response(res, kw["json"])
         res.raise_for_status()
 
 
@@ -337,22 +449,36 @@ async def probe_cycle():
                 quote_deadline = book["quoteAt"] + timedelta(seconds=10)
                 return book
 
-            async def send(cid, terms):
+            def stream_check():
                 if not ws.updates.connected or ws.updates.generation != gen:
                     raise ValueError("STREAM_CHANGED")
-                deadline = min(p.stamp(terms["expires"]), quote_deadline)
-                await request("POST", "", deadline=deadline, json=wire(cid, terms))
 
-            await dispatch_once(
-                sessions,
-                engine,
-                t["desk"],
-                t["native"],
-                t["id"],
-                sample=sample,
-                send=send,
-                clock=clock,
-            )
+            async def send(cid, terms):
+                trace.stage = "FINAL_CALLBACK"
+                stream_check()
+                deadline = min(p.stamp(terms["expires"]), quote_deadline)
+                await request(
+                    "POST",
+                    "",
+                    deadline=deadline,
+                    json=wire(cid, terms),
+                    entry_trace=trace,
+                    recheck=stream_check,
+                )
+
+            trace = EntryTrace(t["id"], asset=t["terms"]["order"]["asset"])
+            async with trace.observe():
+                await dispatch_once(
+                    sessions,
+                    engine,
+                    t["desk"],
+                    t["native"],
+                    t["id"],
+                    sample=sample,
+                    send=send,
+                    clock=clock,
+                    trace=trace,
+                )
 
 
 async def run():
