@@ -108,11 +108,12 @@ async def replay(
             raise ValueError("TRIAL_IDENTITY_CONFLICT")
         if prior and snap["at"] < prior["observed_at"]:
             raise ValueError("OUT_OF_ORDER_BOOK")
+        trials = {
+            old: terms | dict(client=row["original_client"]),
+            new: proposal | dict(client=row["successor_client"]),
+        }
         result = aggregate(
-            {
-                old: terms | dict(client=row["original_client"]),
-                new: proposal | dict(client=row["successor_client"]),
-            },
+            trials,
             parents,
             snap,
             now,
@@ -165,6 +166,27 @@ async def replay(
             reverse = {tuple(v): k for k, v in result["orders"].items()}
             if len(reverse) != len(result["orders"]):
                 raise ValueError("TRIAL_LINEAGE_CONFLICT")
+        # Release only a sell hold proved spent by an exact, fully filled
+        # committed order and its independent execution activity. Never on
+        # an empty lookup, cancellation or expiration. Keep the entry latch.
+        resolved = set()
+        for t, kind in claims:
+            row_exit = (exits or {}).get(t, {}).get("found", {}).get(kind)
+            if (
+                kind == "IOC"
+                and row_exit
+                and row_exit["status"] == "filled"
+                and D(row_exit["filled_qty"]) == D(row_exit["qty"]) == 1
+                and result["orders"].get(row_exit["id"]) == [t, "ioc"]
+                and row_exit["id"] not in snap["openOrderIds"]
+                and D(result["lots"][t]["owned"]) == 0
+            ):
+                resolved.add((t, kind))
+        if resolved:
+            claims -= resolved
+            pending -= {t for t, _ in resolved if not any(i == t for i, _ in claims)}
+            holds = {t: max(1, sum(i == t for i, _ in claims)) for t in pending}
+            result.update(aggregate(trials, parents, snap, now, unknown_sells=holds, exits=exits))
         if row["handoff_status"] != "UNKNOWN_IN_FLIGHT":
             result["blockers"].append("ORIGINAL_IDENTIFIED")
         if entry_book is not None and not result["blockers"]:
@@ -175,6 +197,33 @@ async def replay(
         result = {k: prior["receipt"].get(k, {}) if prior else {} for k in ("orders", "executions")}
         result["blockers"] = [str(exc) if isinstance(exc, ValueError) else "BOOK_UNVERIFIED"]
     result["blockers"].extend(recovery_errors)
+    old_lot = result.get("lots", {}).get(old)
+    # A late parent is never an instruction to submit a new sell. Escalate
+    # if its broker bracket cannot be proved, including malformed leg evidence.
+    old_parent = parents.get(old)
+    prior_lot = prior["receipt"].get("lots", {}).get(old) if prior else None
+    if (
+        old_lot
+        and D(old_lot["owned"]) > D(old_lot["covered"])
+        or not old_lot
+        and (old_parent is not None or prior_lot and D(prior_lot["owned"]) > 0)
+    ):
+        from sqlalchemy.dialects.postgresql import insert
+        from app.models.alert import Alert
+
+        result["blockers"].append("ORIGINAL_PROTECTION_UNVERIFIED")
+        await db.execute(
+            insert(Alert)
+            .values(
+                id=digest([old, "ORIGINAL_PROTECTION_UNVERIFIED"]),
+                scope=terms["scope"],
+                account_id=terms["desk"],
+                severity="CRITICAL",
+                alert_type="ORIGINAL_PROTECTION_UNVERIFIED",
+                message="Original Paper bracket coverage unverified. Block entries; separate authorization required for remediation.",
+            )
+            .on_conflict_do_nothing()
+        )
     result["unknownSells"] = sorted(pending)
     result["unknownSellClaims"] = sorted(claims)
     blocked = bool(result["blockers"] or prior and prior["blocked"])

@@ -98,7 +98,7 @@ async def recover(original, successor):
     )
 
 
-async def _recover(original, successor, sessions, reader_factory, clock):
+async def _recover(original, successor, sessions, reader_factory, clock, *, inspect=None):
     async with sessions.begin() as db:
         ctx = await checks.context(db, original, "PREFLIGHT")
         if successor != ctx["successor"]:
@@ -142,6 +142,7 @@ async def _recover(original, successor, sessions, reader_factory, clock):
                 and digest(row["terms"]) == row["ref"]
                 and row["terms"]["successor"] == successor
                 and row["terms"]["original"] == original
+                and row["terms"].get("originalExitAuthority") == "KEEP_ORIGINAL_EXIT_TERMS"
                 and row["close_ref"] == row["previous"] == row["terms"]["closeReceipt"]
                 and row["phase"] == "PREFLIGHT"
                 and row["original"] == original
@@ -233,4 +234,12 @@ async def _recover(original, successor, sessions, reader_factory, clock):
             unknown_claims=unresolved,
             recovery_errors=errors,
         )
+        if inspect is not None and valid and not errors:
+            inspect.update(
+                ctx=ctx,
+                parents=observed,
+                snap=snap,
+                history=history,
+                rows=rows,
+            )
     return result
