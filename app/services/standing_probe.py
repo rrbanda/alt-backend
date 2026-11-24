@@ -253,11 +253,11 @@ async def cancel_parent(engine, t, send, oid):
 
     async with engine.connect() as cx:
         try:
-            await cx.execute(
-                text("select pg_advisory_lock(hashtextextended('pv-submit:'||:s,0))"),
-                dict(s=settings.gate_scope),
+            from app.services.mechanical_fence import fence
+
+            await fence(
+                cx, settings.gate_scope, t["native"], t["terms"]["order"]["asset"], session=True
             )
-            await cx.commit()
             async with AsyncSession(bind=cx) as db:
                 await check(db, t["desk"], t["native"], t["id"], entry=False)
                 await db.commit()

@@ -501,19 +501,9 @@ async def timed(t, *, read_sample=sample, clock=lambda: datetime.now(UTC)):
         # A competing process now sees a consumed claim and does lookup only.
         async with engine.connect() as cx:
             try:
-                await cx.execute(
-                    text("select pg_advisory_lock(hashtextextended('pv-submit:'||:s,0))"),
-                    dict(s=settings.gate_scope),
-                )
-                await cx.commit()
-                # Legacy scope lock first (also used by stop/cancel); canonical
-                # native-account/asset lock second. Session locks survive commits
-                # and are released together by invalidating this connection.
-                await cx.execute(
-                    text("select pg_advisory_lock(hashtextextended(:key,0))"),
-                    dict(key=f"pv-exit:{UUID(t['native'])}:{UUID(b['asset'])}"),
-                )
-                await cx.commit()
+                from app.services.mechanical_fence import fence
+
+                await fence(cx, settings.gate_scope, t["native"], b["asset"], session=True)
                 async with asyncio.timeout(5):
                     data = await read_sample(t, claims)
                 row = (
