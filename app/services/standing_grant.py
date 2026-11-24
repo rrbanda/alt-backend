@@ -45,6 +45,7 @@ def policy(
     free=False,
     at_open=False,
     dated_image=None,
+    ranked_pilot=False,
 ):
     from app.services.aapl_public_reserve import ACCEPT
 
@@ -113,6 +114,18 @@ def policy(
         if not admin or swing or not at_open or market or issued >= dated.START:
             raise ValueError("DATED_MECHANICAL_ONLY")
         body.update(dated.terms(dated_image))
+    if ranked_pilot:
+        from app.services import auto_ranked_pilot as pilot
+
+        if not (admin and swing and free) or dated_image or market or at_open:
+            raise ValueError("EXACT_RANKED_PILOT_SCOPE_REQUIRED")
+        body.update(
+            automation=pilot.VERSION,
+            pilotLimits=pilot.CAPS.copy(),
+            limits=body["limits"]
+            | {k: pilot.CAPS[k] for k in ("riskPerTrade", "positionNotional", "slots")}
+            | {"aggregateRisk": pilot.CAPS["riskPerTrade"]},
+        )
     return body
 
 
@@ -185,6 +198,7 @@ async def active(db, scope, desk, native, now, *, for_entry=True, grant_id=None)
             dated_image=row["policy"]["releaseImage"] if row["term"] == dated.TERM else None,
             at_open=row["policy"].get("entryTiming") == timing.OPEN,
             free=row["policy"].get("riskPolicy") == free_paper.VERSION,
+            ranked_pilot="automation" in row["policy"],
         )
     ):
         raise ValueError("STANDING_GRANT_REQUIRED")
@@ -262,6 +276,7 @@ async def enable(db, user, b, ref, *, snap, now, owner_cli=False, admin_uid=None
             dated_image=s.PAPER_EXECUTOR_IMAGE if is_dated else None,
             at_open=b.get("entryTiming") == timing.OPEN,
             free=b.get("riskPolicy") == free_paper.VERSION,
+            ranked_pilot="automation" in b,
         )
         or not (at <= now < at + timedelta(minutes=5))
     ):
@@ -283,6 +298,13 @@ async def enable(db, user, b, ref, *, snap, now, owner_cli=False, admin_uid=None
     )
     if busy:
         raise ValueError("ACTIVE_GRANT_OR_UNRESOLVED_INCIDENT")
+    if b.get("automation"):
+        from app.services import auto_ranked_pilot as pilot
+
+        await pilot.admission(db, native, now, b["pilotLimits"])
+        if snap["openOrderIds"] or any(x["symbol"] != "AMZN" for x in snap["positions"]):
+            raise ValueError("AUTO_PAPER_ACCOUNT_NOT_READY")
+        await require_validation(db, scope, desk, native, free=True)
     # Same owner assertion and transaction as enablement. Isolated desk scope
     # prevents strategy terms from changing a household rebalancing mandate.
     from app.models.mandate import Mandate

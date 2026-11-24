@@ -20,7 +20,7 @@ from app.models.strategy import ActivationRun, DeskScan, StrategyActivation
 from app.research import alt_mom as m
 from app.research import entry_timing as timing
 from app.research.decisions import digest
-from app.services import free_paper
+from app.services import free_paper, auto_ranked_pilot as pilot
 from app.services import momentum_morning as morning
 from app.services import ranked_opening as ranked
 from app.services import standing_grant as grant
@@ -169,7 +169,9 @@ def compile_rank(batch, published, md, policy, now, evidence):
         totalRiskUsd=v["aggregateRisk"],
         maxPositions=v["slots"],
         maxSectorFraction=v["sectorFraction"],
-        maxShares=10000000,
+        maxShares=policy["pilotLimits"]["maxShares"]
+        if policy.get("automation") == pilot.VERSION
+        else 10000000,
     )
     rows = []
     for rank, r in enumerate(scan["ranked"], start=1):
@@ -183,7 +185,7 @@ def compile_rank(batch, published, md, policy, now, evidence):
             lim = (D(r["measurements"]["close"]) * D("1.005") / tick).to_integral_value(
                 rounding=ROUND_FLOOR
             ) * tick
-            maximum = int(D(v["positionNotional"]) / lim) if lim > 0 else 0
+            maximum = min(caps.maxShares, int(D(v["positionNotional"]) / lim)) if lim > 0 else 0
             try:
                 meta = priced_terms(meta, lim, maximum)
             except ValueError as exc:
@@ -511,6 +513,8 @@ async def opening(
             return
         mark, ref, base = await risk_mark(db, desk, native, now, proof)
         await commitments(db, desk, native, mark, now)
+        if g["policy"].get("automation") == pilot.VERSION:
+            await pilot.admission(db, native, now, g["policy"]["pilotLimits"])
         for asset, prior_terms in mark["occupiedTerms"].items():
             if free:
                 if prior_terms["sector"] != free_paper.BUCKET:
@@ -671,6 +675,8 @@ async def opening(
                     terms=dict(plan=p, standingOpening=gid),
                 )
             )
+            if g["policy"].get("automation") == pilot.VERSION:
+                pilot.check_plan(p, g["policy"]["pilotLimits"])
         await db.flush()
         return gid
 
@@ -731,6 +737,9 @@ async def permitted(db, row, kind, now):
                 )
             )
         )
+    if origin["policy"].get("automation") == pilot.VERSION:
+        pilot.check_plan(p, origin["policy"]["pilotLimits"])
+        await pilot.admission(db, p["account"], now, origin["policy"]["pilotLimits"], own=row.id)
     if (
         timing.fields(p) != timing.fields(origin["policy"])
         or timing.fields(g.body) != timing.fields(p)

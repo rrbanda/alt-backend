@@ -9,6 +9,7 @@ from sqlalchemy import select, text
 from sqlalchemy.dialects.postgresql import insert
 
 from app.brokers import momentum_session as broker
+from app.brokers.alpaca_paper import stamp
 from app.config import settings
 from app.database import async_session_factory
 from app.models.momentum_worker import MomentumObservation
@@ -194,6 +195,16 @@ async def cycle(
                 from decimal import Decimal as D
 
                 current.observation = current.observation | dict(
+                    exitExecutionAt=max(
+                        (
+                            stamp(f["transaction_time"])
+                            for f in fills.values()
+                            if f["side"] == "sell"
+                        ),
+                        default=None,
+                    ).isoformat()
+                    if any(f["side"] == "sell" for f in fills.values())
+                    else None,
                     realizedGrossUsd=str(
                         sum(
                             D(str(f["price"]))
@@ -201,7 +212,7 @@ async def cycle(
                             * (1 if f["side"] == "sell" else -1)
                             for f in fills.values()
                         )
-                    )
+                    ),
                 )
                 from app.services.momentum_pnl import settlement
 

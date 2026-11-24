@@ -26,6 +26,7 @@ def main():
         "action",
         choices=(
             "activate-paper",
+            "enable-auto-paper",
             "approve-nov24-mechanical",
             "approve-successor",
             "pause-entries",
@@ -85,7 +86,8 @@ def main():
         ):
             raise ValueError("QUALIFIED_SUCCESSOR_INSTALLATION_REQUIRED")
     if (
-        action in ("activate-paper", "approve-nov24-mechanical", "approve-successor")
+        action
+        in ("activate-paper", "approve-nov24-mechanical", "approve-successor", "enable-auto-paper")
         and "sha256:" + capture("inspect", worker, "--format", "{{.Image}}") != image
     ):
         raise ValueError("EXECUTOR_RELEASE_CHANGED")
@@ -96,7 +98,7 @@ def main():
         native,
         image,
         admin=True,
-        stop=action not in ("activate-paper", "approve-nov24-mechanical"),
+        stop=action not in ("activate-paper", "approve-nov24-mechanical", "enable-auto-paper"),
     )
     subprocess.run(
         [
@@ -129,7 +131,12 @@ def main():
         ],
         check=True,
     )
-    if action in ("activate-paper", "approve-nov24-mechanical", "approve-successor"):
+    if action in (
+        "activate-paper",
+        "approve-nov24-mechanical",
+        "approve-successor",
+        "enable-auto-paper",
+    ):
         try:
             if successor:
                 # The account's existing recovery worker is kept until consent
