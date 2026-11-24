@@ -16,8 +16,12 @@ async def inside(args):
         await smoke.run()
         return
     async with async_session_factory.begin() as db:
-        if args.command == "terms":
-            b = await smoke.terms(db, args.desk)
+        if args.command in ("terms", "policy-terms"):
+            b = await (
+                smoke.policy(db, args.desk)
+                if args.command == "policy-terms"
+                else smoke.terms(db, args.desk)
+            )
             print(json.dumps({"body": b, "ref": smoke.digest(b)}))
         elif args.command == "consent":
             b = json.loads(Path("/review-ticket").read_text())
@@ -27,11 +31,22 @@ async def inside(args):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=["preview", "approve", "worker", "terms", "consent"])
+    parser.add_argument(
+        "command",
+        choices=[
+            "preview",
+            "preview-policy",
+            "approve",
+            "worker",
+            "terms",
+            "policy-terms",
+            "consent",
+        ],
+    )
     parser.add_argument("--ref")
     parser.add_argument("--desk")
     a = parser.parse_args()
-    if a.command in {"worker", "terms", "consent"}:
+    if a.command in {"worker", "terms", "policy-terms", "consent"}:
         asyncio.run(inside(a))
         return
     from scripts.local_standing_control import ROOT, args_for, capture
@@ -51,15 +66,32 @@ def main():
         raise ValueError("SPY_WORKER_ALREADY_USED_OR_CHANGED")
     args = ["podman", "run", "--rm", *args_for("control", b["native"], b["image"], admin=True)]
     cmd = [b["image"], "python", "-B", "-m", "scripts.spy_smoke"]
-    if a.command == "preview":
-        rv = json.loads(subprocess.check_output([*args, *cmd, "terms", "--desk", b["desk"]]))
+    if a.command in {"preview", "preview-policy"}:
+        bounded = a.command == "preview-policy"
+        rv = json.loads(
+            subprocess.check_output(
+                [*args, *cmd, "policy-terms" if bounded else "terms", "--desk", b["desk"]]
+            )
+        )
         t = rv["body"]
         path = ROOT / ("spy-review-" + rv["ref"] + ".json")
-        with path.open("x") as fp:
-            json.dump(t, fp)
+        if path.exists():
+            private(path)
+            if json.loads(path.read_text()) != t:
+                raise ValueError("REVIEW_CONFLICT")
+        else:
+            with path.open("x") as fp:
+                json.dump(t, fp)
         print(
             json.dumps(
-                {k: t[k] for k in ("symbol", "limit", "stop", "target", "quoteAt", "expires")}
+                {
+                    k: t[k]
+                    for k in (
+                        ("symbol", "maxLimit", "maxRisk", "windows", "expires")
+                        if bounded
+                        else ("symbol", "limit", "stop", "target", "quoteAt", "expires")
+                    )
+                }
                 | {"ref": rv["ref"]}
             )
         )
