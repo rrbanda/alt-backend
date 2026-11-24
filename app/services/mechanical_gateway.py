@@ -2,7 +2,6 @@
 
 import asyncio
 from datetime import UTC, datetime
-from uuid import UUID
 
 from sqlalchemy import text
 
@@ -46,11 +45,9 @@ async def stage_authority(db, original, expected_ref):
 
 
 async def _fence(db, ctx):
-    # Same order/key family as the existing worker and its stop interlock.
-    for key in ("pv-submit:" + ctx["scope"], f"pv-exit:{UUID(ctx['native'])}:{UUID(ctx['asset'])}"):
-        await db.execute(
-            text("select pg_advisory_xact_lock(hashtextextended(:key,0))"), dict(key=key)
-        )
+    from app.services.mechanical_fence import fence
+
+    await fence(db, ctx["scope"], ctx["native"], ctx["asset"])
 
 
 async def authority(db, ctx, close):

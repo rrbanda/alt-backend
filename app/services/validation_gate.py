@@ -169,6 +169,10 @@ async def dispatch_once(factory, engine, desk, native, ident, *, sample, send, c
     book = await sample()
     async with factory.begin() as db:
         cid = await claim(db, desk, native, ident, clock(), book)
+        asset = await db.scalar(
+            text("select terms->'order'->>'asset' from paper_validation_tickets where id=:i"),
+            {"i": ident},
+        )
     # Never take this branch on restart: claim is already consumed.
     if trace is not None:
         trace.stage = "FINAL_BOOK"
@@ -182,11 +186,9 @@ async def dispatch_once(factory, engine, desk, native, ident, *, sample, send, c
         trace.stage = "FINAL_FENCE"
     async with engine.connect() as cx:
         try:
-            await cx.execute(
-                text("select pg_advisory_lock(hashtextextended('pv-submit:'||:s,0))"),
-                dict(s=s.gate_scope),
-            )
-            await cx.commit()
+            from app.services.mechanical_fence import fence
+
+            await fence(cx, s.gate_scope, native, asset, session=True)
             from sqlalchemy.ext.asyncio import AsyncSession
 
             async with AsyncSession(bind=cx) as db:
