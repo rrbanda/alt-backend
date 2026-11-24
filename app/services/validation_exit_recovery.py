@@ -499,7 +499,6 @@ async def timed(t, *, read_sample=sample, clock=lambda: datetime.now(UTC)):
         if not await mark(t, cmd, key=ref(i, k)):
             return
         # A competing process now sees a consumed claim and does lookup only.
-        data = await read_sample(t, claims)
         async with engine.connect() as cx:
             try:
                 await cx.execute(
@@ -507,6 +506,16 @@ async def timed(t, *, read_sample=sample, clock=lambda: datetime.now(UTC)):
                     dict(s=settings.gate_scope),
                 )
                 await cx.commit()
+                # Legacy scope lock first (also used by stop/cancel); canonical
+                # native-account/asset lock second. Session locks survive commits
+                # and are released together by invalidating this connection.
+                await cx.execute(
+                    text("select pg_advisory_lock(hashtextextended(:key,0))"),
+                    dict(key=f"pv-exit:{UUID(t['native'])}:{UUID(b['asset'])}"),
+                )
+                await cx.commit()
+                async with asyncio.timeout(5):
+                    data = await read_sample(t, claims)
                 row = (
                     (
                         await cx.execute(

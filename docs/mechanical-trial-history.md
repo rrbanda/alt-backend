@@ -45,19 +45,53 @@ its unfilled buy capacity. `check_capacity` applies the original hold before
 the existing fresh price, cash, risk, sector and slot preflight. Planned loss
 to a stop is not a guaranteed loss ceiling.
 
+## Trusted close and successor preflight (0054)
+
+`mechanical_receipts.capture` owns two short database transactions. First it
+claims the phase, commits, and only then performs fixed-origin Paper GETs.
+A second transaction records the result. A killed collector leaves a consumed
+claim and no usable result. `scripts/mechanical_close_receipt.py` accepts only
+the original ticket ID. No schedule, login, permissions or job is installed.
+
+The close must occur on November 24 **at or after 16:05 ET** on host, broker
+and database clocks. It requires no successor proposal. The preflight checks
+the committed close reference before claiming; it runs in the five minutes
+before the successor's dated 09:30 ET exchange opening. Checks bind the account
+at both ends, enumerate all-status global and AAPL orders since midnight of
+the original session, reconcile open orders and inventory against paginated
+inception activities and booked cash, and look up each exact client. A full
+500-order page is ambiguous and blocks. Any order observed in the interval,
+including a canceled one, blocks. Only JSON `40410000 / order not found` on
+the exact lookup's HTTP 404 is recorded as `EXACT_404`. Other errors, including
+a 404 reading a found parent's nested legs, cannot support a consistent result.
+
+The verifier recomputes the canonical digest, checks the immutable result
+writer (DB `session_user`), native binding, DB claim/result timestamps,
+outcome, exact queries' evidence and phase linkage. Both phases require
+the same initial cash/activity history. Close alone does not clear UNKNOWN.
+At entry the chain also requires the preflight boot and stream generation,
+the one-minute window, the original stop epoch and absence of a pair latch.
+`owner_review` renders release-pinned, ticket-specific terms and two-share
+fee-adjusted exposure only after a verified close. It issues no grant.
+
 ## What still prevents admission
 
-1. No trusted adapter yet supplies a durable, complete after-close receipt
-   **and** a fresh successor preflight (all statuses, global and AAPL lists,
-   both exact client lookups, verified not-found versus error, full activity
-   pagination, cash and inventory). The replay API accepts fixture observations.
-   `eligible` is always false, including on a balanced two-ticket book.
+1. No actual broker or deployment qualification of the GET adapter, receipt
+   principal, or close/preflight pair. Collection needs an isolated, directly
+   authenticated `alt_paper_receipts` login with narrow column-level inserts,
+   no mutable evidence/authority privileges and Paper-only GET egress. Never
+   import a later account snapshot as the original close. Preflight requires
+   a live stream; production isolation must bind the collector's boot/stream
+   to the final gateway without granting that gateway receipt-writing rights.
+   `eligible` remains false even for a consistent chain.
 2. No local owner grant binds both IDs, accepted uncertainty, worst-case two
    shares, release, session, deadlines, stream generation, stop epoch and exit
    window. The November 24 grant cannot be reused. No account alert is waived.
 3. No v2 gateway owns a committed entry or per-ticket successor exit intent.
-   The account/asset exit fence must span all possible writers, including the
-   legacy original. Recheck adverse evidence and reservations inside the final
+   The existing timed exit now obtains the legacy scope lock then a native
+   account/asset lock and repeats its bounded independent book read inside
+   both. A future v2 gateway must use the same lock order, positively exclude
+   stale writers and recheck adverse evidence and reservations inside the final
    handoff fence. Confirm IOC/recovery lineage, cancel/late-sell and ambiguous
    ACK behavior before any quantity can be sold. The private ledger currently
    accepts original bracket lineage only; other native exits fail closed.
