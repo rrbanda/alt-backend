@@ -72,7 +72,8 @@ async def accept(db, body, now, *, host_uid):
     ref = digest(body)
     if await db.scalar(
         text("""select exists(select 1 from pilot_pending_consents c
-       join paper_validation_epochs e on e.scope=c.scope and e.generation=c.generation where native=:n and ref<>:r
+       join paper_validation_epochs e on e.scope=c.scope and e.generation=c.generation
+       where native=:n and ref<>:r
        and (body->>'activateBefore')::timestamptz>clock_timestamp() and not exists(
        select 1 from pilot_pending_revocations v where v.ref=c.ref))"""),
         dict(n=body["account"], r=ref),
@@ -103,7 +104,8 @@ async def require_pending(db, b, ref, now):
         or (b.get("ownerConsent") != LOCAL and now >= stamp(b["activateBefore"]))
         or not await db.scalar(
             text("""select exists(select 1 from pilot_pending_consents c where c.ref=:r
-        and c.body=cast(:b as jsonb) and c.issuer='alt_paper_control' and c.accepted<=clock_timestamp()
+        and c.body=cast(:b as jsonb) and c.issuer='alt_paper_control'
+        and c.accepted<=clock_timestamp()
         and clock_timestamp()<(c.body->>'activateBefore')::timestamptz and not exists(
         select 1 from pilot_pending_revocations v where v.ref=c.ref))"""),
             dict(r=ref, b=json.dumps(b)),

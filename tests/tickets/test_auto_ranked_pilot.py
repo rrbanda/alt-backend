@@ -348,7 +348,8 @@ async def test_signed_pilot_active_at_current_epoch_only(engine, monkeypatch):
     key = Ed25519PrivateKey.generate()
     async with async_sessionmaker(engine).begin() as db:
         await db.execute(
-            text("""insert into accounts(id,scope,type,name,sync_status,provider,method,broker_account_ref)
+            text("""insert into accounts(id,scope,type,name,sync_status,provider,method,
+                    broker_account_ref)
             values(:d,:s,'TAXABLE','fixture','SYNCED','ALPACA','BROKER_READ',:n)"""),
             dict(d=desk, s=scope, n=n),
         )
@@ -380,7 +381,8 @@ async def test_signed_pilot_active_at_current_epoch_only(engine, monkeypatch):
         await db.flush()
         b["ownerSignature"] = dict(keyId="fixture", signature=key.sign(rfc8785.dumps(b)).hex())
         await db.execute(
-            text("""insert into standing_grants(id,scope,desk,native,generation,issued,expires,policy,term)
+            text("""insert into standing_grants(id,scope,desk,native,generation,issued,
+                    expires,policy,term)
             values(:i,:s,:d,:n,1,:at,null,cast(:p as jsonb),'LOCAL_ADMIN_UNTIL_STOPPED')"""),
             dict(i=digest(b), s=scope, d=desk, n=n, at=NOW, p=json.dumps(b)),
         )

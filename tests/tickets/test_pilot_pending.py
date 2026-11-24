@@ -38,13 +38,15 @@ async def test_pending_is_not_executable_and_is_single_use(engine, db, monkeypat
         monkeypatch.setattr(settings, k, v)
     key = None if local else Ed25519PrivateKey.generate()
     await db.execute(
-        text("""insert into accounts(id,scope,type,name,sync_status,provider,method,broker_account_ref)
+        text("""insert into accounts(id,scope,type,name,sync_status,provider,method,
+                    broker_account_ref)
                 values(:d,:s,'TAXABLE','fixture','SYNCED','ALPACA','BROKER_READ',:n)"""),
         dict(d=desk, s=scope, n=n),
     )
     await db.execute(
         text(
-            """insert into standing_sleeves values(:s,:d,:n,'{"allocation":"25000","externalAssets":[]}')"""
+            """insert into standing_sleeves values(:s,:d,:n,
+                '{"allocation":"25000","externalAssets":[]}')"""
         ),
         dict(s=scope, d=desk, n=n),
     )
@@ -143,6 +145,8 @@ async def test_pending_is_not_executable_and_is_single_use(engine, db, monkeypat
         monkeypatch.setattr(pilot, "terminal", AsyncMock(side_effect=ValueError("SPY_OPEN")))
         with pytest.raises(ValueError, match="SPY_OPEN"):
             await pending.activate(ref, sessions=factory, clock=lambda: later)
+        with pytest.raises(ValueError):
+            await pending.grant.active(db, scope, desk, n, later, grant_id=ref)
         assert await db.scalar(text("select count(*) from standing_grants")) == 0
         await db.commit()
         snap = dict(native=n, reconciled=True, at=later)
@@ -164,6 +168,9 @@ async def test_pending_is_not_executable_and_is_single_use(engine, db, monkeypat
             == 1
         )
         if local:
+            assert (await pending.grant.active(db, scope, desk, n, later, grant_id=ref))[
+                "id"
+            ] == ref
             # A new process must distinguish a durable pause from a stopped
             # epoch. Neither may contact the broker or restart entry.
             async with factory.begin() as ctl:
@@ -190,6 +197,8 @@ async def test_pending_is_not_executable_and_is_single_use(engine, db, monkeypat
             )
             await db.commit()
             assert await pilot_eligibility.step(desk) == {"state": "PAUSED", "recoveryRef": ref}
+            with pytest.raises(ValueError, match="PENDING_CONSENT_NOT_CURRENT"):
+                await pending.grant.active(db, scope, desk, n, later, grant_id=ref)
         await db.execute(text("update trading_gates set gate_status='FROZEN' where id=1"))
         await db.commit()
         assert await pilot_eligibility.step(desk) == (
@@ -198,6 +207,14 @@ async def test_pending_is_not_executable_and_is_single_use(engine, db, monkeypat
         assert (
             await pending.grant.active(db, scope, desk, n, later, for_entry=False, grant_id=ref)
         )["id"] == ref
+        with pytest.raises(ValueError, match="STANDING_GATE_OR_ACCOUNT_CHANGED"):
+            await pending.grant.active(db, scope, desk, n, later, grant_id=ref)
+        if local:
+            await db.execute(
+                text("update momentum_run_positions set state='CLOSED' where id='test-owned'")
+            )
+            await db.commit()
+            assert await pilot_eligibility.step(desk) == {"state": "DISABLED"}
         with pytest.raises(ValueError, match="STANDING_GATE_OR_ACCOUNT_CHANGED"):
             if local:
                 assert (
