@@ -65,7 +65,8 @@ async def step(desk):
                 text("""select exists(select 1 from pilot_pending_consents c
                 join pilot_pending_revocations v using(ref)
                 join paper_validation_epochs e on e.scope=c.scope and e.generation=c.generation
-                where c.scope=:s and c.desk=:d and c.native=:n and c.body->>'releaseImage'=:image)"""),
+                where c.scope=:s and c.desk=:d and c.native=:n
+                and c.body->>'releaseImage'=:image)"""),
                 args,
             )
             result = {"state": "PAUSED" if paused else "DISABLED"}
@@ -92,7 +93,8 @@ async def step(desk):
                     and a.issuer='alt_paper_control' and r.body->>'state'='PROTECTED'
                     and r.body->'cashTied'='true'::jsonb
                     and r.body->>'owned'='1' and not exists(select 1 from spy_smoke_events i
-                        where i.ref=a.ref and i.at>=r.at and (i.event='HALT' or i.event like 'INCIDENT:%')))"""),
+                        where i.ref=a.ref and i.at>=r.at
+                        and (i.event='HALT' or i.event like 'INCIDENT:%')))"""),
                     args,
                 )
             if waiting:

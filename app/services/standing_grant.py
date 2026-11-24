@@ -334,7 +334,8 @@ async def active(db, scope, desk, native, now, *, for_entry=True, grant_id=None)
               where scope=:s and severity='CRITICAL'
               and (acknowledged_at is null or created_at>=:issued)
               and alert_type<>'EXTERNAL_UNPROTECTED'
-              and not(id is not distinct from cast(:cleared as text) and alert_type='SPY_SMOKE_HALTED'))"""),
+              and not(id is not distinct from cast(:cleared as text)
+                      and alert_type='SPY_SMOKE_HALTED'))"""),
                 dict(s=scope, issued=row["issued"], cleared=cleared),
             ),
             until_disabled=row["term"] in ("OWNER_CLI_UNTIL_DISABLED", ADMIN_TERM),
@@ -429,7 +430,8 @@ async def enable(db, user, b, ref, *, snap, now, owner_cli=False, admin_uid=None
         union all select 1 from alerts where scope=:s and severity='CRITICAL'
         and acknowledged_at is null
         and alert_type<>'EXTERNAL_UNPROTECTED'
-        and not(id is not distinct from cast(:cleared as text) and alert_type='SPY_SMOKE_HALTED'))"""),
+        and not(id is not distinct from cast(:cleared as text)
+                and alert_type='SPY_SMOKE_HALTED'))"""),
         dict(n=native, t=now, s=scope, cleared=cleared),
     )
     if busy:
