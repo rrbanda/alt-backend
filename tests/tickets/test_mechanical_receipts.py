@@ -208,7 +208,10 @@ async def set_fixture_db_clock(db, at):
         )
 
 
-@pytest.mark.parametrize("fault", [None, "wrong_account", "truncated", "preflight_503", "crash"])
+@pytest.mark.parametrize(
+    "fault",
+    [None, "wrong_account", "truncated", "preflight_503", "crash", "committed_entry_restart"],
+)
 async def test_committed_chain_and_restart_with_restricted_login(engine, db, monkeypatch, fault):
     native = str(uuid4())
     old, proposal = await setup_original(db, monkeypatch, native)
@@ -260,6 +263,20 @@ async def test_committed_chain_and_restart_with_restricted_login(engine, db, mon
         review = await r.owner_review(db, old)
         assert not review["authorized"] and review["terms"]["cashIncludingFees"] == "200.2"
         assert review["terms"]["closeReceipt"] == close and review["ref"] == digest(review["terms"])
+        if fault == "committed_entry_restart":
+            # Only this fixture's administrator can set historical DB timestamps.
+            await db.execute(
+                text("""insert into mechanical_authority_v2
+                (successor,ref,terms,close_ref,issued) values(:s,:r,cast(:b as jsonb),:c,:at)"""),
+                dict(
+                    s=digest(proposal),
+                    r=review["ref"],
+                    b=json.dumps(review["terms"]),
+                    c=close,
+                    at=CLOSE + timedelta(minutes=1),
+                ),
+            )
+            await db.commit()
         mock.at = PRE
         monkeypatch.setattr(r.ws.updates, "connected", True)
         monkeypatch.setattr(r.ws.updates, "native", native)
@@ -288,6 +305,62 @@ async def test_committed_chain_and_restart_with_restricted_login(engine, db, mon
                 await r.chain(db, old, NEXT)
             return
         assert await r.chain(db, old, NEXT) == (close, pre)
+        if fault == "committed_entry_restart":
+            from app.services import mechanical_gateway as gateway
+            from app.services.validation_exit_recovery import action
+
+            ticket = digest(proposal)
+            # Fixture role is deliberately not the actual owner-control login.
+            with pytest.raises(ValueError, match="SEPARATE_SUCCESSOR_AUTHORITY_REQUIRED"):
+                await gateway.handoff_check(db, old, ticket, NEXT)
+            monkeypatch.setattr(gateway, "CONTROL", await db.scalar(text("select session_user")))
+            assert not (await gateway.handoff_check(db, old, ticket, NEXT))["eligible"]
+            client = "pv2-" + ticket[:40]
+
+            async def claim(cmd, at):
+                await db.execute(
+                    text("""insert into mechanical_claims_v2
+                    (successor,kind,client,command,preflight,claimed_at)
+                    values(:s,:k,:cid,cast(:b as jsonb),:p,:at)"""),
+                    dict(
+                        s=ticket, k=cmd["kind"], cid=cmd["client"], b=json.dumps(cmd), p=pre, at=at
+                    ),
+                )
+
+            entry = dict(
+                kind="ENTRY", client=client, ticket=ticket, grant=review["ref"], preflight=pre
+            )
+            with pytest.raises(DBAPIError):
+                async with db.begin_nested():
+                    await claim(entry, NEXT + timedelta(minutes=1))
+            await claim(entry, NEXT)
+            await db.commit()
+            with pytest.raises(DBAPIError):
+                async with db.begin_nested():
+                    await claim(entry, NEXT)
+
+            async def recovered():
+                mock.at = NEXT
+                return await gateway._recover(
+                    old, ticket, async_sessionmaker(engine), mock.reader, lambda: NEXT
+                )
+
+            result = await recovered()
+            assert "ENTRY_LOOKUP_UNRESOLVED" in result["receipt"]["blockers"] and result["latched"]
+            legs = [str(uuid4()), str(uuid4())]
+            await claim(action(ticket, "CANCEL_PAIR", legs), NEXT + timedelta(hours=6))
+            ioc = action(ticket, "IOC", legs) | dict(floor="98")
+            await claim(ioc, NEXT + timedelta(hours=6))
+            await db.commit()
+            result = await recovered()
+            assert result["receipt"]["unknownSells"] == [ticket]
+            assert result["receipt"]["lots"][ticket]["sellHold"] == "1"
+            assert result["receipt"]["lots"][old]["sellHold"] == "0"
+            assert (
+                mock.paths.count(("/orders:by_client_order_id", {"client_order_id": ioc["client"]}))
+                == 1
+            )
+            return
         monkeypatch.setattr(r.dated_trial, "BOOT", "restarted")
         with pytest.raises(ValueError, match="INVALIDATED"):
             await r.chain(db, old, NEXT)
