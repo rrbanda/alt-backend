@@ -156,13 +156,64 @@ def spy_chain(ref, approval, entry, protected, flat):
         raise ValueError("SPY_TERMINAL_CASH_RECONCILIATION_REQUIRED")
 
 
-async def terminal(db, scope, desk, native):
-    if await db.scalar(
-        text("""select exists(select 1 from spy_smoke_events e
-        join spy_smoke_approval a using(ref) where a.native=:n and e.event='HALT')"""),
-        dict(n=native),
+def check_resolution(events, flat):
+    """One resolution can supersede only the held-stop alarm on this exact pair."""
+    halt = next((x for x in events if x["event"] == "HALT"), None)
+    incidents = [x for x in events if x["event"].startswith("INCIDENT:")]
+    if not halt and not incidents:
+        return False
+    resolution = next((x for x in events if x["event"] == "PROTECTION_ALARM_RESOLVED"), None)
+    kids = sorted(x[0] for x in flat["legs"])
+    if (
+        not halt
+        or not resolution
+        or not incidents
+        or halt["at"] >= resolution["at"]
+        or resolution["body"]
+        != {"basis": "NATIVE_CONTINGENT_STOP", "parent": flat["parent"], "children": kids}
+        or any(
+            x["body"] != {"reason": "UNPROTECTED_SPY_POSITION"} or x["at"] >= resolution["at"]
+            for x in incidents
+        )
     ):
         raise ValueError("PILOT_ENTRY_HALT_UNRESOLVED")
+    for x in events:
+        r = x["body"]
+        if (
+            x["event"] == "READ:" + digest(r)
+            and halt["at"] < x["at"] <= resolution["at"]
+            and r.get("protectionBasis") == "NATIVE_CONTINGENT_STOP"
+            and r.get("parent") == flat["parent"]
+            and r.get("state") == "PROTECTED"
+            and r.get("checkedChildren") == kids
+            and r.get("owned") == "1"
+            and r.get("cashTied") is True
+            and sorted((i, k, v) for i, k, v in r["legs"])
+            == sorted((i, k, "new" if k == "limit" else "held") for i, k, _ in flat["legs"])
+            and sorted((d["id"], d["type"], d["status"]) for d in r.get("directLegs", []))
+            == sorted(tuple(v) for v in r["legs"])
+        ):
+            return True
+    raise ValueError("PILOT_SPY_RESOLUTION_UNCORROBORATED")
+
+
+async def resolved_alert(db, row):
+    events = (
+        (
+            await db.execute(
+                text("""select event,body,at from spy_smoke_events where ref=:r and
+       (event in ('HALT','PROTECTION_ALARM_RESOLVED') or event like 'INCIDENT:%'
+       or (event like 'READ:%' and body->>'protectionBasis'='NATIVE_CONTINGENT_STOP'))"""),
+                {"r": row[0]},
+            )
+        )
+        .mappings()
+        .all()
+    )
+    return digest([row[0], "SPY_HALTED"]) if check_resolution(events, row[-1]) else None
+
+
+async def terminal(db, scope, desk, native):
     row = (
         await db.execute(
             text("""select a.ref,a.body,e.body,p.body,f.body from spy_smoke_approval a
@@ -180,7 +231,19 @@ async def terminal(db, scope, desk, native):
     if not row:
         raise ValueError("SPY_TERMINAL_CASH_RECONCILIATION_REQUIRED")
     spy_chain(*row)
+    await resolved_alert(db, row)
     return row
+
+
+async def superseded_alert(db, scope, desk, native):
+    """Ignore only the precise alert after proving both terminal and resolution receipts."""
+    if not await db.scalar(
+        text("""select exists(select 1 from alerts where scope=:s
+        and account_id=:d and alert_type='SPY_SMOKE_HALTED' and severity='CRITICAL')"""),
+        dict(s=scope, d=desk),
+    ):
+        return None
+    return await resolved_alert(db, await terminal(db, scope, desk, native))
 
 
 def check_book(snap, native, now, row):

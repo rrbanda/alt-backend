@@ -106,7 +106,16 @@ async def perform(
         "swing",
     ):
         raise ValueError("EXPLICIT_ADMIN_ACTION_REQUIRED")
-    await g.pinned(db, user.scope, desk, native)
+    epoch = (
+        await db.scalar(
+            text("select generation from paper_validation_epochs where scope=:s"), {"s": user.scope}
+        )
+        if pilot
+        else None
+    )
+    if pilot and type(epoch) is not int:
+        raise ValueError("PILOT_EPOCH_REQUIRED")
+    await g.pinned(db, user.scope, desk, native, pilot_epoch=epoch)
     if entry_time not in ("09:30", "09:45"):
         raise ValueError("INVALID_ENTRY_TIMING")
     snap = await account_sample(native)
@@ -123,6 +132,7 @@ async def perform(
         at_open=entry_time == "09:30",
         dated_image=settings.PAPER_EXECUTOR_IMAGE if dated else None,
         ranked_pilot=pilot,
+        pilot_epoch=epoch,
     )
     ref = await g.enable(db, user, b, digest(b), snap=snap, now=now, admin_uid=uid)
     return dict(
