@@ -179,6 +179,8 @@ async def test_handoff_requires_correlated_parent_read(rig):
 
 
 async def test_lost_ack_then_late_broker_observation_updates_report(rig, engine, monkeypatch):
+    import httpx
+    from app import validation_worker as worker
     from app.services.validation_order_read import reconcile
 
     factory, native, at, ticket, book = rig
@@ -190,24 +192,36 @@ async def test_lost_ack_then_late_broker_observation_updates_report(rig, engine,
     async def sample():
         return book
 
-    async def lost_response(client, terms):
-        sent.append(client)
-        raise TimeoutError
+    trace = worker.EntryTrace(ticket, factory=factory)
 
-    with pytest.raises(TimeoutError):
-        await v.dispatch_once(
-            factory,
-            engine,
-            "testdesk",
-            native,
-            ticket,
-            sample=sample,
-            send=lost_response,
-            clock=lambda: at,
-        )
+    async def fake(req):
+        # Separate connection must see intent before even the fake HTTP call.
+        async with factory() as db:
+            sent.append(await db.scalar(text(
+                "select client_id from paper_entry_diagnostics where stage='FINAL_CHECKS_HANDOFF_INTENT'"
+            )))
+        raise httpx.ReadTimeout("fixture lost ACK")
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(fake))
+    monkeypatch.setattr(worker.httpx, "AsyncClient", lambda **kw: http)
+    monkeypatch.setattr(settings, "ALPACA_KEY_ID", "")
+    monkeypatch.setattr(settings, "ALPACA_SECRET_KEY", "")
+
+    async def lost_response(client, terms):
+        await worker._request("POST", "", json=dict(client_order_id=client), entry_trace=trace,
+                              recheck=lambda: None, deadline=at + timedelta(minutes=1))
+
+    with pytest.raises(httpx.ReadTimeout):
+        async with trace.observe():
+            await v.dispatch_once(
+                factory, engine, "testdesk", native, ticket, sample=sample, send=lost_response,
+                clock=lambda: at, trace=trace,
+            )
     status = text("select handoff_status from paper_validation_handoff_status where id=:id")
     async with factory() as db:
         assert await db.scalar(status, {"id": ticket}) == "UNKNOWN_IN_FLIGHT"
+        assert await db.scalar(text("select outcome from paper_entry_diagnostics "
+                                    "where stage='HTTP_NO_RESPONSE'")) == "SUBMISSION_OUTCOME_UNKNOWN"
 
     async def broker_get(path, params=None):
         if path == "/account":
@@ -304,6 +318,8 @@ async def test_stop_between_commit_and_final_handoff(rig, engine):
 
 
 async def test_final_book_failure_is_distinct_from_unknown_transport(rig, engine, caplog):
+    from app.validation_worker import EntryTrace
+
     factory, native, at, ticket, book = rig
     snapshots = iter([book])
 
@@ -315,21 +331,23 @@ async def test_final_book_failure_is_distinct_from_unknown_transport(rig, engine
     async def forbidden(*_):
         pytest.fail("failed final sample reached transport")
 
-    with pytest.raises(ValueError):
-        await v.dispatch_once(
-            factory,
-            engine,
-            "testdesk",
-            native,
-            ticket,
-            sample=sample,
-            send=forbidden,
-            clock=lambda: at,
-        )
+    trace = EntryTrace(ticket, factory=factory)
+    with pytest.raises(ValueError, match="private fixture detail"):
+        async with trace.observe():
+            await v.dispatch_once(
+                factory, engine, "testdesk", native, ticket, sample=sample, send=forbidden,
+                clock=lambda: at, trace=trace,
+            )
     assert "final book failed before transport" in caplog.text
     assert "private fixture detail" not in caplog.text
     async with factory() as db:
         assert await v.managing(db, "testdesk", native) == ["pv-" + ticket[:40]]
+        assert (await db.execute(text(
+            "select client_id,stage,outcome from paper_entry_diagnostics"
+        ))).one() == ("pv-" + ticket[:40], "FINAL_BOOK", "BLOCKED_BEFORE_SUBMISSION")
+        assert await db.scalar(text(
+            "select handoff_status from paper_validation_handoff_status"
+        )) == "UNKNOWN_IN_FLIGHT"
 
 
 async def test_stop_serializes_with_handoff_and_restart_after_unknown_ack(rig, engine, caplog):

@@ -1,6 +1,7 @@
 """AR-002/BT1: exercise the actual request boundary with no network or credentials."""
 
 import asyncio
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from uuid import UUID
 
@@ -14,6 +15,8 @@ from app import validation_worker as worker
     "case,expected",
     [
         ("expired", ["BLOCKED_BEFORE_SUBMISSION"]),
+        ("audit_unavailable", ["BLOCKED_BEFORE_SUBMISSION"]),
+        ("stale_after_commit", ["BLOCKED_BEFORE_SUBMISSION"]),
         ("ack", ["SUBMISSION_OUTCOME_UNKNOWN", "SUBMITTED_ACKNOWLEDGED"]),
         ("reject", ["SUBMISSION_OUTCOME_UNKNOWN", "REJECTED"]),
         *[
@@ -35,7 +38,26 @@ from app import validation_worker as worker
     ],
 )
 async def test_entry_outcomes(monkeypatch, caplog, case, expected):
-    trace = worker.EntryTrace()
+    records = []
+
+    class Sink:
+        @asynccontextmanager
+        async def begin(self):
+            yield self
+
+        async def scalar(self, _, params):
+            if case == "audit_unavailable" and params["client"]:
+                raise RuntimeError("fixture-private")
+            records.append(params.copy())
+            return params["ref"]
+
+    trace = worker.EntryTrace("fixture-ticket", factory=Sink())
+
+    def recheck():
+        if case == "stale_after_commit" and records:
+            raise ValueError("fixture-private")
+
+    trace.recheck = recheck
     order = dict(
         client_order_id="fixture-private",
         side="buy",
@@ -77,6 +99,8 @@ async def test_entry_outcomes(monkeypatch, caplog, case, expected):
     monkeypatch.setattr(worker.s, "ALPACA_SECRET_KEY", "")
     error = dict(
         expired=ValueError,
+        audit_unavailable=RuntimeError,
+        stale_after_commit=ValueError,
         lost=httpx.ReadTimeout,
         cancelled=asyncio.CancelledError,
         **dict.fromkeys(
@@ -85,13 +109,14 @@ async def test_entry_outcomes(monkeypatch, caplog, case, expected):
     ).get(case)
 
     async def attempt():
-        with trace.observe():
+        async with trace.observe():
             await worker._request(
                 "POST",
                 "",
                 json=order,
                 entry_trace=trace,
-                deadline=datetime.min.replace(tzinfo=UTC) if case == "expired" else None,
+                recheck=lambda: None,
+                deadline=(datetime.min if case == "expired" else datetime.max).replace(tzinfo=UTC),
             )
 
     if error:
@@ -99,6 +124,12 @@ async def test_entry_outcomes(monkeypatch, caplog, case, expected):
             await attempt()
     else:
         await attempt()
-    assert calls == ([] if case == "expired" else ["POST"])
-    assert [r.args[0] for r in caplog.records if r.msg.startswith("Paper entry:")] == expected
+    assert calls == ([] if expected[-1] == "BLOCKED_BEFORE_SUBMISSION" else ["POST"])
+    assert records[-1]["outcome"] == expected[-1]
+    if calls:
+        assert records[0]["stage"] == "FINAL_CHECKS_HANDOFF_INTENT"
+        assert records[0]["client"] == order["client_order_id"]
+        assert records[-1]["stage"] == (
+            "HTTP_NO_RESPONSE" if case in ("lost", "cancelled") else "HTTP_RESPONSE"
+        )
     assert "fixture-private" not in caplog.text

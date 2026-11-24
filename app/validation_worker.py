@@ -3,7 +3,7 @@
 import asyncio
 import json
 import logging
-from contextlib import contextmanager
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal as D
 from uuid import UUID, uuid4
@@ -85,24 +85,47 @@ async def request(method, path, **kw):
 class EntryTrace:
     """Per-attempt diagnostics only; never consulted for dispatch or recovery."""
 
-    def __init__(self):
-        self.started = False
+    def __init__(self, ticket, *, factory=sessions):
+        self.ticket = ticket
+        self.factory = factory
+        self.recheck = None
         self.ref = uuid4().hex
+        self.stage = "GATE"
+        self.status = None
+        self.outcome = "BLOCKED_BEFORE_SUBMISSION"
 
-    def record(self, outcome):
+    async def record(self, stage, outcome, *, client=None):
+        async with asyncio.timeout(2), self.factory.begin() as db:
+            saved = await db.scalar(
+                text("""INSERT INTO paper_entry_diagnostics
+                    (ticket,attempt,client_id,stage,outcome,http_status)
+                    SELECT id,:ref,client_id,:stage,:outcome,:status
+                    FROM paper_validation_tickets WHERE id=:ticket
+                    AND (cast(:client AS text) IS NULL OR client_id=:client)
+                    RETURNING attempt"""),
+                dict(
+                    ticket=self.ticket,
+                    ref=self.ref,
+                    client=client,
+                    stage=stage,
+                    outcome=outcome,
+                    status=self.status,
+                ),
+            )
+            if not saved:
+                raise ValueError("ENTRY_DIAGNOSTIC_CORRELATION_FAILED")
         logging.warning("Paper entry: %s trace=%s", outcome, self.ref)
 
-    @contextmanager
-    def observe(self):
+    @asynccontextmanager
+    async def observe(self):
         try:
             yield
         finally:
-            if not self.started:
-                self.record("BLOCKED_BEFORE_SUBMISSION")
+            await self.record(self.stage, self.outcome)
 
     def start(self):
-        self.started = True
-        self.record("SUBMISSION_OUTCOME_UNKNOWN")
+        self.stage = "HTTP_NO_RESPONSE"
+        self.outcome = "SUBMISSION_OUTCOME_UNKNOWN"
 
     def response(self, res, order):
         # An error envelope (including a duplicate client ID), proxy status,
@@ -135,13 +158,28 @@ class EntryTrace:
         except (ValueError, KeyError, TypeError, AttributeError, ArithmeticError, RecursionError):
             return
         if status == "rejected":
-            self.record("REJECTED")
+            self.outcome = "REJECTED"
         elif status in ("accepted", "pending_new", "new", "partially_filled", "filled"):
-            self.record("SUBMITTED_ACKNOWLEDGED")
+            self.outcome = "SUBMITTED_ACKNOWLEDGED"
 
 
-async def _request(method, path, *, deadline=None, entry_trace=None, **kw):
+async def _request(method, path, *, deadline=None, entry_trace=None, recheck=None, **kw):
     async with httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=2) as c:
+        if entry_trace is not None:
+            entry_trace.stage = "FINAL_DEADLINE"
+            if deadline is None or datetime.now(UTC) >= deadline:
+                raise ValueError("OPEN_HANDOFF_EXPIRED")
+            entry_trace.recheck()
+            recheck()
+            # Fail closed on audit failure. Re-check the volatile inputs after
+            # this await, still inside both submission fences.
+            await entry_trace.record(
+                "FINAL_CHECKS_HANDOFF_INTENT",
+                "SUBMISSION_OUTCOME_UNKNOWN",
+                client=kw["json"]["client_order_id"],
+            )
+            entry_trace.recheck()
+            recheck()
         if deadline is not None and datetime.now(UTC) >= deadline:
             raise ValueError("OPEN_HANDOFF_EXPIRED")
         if entry_trace is not None:
@@ -156,6 +194,8 @@ async def _request(method, path, *, deadline=None, entry_trace=None, **kw):
             **kw,
         )
         if entry_trace is not None:
+            entry_trace.stage = "HTTP_RESPONSE"
+            entry_trace.status = res.status_code
             entry_trace.response(res, kw["json"])
         res.raise_for_status()
 
@@ -400,16 +440,25 @@ async def probe_cycle():
                 quote_deadline = book["quoteAt"] + timedelta(seconds=10)
                 return book
 
-            async def send(cid, terms):
+            def stream_check():
                 if not ws.updates.connected or ws.updates.generation != gen:
                     raise ValueError("STREAM_CHANGED")
+
+            async def send(cid, terms):
+                trace.stage = "FINAL_CALLBACK"
+                stream_check()
                 deadline = min(p.stamp(terms["expires"]), quote_deadline)
                 await request(
-                    "POST", "", deadline=deadline, json=wire(cid, terms), entry_trace=trace
+                    "POST",
+                    "",
+                    deadline=deadline,
+                    json=wire(cid, terms),
+                    entry_trace=trace,
+                    recheck=stream_check,
                 )
 
-            trace = EntryTrace()
-            with trace.observe():
+            trace = EntryTrace(t["id"])
+            async with trace.observe():
                 await dispatch_once(
                     sessions,
                     engine,
@@ -419,6 +468,7 @@ async def probe_cycle():
                     sample=sample,
                     send=send,
                     clock=clock,
+                    trace=trace,
                 )
 
 
