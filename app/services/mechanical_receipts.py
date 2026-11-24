@@ -362,6 +362,7 @@ async def owner_review(db, original):
         asset=ctx["asset"],
         symbol="AAPL",
         acceptedUncertainty="ORIGINAL_TRANSMISSION_UNKNOWN_ONE_POSSIBLE_SHARE",
+        originalExitAuthority="KEEP_ORIGINAL_EXIT_TERMS",
         maxShares=2,
         cashIncludingFees=str(cash),
         plannedStopLossIncludingFees=str(risk),

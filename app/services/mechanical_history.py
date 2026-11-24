@@ -202,7 +202,7 @@ def _aggregate(trials, parents, snap, now, unknown_sells, exits):
         # from the independently fetched open book. Cancel alone never does it.
         closed = (
             buy == sell == 1
-            and len(group) == 3
+            and {"entry", "limit", "stop"} <= group.keys()
             and parent["status"] == "filled"
             and all(
                 r["id"] not in open_orders
@@ -219,9 +219,9 @@ def _aggregate(trials, parents, snap, now, unknown_sells, exits):
             ),
             default=D(0),
         ) + holds.get(ticket, 0)
-        if "ioc" in group:
+        if not closed and "ioc" in group:
             sell_hold += D(group["ioc"]["qty"]) - D(group["ioc"]["filled_qty"])
-        if "ocoTarget" in group:
+        if not closed and "ocoTarget" in group:
             sell_hold += max(D(r["qty"]) - D(r["filled_qty"]) for r in live_pair)
         if ticket in unknown_sells:
             blockers.add("UNKNOWN_SELL")

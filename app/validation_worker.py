@@ -369,6 +369,22 @@ async def recover(t):
 
 
 async def cycle():
+    if s.PAPER_SUCCESSOR_WORKER:
+        enabled()
+        from app.services.mechanical_successor_exit import tick
+
+        async with sessions() as db:
+            pair = (
+                await db.execute(
+                    text("""select v.original,v.successor
+                from mechanical_pairs_v2 v join mechanical_authority_v2 a using(successor)
+                where v.native=:n"""),
+                    {"n": s.MOMENTUM_VALIDATION_ACCOUNT_ID},
+                )
+            ).one_or_none()
+        if pair:
+            await tick(*pair)
+        return
     try:
         await probe_cycle()
     finally:
