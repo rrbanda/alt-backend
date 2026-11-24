@@ -59,6 +59,46 @@ def test_two_brackets_and_duplicate_delivery_are_ticket_sized():
     assert "UNKNOWN_SELL" in res["blockers"]
 
 
+def test_two_native_brackets_exit_independently_from_reloaded_broker_evidence():
+    ts, ps, snap, at = case()
+    old, new = ts
+    book = aggregate(ts, ps, snap, at)
+    assert all(lot["covered"] == "1" for lot in book["lots"].values())
+    for index, (ticket, price, kind) in enumerate(
+        ((old, "349.42", "limit"), (new, "339.10", "stop"))
+    ):
+        # Reconstruct the independent complete observation after each native
+        # execution, without copying any prior result or process-local cache.
+        parent = ps[ticket]
+        winner, sibling = sorted(parent["legs"], key=lambda leg: leg["type"] != kind)
+        winner.update(status="filled", filled_qty="1")
+        sibling["status"] = "canceled"
+        snap["activities"].append(
+            dict(
+                snap["activities"][index],
+                order_id=winner["id"],
+                id=str(uuid4()),
+                side="sell",
+                price=price,
+            )
+        )
+        snap["orders"] = [r for r in snap["orders"] if r["id"] not in {winner["id"], sibling["id"]}]
+        snap["openOrderIds"] = [r["id"] for r in snap["orders"]]
+        if index == 0:
+            snap["positions"][0]["qty"] = "1"
+        else:
+            snap["positions"] = []
+        book = aggregate(deepcopy(ts), deepcopy(ps), deepcopy(snap), at)
+        assert book["lots"][ticket]["terminalFlat"]
+        assert book["lots"][ticket]["sellHold"] == "0"
+        if index == 0:
+            assert book["lots"][new]["covered"] == book["lots"][new]["owned"] == "1"
+            assert book["lots"][new]["realizedGrossUsd"] is None
+    assert [book["lots"][k]["realizedGrossUsd"] for k in (old, new)] == ["6.92", "-3.40"]
+    assert sum(D(lot["fillCashFlowUsd"]) for lot in book["lots"].values()) == D("3.52")
+    assert not aggregate(ts, ps, snap, at, unknown_sells={new})["lots"][new]["terminalFlat"]
+
+
 @pytest.mark.parametrize(
     "mutation,reason",
     [
