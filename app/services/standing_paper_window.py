@@ -22,6 +22,7 @@ def entry_blockers(
     incident_clear: bool,
     until_disabled: bool = False,
     dated: bool = False,
+    signed_pilot: bool = False,
 ) -> tuple[str, ...]:
     if any(
         t.tzinfo is None or t.utcoffset() is None
@@ -45,7 +46,9 @@ def entry_blockers(
     if (
         type(current_epoch) is not int
         or type(grant_epoch) is not int
-        or not current_epoch == grant_epoch == 0
+        or current_epoch != grant_epoch
+        or grant_epoch < 0
+        or (not signed_pilot and grant_epoch != 0)
     ):
         reasons.append("EMERGENCY_GENERATION_INVALID")
     if revoked is not False or incident_clear is not True:

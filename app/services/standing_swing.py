@@ -20,6 +20,7 @@ from app.models.strategy import ActivationRun, DeskScan, StrategyActivation
 from app.research import alt_mom as m
 from app.research import entry_timing as timing
 from app.research.decisions import digest
+from app.services import auto_ranked_pilot as pilot
 from app.services import free_paper
 from app.services import momentum_morning as morning
 from app.services import ranked_opening as ranked
@@ -57,6 +58,10 @@ async def authority(db, desk, native, now, *, origin=None, entry=True):
         db, s, desk, native, now, **({} if entry else dict(for_entry=False, grant_id=origin))
     )
     policy = g["policy"]
+    if entry and (
+        settings.PAPER_RANKED_PILOT_WORKER != (policy.get("pilotPolicy") == pilot.POLICY)
+    ):
+        raise ValueError("RANKED_PILOT_WORKER_SCOPE_CHANGED")
     account = await db.get(Account, desk)
     if (
         not account
@@ -72,8 +77,12 @@ async def authority(db, desk, native, now, *, origin=None, entry=True):
     ):
         raise ValueError("ORIGINATING_SWING_GRANT_REQUIRED")
     free = policy.get("riskPolicy") == free_paper.VERSION
-    ref = (
-        await grant.require_validation(
+    ref = None
+    if entry and policy.get("pilotPolicy") == pilot.POLICY:
+        row = await pilot.terminal(db, s, desk, native)
+        ref = pilot.receipt(row)
+    elif entry:
+        ref = await grant.require_validation(
             db,
             s,
             desk,
@@ -81,9 +90,6 @@ async def authority(db, desk, native, now, *, origin=None, entry=True):
             **({"free": True} if free else {}),
             **({"at_open": True} if timing.fields(policy) else {}),
         )
-        if entry
-        else None
-    )
     if entry and (not isinstance(ref, str) or len(ref) != 64):
         raise ValueError("MECHANICAL_RECEIPT_REQUIRED")
     return g, ref
@@ -169,7 +175,9 @@ def compile_rank(batch, published, md, policy, now, evidence):
         totalRiskUsd=v["aggregateRisk"],
         maxPositions=v["slots"],
         maxSectorFraction=v["sectorFraction"],
-        maxShares=10000000,
+        maxShares=policy["pilotLimits"]["maxShares"]
+        if policy.get("automation") == pilot.VERSION
+        else 10000000,
     )
     rows = []
     for rank, r in enumerate(scan["ranked"], start=1):
@@ -183,7 +191,7 @@ def compile_rank(batch, published, md, policy, now, evidence):
             lim = (D(r["measurements"]["close"]) * D("1.005") / tick).to_integral_value(
                 rounding=ROUND_FLOOR
             ) * tick
-            maximum = int(D(v["positionNotional"]) / lim) if lim > 0 else 0
+            maximum = min(caps.maxShares, int(D(v["positionNotional"]) / lim)) if lim > 0 else 0
             try:
                 meta = priced_terms(meta, lim, maximum)
             except ValueError as exc:
@@ -202,6 +210,10 @@ def compile_rank(batch, published, md, policy, now, evidence):
             continue
         stub = SimpleNamespace(desk_terms={"dayInstrumentTerms": {r["assetId"]: meta}})
         (candidate,) = ranked.ranked_terms({"ranked": [r]}, stub, caps)
+        if policy.get("automation") == pilot.VERSION:
+            skip = pilot.size_reason(candidate, policy["pilotLimits"])
+            if skip:
+                candidate.update(termsSkip=skip, maxQty=0)
         rows.append(candidate | dict(rank=rank, underwriting=meta))
     return dict(
         **timing.fields(policy),
@@ -283,7 +295,7 @@ async def risk_mark(db, desk, native, now, receipt):
         or not now - timedelta(seconds=60) <= risk.as_of_utc <= now
         or mark.get("baselineRef") != digest(baseline)
         or mark.get("native") != native
-        or mark.get("mechanicalReceipt") != receipt
+        or mark.get("spyTerminalReceipt", mark.get("mechanicalReceipt")) != receipt
         or mark.get("historyComplete") is not True
         or mark.get("dailyLossPaused") is not False
         or mark.get("drawdownLatched") is not False
@@ -489,6 +501,16 @@ async def opening(
             qs = await quotes(b)
     snap = await sample(native)
     scope = settings.gate_scope
+    if g["policy"].get("pilotPolicy") == pilot.POLICY and not snap.get("pilotTerminalRef"):
+        snap = await pilot.corroborate(
+            sessions,
+            scope,
+            desk,
+            native,
+            snap,
+            clock,
+            hold=g["policy"].get("historicalReservation"),
+        )
     async with sessions.begin() as db:
         await db.execute(FENCE, dict(s=scope))
         now = clock()
@@ -511,6 +533,17 @@ async def opening(
             return
         mark, ref, base = await risk_mark(db, desk, native, now, proof)
         await commitments(db, desk, native, mark, now)
+        if g["policy"].get("automation") == pilot.VERSION:
+            await pilot.admission(
+                db,
+                scope,
+                desk,
+                native,
+                now,
+                g["policy"]["pilotLimits"],
+                snap=snap,
+                hold=g["policy"].get("historicalReservation"),
+            )
         for asset, prior_terms in mark["occupiedTerms"].items():
             if free:
                 if prior_terms["sector"] != free_paper.BUCKET:
@@ -524,6 +557,9 @@ async def opening(
             ):
                 raise ValueError("OCCUPIED_SECTOR_EVIDENCE_CHANGED")
         reserve = D(md.desk_terms["cashReserveUsd"])
+        hold = g["policy"].get("historicalReservation")
+        if hold:
+            reserve += D(hold["cashHoldUsd"])
         book = opening_book(mark, ref, base, snap, reserve, now, native)
         for r in b["ranked"]:
             if "underwriting" in r and paper.stamp(r["underwriting"]["validUntil"]) <= now:
@@ -563,10 +599,15 @@ async def opening(
         if free:
             free_paper.check_batch(book, rows)
         gid = digest([STANDING, scope, desk, str(local.date()), g["id"]])
+        proof_key = (
+            "spyTerminalReceipt"
+            if g["policy"].get("pilotPolicy") == pilot.POLICY
+            else "mechanicalReceipt"
+        )
         body = b | dict(
             profile=STANDING,
             standingGrant=g["id"],
-            mechanicalReceipt=proof,
+            **{proof_key: proof},
             owner=settings.OWNER_SUBJECT,
             scope=scope,
             desk=desk,
@@ -585,7 +626,12 @@ async def opening(
                 revoked=False,
                 state="STANDING_ALLOCATED",
                 body=body,
-                result=dict(decisions=rows),
+                result=dict(decisions=rows)
+                | (
+                    {"pilotFunnel": pilot.funnel(rows)}
+                    if g["policy"].get("automation") == pilot.VERSION
+                    else {}
+                ),
             )
         )
         total = sum((r["units"] * D(r["limit"]) + D(r["fee"]) for r in rows if r["units"]), D(0))
@@ -622,7 +668,13 @@ async def opening(
                 activation=a.id,
                 revision=a.revision,
                 standingGrant=g["id"],
-                mechanicalReceipt=proof,
+                **({"historicalReservation": hold} if hold else {}),
+                **(
+                    {"automation": pilot.VERSION}
+                    if g["policy"].get("automation") == pilot.VERSION
+                    else {}
+                ),
+                **{proof_key: proof},
                 authorizationId=gid,
                 authorizationDigest=digest(body),
                 allocation=ref,
@@ -671,11 +723,21 @@ async def opening(
                     terms=dict(plan=p, standingOpening=gid),
                 )
             )
+            if g["policy"].get("automation") == pilot.VERSION:
+                pilot.check_plan(p, g["policy"]["pilotLimits"])
+                if hold:
+                    pilot.budget(
+                        hold,
+                        p,
+                        snap["availableCash"],
+                        D(mark["reservedAccountCash"]),
+                        D(mark["openAndReservedRisk"]),
+                    )
         await db.flush()
         return gid
 
 
-async def permitted(db, row, kind, now):
+async def permitted(db, row, kind, now, *, snap=None):
     p = row.terms["plan"]
     entry = kind == "ENTRY"
     if kind not in {"ENTRY", "CANCEL_PARENT", "CANCEL_GROUP", "CLOSE", "OCO"}:
@@ -684,6 +746,11 @@ async def permitted(db, row, kind, now):
         db, row.account_id, p["account"], now, origin=p["standingGrant"], entry=entry
     )
     g = await db.get(RankedOpening, row.terms["standingOpening"])
+    proof_key = (
+        "spyTerminalReceipt"
+        if origin["policy"].get("pilotPolicy") == pilot.POLICY
+        else "mechanicalReceipt"
+    )
     if (
         not g
         or g.state != "STANDING_ALLOCATED"
@@ -697,8 +764,8 @@ async def permitted(db, row, kind, now):
         or g.body["profile"] != p["groupMode"]
         or p["groupMode"] != STANDING
         or g.body["standingGrant"] != p["standingGrant"]
-        or g.body["mechanicalReceipt"] != p["mechanicalReceipt"]
-        or (entry and p["mechanicalReceipt"] != proof)
+        or g.body[proof_key] != p[proof_key]
+        or (entry and p[proof_key] != proof)
         or p["symbol"] == "AMZN"
         or not paper.stamp(p["approvedFrom"]) <= now < paper.stamp(p["expires"])
     ):
@@ -730,6 +797,28 @@ async def permitted(db, row, kind, now):
                     Write.position_id == row.id, Write.command["kind"].as_string() == "ENTRY"
                 )
             )
+        )
+    if origin["policy"].get("automation") == pilot.VERSION:
+        pilot.check_plan(p, origin["policy"]["pilotLimits"])
+        if snap is None or p.get("automation") != pilot.VERSION:
+            raise ValueError("PILOT_FRESH_HANDOFF_BOOK_REQUIRED")
+        if D(snap["availableCash"]) < D(p["limit"]) * p["units"] + D(p["feeBoundUsd"]):
+            raise ValueError("PILOT_CASH_PLUS_FEES_UNAVAILABLE")
+        hold = origin["policy"].get("historicalReservation")
+        if p.get("historicalReservation") != hold:
+            raise ValueError("PILOT_RESERVATION_CHANGED")
+        if hold:
+            pilot.budget(hold, p, snap["availableCash"], D(p["otherReservedUsd"]))
+        await pilot.admission(
+            db,
+            row.scope,
+            row.account_id,
+            p["account"],
+            now,
+            origin["policy"]["pilotLimits"],
+            own=row.id,
+            snap=snap,
+            hold=hold,
         )
     if (
         timing.fields(p) != timing.fields(origin["policy"])
@@ -835,6 +924,7 @@ async def tick(desk, native, *, sessions=async_session_factory, clock=lambda: da
 
     async def outstanding():
         async with sessions() as db:
+            kind = Position.terms["plan"]["automation"].as_string()
             return (
                 await db.scalars(
                     select(Position.id)
@@ -842,6 +932,9 @@ async def tick(desk, native, *, sessions=async_session_factory, clock=lambda: da
                         Position.scope == settings.gate_scope,
                         Position.account_id == desk,
                         Position.terms["plan"]["groupMode"].as_string() == STANDING,
+                        kind == pilot.VERSION
+                        if settings.PAPER_RANKED_PILOT_WORKER
+                        else kind.is_(None),
                         Position.state.not_in(["CLOSED", "ENTRY_SKIPPED"]),
                     )
                     .order_by(
@@ -859,6 +952,18 @@ async def tick(desk, native, *, sessions=async_session_factory, clock=lambda: da
     snap = await standing_sleeve.capture(desk, native, sessions=sessions, clock=clock)
     if snap is None or not timing.possible(clock()):
         return
+    async with sessions() as db:
+        g = await grant.active(db, settings.gate_scope, desk, native, clock())
+    if g["policy"].get("pilotPolicy") == pilot.POLICY:
+        snap = await pilot.corroborate(
+            sessions,
+            settings.gate_scope,
+            desk,
+            native,
+            snap,
+            clock,
+            hold=g["policy"].get("historicalReservation"),
+        )
     # Do not change the mark consumed by an already allocated batch during handoff.
     async with sessions.begin() as db:
         await db.execute(FENCE, dict(s=settings.gate_scope))

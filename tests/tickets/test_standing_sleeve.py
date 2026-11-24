@@ -1,11 +1,72 @@
 from datetime import datetime, timedelta
 from decimal import Decimal as D
+from uuid import uuid4
 
 import pytest
 
 from app.research import alt_mom as m
 from app.research.decisions import digest
 from app.services import standing_sleeve as s
+
+
+def test_terminal_no_fill_not_a_404_or_an_unknown_slot_release():
+    terms = dict(
+        native="fixture",
+        activation="old",
+        order=dict(symbol="AAPL", validFrom="2026-11-23T14:30:00Z"),
+    )
+    ticket = digest(terms)
+    cid = "pv-" + ticket[:40]
+    orders = [
+        dict(
+            role=role,
+            native=str(uuid4()),
+            side=side,
+            qty="1",
+            filled="0",
+            state="canceled",
+            client=cid if side == "buy" else role,
+        )
+        for role, side in (("entry", "buy"), ("target", "sell"), ("stop", "sell"))
+    ]
+    ids = [x["native"] for x in orders]
+    proof = dict(
+        source="ALPACA_REST_ACTIVITY_V1",
+        account="fixture",
+        ticket=ticket,
+        grant="old",
+        client=cid,
+        parent=ids[0],
+        originalChildren=ids[1:],
+        openIds=[],
+        orders=orders,
+    )
+    b = dict(state="NO_FILL", nativeIds=ids, owned="0", executions={}, brokerProof=proof)
+    pair = dict(terms=terms, ticket=ticket, client_id=cid, body=b)
+    snap = dict(native="fixture", activities=[])
+    s.no_fill_lot(pair, snap)
+    for delta in (
+        dict(executions={"fill": "hash"}),
+        dict(brokerProof=proof | {"orders": []}),
+        dict(owned="1"),
+        dict(brokerProof=proof | {"openIds": [ids[1]]}),
+    ):
+        with pytest.raises(ValueError, match="AAPL_UNKNOWN"):
+            s.no_fill_lot(pair | {"body": b | delta}, snap)
+    with pytest.raises(ValueError, match="AAPL_UNKNOWN"):
+        s.no_fill_lot(
+            pair,
+            snap
+            | {
+                "activities": [
+                    dict(
+                        activity_type="FILL",
+                        symbol="AAPL",
+                        transaction_time=terms["order"]["validFrom"],
+                    )
+                ]
+            },
+        )
 
 
 @pytest.mark.parametrize("fault", ["ok", "gap", "foreign", "fees", "inventory", "price"])

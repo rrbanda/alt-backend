@@ -7,8 +7,10 @@ import httpx
 from fastapi import HTTPException
 from sqlalchemy import select, text
 from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.brokers import momentum_session as broker
+from app.brokers.alpaca_paper import stamp
 from app.config import settings
 from app.database import async_session_factory
 from app.models.momentum_worker import MomentumObservation
@@ -17,9 +19,8 @@ from app.models.momentum_worker import MomentumWrite as Write
 from app.research import alt_mom as m
 from app.research.decisions import digest
 from app.services import bracket_certification as cert
-from app.services.momentum_lifecycle import next_step
 from app.services.momentum_incident import latch
-from sqlalchemy.exc import SQLAlchemyError
+from app.services.momentum_lifecycle import next_step
 from app.services.ticket_service import locked_gate
 
 VERSION = "ALT-MOM-01.1.0.0"
@@ -85,8 +86,26 @@ async def cycle(
     ctx = SimpleNamespace(scope=row.scope, leg_id=ident, terms=dict(deskAccount=row.account_id))
     try:
 
-        async def allowed(db, current, kind):
+        async def allowed(db, current, kind, snap=None):
+            if snap is not None and p.get("automation"):
+                return await standing_swing.permitted(db, current, kind, clock(), snap=snap)
             return await standing_swing.permitted(db, current, kind, clock())
+
+        async def pilot_book(snap=None):
+            from app.services.auto_ranked_pilot import corroborate
+            from app.services.validation_book import account_sample
+
+            if snap is None:
+                snap = await account_sample(p["account"])
+            return await corroborate(
+                sessions,
+                row.scope,
+                row.account_id,
+                p["account"],
+                snap,
+                clock,
+                hold=p.get("historicalReservation"),
+            )
 
         async def inspect(claims):
             now = clock()
@@ -117,6 +136,9 @@ async def cycle(
             return next_step(p, book, claims, clock()), book
 
         (state, cmd), book = await inspect(seen)
+        claim_book = (
+            await pilot_book() if p.get("automation") and cmd and cmd["kind"] == "ENTRY" else None
+        )
         async with sessions.begin() as db:
             gate = None if standing else await locked_gate(db, row.scope, momentum_self=ident)
             current = await db.get(Position, ident, with_for_update=True)
@@ -194,6 +216,16 @@ async def cycle(
                 from decimal import Decimal as D
 
                 current.observation = current.observation | dict(
+                    exitExecutionAt=max(
+                        (
+                            stamp(f["transaction_time"])
+                            for f in fills.values()
+                            if f["side"] == "sell"
+                        ),
+                        default=None,
+                    ).isoformat()
+                    if any(f["side"] == "sell" for f in fills.values())
+                    else None,
                     realizedGrossUsd=str(
                         sum(
                             D(str(f["price"]))
@@ -201,7 +233,7 @@ async def cycle(
                             * (1 if f["side"] == "sell" else -1)
                             for f in fills.values()
                         )
-                    )
+                    ),
                 )
                 from app.services.momentum_pnl import settlement
 
@@ -255,7 +287,7 @@ async def cycle(
             if p["groupMode"] == cert.EXECUTION and gate != "OPEN":
                 return
             if (not standing and cmd["kind"] == "ENTRY" and gate != "OPEN") or not await allowed(
-                db, current, cmd["kind"]
+                db, current, cmd["kind"], claim_book
             ):
                 await latch(ctx, "MOM_AUTHORITY_REQUIRED", sessions)
                 return
@@ -290,6 +322,8 @@ async def cycle(
                 from app.services.validation_book import account_sample
 
                 final_book = await account_sample(p["account"])
+                if p.get("automation"):
+                    final_book = await pilot_book(final_book)
             async with sessions.begin() as db:
                 gate = None if standing else await locked_gate(db, row.scope, momentum_self=ident)
                 current = await db.get(Position, ident, with_for_update=True)
@@ -320,12 +354,21 @@ async def cycle(
                         raise ValueError("AGGREGATE_HANDOFF_BLOCKED")
                 if (
                     await history(db, ident) != seen | {cmd["id"]: durable}
-                    or not await allowed(db, current, cmd["kind"])
+                    or not await allowed(db, current, cmd["kind"], final_book)
                     or (not standing and cmd["kind"] == "ENTRY" and gate != "OPEN")
                     or (p["groupMode"] == cert.EXECUTION and gate != "OPEN")
                 ):
                     raise ValueError("MOM_PREWRITE_AUTHORITY_CHANGED")
             # Reject a cutoff crossed while the DB authorization check ran.
+            if (
+                p.get("automation")
+                and cmd["kind"] == "ENTRY"
+                and (
+                    not final_book
+                    or not timedelta(0) <= clock() - final_book["start"] <= timedelta(seconds=5)
+                )
+            ):
+                raise ValueError("PILOT_FRESH_HANDOFF_BOOK_REQUIRED")
             if next_step(p, fresh, seen, clock())[1] != cmd:
                 raise ValueError("MOM_WINDOW_ENDED")
             if "streamGeneration" in fresh:
