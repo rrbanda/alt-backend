@@ -178,6 +178,67 @@ async def test_handoff_requires_correlated_parent_read(rig):
         assert await status() == "BROKER_ORDER_IDENTIFIED"
 
 
+async def test_lost_ack_then_late_broker_observation_updates_report(rig, engine, monkeypatch):
+    from app.services.validation_order_read import reconcile
+
+    factory, native, at, ticket, book = rig
+    monkeypatch.setattr(settings, "ALPACA_EXPECTED_ACCOUNT_NUMBER", "fixture-paper")
+    cid = "pv-" + ticket[:40]
+    oid = str(uuid4())
+    sent = []
+
+    async def sample():
+        return book
+
+    async def lost_response(client, terms):
+        sent.append(client)
+        raise TimeoutError
+
+    with pytest.raises(TimeoutError):
+        await v.dispatch_once(
+            factory,
+            engine,
+            "testdesk",
+            native,
+            ticket,
+            sample=sample,
+            send=lost_response,
+            clock=lambda: at,
+        )
+    status = text("select handoff_status from paper_validation_handoff_status where id=:id")
+    async with factory() as db:
+        assert await db.scalar(status, {"id": ticket}) == "UNKNOWN_IN_FLIGHT"
+
+    async def broker_get(path, params=None):
+        if path == "/account":
+            return dict(id=native, account_number="fixture-paper")
+        base = dict(id=oid, client_order_id=cid, asset_id="held-by-no-one")
+        if path == "/orders:by_client_order_id":
+            assert params == {"client_order_id": cid}
+            return base
+        assert path == "/orders/" + oid and params == {"nested": "true"}
+        return base | dict(
+            symbol="AAPL",
+            side="buy",
+            type="limit",
+            order_class="bracket",
+            time_in_force="gtc",
+            extended_hours=False,
+            qty="1",
+            limit_price="100",
+            status="new",
+            filled_qty="0",
+            legs=[],
+        )
+
+    async with factory.begin() as db:
+        receipt = await reconcile(db, "testdesk", native, ticket, read=broker_get)
+        assert receipt["filled"] == "0"
+    async with factory() as db:
+        assert await db.scalar(status, {"id": ticket}) == "BROKER_ORDER_IDENTIFIED"
+    assert sent == [cid]
+
+
 async def test_invalid_ticket_or_worker(rig, monkeypatch):
     factory, n, at, i, b = rig
     async with factory.begin() as db:
