@@ -17,7 +17,7 @@ from app.config import settings as s
 from app.database import async_session_factory as sessions
 from app.database import engine
 from app.research.decisions import digest
-from app.services.fill_evidence import observed_fills
+from app.services.mechanical_history import execution_book
 from app.services.momentum_pnl import settlement
 from app.services.validation_book import account_sample, first_entry_book
 from app.services.validation_gate import dispatch_once
@@ -215,31 +215,27 @@ def disposition(o, terms, snap):
     asset = b["asset"]
     kids = o.get("legs") or []
     ids = set()
-    owned = sum(D(r["qty"]) for r in snap["positions"] if r["asset_id"] == asset)
-    fills = {}
-    gross = D(0)
+    inventory = sum(D(r["qty"]) for r in snap["positions"] if r["asset_id"] == asset)
     for r in [o, *kids]:
         oid = str(UUID(r["id"]))
         if oid in ids or r["asset_id"] != asset or r["symbol"] != b["symbol"]:
             raise ValueError("NATIVE_ORDER_CONFLICT")
         ids.add(oid)
-        records = [
-            a
-            for a in snap["activities"]
-            if a.get("order_id") == oid and a["activity_type"] == "FILL"
-        ]
-        if D(r["filled_qty"]) or records:
-            _, _, _, gap = observed_fills(r, records)
-            if gap:
-                raise ValueError(gap)
-            for f in records:
-                gross += D(f["qty"]) * D(f["price"]) * (1 if f["side"] == "sell" else -1)
-                fills[f["id"]] = digest([oid, f["qty"], f["price"], f["transaction_time"]])
-    bought = D(o["filled_qty"])
-    sold = sum(D(k["filled_qty"]) for k in kids)
+    if o["side"] != "buy" or any(k["side"] != "sell" for k in kids):
+        raise ValueError("NATIVE_ORDER_CONFLICT")
+    bought, sold, gross, fills = execution_book([o, *kids], snap["activities"])
+    owned = bought - sold
     work = {r["id"] for r in snap["orders"] if r["asset_id"] == asset}
-    if owned != bought - sold or work - ids or bought > D(b["qty"]):
+    if owned != inventory or owned < 0 or work - ids or bought > D(b["qty"]):
         raise ValueError("BROKER_POSITION_CONFLICT")
+    if "validFrom" in b and any(
+        f["activity_type"] == "FILL"
+        and f["symbol"] == b["symbol"]
+        and p.stamp(f["transaction_time"]) >= p.stamp(b["validFrom"])
+        and f["order_id"] not in ids
+        for f in snap["activities"]
+    ):
+        raise ValueError("OWNERSHIP_CONFLICT")
     if kids:
         pair = {k["type"]: k for k in kids}
         if (
