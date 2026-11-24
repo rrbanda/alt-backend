@@ -34,7 +34,17 @@ async def perform(db, command, desk, uid, scope=None, entry_time="09:45"):
             if ref
             else None
         )
-    if command != "activate-paper" or scope not in ("mechanical", "swing"):
+    dated = command == "approve-nov24-mechanical"
+    if dated:
+        if scope is not None or entry_time != "09:45":
+            raise ValueError("FIXED_DATED_SCOPE")
+        scope, entry_time = "mechanical", "09:30"
+        if not settings.PAPER_EXECUTOR_IMAGE:
+            raise ValueError("DATED_RELEASE_PIN_REQUIRED")
+    if command not in ("activate-paper", "approve-nov24-mechanical") or scope not in (
+        "mechanical",
+        "swing",
+    ):
         raise ValueError("EXPLICIT_ADMIN_ACTION_REQUIRED")
     await g.pinned(db, user.scope, desk, native)
     if entry_time not in ("09:30", "09:45"):
@@ -51,11 +61,12 @@ async def perform(db, command, desk, uid, scope=None, entry_time="09:45"):
         admin=True,
         free=scope == "swing",
         at_open=entry_time == "09:30",
+        dated_image=settings.PAPER_EXECUTOR_IMAGE if dated else None,
     )
     ref = await g.enable(db, user, b, digest(b), snap=snap, now=now, admin_uid=uid)
     return dict(
         standingGrant=ref,
-        term=g.ADMIN_TERM,
+        term=g.dated.TERM if dated else g.ADMIN_TERM,
         accountEnding=native[-4:],
         procedureScope=scope,
         entryTimeET=entry_time,
@@ -69,7 +80,10 @@ async def main(args):
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("command", choices=("activate-paper", "pause-entries", "stop-paper"))
+    p.add_argument(
+        "command",
+        choices=("activate-paper", "approve-nov24-mechanical", "pause-entries", "stop-paper"),
+    )
     p.add_argument("--entry-time", choices=("09:30", "09:45"), default="09:45")
     p.add_argument("--scope", choices=("mechanical", "swing"))
     p.add_argument("--desk", required=True)
