@@ -1,6 +1,7 @@
 """Paper-validation interlock only. No broker transport or legacy gate write."""
 
 import asyncio
+import logging
 from dataclasses import dataclass
 from datetime import timedelta
 from decimal import Decimal
@@ -160,7 +161,7 @@ async def claim(db, desk, native, ident, now, book):
     return cid
 
 
-async def dispatch_once(factory, engine, desk, native, ident, *, sample, send, clock):
+async def dispatch_once(factory, engine, desk, native, ident, *, sample, send, clock, trace=None):
     """The sole validation handoff. `send` is one bounded inline request, no queued
     writes, background tasks or retries. An ambiguous claim commit never reaches send.
     The connection-scoped fence spans final validation and I/O, not a DB transaction.
@@ -169,7 +170,16 @@ async def dispatch_once(factory, engine, desk, native, ident, *, sample, send, c
     async with factory.begin() as db:
         cid = await claim(db, desk, native, ident, clock(), book)
     # Never take this branch on restart: claim is already consumed.
-    book = await sample()
+    if trace is not None:
+        trace.stage = "FINAL_BOOK"
+    try:
+        book = await sample()
+    except Exception as exc:
+        logging.warning("Paper entry: final book failed before transport (%s)", type(exc).__name__)
+        raise
+    entered_send = False
+    if trace is not None:
+        trace.stage = "FINAL_FENCE"
     async with engine.connect() as cx:
         try:
             await cx.execute(
@@ -208,9 +218,28 @@ async def dispatch_once(factory, engine, desk, native, ident, *, sample, send, c
                 or min(row["expires"], row["gate_expires"]) <= now
             ):
                 raise ValueError("VALIDATION_HANDOFF_INVALIDATED")
-            preflight(row["terms"]["order"], book, native, now)
+
+            def check_freshness():
+                now = clock()
+                if min(row["expires"], row["gate_expires"]) <= now:
+                    raise ValueError("VALIDATION_HANDOFF_INVALIDATED")
+                preflight(row["terms"]["order"], book, native, now)
+
+            check_freshness()
+            if trace is not None:
+                trace.recheck = check_freshness
             async with asyncio.timeout(3):
+                entered_send = True
                 return await send(cid, row["terms"])
+        except Exception as exc:
+            logging.warning(
+                "Paper entry: %s (%s)",
+                "send callback failed; reconcile exact ID"
+                if entered_send
+                else "final validation failed before transport",
+                type(exc).__name__,
+            )
+            raise
         finally:
             # Discard physical connection (and its session lock), including on
             # cancellation, rather than returning a locked connection to the pool.

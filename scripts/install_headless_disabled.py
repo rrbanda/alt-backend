@@ -130,7 +130,7 @@ def install(ev):
             image,
             "alembic",
             "upgrade",
-            "0050_dated_trial",
+            "0052_entry_diagnostics",
         ],
         check=True,
     )
