@@ -40,6 +40,11 @@ async def step(desk):
 
 
 async def main(args):
+    if args.command == "local-review":
+        if args.activate_before:
+            raise ValueError("LOCAL_PILOT_FIXED_VALIDITY")
+        async with async_session_factory() as db:
+            return await pending.review(db, args.desk, datetime.now(UTC), "infinity", local=True)
     if args.command == "review":
         if not args.activate_before:
             raise ValueError("OWNER_ACTIVATION_DEADLINE_REQUIRED")
@@ -52,7 +57,7 @@ async def main(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("review", "tick"))
+    parser.add_argument("command", choices=("review", "local-review", "tick"))
     parser.add_argument("--desk", required=True)
     parser.add_argument("--activate-before")
     print(json.dumps(asyncio.run(main(parser.parse_args()))))
