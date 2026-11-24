@@ -67,6 +67,10 @@ def main():
         admin=True,
         stop=action not in ("activate-paper", "approve-nov24-mechanical", "enable-auto-paper"),
     )
+    if action == "enable-auto-paper":
+        packet = ROOT / "auto-paper-signed.json"
+        private(packet)
+        args += ["-v", f"{packet}:/pilot-signed-policy:ro"]
     subprocess.run(
         [
             "podman",
@@ -87,7 +91,7 @@ def main():
         ],
         check=True,
     )
-    if action in ("activate-paper", "approve-nov24-mechanical", "enable-auto-paper"):
+    if action in ("activate-paper", "approve-nov24-mechanical"):
         try:
             subprocess.run(["podman", "start", worker], check=True)
         except subprocess.CalledProcessError:
