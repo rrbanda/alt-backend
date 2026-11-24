@@ -19,7 +19,8 @@ from app.services import auto_ranked_pilot as pilot
 from app.research.decisions import digest
 
 
-async def test_pending_is_not_executable_and_is_single_use(engine, db, monkeypatch):
+@pytest.mark.parametrize("local", [False, True])
+async def test_pending_is_not_executable_and_is_single_use(engine, db, monkeypatch, local):
     scope, desk, n = "paper:local-strategy-shadow", "fixture-desk", str(uuid4())[:-4] + "7e7f"
     issued = datetime.now(UTC) - timedelta(seconds=1)
     for k, v in dict(
@@ -35,7 +36,7 @@ async def test_pending_is_not_executable_and_is_single_use(engine, db, monkeypat
         PAPER_EXECUTOR_IMAGE="sha256:" + "a" * 64,
     ).items():
         monkeypatch.setattr(settings, k, v)
-    key = Ed25519PrivateKey.generate()
+    key = None if local else Ed25519PrivateKey.generate()
     await db.execute(
         text("""insert into accounts(id,scope,type,name,sync_status,provider,method,broker_account_ref)
                 values(:d,:s,'TAXABLE','fixture','SYNCED','ALPACA','BROKER_READ',:n)"""),
@@ -51,15 +52,16 @@ async def test_pending_is_not_executable_and_is_single_use(engine, db, monkeypat
         text("""insert into trading_gates(id,environment,installation_id,gate_status,updated_at)
                 values(1,'paper','local-strategy-shadow','FROZEN',now())""")
     )
-    db.add(
-        EnrolledSigner(
-            key_id="test",
-            scope=scope,
-            actor="fixture",
-            public_key_hex=key.public_key().public_bytes_raw().hex(),
-            expires_at=issued + timedelta(days=1),
+    if key:
+        db.add(
+            EnrolledSigner(
+                key_id="test",
+                scope=scope,
+                actor="fixture",
+                public_key_hex=key.public_key().public_bytes_raw().hex(),
+                expires_at=issued + timedelta(days=1),
+            )
         )
-    )
     roles = ["alt_paper_control", "alt_paper_reader", "alt_paper_executor"]
     for r in roles:
         await db.execute(text(f"create role {r} login noinherit password 'fixture'"))
@@ -80,17 +82,29 @@ async def test_pending_is_not_executable_and_is_single_use(engine, db, monkeypat
         monkeypatch.setattr(pilot, "original_hold", AsyncMock(return_value=hold))
         async with factory.begin() as d:
             unsigned = await pending.review(
-                d, desk, issued, (issued + timedelta(hours=2)).isoformat()
+                d,
+                desk,
+                issued,
+                "infinity" if local else (issued + timedelta(hours=2)).isoformat(),
+                local=local,
             )
-            sig = {"keyId": "test", "signature": key.sign(rfc8785.dumps(unsigned)).hex()}
-            body = unsigned | {"ownerSignature": sig}
-            with pytest.raises(HTTPException):
-                await pending.accept(
-                    d,
-                    body | {"ownerSignature": sig | {"signature": "00" * 64}},
-                    issued,
-                    host_uid=501,
-                )
+            if local:
+                body = unsigned
+                assert body["ownerConsent"] == pending.LOCAL and "ownerSignature" not in body
+                with pytest.raises(ValueError, match="PENDING_POLICY_CHANGED"):
+                    await pending.accept(
+                        d, body | {"pilotLimits": dict(slots=2)}, issued, host_uid=501
+                    )
+            else:
+                sig = {"keyId": "test", "signature": key.sign(rfc8785.dumps(unsigned)).hex()}
+                body = unsigned | {"ownerSignature": sig}
+                with pytest.raises(HTTPException):
+                    await pending.accept(
+                        d,
+                        body | {"ownerSignature": sig | {"signature": "00" * 64}},
+                        issued,
+                        host_uid=501,
+                    )
             ref = await pending.accept(d, body, issued, host_uid=501)
             assert ref == digest(body)
         assert await db.scalar(text("select count(*) from pilot_pending_consents")) == 1
@@ -98,8 +112,11 @@ async def test_pending_is_not_executable_and_is_single_use(engine, db, monkeypat
         await db.commit()
         later = issued + timedelta(minutes=10)
         async with factory.begin() as d:
-            with pytest.raises(ValueError):
-                await pending.require_pending(d, body, ref, issued + timedelta(hours=3))
+            if local:
+                await pending.require_pending(d, body, ref, issued + timedelta(days=3))
+            else:
+                with pytest.raises(ValueError):
+                    await pending.require_pending(d, body, ref, issued + timedelta(hours=3))
             with monkeypatch.context() as mp:
                 mp.setattr(settings, "PAPER_EXECUTOR_IMAGE", "sha256:" + "b" * 64)
                 with pytest.raises(ValueError):

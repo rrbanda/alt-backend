@@ -51,6 +51,7 @@ def policy(
     pilot_epoch=None,
     historical_reservation=None,
     activation_window=None,
+    local_pilot=False,
 ):
     from app.services.aapl_public_reserve import ACCEPT
 
@@ -159,12 +160,16 @@ def policy(
 
                 expiry, image = activation_window
                 if (
-                    p.stamp(expiry) <= issued
+                    (expiry != "infinity" if local_pilot else p.stamp(expiry) <= issued)
                     or not re.fullmatch("sha256:[0-9a-f]{64}", image)
                     or historical_reservation is None
                 ):
                     raise ValueError("PENDING_POLICY_BINDING_REQUIRED")
                 body.update(activateBefore=expiry, releaseImage=image)
+                if local_pilot:
+                    body.update(
+                        ownerConsent="MAC_OWNER_AUTO_PAPER_V1", validity="UNTIL_PAUSED_OR_STOPPED"
+                    )
     return body
 
 
@@ -182,6 +187,14 @@ async def signed_pilot(db, b):
     await verify_signer(
         db, b["owner"], b["scope"], sig["keyId"], sig["signature"], rfc8785.dumps(unsigned(b))
     )
+
+
+async def verify_pilot_owner(db, b):
+    if b.get("ownerConsent") != "MAC_OWNER_AUTO_PAPER_V1":
+        return await signed_pilot(db, b)
+    from app.services.pilot_pending import require_local
+
+    await require_local(db, b)
 
 
 async def pinned(db, scope, desk, native, *, lock=False, pilot_epoch=None):
@@ -270,13 +283,14 @@ async def active(db, scope, desk, native, now, *, for_entry=True, grant_id=None)
             activation_window=(row["policy"]["activateBefore"], row["policy"]["releaseImage"])
             if "activateBefore" in row["policy"]
             else None,
+            local_pilot=row["policy"].get("ownerConsent") == "MAC_OWNER_AUTO_PAPER_V1",
         )
     ):
         raise ValueError("STANDING_GRANT_REQUIRED")
     if for_entry:
         cleared = None
         if row["policy"].get("automation"):
-            await signed_pilot(db, row["policy"])
+            await verify_pilot_owner(db, row["policy"])
             if (
                 row["policy"].get("activateBefore")
                 and row["policy"]["releaseImage"] != s.PAPER_EXECUTOR_IMAGE
@@ -377,9 +391,15 @@ async def enable(db, user, b, ref, *, snap, now, owner_cli=False, admin_uid=None
             pilot_epoch=b["generation"] if isolated else None,
             historical_reservation=b.get("historicalReservation"),
             activation_window=(b["activateBefore"], b["releaseImage"]) if pending else None,
+            local_pilot=b.get("ownerConsent") == "MAC_OWNER_AUTO_PAPER_V1",
         )
         or not (
-            at <= now < (p.stamp(b["activateBefore"]) if pending else at + timedelta(minutes=5))
+            at <= now
+            and (
+                pending
+                and b.get("ownerConsent") == "MAC_OWNER_AUTO_PAPER_V1"
+                or now < (p.stamp(b["activateBefore"]) if pending else at + timedelta(minutes=5))
+            )
         )
     ):
         raise ValueError("STALE_OR_CHANGED_OWNER_CONSENT")
@@ -391,7 +411,7 @@ async def enable(db, user, b, ref, *, snap, now, owner_cli=False, admin_uid=None
         raise ValueError("STALE_STANDING_BOOK")
     cleared = None
     if isolated:
-        await signed_pilot(db, b)
+        await verify_pilot_owner(db, b)
         cleared = await pilot.superseded_alert(db, scope, desk, native)
     busy = await db.scalar(
         text("""select exists(select 1 from standing_grants where native=:n
@@ -408,7 +428,7 @@ async def enable(db, user, b, ref, *, snap, now, owner_cli=False, admin_uid=None
     if b.get("automation"):
         from app.services import auto_ranked_pilot as pilot
 
-        await signed_pilot(db, b)
+        await verify_pilot_owner(db, b)
         epoch = await db.scalar(
             text("select generation from paper_validation_epochs where scope=:s"), dict(s=scope)
         )
