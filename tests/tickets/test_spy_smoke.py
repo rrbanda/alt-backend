@@ -14,6 +14,10 @@ from app.services.spy_smoke import observation, prices
         ("protected", "PROTECTED"),
         ("race", "UNPROTECTED"),
         ("held_stop", "UNPROTECTED"),
+        ("verified_held_stop", "PROTECTED"),
+        ("canceled_direct_stop", "UNPROTECTED"),
+        ("unlinked_stop", "UNPROTECTED"),
+        ("other_direct_id", "UNPROTECTED"),
         ("terminal", "FLAT"),
     ],
 )
@@ -72,7 +76,13 @@ def test_actual_ownership_and_open_pair_required(case, state):
     elif case in ("unfilled", "race"):
         for leg in legs:
             leg["status"] = "held" if case == "unfilled" else "canceled"
-    elif case == "held_stop":
+    elif case in (
+        "held_stop",
+        "verified_held_stop",
+        "canceled_direct_stop",
+        "unlinked_stop",
+        "other_direct_id",
+    ):
         legs[0]["status"] = "held"
     held = case not in ("unfilled", "terminal")
     book = dict(
@@ -81,8 +91,17 @@ def test_actual_ownership_and_open_pair_required(case, state):
         activities=activities,
         bookedCash="1300" if held else "2007" if case == "terminal" else "2000",
     )
-    got = observation(terms, cid, parent, book)
+    direct = deepcopy(legs) if case != "held_stop" else []
+    if case == "canceled_direct_stop":
+        direct[0]["status"] = "canceled"
+    if case == "unlinked_stop":
+        direct[0]["parent_order_id"] = str(uuid4())
+    if case == "other_direct_id":
+        direct[0]["id"] = str(uuid4())
+    got = observation(terms, cid, parent, book, direct)
     assert got["state"] == state and got["cashTied"]
+    if case == "verified_held_stop":
+        assert got["protectionBasis"] == "NATIVE_CONTINGENT_STOP"
     if case == "terminal":
         assert D(got["gross"]) == 7 and got["confirmedNet"] is None
 

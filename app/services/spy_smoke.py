@@ -341,7 +341,16 @@ async def notice(db, ref, b, kind, message):
     )
 
 
-def observation(b, cid, parent, book):
+async def child_reads(reader, parent):
+    if not parent or parent.get("status") != "filled":
+        return []
+    legs = parent.get("legs") or []
+    if len(legs) != 2:
+        return []
+    return [await reader.order(x["id"]) for x in legs]
+
+
+def observation(b, cid, parent, book, independent=()):
     pos = [x for x in book["positions"] if x["symbol"] == "SPY" or x["asset_id"] == b["asset"]]
     if (
         any(x["asset_id"] != b["asset"] or x["symbol"] != "SPY" or x["side"] != "long" for x in pos)
@@ -403,6 +412,47 @@ def observation(b, cid, parent, book):
         and D(pair["stop"]["stop_price"]) == D(b["stop"])
         and pair["stop"].get("limit_price") is None
     )
+    fields = (
+        "id",
+        "asset_id",
+        "symbol",
+        "side",
+        "qty",
+        "filled_qty",
+        "type",
+        "status",
+        "time_in_force",
+        "extended_hours",
+        "limit_price",
+        "stop_price",
+        "client_order_id",
+        "order_class",
+    )
+    by_id = {k["id"]: k for k in independent}
+    linked = (
+        valid
+        and len(ids) == 3
+        and len(independent) == len(by_id) == 2
+        and all(
+            k["id"] in by_id
+            and all(k.get(f) == by_id[k["id"]].get(f) for f in fields)
+            and all(
+                not r.get("replaced_by")
+                and not r.get("replaces")
+                and r.get("parent_order_id", parent["id"]) == parent["id"]
+                and not r.get("legs")
+                for r in (k, by_id[k["id"]])
+            )
+            for k in kids
+        )
+    )
+    contingent = bool(
+        linked
+        and pair["limit"]["status"] == "new"
+        and pair["stop"]["status"] == "held"
+        and pair["limit"]["id"] in working
+        and working.keys() <= {k["id"] for k in kids}
+    )
     if owned:
         state = (
             "PROTECTED"
@@ -410,8 +460,15 @@ def observation(b, cid, parent, book):
                 owned == buy == 1
                 and parent["status"] == "filled"
                 and valid
-                and set(working) == {k["id"] for k in kids}
-                and all(k["status"] == "new" and D(k["filled_qty"]) == 0 for k in kids)
+                and linked
+                and (
+                    contingent
+                    or (
+                        set(working) == {k["id"] for k in kids}
+                        and all(k["status"] == "new" for k in kids)
+                    )
+                )
+                and all(D(k["filled_qty"]) == 0 for k in kids)
             )
             else "UNPROTECTED"
         )
@@ -429,6 +486,10 @@ def observation(b, cid, parent, book):
         state = "PENDING"
     return dict(
         state=state,
+        protectionBasis=("NATIVE_CONTINGENT_STOP" if contingent else "OPEN_PAIR")
+        if state == "PROTECTED"
+        else None,
+        checkedChildren=sorted(by_id),
         parent=parent["id"],
         brokerStatus=parent["status"],
         bought=str(buy),
@@ -524,7 +585,7 @@ async def cycle():
                 p.check_identity(await reader("/account"), b["native"])
                 parent = await reader.parent(cid)
                 book = await account_sample(b["native"])
-                obs = observation(b, cid, parent, book)
+                obs = observation(b, cid, parent, book, await child_reads(reader, parent))
                 async with f.begin() as db:
                     await event(db, ref, "READ:" + digest(obs), obs)
                     if obs.get("parent"):
