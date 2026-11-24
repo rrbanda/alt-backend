@@ -32,6 +32,18 @@ async def perform(
     if command == "stop-paper":
         return await freeze_entries(user, db)
     native = settings.MOMENTUM_VALIDATION_ACCOUNT_ID
+    if command == "enable-auto-paper":
+        import json
+        from pathlib import Path
+        from app.services import pilot_pending as pending
+
+        if scope is not None or entry_time != "09:45":
+            raise ValueError("FIXED_RANKED_PILOT_REQUIRED")
+        body = json.loads(Path("/pilot-signed-policy").read_bytes())
+        if body.get("desk") != desk or body.get("account") != native:
+            raise ValueError("SIGNED_POLICY_BINDING_CHANGED")
+        ref = await pending.accept(db, body, datetime.now(UTC), host_uid=uid)
+        return dict(pendingConsent=ref, state="WAITING_FOR_QUALIFICATION")
     if command == "approve-successor":
         from app.services import mechanical_gateway as gateway
         import re
@@ -58,13 +70,27 @@ async def perform(
             acceptedMaximumShares=2,
         )
     if command == "pause-entries":
-        await g.pinned(db, user.scope, desk, native, lock=True)
+        epoch = await db.scalar(
+            text("select generation from paper_validation_epochs where scope=:s"), {"s": user.scope}
+        )
+        if type(epoch) is not int:
+            raise ValueError("STOP_EPOCH_REQUIRED")
+        await g.pinned(db, user.scope, desk, native, lock=True, pilot_epoch=epoch)
         await db.execute(
             text("select pg_advisory_xact_lock(hashtextextended(:k,0))"),
             {"k": "pv-submit:" + user.scope},
         )
         # Older control installations have no successor privileges and cannot
         # issue a successor. Install revocation access together with issuance.
+        if await db.scalar(
+            text("select has_column_privilege('pilot_pending_revocations','ref','INSERT')")
+        ):
+            await db.execute(
+                text("""insert into pilot_pending_revocations(ref)
+                select ref from pilot_pending_consents where native=:n and desk=:d and scope=:s
+                on conflict do nothing"""),
+                dict(n=native, d=desk, s=user.scope),
+            )
         if await db.scalar(
             text("select has_any_column_privilege('mechanical_authority_v2','INSERT')")
         ):

@@ -50,6 +50,7 @@ def policy(
     legacy_pilot=False,
     pilot_epoch=None,
     historical_reservation=None,
+    activation_window=None,
 ):
     from app.services.aapl_public_reserve import ACCEPT
 
@@ -153,6 +154,17 @@ def policy(
                     historicalReservation=historical_reservation,
                     unresolvedExposure="RESERVE_PINNED_AAPL_BLOCK_OTHER_UNKNOWNS",
                 )
+            if activation_window is not None:
+                import re
+
+                expiry, image = activation_window
+                if (
+                    p.stamp(expiry) <= issued
+                    or not re.fullmatch("sha256:[0-9a-f]{64}", image)
+                    or historical_reservation is None
+                ):
+                    raise ValueError("PENDING_POLICY_BINDING_REQUIRED")
+                body.update(activateBefore=expiry, releaseImage=image)
     return body
 
 
@@ -255,6 +267,9 @@ async def active(db, scope, desk, native, now, *, for_entry=True, grant_id=None)
             legacy_pilot="pilotPolicy" not in row["policy"],
             pilot_epoch=row["generation"] if isolated else None,
             historical_reservation=row["policy"].get("historicalReservation"),
+            activation_window=(row["policy"]["activateBefore"], row["policy"]["releaseImage"])
+            if "activateBefore" in row["policy"]
+            else None,
         )
     ):
         raise ValueError("STANDING_GRANT_REQUIRED")
@@ -262,6 +277,11 @@ async def active(db, scope, desk, native, now, *, for_entry=True, grant_id=None)
         cleared = None
         if row["policy"].get("automation"):
             await signed_pilot(db, row["policy"])
+            if (
+                row["policy"].get("activateBefore")
+                and row["policy"]["releaseImage"] != s.PAPER_EXECUTOR_IMAGE
+            ):
+                raise ValueError("PILOT_RELEASE_CHANGED")
             if row["generation"] != row["policy"]["generation"]:
                 raise ValueError("PILOT_EPOCH_MISMATCH")
             if isolated:
@@ -331,6 +351,11 @@ async def enable(db, user, b, ref, *, snap, now, owner_cli=False, admin_uid=None
         not owner_cli or not s.PAPER_CLI_UNTIL_DISABLED or not s.PAPER_CLI_OWNER_VERIFIER
     ):
         raise ValueError("BACKEND_OWNER_PROFILE_NOT_AUTHORIZED")
+    pending = isolated and "activateBefore" in b
+    if pending:
+        from app.services.pilot_pending import require_pending
+
+        await require_pending(db, b, ref, now)
     if (
         digest(b) != ref
         or (unsigned(b) if b.get("pilotPolicy") else b)
@@ -349,8 +374,11 @@ async def enable(db, user, b, ref, *, snap, now, owner_cli=False, admin_uid=None
             ranked_pilot="automation" in b,
             pilot_epoch=b["generation"] if isolated else None,
             historical_reservation=b.get("historicalReservation"),
+            activation_window=(b["activateBefore"], b["releaseImage"]) if pending else None,
         )
-        or not (at <= now < at + timedelta(minutes=5))
+        or not (
+            at <= now < (p.stamp(b["activateBefore"]) if pending else at + timedelta(minutes=5))
+        )
     ):
         raise ValueError("STALE_OR_CHANGED_OWNER_CONSENT")
     if (
