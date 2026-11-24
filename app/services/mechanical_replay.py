@@ -102,6 +102,42 @@ async def replay(db, native, parents, snap, now, *, unknown_sells=frozenset(), e
             now,
             unknown_sells=pending,
         )
+        # A clean CLOSE receipt supplies the pre-fill cash baseline. Later
+        # adjustments or unknown activities cannot be attributed by subtraction.
+        close = await db.scalar(
+            text("""select body from mechanical_check_results
+                    where original=:i and phase='CLOSE'"""),
+            {"i": old},
+        )
+        result["cashReconciled"] = False
+        if close and close.get("outcome") == "CONSISTENT":
+            from app.brokers.alpaca_paper import stamp
+            from app.services.mechanical_receipts import verified
+
+            ctx = close["context"]
+            if (
+                ctx["original"] != old
+                or ctx["originalClient"] != row["original_client"]
+                or ctx["native"] != native
+                or ctx["desk"] != terms["desk"]
+                or ctx["scope"] != terms["scope"]
+                or ctx["asset"] != terms["order"]["asset"]
+            ):
+                raise ValueError("TRIAL_CLOSE_BINDING_CONFLICT")
+            await verified(db, ctx, "CLOSE")
+
+            if any(
+                f.get("id") in result["executions"]
+                and stamp(f["transaction_time"]) <= stamp(close["observedAt"])
+                for f in snap["activities"]
+            ):
+                raise ValueError("TRIAL_EXECUTION_PREDATES_BASELINE")
+            expected = D(close["bookedCash"]) + sum(
+                D(v["fillCashFlowUsd"]) for v in result["lots"].values()
+            )
+            if D(snap["bookedCash"]) != expected:
+                raise ValueError("PAIR_CASH_MISMATCH")
+            result["cashReconciled"] = True
         # A disappearing execution, changed role or replacement parent cannot wash
         # away an earlier observation on restart, even if the book balances.
         if prior:
