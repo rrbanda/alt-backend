@@ -18,12 +18,27 @@ from app.services import spy_smoke as m
 from tests.tickets.standing_fixture import original  # noqa: F401
 
 
-@pytest.mark.parametrize("mode", ["fill_exit", "lost_ack", "cancel", "cancel_race"])
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "fill_exit",
+        "lost_ack",
+        "cancel",
+        "cancel_race",
+        "policy_carry",
+        "policy_lost",
+        "policy_expired",
+        "policy_race",
+    ],
+)
 async def test_direct_roles_restart_and_halt(engine, original, monkeypatch, mode):
     _, _, _, native, _ = original
     desk = "testdesk"
     asset = str(uuid4())
     clock = [datetime.now(UTC)]
+    bounded = mode.startswith("policy_")
+    if bounded:
+        clock[0] = datetime(2026, 11, 24, 15, 0, tzinfo=UTC)
 
     def migrate(cx):
         cfg = Config("alembic.ini")
@@ -32,6 +47,12 @@ async def test_direct_roles_restart_and_halt(engine, original, monkeypatch, mode
 
     async with engine.begin() as cx:
         await cx.run_sync(migrate)
+        if bounded:
+            await cx.execute(
+                text(
+                    "alter table spy_smoke_approval alter column issued set default timestamptz '2026-11-24 15:00:00Z'"
+                )
+            )
         await cx.execute(
             text("insert into standing_sleeves values(:s,:d,:n,'{}')"),
             dict(s=m.s.gate_scope, d=desk, n=native),
@@ -55,19 +76,61 @@ async def test_direct_roles_restart_and_halt(engine, original, monkeypatch, mode
         monkeypatch.setattr(m.s, "MOMENTUM_VALIDATION_WORKER", False)
         monkeypatch.setattr(m, "now", lambda: clock[0])
         base = dict(bookedCash="80000", start=clock[0], activities=[], positions=[], orders=[])
+        ask = [D("700")]
 
         async def validate(*_):
-            return "old", asset, D("700"), base, clock[0], clock[0] + timedelta(hours=1)
+            return (
+                "old",
+                asset,
+                ask[0],
+                base | dict(start=clock[0]),
+                clock[0],
+                (
+                    clock[0].replace(hour=21, minute=0, second=0, microsecond=0)
+                    if bounded
+                    else clock[0] + timedelta(hours=1)
+                ),
+            )
 
         monkeypatch.setattr(m, "validate", validate)
         async with async_sessionmaker(control).begin() as db:
-            b = await m.terms(db, desk)
+            if bounded:
+
+                async def binding(*_):
+                    return "old", "old-client", {}
+
+                async def identity(n):
+                    assert n == native
+
+                async def read(path, *_, **kw):
+                    if path == "/assets/SPY":
+                        return dict(
+                            id=asset,
+                            symbol="SPY",
+                            tradable=True,
+                            status="active",
+                            **{"class": "us_equity"},
+                        )
+                    assert path == "/calendar"
+                    return [dict(date=k, open="09:30", close="16:00") for k in m.DATES]
+
+                monkeypatch.setattr(m, "binding", binding)
+                monkeypatch.setattr(m.p, "identity", identity)
+                monkeypatch.setattr(m.p, "read", read)
+                b = await m.policy(db, desk)
+                assert "limit" not in b and m.window(b, clock[0])
+                with pytest.raises(ValueError):
+                    widened = b | dict(maxLimit="1001")
+                    await m.approve(db, widened, m.digest(widened))
+            else:
+                b = await m.terms(db, desk)
             ref = m.digest(b)
             assert not await db.scalar(
                 text("select has_any_column_privilege('spy_smoke_events','INSERT')")
             )
-            with pytest.raises(ValueError):
-                await m.check(db, b | dict(session="2000-01-01"))
+            if not bounded:
+                with pytest.raises(ValueError):
+                    await m.check(db, b | dict(session="2000-01-01"))
             await m.approve(db, b, ref)
         monkeypatch.setattr(m, "engine", executor)
         monkeypatch.setattr(m, "sessions", async_sessionmaker(executor))
@@ -100,6 +163,17 @@ async def test_direct_roles_restart_and_halt(engine, original, monkeypatch, mode
                         == cid
                     )
                 w = kw["json"]
+                if bounded:
+                    assert (
+                        D(w["limit_price"]) == D("710.71")
+                        and D(w["limit_price"]) - D(w["stop_loss"]["stop_price"]) <= 10
+                    )
+                    assert w["stop_loss"]["stop_price"] == "703.61"
+                    b.update(
+                        limit=w["limit_price"],
+                        stop=w["stop_loss"]["stop_price"],
+                        target=w["take_profit"]["limit_price"],
+                    )
                 assert (
                     w["symbol"] == "SPY"
                     and w["qty"] == "1"
@@ -128,14 +202,14 @@ async def test_direct_roles_restart_and_halt(engine, original, monkeypatch, mode
                         id=str(uuid4()), legs=legs, status="new", submitted_at=clock[0].isoformat()
                     )
                 )
-                if mode == "lost_ack":
+                if mode in ("lost_ack", "policy_lost"):
                     raise TimeoutError
             else:
                 assert path == "/" + parent["id"] and parent["filled_qty"] == "0"
                 parent["status"] = "canceled"
                 for k in parent["legs"]:
                     k["status"] = "canceled"
-                if mode == "cancel_race":
+                if mode in ("cancel_race", "policy_race"):
                     fill(parent, b["limit"])
 
         def fill(o, px):
@@ -180,18 +254,43 @@ async def test_direct_roles_restart_and_halt(engine, original, monkeypatch, mode
         monkeypatch.setattr(m, "request", send)
         monkeypatch.setattr(m, "ReceiptReader", Reader)
         monkeypatch.setattr(m, "account_sample", sample)
-        if mode == "lost_ack":
+        if bounded:
+            ask[0] = D("1001")
+            with pytest.raises(ValueError, match="NOTIONAL_LIMIT"):
+                await m.cycle()
+            clock[0] = datetime(2026, 11, 24, 20, 55, tzinfo=UTC)
+            ask[0] = D("710")
+            assert not await m.cycle() and not calls
+            if mode == "policy_expired":
+                clock[0] += timedelta(days=1)
+                assert await m.cycle() and not calls
+                return
+            if mode != "policy_lost":
+                clock[0] = datetime(2026, 11, 25, 14, 30, 1, tzinfo=UTC)
+            else:
+                clock[0] = datetime(2026, 11, 24, 20, 54, 15, tzinfo=UTC)
+        if mode in ("lost_ack", "policy_lost"):
             with pytest.raises(TimeoutError):
                 await m.cycle()
             await executor.dispose()
+            if bounded:
+                clock[0] += timedelta(days=1)
+                ask[0] = D("900")
             await m.cycle()
+            if mode == "policy_lost":
+                # On the second date recovery found the first day's working
+                # parent beyond its 120s deadline. Cancel only that order.
+                assert calls == ["POST", "DELETE"]
+                assert await m.cycle()
+                assert calls == ["POST", "DELETE"]
+                return
         else:
             await asyncio.gather(m.cycle(), m.cycle())
         assert calls == ["POST"]
-        if mode.startswith("cancel"):
+        if mode.startswith("cancel") or mode == "policy_race":
             clock[0] += timedelta(seconds=121)
             await m.cycle()
-            if mode == "cancel_race":
+            if mode in ("cancel_race", "policy_race"):
                 with pytest.raises(ValueError, match="UNPROTECTED"):
                     await m.cycle()
                 await m.incident("UNPROTECTED_SPY_POSITION")
