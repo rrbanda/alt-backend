@@ -130,7 +130,7 @@ def install(ev):
             image,
             "alembic",
             "upgrade",
-            "0050_dated_trial",
+            "0051_handoff_evidence",
         ],
         check=True,
     )

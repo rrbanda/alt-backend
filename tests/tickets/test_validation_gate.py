@@ -137,6 +137,47 @@ async def test_emergency_refreeze_keeps_only_lookup_after_restart(rig):
         assert await db.scalar(text("select gate_status from trading_gates")) == "FROZEN"
 
 
+async def test_handoff_requires_correlated_parent_read(rig):
+    import json
+
+    factory, native, at, ticket, book = rig
+    async with factory.begin() as db:
+
+        async def status():
+            return await db.scalar(
+                text("select handoff_status from paper_validation_handoff_status where id=:id"),
+                {"id": ticket},
+            )
+
+        async def record(body):
+            await db.execute(
+                text("""insert into paper_validation_order_reads(ticket,evidence,body)
+                     values(:id,:ref,cast(:body as jsonb))"""),
+                {"id": ticket, "ref": digest(body), "body": json.dumps(body)},
+            )
+
+        assert await status() == "UNCLAIMED"
+        client = await v.claim(db, "testdesk", native, ticket, at, book)
+        parent = dict(
+            client=client,
+            parent=str(uuid4()),
+            observedAt=at.isoformat(),
+            state="new",
+            filled="0",
+            children=[],
+        )
+        for receipt in (
+            {"state": "EXIT_PENDING", "reason": "HTTPException"},
+            parent | {"client": "unrelated"},
+            parent | {"parent": ""},
+        ):
+            await record(receipt)
+            assert await status() == "UNKNOWN_IN_FLIGHT"
+        await record(parent)
+        await record({"state": "EXIT_PENDING", "reason": "TimeoutError"})
+        assert await status() == "BROKER_ORDER_IDENTIFIED"
+
+
 async def test_invalid_ticket_or_worker(rig, monkeypatch):
     factory, n, at, i, b = rig
     async with factory.begin() as db:
