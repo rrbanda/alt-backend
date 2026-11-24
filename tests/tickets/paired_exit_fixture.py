@@ -64,12 +64,19 @@ async def restart_exit(engine, db, monkeypatch, mock, old, proposal, fault):
         )
     if fault == "original_gap":
         parents[old]["legs"][1]["status"] = "held"
+    if fault == "parent_cutoff":
+        activities.pop()
+        parents[ticket].update(status="new", filled_qty="0")
+        for leg in parents[ticket]["legs"]:
+            leg["status"] = "held"
 
     def book():
         orders = [
             r.copy() for parent in parents.values() for r in parent["legs"] if r["status"] == "new"
         ]
-        shares = 2 - sum(f["side"] == "sell" for f in activities)
+        if parents[ticket]["status"] == "new":
+            orders.append(parents[ticket].copy())
+        shares = sum(1 if f["side"] == "buy" else -1 for f in activities)
         cash = D(40000) + sum(
             D(f["price"]) * (1 if f["side"] == "sell" else -1) for f in activities
         )
@@ -114,11 +121,21 @@ async def restart_exit(engine, db, monkeypatch, mock, old, proposal, fault):
                     t=now.isoformat(), bp=101, ap=101.01, bs=1, **{"as": 1}, c=["R"], bx="V", ax="V"
                 ),
             )
-        return next(r.copy() for r in parents[ticket]["legs"] if path == "/orders/" + r["id"])
+        return next(
+            r.copy()
+            for r in [parents[ticket], *parents[ticket]["legs"]]
+            if path == "/orders/" + r["id"]
+        )
 
     async def send(method, path, **kw):
         written.append((method, path))
         if method == "DELETE":
+            if fault == "parent_cutoff":
+                assert path == "/" + parents[ticket]["id"]
+                parents[ticket]["status"] = "canceled"
+                for leg in parents[ticket]["legs"]:
+                    leg["status"] = "canceled"
+                return
             assert path == "/" + parents[ticket]["legs"][0]["id"]
             for r in parents[ticket]["legs"]:
                 r["status"] = "canceled"
@@ -180,6 +197,11 @@ async def restart_exit(engine, db, monkeypatch, mock, old, proposal, fault):
 
     a = deepcopy(parents[old])
     first = await restart()
+    if fault == "parent_cutoff":
+        await restart()
+        assert written == [("DELETE", "/" + parents[ticket]["id"])]
+        assert parents[old] == a and first["receipt"]["lots"][old]["covered"] == "1"
+        return
     if fault == "original_gap":
         assert first["latched"] and "ORIGINAL_PROTECTION_UNVERIFIED" in first["receipt"]["blockers"]
         assert (

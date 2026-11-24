@@ -51,3 +51,15 @@ async def verify(db):
     )
     if ok is not True:
         raise ValueError("ISOLATED_EXECUTOR_DATABASE_LOGIN_REQUIRED")
+    if settings.PAPER_SUCCESSOR_WORKER and not await db.scalar(
+        text("""select
+        has_column_privilege('mechanical_claims_v2','command','INSERT')
+        and not has_column_privilege('mechanical_claims_v2','claimed_at','INSERT')
+        and not exists(select 1 from unnest(array['mechanical_pairs_v2','mechanical_authority_v2',
+            'mechanical_revocations_v2','mechanical_check_claims','mechanical_check_results']) t
+            where has_any_column_privilege(t,'INSERT,UPDATE,REFERENCES')
+            or has_table_privilege(t,'DELETE,TRUNCATE,TRIGGER'))
+        and not has_any_column_privilege('mechanical_claims_v2','UPDATE,REFERENCES')
+        and not has_table_privilege('mechanical_claims_v2','DELETE,TRUNCATE,TRIGGER')""")
+    ):
+        raise ValueError("SUCCESSOR_EXECUTOR_LOGIN_UNQUALIFIED")

@@ -29,8 +29,8 @@ def ioc_price(bid, tick):
     return format(price, "f")
 
 
-async def reference_inputs(at, read):
-    day = at.astimezone(m.ET).date()
+async def reference_inputs(at, read, *, day=None):
+    day = day or at.astimezone(m.ET).date()
     cal = m.schedule(day - timedelta(days=430), day)
     days = sorted(d for d in cal if d < day)[-252:]
     if day not in cal or len(days) != 252:
@@ -117,6 +117,12 @@ async def order_at(at, allow_market, read=p.read, *, native=None, resolver=None,
     lim, sl, tp = m.planned_prices(
         bars[-1].close, m.atr(bars), D(str(v["bp"])), D(str(v["ap"])), tick
     )
+    return bracket_terms(
+        day, opening, policy, asset, bars, cal, meta, tick, lim, sl, tp, allow_market
+    )
+
+
+def bracket_terms(day, opening, policy, asset, bars, cal, meta, tick, lim, sl, tp, allow_market):
     from app.services.instrument_underwriting import priced_terms
 
     meta = priced_terms(meta, lim, 1)
