@@ -70,6 +70,24 @@ async def accept(db, body, now, *, host_uid):
     if not local:
         await grant.signed_pilot(db, body)
     ref = digest(body)
+    if local:
+        # Only an explicit, fresh local acceptance may retire an unconsumed
+        # local receipt for a prior release. Never edit or reuse that receipt.
+        await db.execute(
+            text("""insert into pilot_pending_revocations(ref)
+            select c.ref from pilot_pending_consents c where c.native=:n and c.scope=:s
+            and c.desk=:d and c.body->>'ownerConsent'=:local
+            and c.body->>'releaseImage'<>:image
+            and not exists(select 1 from standing_grants g where g.id=c.ref)
+            on conflict do nothing"""),
+            dict(
+                n=body["account"],
+                s=body["scope"],
+                d=body["desk"],
+                local=LOCAL,
+                image=body["releaseImage"],
+            ),
+        )
     if await db.scalar(
         text("""select exists(select 1 from pilot_pending_consents c
        join paper_validation_epochs e on e.scope=c.scope and e.generation=c.generation

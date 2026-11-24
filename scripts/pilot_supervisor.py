@@ -62,7 +62,7 @@ def supervise(cfg, bound, podman):
         podman("start", ident)
     if podman("inspect", ident, "--format", "{{.State.Running}}") != "true":
         raise ValueError("WORKER_START_UNCONFIRMED")
-    return result["state"] + "_RECONCILING" if recovery else "AUTO_PAPER_RUNNING"
+    return result["state"] + "_RECONCILING" if recovery else "RUNNING"
 
 
 def main():

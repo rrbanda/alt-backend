@@ -298,6 +298,7 @@ async def active(db, scope, desk, native, now, *, for_entry=True, grant_id=None)
         raise ValueError("STANDING_GRANT_REQUIRED")
     if for_entry:
         cleared = None
+        held_alert = None
         if row["policy"].get("automation"):
             await verify_pilot_owner(db, row["policy"])
             if (
@@ -309,6 +310,7 @@ async def active(db, scope, desk, native, now, *, for_entry=True, grant_id=None)
                 raise ValueError("PILOT_EPOCH_MISMATCH")
             if isolated:
                 cleared = await pilot.superseded_alert(db, scope, desk, native)
+                held_alert = await reserved_alert(db, row["policy"])
         is_dated = row["term"] == dated.TERM
         if is_dated and (
             row["policy"]["releaseImage"] != s.PAPER_EXECUTOR_IMAGE
@@ -333,10 +335,21 @@ async def active(db, scope, desk, native, now, *, for_entry=True, grant_id=None)
                 text("""select exists(select 1 from alerts
               where scope=:s and severity='CRITICAL'
               and (acknowledged_at is null or created_at>=:issued)
-              and alert_type<>'EXTERNAL_UNPROTECTED'
+              and not(alert_type='EXTERNAL_UNPROTECTED' and (not :isolated or
+                      id is not distinct from cast(:external as text)))
+              and not(id is not distinct from cast(:held as text)
+                      and account_id is not distinct from :desk and alert_type='EXIT_PENDING')
               and not(id is not distinct from cast(:cleared as text)
                       and alert_type='SPY_SMOKE_HALTED'))"""),
-                dict(s=scope, issued=row["issued"], cleared=cleared),
+                dict(
+                    s=scope,
+                    issued=row["issued"],
+                    cleared=cleared,
+                    held=held_alert,
+                    desk=desk,
+                    isolated=isolated,
+                    external=await external_alert(db, scope, desk) if isolated else None,
+                ),
             ),
             until_disabled=row["term"] in ("OWNER_CLI_UNTIL_DISABLED", ADMIN_TERM),
         )
@@ -345,6 +358,39 @@ async def active(db, scope, desk, native, now, *, for_entry=True, grant_id=None)
         if blockers:
             raise ValueError(",".join(blockers))
     return row
+
+
+async def reserved_alert(db, body):
+    from app.services.auto_ranked_pilot import original_hold
+
+    hold = body.get("historicalReservation")
+    if not hold:
+        return None
+    # Admission and final handoff additionally require fresh exact-client and
+    # fill lookups. This identifies an alert, not an independent entry permit.
+    if hold != await original_hold(db, body["scope"], body["desk"], body["account"]):
+        raise ValueError("HISTORICAL_RESERVATION_CHANGED")
+    return digest([hold["ticket"], "TIMED_EXIT_PENDING"])
+
+
+async def external_alert(db, scope, desk):
+    # Only the original external AMZN warning predating the smoke entry.
+    if not await db.scalar(
+        text("""select exists(select from alerts where scope=:s and
+        account_id=:d and alert_type='EXTERNAL_UNPROTECTED')"""),
+        dict(s=scope, d=desk),
+    ):
+        return None
+    return (
+        await db.execute(
+            text("""select id from alerts where scope=:s and account_id=:d
+        and alert_type='EXTERNAL_UNPROTECTED' and message=
+        'AMZN: no verified stop; full current market value charged as risk.'
+        and created_at<(select issued from spy_smoke_approval where body->>'desk'=:d
+        and body->>'scope'=:s)"""),
+            dict(s=scope, d=desk),
+        )
+    ).scalar_one_or_none()
 
 
 async def enable(db, user, b, ref, *, snap, now, owner_cli=False, admin_uid=None):
@@ -420,19 +466,33 @@ async def enable(db, user, b, ref, *, snap, now, owner_cli=False, admin_uid=None
     ):
         raise ValueError("STALE_STANDING_BOOK")
     cleared = None
+    held_alert = None
     if isolated:
         await verify_pilot_owner(db, b)
         cleared = await pilot.superseded_alert(db, scope, desk, native)
+        held_alert = await reserved_alert(db, b)
     busy = await db.scalar(
         text("""select exists(select 1 from standing_grants where native=:n
         and disabled_at is null and (expires is null or expires>:t)
         union all select 1 from paper_auto_once where native=:n
         union all select 1 from alerts where scope=:s and severity='CRITICAL'
         and acknowledged_at is null
-        and alert_type<>'EXTERNAL_UNPROTECTED'
+        and not(alert_type='EXTERNAL_UNPROTECTED' and (not :isolated or
+                id is not distinct from cast(:external as text)))
+        and not(id is not distinct from cast(:held as text)
+                and account_id is not distinct from :desk and alert_type='EXIT_PENDING')
         and not(id is not distinct from cast(:cleared as text)
                 and alert_type='SPY_SMOKE_HALTED'))"""),
-        dict(n=native, t=now, s=scope, cleared=cleared),
+        dict(
+            n=native,
+            t=now,
+            s=scope,
+            cleared=cleared,
+            held=held_alert,
+            desk=desk,
+            isolated=isolated,
+            external=await external_alert(db, scope, desk) if isolated else None,
+        ),
     )
     if busy:
         raise ValueError("ACTIVE_GRANT_OR_UNRESOLVED_INCIDENT")

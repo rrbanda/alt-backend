@@ -210,7 +210,27 @@ async def resolved_alert(db, row):
         .mappings()
         .all()
     )
-    return digest([row[0], "SPY_HALTED"]) if check_resolution(events, row[-1]) else None
+    from app.services.pilot_incidents import matches
+
+    proofs = (
+        (
+            await db.execute(
+                text("""select event,proof,body from pilot_incident_proofs
+        where ref=:r and issuer='alt_paper_control'"""),
+                {"r": row[0]},
+            )
+        )
+        .mappings()
+        .all()
+    )
+    by_event = {p["event"]: p for p in proofs}
+    remaining = []
+    for event in events:
+        p = by_event.get(event["event"])
+        if p is not None and matches(p, row[0], event, row[-1], row[1]["native"]):
+            continue
+        remaining.append(event)
+    return digest([row[0], "SPY_HALTED"]) if check_resolution(remaining, row[-1]) else None
 
 
 async def terminal(db, scope, desk, native):
