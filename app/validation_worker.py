@@ -85,6 +85,9 @@ async def _request(method, path, *, deadline=None, **kw):
     async with httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=2) as c:
         if deadline is not None and datetime.now(UTC) >= deadline:
             raise ValueError("OPEN_HANDOFF_EXPIRED")
+        entry = method == "POST" and path == "" and kw.get("json", {}).get("side") == "buy"
+        if entry:
+            logging.warning("Paper entry: starting broker HTTP call; acknowledgment unknown")
         res = await c.request(
             method,
             p.PAPER + "/v2/orders" + path,
@@ -94,6 +97,10 @@ async def _request(method, path, *, deadline=None, **kw):
             },
             **kw,
         )
+        if entry:
+            logging.warning(
+                "Paper entry: broker HTTP response %d; reconcile exact ID", res.status_code
+            )
         res.raise_for_status()
 
 

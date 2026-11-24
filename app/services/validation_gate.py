@@ -1,6 +1,7 @@
 """Paper-validation interlock only. No broker transport or legacy gate write."""
 
 import asyncio
+import logging
 from dataclasses import dataclass
 from datetime import timedelta
 from decimal import Decimal
@@ -169,7 +170,12 @@ async def dispatch_once(factory, engine, desk, native, ident, *, sample, send, c
     async with factory.begin() as db:
         cid = await claim(db, desk, native, ident, clock(), book)
     # Never take this branch on restart: claim is already consumed.
-    book = await sample()
+    try:
+        book = await sample()
+    except Exception as exc:
+        logging.warning("Paper entry: final book failed before transport (%s)", type(exc).__name__)
+        raise
+    entered_send = False
     async with engine.connect() as cx:
         try:
             await cx.execute(
@@ -210,7 +216,17 @@ async def dispatch_once(factory, engine, desk, native, ident, *, sample, send, c
                 raise ValueError("VALIDATION_HANDOFF_INVALIDATED")
             preflight(row["terms"]["order"], book, native, now)
             async with asyncio.timeout(3):
+                entered_send = True
                 return await send(cid, row["terms"])
+        except Exception as exc:
+            logging.warning(
+                "Paper entry: %s (%s)",
+                "send callback failed; reconcile exact ID"
+                if entered_send
+                else "final validation failed before transport",
+                type(exc).__name__,
+            )
+            raise
         finally:
             # Discard physical connection (and its session lock), including on
             # cancellation, rather than returning a locked connection to the pool.
