@@ -62,6 +62,9 @@ async def replay(
     unknown_claims=(),
 ):
     """Caller commits even a negative receipt. Serialize evidence for this native account."""
+    await db.execute(
+        text("select pg_advisory_xact_lock(hashtextextended(:k,0))"), {"k": "pv2-replay:" + native}
+    )
     row = (
         (
             await db.execute(
@@ -69,7 +72,7 @@ async def replay(
         SELECT v.*,t.terms,h.handoff_status FROM mechanical_pairs_v2 v
         JOIN paper_validation_tickets t ON t.id=v.original
         JOIN paper_validation_handoff_status h ON h.id=t.id
-        WHERE v.native=:n FOR UPDATE OF v"""),
+        WHERE v.native=:n"""),
                 {"n": native},
             )
         )

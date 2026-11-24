@@ -36,7 +36,7 @@ def window(phase, ctx, at):
             start.date() <= day
             or start.time() != time(9, 30)
             or start.date() not in m.schedule(start.date(), start.date())
-            or not start - timedelta(minutes=5) <= at < start
+            or not start - timedelta(minutes=5) <= at < start - timedelta(minutes=4)
         ):
             raise ValueError("SUCCESSOR_PREFLIGHT_WINDOW_REQUIRED")
     else:
@@ -320,7 +320,7 @@ async def owner_review(db, original):
         .one()
     )
     order = row["new"]
-    window("PREFLIGHT", ctx, paper.stamp(ctx["nextOpening"]) - timedelta(minutes=1))
+    window("PREFLIGHT", ctx, paper.stamp(ctx["nextOpening"]) - timedelta(minutes=5))
     due, cutoff = exact(order)
     start = paper.stamp(ctx["nextOpening"])
     cancel = start.astimezone(m.ET).replace(hour=10, minute=0)
@@ -384,7 +384,24 @@ async def capture(original, phase):
     )
 
 
-async def _capture(original, phase, sessions, reader_factory, clock):
+async def stream_witness(db, native):
+    """Observe the dedicated worker's lock from the unprivileged collector."""
+    label = await db.scalar(
+        text("""with k as (select hashtextextended(:key,0) as i)
+        select a.application_name from pg_locks l join pg_stat_activity a using(pid)
+        cross join k where l.locktype='advisory' and l.mode='ExclusiveLock' and l.granted
+        and l.database=(select oid from pg_database where datname=current_database())
+        and l.objsubid=1 and l.classid::bigint=((i>>32)&4294967295)
+        and l.objid::bigint=(i&4294967295) and a.usename='alt_paper_executor'"""),
+        dict(key="pv2-stream:" + native),
+    )
+    match = re.fullmatch(r"pv2:([a-f0-9]{32}):([1-9][0-9]{0,17})", label or "")
+    if not match:
+        raise ValueError("STREAM_NOT_BOUND")
+    return match[1], int(match[2])
+
+
+async def _capture(original, phase, sessions, reader_factory, clock, *, witness=stream_witness):
     kw = dict(i=original, phase=phase)
     async with sessions.begin() as db:
         if not await db.scalar(
@@ -424,9 +441,9 @@ async def _capture(original, phase, sessions, reader_factory, clock):
         if ctx["epoch"] != 0 or ctx["generation"] != 0 or ctx["handoff"] != "UNKNOWN_IN_FLIGHT":
             raise ValueError("ORIGINAL_NO_LONGER_QUARANTINED")
         if phase == "PREFLIGHT":
-            if not ws.updates.connected or ws.updates.native != ctx["native"]:
-                raise ValueError("STREAM_NOT_BOUND")
-            body.update(boot=dated_trial.BOOT, streamGeneration=ws.updates.generation)
+            async with sessions() as db:
+                boot, gen = await witness(db, ctx["native"])
+            body.update(boot=boot, streamGeneration=gen)
         reader = reader_factory()
         try:
             result = await observe(ctx, phase, reader, clock)
@@ -445,10 +462,8 @@ async def _capture(original, phase, sessions, reader_factory, clock):
             if ctx != await context(db, original, phase):
                 raise ValueError("BINDING_CHANGED")
             if phase == "PREFLIGHT":
-                if (
-                    not ws.updates.connected
-                    or ws.updates.native != ctx["native"]
-                    or body.get("streamGeneration") != ws.updates.generation
+                if (body.get("boot"), body.get("streamGeneration")) != await witness(
+                    db, ctx["native"]
                 ):
                     raise ValueError("STREAM_CHANGED")
                 close_body = await db.scalar(

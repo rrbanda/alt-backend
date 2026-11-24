@@ -15,7 +15,7 @@ from app.services.mechanical_replay import pin_proposal
 
 CLOSE = r.paper.stamp("2026-11-24T16:05:00-05:00")
 NEXT = r.paper.stamp("2026-11-25T09:30:00-05:00")
-PRE = NEXT - timedelta(minutes=4)
+PRE = NEXT - timedelta(minutes=5) + timedelta(seconds=2)
 
 
 class MockPaper:
@@ -163,7 +163,7 @@ async def setup_original(db, monkeypatch, native):
         """insert into paper_validation_tickets(id,scope,desk,activation,generation,terms,
            expires,client_id) values (:i,:s,'desk',:g,0,cast(:t as jsonb),now(),:client)""",
         "insert into standing_probes values(:n,:g,:i)",
-        "insert into paper_validation_epochs values(:s,0)",
+        "insert into paper_validation_epochs values(:s,0) on conflict(scope) do nothing",
     ):
         await db.execute(
             text(query),
@@ -233,10 +233,26 @@ async def set_fixture_db_clock(db, at):
         "original_gap",
         "cancel_fill_race",
         "lost_ioc_ack",
+        "parent_cutoff",
     ],
 )
 async def test_committed_chain_and_restart_with_restricted_login(engine, db, monkeypatch, fault):
     native = str(uuid4())
+    if fault == "paired_exit":
+        from alembic import command
+        from alembic.config import Config
+
+        def original_freeze(cx):
+            cfg = Config("alembic.ini")
+            cfg.attributes["connection"] = cx
+            command.downgrade(cfg, "0042")
+            cx.execute(
+                text("""insert into trading_gates(id,environment,installation_id,gate_status,updated_at)
+                values(1,'paper','local-strategy-shadow','FROZEN','2026-11-21T03:03:05.821536Z')""")
+            )
+            command.upgrade(cfg, "head")
+
+        await (await db.connection()).run_sync(original_freeze)
     old, proposal = await setup_original(db, monkeypatch, native)
     # Unique role on this fixture's localhost-only CREATEDB test cluster.
     role = "receipt_test_" + uuid4().hex
@@ -255,7 +271,12 @@ async def test_committed_chain_and_restart_with_restricted_login(engine, db, mon
     mock = MockPaper(native, monkeypatch)
 
     async def capture(phase):
-        return await r._capture(old, phase, sessions, mock.reader, lambda: mock.at)
+        async def witness(db, n):
+            if not r.ws.updates.connected or r.ws.updates.native != n:
+                raise ValueError("STREAM_NOT_BOUND")
+            return r.dated_trial.BOOT, r.ws.updates.generation
+
+        return await r._capture(old, phase, sessions, mock.reader, lambda: mock.at, witness=witness)
 
     try:
         mock.at = CLOSE - timedelta(microseconds=1)
@@ -286,8 +307,57 @@ async def test_committed_chain_and_restart_with_restricted_login(engine, db, mon
         review = await r.owner_review(db, old)
         assert not review["authorized"] and review["terms"]["cashIncludingFees"] == "200.2"
         assert review["terms"]["closeReceipt"] == close and review["ref"] == digest(review["terms"])
-        exit_cases = ("paired_exit", "original_gap", "cancel_fill_race", "lost_ioc_ack")
-        if fault in ("committed_entry_restart", *exit_cases):
+        exit_cases = (
+            "paired_exit",
+            "original_gap",
+            "cancel_fill_race",
+            "lost_ioc_ack",
+            "parent_cutoff",
+        )
+        if fault == "paired_exit":
+            from scripts.paper_admin import perform
+
+            # Real control login. Roll back role provisioning at the end of
+            # the fixture; the clock defaults alone are test-specific.
+            await db.execute(text("create role alt_paper_control login password 'fixture'"))
+            await db.execute(
+                text("""grant select on accounts,standing_probes,trading_gates,standing_grants,
+                paper_validation_tickets,standing_sleeves,paper_validation_epochs,paper_validation_handoff_status,
+                mechanical_pairs_v2,mechanical_check_claims,mechanical_check_results to alt_paper_control""")
+            )
+            await db.execute(
+                text("grant update(executor_lock) on accounts,trading_gates to alt_paper_control")
+            )
+            await db.execute(
+                text(
+                    "grant insert(successor,ref,terms,close_ref) on mechanical_authority_v2 to alt_paper_control"
+                )
+            )
+            await db.execute(
+                text(
+                    f"alter table mechanical_authority_v2 alter column issued set default timestamptz '{(CLOSE + timedelta(minutes=1)).isoformat()}'"
+                )
+            )
+            await db.commit()
+            control = create_async_engine(
+                engine.url.set(username="alt_paper_control", password="fixture")
+            )
+            try:
+                monkeypatch.setattr(r.settings, "MOMENTUM_STANDING_PAPER", True)
+                async with async_sessionmaker(control).begin() as owner:
+                    result = await perform(
+                        owner,
+                        "approve-successor",
+                        "desk",
+                        501,
+                        original=old,
+                        review_ref=review["ref"],
+                        accept_unknown=True,
+                    )
+                    assert result["acceptedMaximumShares"] == 2
+            finally:
+                await control.dispose()
+        elif fault in ("committed_entry_restart", *exit_cases):
             # Only this fixture's administrator can set historical DB timestamps.
             await db.execute(
                 text("""insert into mechanical_authority_v2
@@ -335,10 +405,13 @@ async def test_committed_chain_and_restart_with_restricted_login(engine, db, mon
 
             ticket = digest(proposal)
             # Fixture role is deliberately not the actual owner-control login.
-            with pytest.raises(ValueError, match="SEPARATE_SUCCESSOR_AUTHORITY_REQUIRED"):
-                await gateway.handoff_check(db, old, ticket, NEXT)
-            monkeypatch.setattr(gateway, "CONTROL", await db.scalar(text("select session_user")))
-            assert not (await gateway.handoff_check(db, old, ticket, NEXT))["eligible"]
+            if fault != "paired_exit":
+                with pytest.raises(ValueError, match="SEPARATE_SUCCESSOR_AUTHORITY_REQUIRED"):
+                    await gateway.handoff_check(db, old, ticket, NEXT)
+                monkeypatch.setattr(
+                    gateway, "CONTROL", await db.scalar(text("select session_user"))
+                )
+            assert (await gateway.handoff_check(db, old, ticket, NEXT))["authorityVerified"]
             client = "pv2-" + ticket[:40]
 
             async def claim(cmd, at):
@@ -357,7 +430,95 @@ async def test_committed_chain_and_restart_with_restricted_login(engine, db, mon
             with pytest.raises(DBAPIError):
                 async with db.begin_nested():
                     await claim(entry, NEXT + timedelta(minutes=1))
-            await claim(entry, NEXT)
+            if fault in exit_cases:
+                import asyncio
+                from app.services import mechanical_successor_entry as entry_gateway
+
+                sent = []
+                mock.at = NEXT
+                await db.execute(
+                    text(
+                        f"alter table mechanical_claims_v2 alter column claimed_at set default timestamptz '{NEXT.isoformat()}'"
+                    )
+                )
+                await db.commit()
+
+                async def sample(_db, ctx, approved, baseline, at):
+                    order = approved["order"] | {
+                        "underwriting": {"validUntil": (at + timedelta(seconds=50)).isoformat()}
+                    }
+                    return order, dict(
+                        native=native,
+                        isOpen=True,
+                        reconciled=True,
+                        protected=True,
+                        streamHealthy=True,
+                        lossPaused=False,
+                        at=at,
+                        quoteAt=at,
+                        occupiedAssets=[],
+                        slots=0,
+                        bid="99.99",
+                        ask="100",
+                        freeAccountCash="40000",
+                        freeSleeveCash="25000",
+                        sleeveEquity="25000",
+                        sectorUsed="0",
+                        openAndReservedRisk="0",
+                    )
+
+                async def send(method, path, **kw):
+                    assert method == "POST" and path == ""
+                    assert kw["json"] == dict(
+                        symbol="AAPL",
+                        side="buy",
+                        qty="1",
+                        type="limit",
+                        order_class="bracket",
+                        limit_price="100",
+                        take_profit={"limit_price": "108"},
+                        stop_loss={"stop_price": "96"},
+                        client_order_id=client,
+                        time_in_force="gtc",
+                        extended_hours=False,
+                    )
+                    async with async_sessionmaker(engine)() as other:
+                        assert (
+                            await other.scalar(
+                                text("select client from mechanical_claims_v2 where kind='ENTRY'")
+                            )
+                            == client
+                        )
+                    sent.append(client)
+                    if fault == "lost_ioc_ack":
+                        raise TimeoutError
+
+                async def guard(*_):
+                    pass
+
+                async def attempt():
+                    await entry_gateway._tick(
+                        old,
+                        ticket,
+                        engine,
+                        mock.reader,
+                        sample,
+                        send,
+                        lambda: NEXT,
+                        guard,
+                        guard,
+                        r.ws.updates,
+                    )
+
+                if fault == "lost_ioc_ack":
+                    with pytest.raises(TimeoutError):
+                        await attempt()
+                    await attempt()
+                else:
+                    await asyncio.gather(attempt(), attempt())
+                assert sent == [client]
+            else:
+                await claim(entry, NEXT)
             await db.commit()
             with pytest.raises(DBAPIError):
                 async with db.begin_nested():
@@ -417,6 +578,11 @@ async def test_committed_chain_and_restart_with_restricted_login(engine, db, mon
     finally:
         await login.dispose()
         await db.rollback()
+        if fault == "paired_exit" and await db.scalar(
+            text("select exists(select 1 from pg_roles where rolname='alt_paper_control')")
+        ):
+            await db.execute(text("drop owned by alt_paper_control"))
+            await db.execute(text("drop role alt_paper_control"))
         await db.execute(text(f"DROP OWNED BY {role}"))
         await db.execute(text(f"DROP ROLE {role}"))
         await db.commit()

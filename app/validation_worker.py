@@ -383,6 +383,9 @@ async def cycle():
                 )
             ).one_or_none()
         if pair:
+            from app.services.mechanical_successor_entry import tick as enter
+
+            await enter(*pair)
             await tick(*pair)
         return
     try:
@@ -501,11 +504,24 @@ async def run():
         async with sessions() as db:
             await verify(db)
 
-    async def loop():
+    async def loop(lease=None):
         from app.services.momentum_incident import flush
 
         while True:
             try:
+                if lease is not None:
+                    from app.services.dated_trial import BOOT
+
+                    label = (
+                        f"pv2:{BOOT}:{ws.updates.generation}"
+                        if ws.updates.connected
+                        and ws.updates.native == s.MOMENTUM_VALIDATION_ACCOUNT_ID
+                        else "pv2:disconnected"
+                    )
+                    await lease.execute(
+                        text("select set_config('application_name',:label,false)"), {"label": label}
+                    )
+                    await lease.commit()
                 await flush(sessions)
                 from app.services import dated_trial
 
@@ -515,7 +531,20 @@ async def run():
                 logging.error("validation reconciliation required: %s", type(e).__name__)
             await ws.updates.wait(2)
 
-    await asyncio.gather(ws.listen(validation=True), loop())
+    if s.PAPER_SUCCESSOR_WORKER:
+        async with engine.connect() as lease:
+            try:
+                if not await lease.scalar(
+                    text("select pg_try_advisory_lock(hashtextextended(:key,0))"),
+                    {"key": "pv2-stream:" + s.MOMENTUM_VALIDATION_ACCOUNT_ID},
+                ):
+                    raise ValueError("SUCCESSOR_WORKER_ALREADY_RUNNING")
+                await lease.commit()
+                await asyncio.gather(ws.listen(validation=True), loop(lease))
+            finally:
+                await lease.invalidate()
+    else:
+        await asyncio.gather(ws.listen(validation=True), loop())
 
 
 if __name__ == "__main__":

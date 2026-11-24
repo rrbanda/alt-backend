@@ -208,6 +208,14 @@ def planned_prices(close, atr14, bid, ask, tick):
     limit = (close * D("1.005") / tick).to_integral_value(rounding=ROUND_FLOOR) * tick
     if ask > limit or (ask - bid) * 2 > (ask + bid) * D(".0015"):
         raise ValueError("PRICE_OR_SPREAD")
+    return bracket_prices(close, atr14, tick)
+
+
+def bracket_prices(close, atr14, tick):
+    """Exact prior-close bracket terms; does not attest to an opening quote."""
+    if any(not x.is_finite() or x <= 0 for x in (close, atr14, tick)):
+        raise ValueError("INVALID_REFERENCE")
+    limit = (close * D("1.005") / tick).to_integral_value(rounding=ROUND_FLOOR) * tick
     distance = 2 * atr14
     if not limit * D(".03") <= distance <= limit * D(".08"):
         raise ValueError("ATR_DISTANCE")
