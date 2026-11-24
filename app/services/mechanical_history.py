@@ -169,7 +169,7 @@ def _aggregate(trials, parents, snap, now, unknown_sells, exits):
                 )
             ):
                 raise ValueError("TRIAL_OPEN_BOOK_CONFLICT")
-        buy, sell, _, fills = execution_book(list(group.values()), snap["activities"])
+        buy, sell, cash_flow, fills = execution_book(list(group.values()), snap["activities"])
         if executions.keys() & fills.keys() or not 0 <= sell <= buy <= 1:
             raise ValueError("TRIAL_FILL_CONFLICT")
         executions.update({k: [ticket, v] for k, v in fills.items()})
@@ -196,11 +196,26 @@ def _aggregate(trials, parents, snap, now, unknown_sells, exits):
             blockers.add("PROTECTION_GAP")
         # Sibling alternatives reserve their maximum leaves, not their sum. An
         # independent, unidentified sell may execute in addition to either sibling.
+        # Release the alternative sibling only after the *entire* bought
+        # share was sold, both cumulative quantities are activity-backed,
+        # and every member of the original bracket is terminal and absent
+        # from the independently fetched open book. Cancel alone never does it.
+        closed = (
+            buy == sell == 1
+            and len(group) == 3
+            and parent["status"] == "filled"
+            and all(
+                r["id"] not in open_orders
+                and r["status"] in {"filled", "canceled", "rejected", "expired"}
+                for r in group.values()
+            )
+            and ticket not in unknown_sells
+        )
         sell_hold = max(
             (
                 D(r["qty"]) - D(r["filled_qty"])
                 for r in legs
-                if r["status"] not in {"filled", "rejected"}
+                if not closed and r["status"] not in {"filled", "rejected"}
             ),
             default=D(0),
         ) + holds.get(ticket, 0)
@@ -225,6 +240,9 @@ def _aggregate(trials, parents, snap, now, unknown_sells, exits):
         lots[ticket] = dict(
             owned=str(owned),
             covered=str(owned if covered else 0),
+            terminalFlat=closed,
+            fillCashFlowUsd=str(cash_flow),
+            realizedGrossUsd=str(cash_flow) if closed else None,
             buyHold=str(leaves),
             sellHold=str(sell_hold),
             cashHold=str(leaves * limit + fee),
