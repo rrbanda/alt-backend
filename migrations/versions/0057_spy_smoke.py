@@ -32,8 +32,8 @@ def upgrade():
           then raise exception 'Bound smoke intent required'; end if;
           update public.trading_gates set gate_status='FROZEN',updated_at=clock_timestamp(),
              updated_by='spy-smoke-incident' where id=1 and environment='paper' and installation_id='local-strategy-shadow'
-             and gate_status='FROZEN' and exists(select 1 from public.paper_validation_epochs
-                where scope='paper:local-strategy-shadow' and generation=0);
+             and (gate_status<>'FROZEN' or exists(select 1 from public.paper_validation_epochs
+                where scope='paper:local-strategy-shadow' and generation=0));
         end if;
         return null; end $$""")
     op.execute("revoke all on function spy_incident_stop() from public")

@@ -24,7 +24,6 @@ from app.services.standing_worker_identity import verify
 from app.services.validation_book import account_sample, no_competing_reservations
 from app.validation_worker import enabled, request
 
-DAY = "2026-11-24"
 now = lambda: datetime.now(UTC)
 terminal = {"filled", "expired", "canceled", "rejected"}
 
@@ -68,7 +67,26 @@ async def validate(db, desk, n):
         or D(book["availableCash"]) < 1001 + D(order["limit"]) + D(order["feeBound"])
     ):
         raise ValueError("SMOKE_BOOK_OR_RESERVE_CHANGED")
-    if await p.read("/orders", dict(status="all", after=DAY + "T05:00:00Z", limit=500), shape=list):
+    clk = await p.read("/clock")
+    local = p.stamp(clk["timestamp"]).astimezone(ET)
+    day = local.date().isoformat()
+    cal = await p.read("/calendar", dict(start=day, end=day), shape=list)
+    if len(cal) != 1 or cal[0]["date"] != day:
+        raise ValueError("BROKER_SESSION_UNCONFIRMED")
+    opening, closing = [
+        datetime.fromisoformat(day + "T" + cal[0][k]).replace(tzinfo=ET) for k in ("open", "close")
+    ]
+    if not opening <= local < closing or closing != p.stamp(clk["next_close"]):
+        raise ValueError("BROKER_SESSION_UNCONFIRMED")
+    if await p.read(
+        "/orders",
+        dict(
+            status="all",
+            after=local.replace(hour=0, minute=0, second=0, microsecond=0).isoformat(),
+            limit=500,
+        ),
+        shape=list,
+    ):
         raise ValueError("SESSION_ORDER_HISTORY_CHANGED")
     asset = await p.read("/assets/SPY")
     if (
@@ -78,14 +96,14 @@ async def validate(db, desk, n):
         or asset["tradable"] is not True
     ):
         raise ValueError("ASSET_CHANGED")
-    clk = await p.read("/clock")
     q = await p.read("/stocks/SPY/quotes/latest", dict(feed="iex"), market=True)
     at = now()
     v = q["quote"]
     bid, ask = D(str(v["bp"])), D(str(v["ap"]))
     if (
         not clk["is_open"]
-        or at.astimezone(ET).date().isoformat() != DAY
+        or at.astimezone(ET).date() != local.date()
+        or not opening <= p.stamp(v["t"]) < closing
         or not timedelta(0) <= at - p.stamp(clk["timestamp"]) <= timedelta(seconds=5)
         or p.stamp(clk["next_close"]) - at < timedelta(minutes=5)
         or q["symbol"] != "SPY"
@@ -138,13 +156,14 @@ async def terms(db, desk):
         orderClass="bracket",
         tif="gtc",
         quoteAt=q.isoformat(),
+        session=q.astimezone(ET).date().isoformat(),
         expires=min(now() + timedelta(minutes=5), close - timedelta(minutes=5)).isoformat(),
         cash=book["bookedCash"],
     )
 
 
 async def check(db, b):
-    old, asset, ask, book, q, _ = await validate(db, b["desk"], b["native"])
+    old, asset, ask, book, q, close = await validate(db, b["desk"], b["native"])
     px, stop, target = map(D, (b["limit"], b["stop"], b["target"]))
     if (
         old != b["original"]
@@ -152,6 +171,10 @@ async def check(db, b):
         or b["scope"] != s.gate_scope
         or b["native"] != s.MOMENTUM_VALIDATION_ACCOUNT_ID
         or b["image"] != s.PAPER_EXECUTOR_IMAGE
+        or not b["session"]
+        == q.astimezone(ET).date().isoformat()
+        == p.stamp(b["quoteAt"]).astimezone(ET).date().isoformat()
+        or p.stamp(b["expires"]) > close - timedelta(minutes=5)
         or b["profile"] != "SPY_SINGLE_NATIVE_V1"
         or b["symbol"] != "SPY"
         or b["qty"] != 1
@@ -274,7 +297,7 @@ def observation(b, cid, parent, book):
     elif (
         not buy
         and valid
-        and parent["status"] == "new"
+        and parent["status"] in {"new", "accepted", "accepted_for_bidding", "pending_new"}
         and parent["id"] in working
         and all(k["status"] == "held" for k in kids)
     ):
