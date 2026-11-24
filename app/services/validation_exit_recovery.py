@@ -14,7 +14,7 @@ from app.config import settings
 from app.database import async_session_factory as sessions
 from app.database import engine
 from app.research.decisions import digest
-from app.services.fill_evidence import observed_fills
+from app.services.mechanical_history import execution_book
 from app.services.momentum_pnl import settlement
 from app.services.validation_book import account_sample
 from app.services.validation_order_read import lookup
@@ -182,12 +182,10 @@ def classify(t, parent, snap, claims, native, clock, q, trade, now):
     ids = {str(UUID(r["id"])) for r in orders}
     if len(ids) != len(orders):
         raise ValueError("DUPLICATE_NATIVE_ID")
-    owned = sum(D(r["qty"]) for r in snap["positions"] if r["asset_id"] == b["asset"])
+    inventory = sum(D(r["qty"]) for r in snap["positions"] if r["asset_id"] == b["asset"])
     open_ids = {
         r["id"] for r in snap["orders"] if r["asset_id"] == b["asset"] or r["symbol"] == b["symbol"]
     }
-    fills = {}
-    gross = D(0)
     for r in orders:
         if (
             r["symbol"] != b["symbol"]
@@ -201,23 +199,11 @@ def classify(t, parent, snap, claims, native, clock, q, trade, now):
             r["status"] in {"held", "new", "rejected"} and D(r["filled_qty"]) != 0
         ):
             raise ValueError("CONFLICTING_NATIVE_STATUS")
-        records = [
-            f
-            for f in snap["activities"]
-            if f.get("order_id") == r["id"] and f["activity_type"] == "FILL"
-        ]
-        if D(r["filled_qty"]) or records:
-            if observed_fills(r, records)[-1]:
-                raise ValueError("FILL_HISTORY_INCOMPLETE")
-            for f in records:
-                if f["id"] in fills:
-                    raise ValueError("DUPLICATE_FILL")
-                fills[f["id"]] = digest([r["id"], f["qty"], f["price"], f["transaction_time"]])
-                gross += D(f["qty"]) * D(f["price"]) * (1 if f["side"] == "sell" else -1)
-    bought = D(parent["filled_qty"])
-    sold = sum(D(r["filled_qty"]) for r in orders[1:])
+    bought, sold, gross, fills = execution_book(orders, snap["activities"])
+    owned = bought - sold
     if (
-        owned != bought - sold
+        owned < 0
+        or inventory != owned
         or open_ids - ids
         or any(
             f["symbol"] == b["symbol"]
@@ -513,7 +499,6 @@ async def timed(t, *, read_sample=sample, clock=lambda: datetime.now(UTC)):
         if not await mark(t, cmd, key=ref(i, k)):
             return
         # A competing process now sees a consumed claim and does lookup only.
-        data = await read_sample(t, claims)
         async with engine.connect() as cx:
             try:
                 await cx.execute(
@@ -521,6 +506,16 @@ async def timed(t, *, read_sample=sample, clock=lambda: datetime.now(UTC)):
                     dict(s=settings.gate_scope),
                 )
                 await cx.commit()
+                # Legacy scope lock first (also used by stop/cancel); canonical
+                # native-account/asset lock second. Session locks survive commits
+                # and are released together by invalidating this connection.
+                await cx.execute(
+                    text("select pg_advisory_lock(hashtextextended(:key,0))"),
+                    dict(key=f"pv-exit:{UUID(t['native'])}:{UUID(b['asset'])}"),
+                )
+                await cx.commit()
+                async with asyncio.timeout(5):
+                    data = await read_sample(t, claims)
                 row = (
                     (
                         await cx.execute(
