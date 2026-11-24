@@ -75,7 +75,7 @@ async def authority(db, ctx, close):
 
 
 async def handoff_check(db, original, ticket, now):
-    """Check scoped prerequisites under lock. Never emit a broker command."""
+    """Verify the authority chain. Broker book checks still precede the claim."""
     ctx = await checks.context(db, original, "PREFLIGHT")
     if ticket != ctx["successor"]:
         raise ValueError("SUCCESSOR_TICKET_REQUIRED")
@@ -86,8 +86,7 @@ async def handoff_check(db, original, ticket, now):
         ticket=ticket,
         grant=grant,
         preflight=pre,
-        eligible=False,
-        reason="MULTI_WRITER_HANDOFF_UNQUALIFIED",
+        authorityVerified=True,
     )
 
 
@@ -160,6 +159,13 @@ async def _recover(original, successor, sessions, reader_factory, clock, *, insp
                     ticket=successor,
                     grant=row["ref"],
                     preflight=row["preflight"],
+                )
+            elif row["kind"] == "CANCEL_PARENT":
+                valid &= cmd == dict(
+                    kind="CANCEL_PARENT",
+                    ticket=successor,
+                    parent=cmd.get("parent"),
+                    client="vx-" + ref(successor, "CANCEL_PARENT")[:40],
                 )
             else:
                 history[successor][row["kind"]] = cmd

@@ -20,6 +20,7 @@ from app.services.standing_grant import pinned
 from app.services.standing_probe import ioc_price
 from app.services.standing_worker_identity import verify
 from app.services.validation_exit_recovery import action, exact
+from app.services.validation_exit_recovery import ref
 from app.services.validation_timed_exit import next_action
 
 
@@ -127,6 +128,57 @@ async def _tick(
                 if data["rows"][0]["terms"].get("release") != settings.PAPER_EXECUTOR_IMAGE:
                     return result
                 if not stream.connected or stream.native != ctx["native"]:
+                    return result
+                parent = data["parents"].get(successor)
+                if (
+                    parent
+                    and clock() >= p.stamp(proposal["order"]["cancelAt"])
+                    and parent.get("client_order_id") == ctx["successorClient"]
+                    and parent.get("status") == "new"
+                    and D(parent["filled_qty"]) == 0
+                    and set(result["receipt"]["blockers"])
+                    <= {"PARENT_OBSERVED", "ORIGINAL_IDENTIFIED", "EXECUTION_OBSERVED"}
+                    and result["receipt"].get("cashReconciled")
+                    and not data["history"][successor]
+                    and parent["id"] in data["snap"]["openOrderIds"]
+                    and len(parent.get("legs") or []) == 2
+                    and all(
+                        k["status"] == "held" and D(k["filled_qty"]) == 0 for k in parent["legs"]
+                    )
+                    and any(r["kind"] == "ENTRY" for r in data["rows"])
+                    and not any(r["kind"] == "CANCEL_PARENT" for r in data["rows"])
+                ):
+                    oid = str(UUID(parent["id"]))
+                    cmd = dict(
+                        kind="CANCEL_PARENT",
+                        ticket=successor,
+                        parent=oid,
+                        client="vx-" + ref(successor, "CANCEL_PARENT")[:40],
+                    )
+                    won = await db.scalar(
+                        text("""insert into mechanical_claims_v2(successor,kind,client,command,preflight)
+                        values(:s,'CANCEL_PARENT',:c,cast(:cmd as jsonb),:p) on conflict do nothing returning successor"""),
+                        dict(
+                            s=successor,
+                            c=cmd["client"],
+                            cmd=json.dumps(cmd),
+                            p=data["rows"][0]["preflight"],
+                        ),
+                    )
+                    # Persist the claim before transport. The successful path
+                    # remains serialized by the physical connection's locks.
+                    await db.commit()
+                    if won:
+                        latest = await market("/orders/" + oid, dict(nested="true"))
+                        deadline = data["snap"]["start"] + timedelta(seconds=5)
+                        if (
+                            latest == parent
+                            and clock() < deadline
+                            and stream.connected
+                            and stream.native == ctx["native"]
+                            and stream.generation == gen
+                        ):
+                            await send("DELETE", "/" + oid, deadline=deadline)
                     return result
                 if not exact(proposal["order"])[0] <= clock() < exact(proposal["order"])[1]:
                     return result

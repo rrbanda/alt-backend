@@ -80,9 +80,7 @@ Empty, private successor consent/revocation and one-shot command tables link
 an entry to its own client, grant, verified close, preflight and DB-clock entry
 window. Each exit claim requires its predecessor. `stage_authority` is an
 internal control-only transaction: it rechecks the existing pinned account,
-the close, review digest and future window. No host action, worker invocation
-or new DB privileges are installed. `handoff_check` returns `eligible=False`
-even for an otherwise consistent authority/receipt chain.
+the close, review digest and future window. The 0056 successor installation adds the local owner action and opt-in worker. `handoff_check` verifies authority only; fresh broker checks and a committed single-use intent are still required.
 
 `mechanical_gateway.recover` uses the scope and native account/asset fence,
 reads committed intent history, and looks up the two parents and exact claimed
@@ -94,32 +92,29 @@ cancel/expiry does not release potential late sells. For example, one original
 pair, an expired IOC and one recovery OCO can still reserve three potential
 sells; one share held cannot justify reporting that as fully protected.
 
-## What still prevents admission
+## Single-use entry release (0056)
 
-1. No actual broker or deployment qualification of the GET adapter, receipt
-   principal, or close/preflight pair. Collection needs an isolated, directly
-   authenticated `alt_paper_receipts` login with narrow column-level inserts,
-   no mutable evidence/authority privileges and Paper-only GET egress. Never
-   import a later account snapshot as the original close. Preflight requires
-   a live stream; production isolation must bind the collector's boot/stream
-   to the final gateway without granting that gateway receipt-writing rights.
-   `eligible` remains false even for a consistent chain.
-2. No separately authenticated host action or actual successor consent exists.
-   The implementation needs a reviewed way to bind advance consent to bounded
-   terms before the next opening quote is available; a fixture's prospective
-   exact limit is not evidence of tomorrow's executable quote. The November
-   24 grant cannot be reused. No account alert is waived.
-3. There is no v2 transmit path or automatic claim writer.
-   The existing timed exit now obtains the legacy scope lock then a native
-   account/asset lock and repeats its bounded independent book read inside
-   both. A future v2 gateway must use the same lock order, positively exclude
-   stale writers and recheck adverse evidence and reservations inside the final
-   handoff fence. Certify finality for prior sells, live quote/IOC pricing,
-   fresh capacity, time boundaries and committed-claim/crash behavior before
-   any replacement quantity can be sold. The ledger supports original bracket,
-   one timed IOC and its linked recovery OCO; other exit forms fail closed.
-4. Before activation, qualify mixed-version executor exclusion, stop/epoch and
-   stream changes, crashes immediately before/after each handoff, exact
-   provider evidence, restricted principals and independently restarted
-   reconcilers in a disposable deployment. Fixture results do not establish
-   broker behavior, original transmission, or readiness.
+Only after an independently verified close may the local control process pin a
+next-session proposal. `prepare_successor_review` derives the exact bracket
+from the prior close and ATR; it cannot issue a grant. The review digest binds
+both tickets, the account, image, date, reserve for two possible fills and
+KEEP_ORIGINAL_EXIT_TERMS. Only the explicit host `approve-successor` action
+accepting that uncertainty can commit the grant. Never run it during install.
+
+The receipt collector starts with the owner action and waits for the dated
+09:25 minute. It records the executor's PostgreSQL lock owner, boot and stream
+generation via a separate login. At 09:30 the worker checks the grant and
+receipt chain, holds the shared scope and asset locks, verifies both exact IDs,
+rebuilds current terms, reserves the original possible share, and validates
+cash, clock and quote. Only the stack frame that commits ENTRY may send. A
+lost ACK, restart, or consumed claim never repeats the POST. At cutoff only
+an independently rechecked, wholly unfilled successor parent may be canceled;
+a cancellation request does not prove a terminal result. Mark-to-market races,
+missing evidence, incomplete protection or mismatched terms can forfeit the trial.
+The critical incident and unknown sell holds still block further exposure.
+
+Provision `scripts/successor_acl.sql` only on an account-bound installation
+with the original restricted control, receipt and executor roles in place.
+Keep worker and preflight containers stopped until human approval. Qualification
+requires the real close receipt and next-session preflight at their actual
+times. Fixture passes do not establish a broker fill or protection.

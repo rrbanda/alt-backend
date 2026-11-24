@@ -15,14 +15,65 @@ from app.services import standing_grant as g
 from app.services.validation_book import account_sample
 
 
-async def perform(db, command, desk, uid, scope=None, entry_time="09:45"):
+async def perform(
+    db,
+    command,
+    desk,
+    uid,
+    scope=None,
+    entry_time="09:45",
+    *,
+    original=None,
+    review_ref=None,
+    accept_unknown=False,
+):
     await g.require_control_login(db)
     user = User(settings.OWNER_SUBJECT, None, settings.gate_scope)
     if command == "stop-paper":
         return await freeze_entries(user, db)
     native = settings.MOMENTUM_VALIDATION_ACCOUNT_ID
+    if command == "approve-successor":
+        from app.services import mechanical_gateway as gateway
+        import re
+
+        if (
+            not accept_unknown
+            or scope is not None
+            or entry_time != "09:45"
+            or not all(
+                isinstance(k, str) and re.fullmatch("[0-9a-f]{64}", k)
+                for k in (original, review_ref)
+            )
+        ):
+            raise ValueError("EXPLICIT_SUCCESSOR_REVIEW_REQUIRED")
+        ctx = await gateway.checks.context(db, original, "PREFLIGHT")
+        if ctx["desk"] != desk or ctx["native"] != native:
+            raise ValueError("SUCCESSOR_OWNER_BINDING_CHANGED")
+        grant = await gateway.stage_authority(db, original, review_ref)
+        return dict(
+            successorGrant=grant,
+            accountEnding=native[-4:],
+            originalExitAuthority="KEEP_ORIGINAL_EXIT_TERMS",
+            session=ctx["nextOpening"],
+            acceptedMaximumShares=2,
+        )
     if command == "pause-entries":
         await g.pinned(db, user.scope, desk, native, lock=True)
+        await db.execute(
+            text("select pg_advisory_xact_lock(hashtextextended(:k,0))"),
+            {"k": "pv-submit:" + user.scope},
+        )
+        # Older control installations have no successor privileges and cannot
+        # issue a successor. Install revocation access together with issuance.
+        if await db.scalar(
+            text("select has_any_column_privilege('mechanical_authority_v2','INSERT')")
+        ):
+            await db.execute(
+                text("""insert into mechanical_revocations_v2(successor)
+                select a.successor from mechanical_authority_v2 a join mechanical_pairs_v2 v
+                using(successor) where v.native=:n on conflict do nothing"""),
+                {"n": native},
+            )
         ref = await db.scalar(
             text("""select id from standing_grants where scope=:s and desk=:d and
             native=:n and disabled_at is null and (expires is null or expires>now())
@@ -75,17 +126,36 @@ async def perform(db, command, desk, uid, scope=None, entry_time="09:45"):
 
 async def main(args):
     async with async_session_factory.begin() as db:
-        return await perform(db, args.command, args.desk, args.uid, args.scope, args.entry_time)
+        return await perform(
+            db,
+            args.command,
+            args.desk,
+            args.uid,
+            args.scope,
+            args.entry_time,
+            original=args.original,
+            review_ref=args.review_ref,
+            accept_unknown=args.accept_original_unknown,
+        )
 
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument(
         "command",
-        choices=("activate-paper", "approve-nov24-mechanical", "pause-entries", "stop-paper"),
+        choices=(
+            "activate-paper",
+            "approve-nov24-mechanical",
+            "approve-successor",
+            "pause-entries",
+            "stop-paper",
+        ),
     )
     p.add_argument("--entry-time", choices=("09:30", "09:45"), default="09:45")
     p.add_argument("--scope", choices=("mechanical", "swing"))
     p.add_argument("--desk", required=True)
     p.add_argument("--uid", type=int, required=True)
+    p.add_argument("--original")
+    p.add_argument("--review-ref")
+    p.add_argument("--accept-original-unknown", action="store_true")
     print(asyncio.run(main(p.parse_args())))
