@@ -6,6 +6,8 @@ import json
 import re
 from datetime import UTC, datetime
 
+import httpx
+from fastapi import HTTPException
 from sqlalchemy import text
 
 from app.config import settings
@@ -14,6 +16,17 @@ from app.research.decisions import digest
 from app.services import pilot_pending as pending
 from app.services import standing_grant as grant
 from app.services.auto_ranked_pilot import VERSION
+from app.services.pilot_incidents import witness
+
+
+def unavailable(exc):
+    return (
+        isinstance(exc, (httpx.TransportError, TimeoutError))
+        or isinstance(exc, HTTPException)
+        and exc.detail == {"error": "ALPACA_READ_TRANSPORT_UNAVAILABLE"}
+        or isinstance(exc, ValueError)
+        and str(exc) in ("PAPER_GET_UNVERIFIED", "BROKER_WITNESS_STALE")
+    )
 
 
 async def recovery_ref(db, args):
@@ -36,6 +49,17 @@ async def recovery_ref(db, args):
     if len(refs) > 1:
         raise ValueError("AMBIGUOUS_RECOVERY_GRANT")
     return refs[0] if refs else None
+
+
+async def retry_witness(db, args, desk):
+    for delay in (0, 1, 2):
+        if delay:
+            await asyncio.sleep(delay)
+        try:
+            return await witness(db, args["s"], desk, args["n"])
+        except (ValueError, HTTPException, httpx.TransportError, TimeoutError) as exc:
+            if delay == 2 or not unavailable(exc):
+                raise
 
 
 async def step(desk):
@@ -79,28 +103,24 @@ async def step(desk):
     ref = refs[0]
     try:
         state = await pending.activate(ref)
-    except ValueError as exc:
+    except (ValueError, HTTPException, httpx.TransportError, TimeoutError) as exc:
         reason = str(exc)
         if reason == "SPY_TERMINAL_CASH_RECONCILIATION_REQUIRED":
-            # A historic protected read can explain why we are waiting, never
-            # qualify the book. A later read failure takes precedence.
-            async with async_session_factory() as db:
-                waiting = await db.scalar(
-                    text("""select exists(select 1 from spy_smoke_approval a
-                    join lateral (select body,at from spy_smoke_events where ref=a.ref
-                        and event like 'READ:%' order by at desc limit 1) r on true
-                    where a.native=:n and a.body->>'scope'=:s and a.body->>'desk'=:d
-                    and a.issuer='alt_paper_control' and r.body->>'state'='PROTECTED'
-                    and r.body->'cashTied'='true'::jsonb
-                    and r.body->>'owned'='1' and not exists(select 1 from spy_smoke_events i
-                        where i.ref=a.ref and i.at>=r.at
-                        and (i.event='HALT' or i.event like 'INCIDENT:%')))"""),
-                    args,
-                )
-            if waiting:
-                return {"state": "WAITING_FOR_SPY_EXIT", "reason": reason, "ref": ref}
+            try:
+                async with async_session_factory() as db:
+                    w = await retry_witness(db, args, desk)
+                    from app.services.auto_ranked_pilot import resolved_alert
+
+                    await resolved_alert(db, (w["ref"], {"native": w["native"]}, w["observation"]))
+                if w["observation"]["state"] == "PROTECTED":
+                    return {"state": "WAITING_FOR_SPY_EXIT", "checkedAt": w["end"], "ref": ref}
+            except (ValueError, HTTPException, httpx.TransportError, TimeoutError) as read:
+                exc = read
+                reason = str(read)
+        if unavailable(exc):
+            return {"state": "WAITING_FOR_BROKER_VERIFICATION", "ref": ref}
         return {
-            "state": "INCIDENT",
+            "state": "BLOCKED_UNRESOLVED_INCIDENT",
             "reason": reason
             if re.fullmatch("[A-Z0-9_]{1,100}", reason)
             else "QUALIFICATION_FAILED",
