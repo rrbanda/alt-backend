@@ -105,7 +105,20 @@ async def test_pending_is_not_executable_and_is_single_use(engine, db, monkeypat
                         issued,
                         host_uid=501,
                     )
-            ref = await pending.accept(d, body, issued, host_uid=501)
+            assert await d.scalar(text("select count(*) from pilot_pending_consents")) == 0
+            if local:
+                from scripts.paper_admin import perform
+
+                with pytest.raises(ValueError, match="EXACT_LOCAL_REVIEW_REQUIRED"):
+                    await perform(
+                        d, "accept-local-review", desk, 501, local_review=body, review_ref="0" * 64
+                    )
+                result = await perform(
+                    d, "accept-local-review", desk, 501, local_review=body, review_ref=digest(body)
+                )
+                ref = result["pendingConsent"]
+            else:
+                ref = await pending.accept(d, body, issued, host_uid=501)
             assert ref == digest(body)
         assert await db.scalar(text("select count(*) from pilot_pending_consents")) == 1
         assert await db.scalar(text("select count(*) from standing_grants")) == 0

@@ -2,6 +2,8 @@
 
 import argparse
 import asyncio
+import json
+import sys
 from datetime import UTC, datetime
 
 from sqlalchemy import text
@@ -26,20 +28,31 @@ async def perform(
     original=None,
     review_ref=None,
     accept_unknown=False,
+    local_review=None,
 ):
     await g.require_control_login(db)
     user = User(settings.OWNER_SUBJECT, None, settings.gate_scope)
     if command == "stop-paper":
         return await freeze_entries(user, db)
     native = settings.MOMENTUM_VALIDATION_ACCOUNT_ID
-    if command == "enable-auto-paper":
-        import json
+    if command in ("enable-auto-paper", "accept-local-review"):
         from pathlib import Path
         from app.services import pilot_pending as pending
 
         if scope is not None or entry_time != "09:45":
             raise ValueError("FIXED_RANKED_PILOT_REQUIRED")
-        body = json.loads(Path("/pilot-signed-policy").read_bytes())
+        if command == "accept-local-review":
+            body = local_review
+            if (
+                not isinstance(body, dict)
+                or body.get("ownerConsent") != pending.LOCAL
+                or digest(body) != review_ref
+            ):
+                raise ValueError("EXACT_LOCAL_REVIEW_REQUIRED")
+        else:
+            body = json.loads(Path("/pilot-signed-policy").read_bytes())
+            if body.get("ownerConsent") == pending.LOCAL:
+                raise ValueError("EXPLICIT_LOCAL_ACTION_REQUIRED")
         if body.get("desk") != desk or body.get("account") != native:
             raise ValueError("SIGNED_POLICY_BINDING_CHANGED")
         ref = await pending.accept(db, body, datetime.now(UTC), host_uid=uid)
@@ -197,6 +210,7 @@ async def main(args):
             original=args.original,
             review_ref=args.review_ref,
             accept_unknown=args.accept_original_unknown,
+            local_review=json.load(sys.stdin) if args.command == "accept-local-review" else None,
         )
 
 
@@ -207,6 +221,7 @@ if __name__ == "__main__":
         choices=(
             "activate-paper",
             "enable-auto-paper",
+            "accept-local-review",
             "approve-nov24-mechanical",
             "approve-successor",
             "pause-entries",
@@ -220,4 +235,7 @@ if __name__ == "__main__":
     p.add_argument("--original")
     p.add_argument("--review-ref")
     p.add_argument("--accept-original-unknown", action="store_true")
-    print(asyncio.run(main(p.parse_args())))
+    p.add_argument("--json", action="store_true")
+    args = p.parse_args()
+    result = asyncio.run(main(args))
+    print(json.dumps(result, default=str) if args.json else result)

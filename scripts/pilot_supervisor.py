@@ -10,7 +10,7 @@ WORKER = "alpharadar-ranked-paper-worker"
 WORKER_CMD = ["python", "-B", "-m", "scripts.ranked_pilot_worker"]
 
 
-def supervise(cfg, bound, podman):
+def pinned_worker(cfg, bound, podman):
     desk, native = bound
     image = cfg["image"]
     if (
@@ -29,6 +29,13 @@ def supervise(cfg, bound, podman):
         or json.loads(podman("inspect", ident, "--format", "{{json .Config.Cmd}}")) != WORKER_CMD
     ):
         raise ValueError("AUTO_PAPER_RELEASE_CHANGED")
+    return ident
+
+
+def supervise(cfg, bound, podman):
+    ident = pinned_worker(cfg, bound, podman)
+    desk, native = bound
+    image = cfg["image"]
     result = json.loads(
         podman(
             "run",
