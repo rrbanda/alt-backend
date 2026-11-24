@@ -74,6 +74,26 @@ the one-minute window, the original stop epoch and absence of a pair latch.
 `owner_review` renders release-pinned, ticket-specific terms and two-share
 fee-adjusted exposure only after a verified close. It issues no grant.
 
+## Restart and successor claims (0055)
+
+Empty, private successor consent/revocation and one-shot command tables link
+an entry to its own client, grant, verified close, preflight and DB-clock entry
+window. Each exit claim requires its predecessor. `stage_authority` is an
+internal control-only transaction: it rechecks the existing pinned account,
+the close, review digest and future window. No host action, worker invocation
+or new DB privileges are installed. `handoff_check` returns `eligible=False`
+even for an otherwise consistent authority/receipt chain.
+
+`mechanical_gateway.recover` uses the scope and native account/asset fence,
+reads committed intent history, and looks up the two parents and exact claimed
+exit clients using GET only. Reconciliation can continue after expiry. Nested
+OCO target and stop are a pair, separate from the original siblings and IOC.
+A corroborated sell reduces only that ticket's lot. Exact not-found after an
+entry or sell claim is unresolved; no second attempt is emitted. A confirmed
+cancel/expiry does not release potential late sells. For example, one original
+pair, an expired IOC and one recovery OCO can still reserve three potential
+sells; one share held cannot justify reporting that as fully protected.
+
 ## What still prevents admission
 
 1. No actual broker or deployment qualification of the GET adapter, receipt
@@ -84,17 +104,20 @@ fee-adjusted exposure only after a verified close. It issues no grant.
    a live stream; production isolation must bind the collector's boot/stream
    to the final gateway without granting that gateway receipt-writing rights.
    `eligible` remains false even for a consistent chain.
-2. No local owner grant binds both IDs, accepted uncertainty, worst-case two
-   shares, release, session, deadlines, stream generation, stop epoch and exit
-   window. The November 24 grant cannot be reused. No account alert is waived.
-3. No v2 gateway owns a committed entry or per-ticket successor exit intent.
+2. No separately authenticated host action or actual successor consent exists.
+   The implementation needs a reviewed way to bind advance consent to bounded
+   terms before the next opening quote is available; a fixture's prospective
+   exact limit is not evidence of tomorrow's executable quote. The November
+   24 grant cannot be reused. No account alert is waived.
+3. There is no v2 transmit path or automatic claim writer.
    The existing timed exit now obtains the legacy scope lock then a native
    account/asset lock and repeats its bounded independent book read inside
    both. A future v2 gateway must use the same lock order, positively exclude
    stale writers and recheck adverse evidence and reservations inside the final
-   handoff fence. Confirm IOC/recovery lineage, cancel/late-sell and ambiguous
-   ACK behavior before any quantity can be sold. The private ledger currently
-   accepts original bracket lineage only; other native exits fail closed.
+   handoff fence. Certify finality for prior sells, live quote/IOC pricing,
+   fresh capacity, time boundaries and committed-claim/crash behavior before
+   any replacement quantity can be sold. The ledger supports original bracket,
+   one timed IOC and its linked recovery OCO; other exit forms fail closed.
 4. Before activation, qualify mixed-version executor exclusion, stop/epoch and
    stream changes, crashes immediately before/after each handoff, exact
    provider evidence, restricted principals and independently restarted

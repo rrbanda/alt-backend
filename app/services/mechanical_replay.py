@@ -48,7 +48,19 @@ def check_capacity(original, successor_order, book, native, now):
     preflight(successor_order, adjusted, native, now)
 
 
-async def replay(db, native, parents, snap, now, *, unknown_sells=frozenset(), entry_book=None):
+async def replay(
+    db,
+    native,
+    parents,
+    snap,
+    now,
+    *,
+    unknown_sells=frozenset(),
+    entry_book=None,
+    exits=None,
+    recovery_errors=(),
+    unknown_claims=(),
+):
     """Caller commits even a negative receipt. Serialize evidence for this native account."""
     row = (
         (
@@ -79,6 +91,10 @@ async def replay(db, native, parents, snap, now, *, unknown_sells=frozenset(), e
         .one_or_none()
     )
     pending = set(prior["receipt"]["unknownSells"] if prior else ()) | set(unknown_sells)
+    prior_claims = prior["receipt"].get("unknownSellClaims", []) if prior else []
+    claims = {tuple(v) for v in prior_claims} | set(unknown_claims)
+    pending.update(t for t, _ in claims)
+    holds = {t: max(1, sum(i == t for i, _ in claims)) for t in pending}
     try:
         if (
             digest(terms) != old
@@ -100,7 +116,8 @@ async def replay(db, native, parents, snap, now, *, unknown_sells=frozenset(), e
             parents,
             snap,
             now,
-            unknown_sells=pending,
+            unknown_sells=holds,
+            exits=exits,
         )
         # A disappearing execution, changed role or replacement parent cannot wash
         # away an earlier observation on restart, even if the book balances.
@@ -121,7 +138,9 @@ async def replay(db, native, parents, snap, now, *, unknown_sells=frozenset(), e
         # an incident, never an exception that would roll the latch back.
         result = {k: prior["receipt"].get(k, {}) if prior else {} for k in ("orders", "executions")}
         result["blockers"] = [str(exc) if isinstance(exc, ValueError) else "BOOK_UNVERIFIED"]
+    result["blockers"].extend(recovery_errors)
     result["unknownSells"] = sorted(pending)
+    result["unknownSellClaims"] = sorted(claims)
     blocked = bool(result["blockers"] or prior and prior["blocked"])
     await db.execute(
         text("""
@@ -134,6 +153,5 @@ async def replay(db, native, parents, snap, now, *, unknown_sells=frozenset(), e
             blocked=blocked,
         ),
     )
-    # No authenticated after-close, current preflight or separately approved grant
-    # adapter exists for v2. A clean replay is not an eligible trade.
+    # A clean replay is not authority to enter.
     return dict(receipt=result, latched=blocked, eligible=False)
