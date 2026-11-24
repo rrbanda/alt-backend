@@ -48,6 +48,7 @@ def policy(
     dated_image=None,
     ranked_pilot=False,
     legacy_pilot=False,
+    pilot_epoch=None,
 ):
     from app.services.aapl_public_reserve import ACCEPT
 
@@ -129,11 +130,13 @@ def policy(
             | {"aggregateRisk": pilot.CAPS["riskPerTrade"]},
         )
         if not legacy_pilot:
+            if type(pilot_epoch) is not int or pilot_epoch < 0:
+                raise ValueError("PILOT_EPOCH_REQUIRED")
             for key in ("mechanical", "mechanicalReferenceException", "mechanicalGate"):
                 del body[key]
             body.update(
                 pilotPolicy=pilot.POLICY,
-                generation=1,
+                generation=pilot_epoch,
                 procedureScope="swing",
                 commissioning="SPY_PROTECTED_TO_CASH_TIED_FLAT",
                 excludedSymbols=list(pilot.EXCLUDED),
@@ -161,7 +164,7 @@ async def signed_pilot(db, b):
     )
 
 
-async def pinned(db, scope, desk, native, *, lock=False):
+async def pinned(db, scope, desk, native, *, lock=False, pilot_epoch=None):
     if (
         not s.MOMENTUM_STANDING_PAPER
         or s.MOMENTUM_PAPER_AUTO
@@ -187,19 +190,23 @@ async def pinned(db, scope, desk, native, *, lock=False):
         not acct
         or acct.scope != scope
         or acct.broker_account_ref != native
-        or epoch != 0
+        or (
+            epoch != 0
+            if pilot_epoch is None
+            else (type(pilot_epoch) is not int or pilot_epoch < 0 or epoch != pilot_epoch)
+        )
         or not gate
         or gate.environment != "paper"
         or gate.installation_id != s.INSTALLATION_ID
         or gate.gate_status != "FROZEN"
-        or gate.updated_at != p.stamp(FREEZE_AT)
+        or (pilot_epoch is None and gate.updated_at != p.stamp(FREEZE_AT))
     ):
         raise ValueError("STANDING_GATE_OR_ACCOUNT_CHANGED")
     p.assert_binding(acct)
+    return epoch
 
 
 async def active(db, scope, desk, native, now, *, for_entry=True, grant_id=None):
-    await pinned(db, scope, desk, native)
     if not for_entry and not grant_id:
         raise ValueError("ORIGINATING_GRANT_REQUIRED_FOR_EXIT")
     where = "and id=:i" if grant_id else ""
@@ -213,6 +220,12 @@ async def active(db, scope, desk, native, now, *, for_entry=True, grant_id=None)
         )
         .mappings()
         .one_or_none()
+    )
+    from app.services import auto_ranked_pilot as pilot
+
+    isolated = bool(row and row["policy"].get("pilotPolicy") == pilot.POLICY)
+    epoch = await pinned(
+        db, scope, desk, native, pilot_epoch=row["generation"] if isolated else None
     )
     if (
         not row
@@ -232,14 +245,18 @@ async def active(db, scope, desk, native, now, *, for_entry=True, grant_id=None)
             free=row["policy"].get("riskPolicy") == free_paper.VERSION,
             ranked_pilot="automation" in row["policy"],
             legacy_pilot="pilotPolicy" not in row["policy"],
+            pilot_epoch=row["generation"] if isolated else None,
         )
     ):
         raise ValueError("STANDING_GRANT_REQUIRED")
     if for_entry:
+        cleared = None
         if row["policy"].get("automation"):
             await signed_pilot(db, row["policy"])
             if row["generation"] != row["policy"]["generation"]:
                 raise ValueError("PILOT_EPOCH_MISMATCH")
+            if isolated:
+                cleared = await pilot.superseded_alert(db, scope, desk, native)
         is_dated = row["term"] == dated.TERM
         if is_dated and (
             row["policy"]["releaseImage"] != s.PAPER_EXECUTOR_IMAGE
@@ -257,14 +274,16 @@ async def active(db, scope, desk, native, now, *, for_entry=True, grant_id=None)
             dated=is_dated,
             now=now,
             grant_epoch=row["generation"],
-            current_epoch=0,
+            current_epoch=epoch,
+            signed_pilot=isolated,
             revoked=row["disabled_at"] is not None,
             incident_clear=not await db.scalar(
                 text("""select exists(select 1 from alerts
               where scope=:s and severity='CRITICAL'
               and (acknowledged_at is null or created_at>=:issued)
-              and alert_type<>'EXTERNAL_UNPROTECTED')"""),
-                dict(s=scope, issued=row["issued"]),
+              and alert_type<>'EXTERNAL_UNPROTECTED'
+              and not(id is not distinct from cast(:cleared as text) and alert_type='SPY_SMOKE_HALTED'))"""),
+                dict(s=scope, issued=row["issued"], cleared=cleared),
             ),
             until_disabled=row["term"] in ("OWNER_CLI_UNTIL_DISABLED", ADMIN_TERM),
         )
@@ -278,7 +297,12 @@ async def active(db, scope, desk, native, now, *, for_entry=True, grant_id=None)
 async def enable(db, user, b, ref, *, snap, now, owner_cli=False, admin_uid=None):
     owner(user)
     scope, desk, native = b["scope"], b["desk"], b["account"]
-    await pinned(db, scope, desk, native, lock=True)
+    from app.services import auto_ranked_pilot as pilot
+
+    isolated = b.get("pilotPolicy") == pilot.POLICY
+    await pinned(
+        db, scope, desk, native, lock=True, pilot_epoch=b["generation"] if isolated else None
+    )
     at = p.stamp(b["issued"])
     continuous = b.get("profile") == "ALT_MOM_BACKEND_PAPER_V1"
     admin = b.get("profile") == ADMIN_PROFILE
@@ -314,6 +338,7 @@ async def enable(db, user, b, ref, *, snap, now, owner_cli=False, admin_uid=None
             at_open=b.get("entryTiming") == timing.OPEN,
             free=b.get("riskPolicy") == free_paper.VERSION,
             ranked_pilot="automation" in b,
+            pilot_epoch=b["generation"] if isolated else None,
         )
         or not (at <= now < at + timedelta(minutes=5))
     ):
@@ -324,14 +349,19 @@ async def enable(db, user, b, ref, *, snap, now, owner_cli=False, admin_uid=None
         or not now - timedelta(seconds=5) <= snap["at"] <= now
     ):
         raise ValueError("STALE_STANDING_BOOK")
+    cleared = None
+    if isolated:
+        await signed_pilot(db, b)
+        cleared = await pilot.superseded_alert(db, scope, desk, native)
     busy = await db.scalar(
         text("""select exists(select 1 from standing_grants where native=:n
         and disabled_at is null and (expires is null or expires>:t)
         union all select 1 from paper_auto_once where native=:n
         union all select 1 from alerts where scope=:s and severity='CRITICAL'
         and acknowledged_at is null
-        and alert_type<>'EXTERNAL_UNPROTECTED')"""),
-        dict(n=native, t=now, s=scope),
+        and alert_type<>'EXTERNAL_UNPROTECTED'
+        and not(id is not distinct from cast(:cleared as text) and alert_type='SPY_SMOKE_HALTED'))"""),
+        dict(n=native, t=now, s=scope, cleared=cleared),
     )
     if busy:
         raise ValueError("ACTIVE_GRANT_OR_UNRESOLVED_INCIDENT")
