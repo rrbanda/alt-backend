@@ -22,6 +22,7 @@ from app.research import alt_mom as m
 from app.research import entry_timing as timing
 from app.research.decisions import digest
 from app.services import free_paper
+from app.services import auto_ranked_pilot as pilot
 from app.services import standing_grant as grant
 from app.services import standing_swing as swing
 from app.services.momentum_pnl import settlement
@@ -255,12 +256,58 @@ def replay(base, history, snap, lots):
     )
 
 
-async def portfolio(db, desk, native, proof, snap, base, *, free=False):
+def no_fill_lot(pair, snap):
+    """Only a positively identified, terminal zero-fill releases original capacity."""
+    b, terms = pair["body"], pair["terms"]
+    pr = b.get("brokerProof") or {}
+    orders = pr.get("orders", [])
+    ids = {r["role"]: r["native"] for r in orders}
+    if (
+        b["state"] != "NO_FILL"
+        or digest(terms) != pair["ticket"]
+        or terms["order"]["symbol"] != "AAPL"
+        or terms.get("native") != snap["native"]
+        or pair["client_id"] != "pv-" + pair["ticket"][:40]
+        or pr.get("source") != "ALPACA_REST_ACTIVITY_V1"
+        or pr.get("account") != snap["native"]
+        or pr.get("ticket") != pair["ticket"]
+        or pr.get("grant") != terms["activation"]
+        or pr.get("client") != pair["client_id"]
+        or set(ids) != {"entry", "target", "stop"}
+        or len(orders) != len(set(ids.values()))
+        or len(orders) != 3
+        or ids["entry"] != pr["parent"]
+        or [ids["target"], ids["stop"]] != pr["originalChildren"]
+        or sorted(ids.values()) != sorted(b["nativeIds"])
+        or any(
+            r["state"] not in {"canceled", "expired", "rejected"}
+            or D(r["filled"]) != 0
+            or D(r["qty"]) != 1
+            or r["side"] != ("buy" if r["role"] == "entry" else "sell")
+            or (r["role"] == "entry" and r["client"] != pair["client_id"])
+            for r in orders
+        )
+        or pr["openIds"]
+        or D(b["owned"])
+        or b["executions"] != {}
+        or any(
+            f.get("symbol") == "AAPL"
+            and (
+                f.get("activity_type") != "FILL"
+                or paper.stamp(f["transaction_time"]) >= paper.stamp(terms["order"]["validFrom"])
+            )
+            for f in snap["activities"]
+        )
+    ):
+        raise ValueError("AAPL_UNKNOWN_RESERVES_POSITION_SLOT")
+
+
+async def portfolio(db, desk, native, proof, snap, base, *, free=False, isolated=False):
     scope = settings.gate_scope
     pair = (
         (
             await db.execute(
-                text("""select t.terms,s.body from standing_probes p
+                text("""select t.terms,t.client_id,p.ticket,s.body from standing_probes p
         join paper_validation_tickets t on p.ticket=t.id
         join standing_probe_samples s on s.ticket=t.id
         where p.native=:n and t.scope=:s and t.desk=:d order by seq desc limit 1"""),
@@ -272,24 +319,35 @@ async def portfolio(db, desk, native, proof, snap, base, *, free=False):
     )
     b = pair["body"]
     pending = free and b["state"] == "FLAT_FEES_PENDING"
-    if b["state"] != "CLOSED_RECONCILED" and not pending:
+    no_fill = isolated and b["state"] == "NO_FILL"
+    if no_fill:
+        no_fill_lot(pair, snap)
+    elif b["state"] != "CLOSED_RECONCILED" and not pending:
         raise ValueError("MECHANICAL_FINAL_COSTS_REQUIRED")
+    elif isolated:
+        # Real economic history still belongs to the original sleeve. Do not
+        # accept weaker fee/protection evidence just because the grant changed.
+        await grant.require_validation(db, scope, desk, native, free=free)
     order = pair["terms"]["order"]
-    lots = [
-        dict(
-            asset=order["asset"],
-            symbol=order["symbol"],
-            owned=D(0),
-            ids=b["nativeIds"],
-            executions=b["executions"],
-            gross=b["grossUsd"],
-            fee=free_paper.conservative_cost(snap, base, order["feeBound"])
-            if pending
-            else b["feesUsd"],
-            feeRef=free_paper.VERSION if pending else b["feeEvidenceRef"],
-            costPending=pending,
-        )
-    ]
+    lots = (
+        []
+        if no_fill
+        else [
+            dict(
+                asset=order["asset"],
+                symbol=order["symbol"],
+                owned=D(0),
+                ids=b["nativeIds"],
+                executions=b["executions"],
+                gross=b["grossUsd"],
+                fee=free_paper.conservative_cost(snap, base, order["feeBound"])
+                if pending
+                else b["feesUsd"],
+                feeRef=free_paper.VERSION if pending else b["feeEvidenceRef"],
+                costPending=pending,
+            )
+        ]
+    )
     md = await db.scalar(
         select(Mandate)
         .where(Mandate.scope == scope + (":standing-free-v2" if free else ":standing-sleeve"))
@@ -517,7 +575,7 @@ async def portfolio(db, desk, native, proof, snap, base, *, free=False):
         sourcePolicy=swing.MARK,
         native=native,
         baselineRef=digest(base),
-        mechanicalReceipt=proof,
+        **{"spyTerminalReceipt" if isolated else "mechanicalReceipt": proof},
         historyRef=digest(sorted(digest(v) for v in sequence)),
         historyComplete=True,
         blockers=[],
@@ -539,15 +597,21 @@ async def publish(db, desk, native, snap, now):
         raise ValueError("SLEEVE_MINUTE_BINDING_CHANGED")
     g = await grant.active(db, scope, desk, native, now)
     free = g["policy"].get("riskPolicy") == free_paper.VERSION
-    proof = await grant.require_validation(
-        db,
-        scope,
-        desk,
-        native,
-        **({"free": True} if free else {}),
-        **({"at_open": True} if timing.fields(g["policy"]) else {}),
-    )
-    mark = await portfolio(db, desk, native, proof, snap, base, free=free)
+    isolated = g["policy"].get("pilotPolicy") == pilot.POLICY
+    if isolated:
+        proof = await pilot.admission(
+            db, scope, desk, native, now, g["policy"]["pilotLimits"], snap=snap
+        )
+    else:
+        proof = await grant.require_validation(
+            db,
+            scope,
+            desk,
+            native,
+            **({"free": True} if free else {}),
+            **({"at_open": True} if timing.fields(g["policy"]) else {}),
+        )
+    mark = await portfolio(db, desk, native, proof, snap, base, free=free, isolated=isolated)
     await db.execute(
         insert(RiskSnapshot)
         .values(

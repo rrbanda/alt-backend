@@ -5,6 +5,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal as D
 from uuid import UUID
 
+import rfc8785
 from sqlalchemy import select, text
 
 from app.brokers import alpaca_paper as p
@@ -46,6 +47,7 @@ def policy(
     at_open=False,
     dated_image=None,
     ranked_pilot=False,
+    legacy_pilot=False,
 ):
     from app.services.aapl_public_reserve import ACCEPT
 
@@ -126,7 +128,37 @@ def policy(
             | {k: pilot.CAPS[k] for k in ("riskPerTrade", "positionNotional", "slots")}
             | {"aggregateRisk": pilot.CAPS["riskPerTrade"]},
         )
+        if not legacy_pilot:
+            for key in ("mechanical", "mechanicalReferenceException", "mechanicalGate"):
+                del body[key]
+            body.update(
+                pilotPolicy=pilot.POLICY,
+                generation=1,
+                procedureScope="swing",
+                commissioning="SPY_PROTECTED_TO_CASH_TIED_FLAT",
+                excludedSymbols=list(pilot.EXCLUDED),
+                unresolvedExposure="BLOCK_ALL_NEW_ENTRIES",
+                ownerConsent="ED25519_CANONICAL_POLICY",
+                entryWindowET="09:45:00/09:46:00_EXCLUSIVE",
+                entryAuthorization="RECURRING_RANKED_ONLY_NO_PER_TRADE_APPROVAL",
+            )
     return body
+
+
+def unsigned(b):
+    return {k: v for k, v in b.items() if k != "ownerSignature"}
+
+
+async def signed_pilot(db, b):
+    from app.services import auto_ranked_pilot as pilot
+    from app.services.ticket_service import verify_signer
+
+    sig = b.get("ownerSignature") or {}
+    if b.get("pilotPolicy") != pilot.POLICY or set(sig) != {"keyId", "signature"}:
+        raise ValueError("SIGNED_ISOLATED_PILOT_POLICY_REQUIRED")
+    await verify_signer(
+        db, b["owner"], b["scope"], sig["keyId"], sig["signature"], rfc8785.dumps(unsigned(b))
+    )
 
 
 async def pinned(db, scope, desk, native, *, lock=False):
@@ -185,7 +217,7 @@ async def active(db, scope, desk, native, now, *, for_entry=True, grant_id=None)
     if (
         not row
         or digest(row["policy"]) != row["id"]
-        or row["policy"]
+        or (unsigned(row["policy"]) if row["policy"].get("pilotPolicy") else row["policy"])
         != policy(
             scope,
             desk,
@@ -199,10 +231,15 @@ async def active(db, scope, desk, native, now, *, for_entry=True, grant_id=None)
             at_open=row["policy"].get("entryTiming") == timing.OPEN,
             free=row["policy"].get("riskPolicy") == free_paper.VERSION,
             ranked_pilot="automation" in row["policy"],
+            legacy_pilot="pilotPolicy" not in row["policy"],
         )
     ):
         raise ValueError("STANDING_GRANT_REQUIRED")
     if for_entry:
+        if row["policy"].get("automation"):
+            await signed_pilot(db, row["policy"])
+            if row["generation"] != row["policy"]["generation"]:
+                raise ValueError("PILOT_EPOCH_MISMATCH")
         is_dated = row["term"] == dated.TERM
         if is_dated and (
             row["policy"]["releaseImage"] != s.PAPER_EXECUTOR_IMAGE
@@ -263,7 +300,7 @@ async def enable(db, user, b, ref, *, snap, now, owner_cli=False, admin_uid=None
         raise ValueError("BACKEND_OWNER_PROFILE_NOT_AUTHORIZED")
     if (
         digest(b) != ref
-        or b
+        or (unsigned(b) if b.get("pilotPolicy") else b)
         != policy(
             scope,
             desk,
@@ -301,10 +338,13 @@ async def enable(db, user, b, ref, *, snap, now, owner_cli=False, admin_uid=None
     if b.get("automation"):
         from app.services import auto_ranked_pilot as pilot
 
-        await pilot.admission(db, native, now, b["pilotLimits"])
-        if snap["openOrderIds"] or any(x["symbol"] != "AMZN" for x in snap["positions"]):
-            raise ValueError("AUTO_PAPER_ACCOUNT_NOT_READY")
-        await require_validation(db, scope, desk, native, free=True)
+        await signed_pilot(db, b)
+        epoch = await db.scalar(
+            text("select generation from paper_validation_epochs where scope=:s"), dict(s=scope)
+        )
+        if b["generation"] != epoch:
+            raise ValueError("PILOT_EPOCH_MISMATCH")
+        await pilot.admission(db, scope, desk, native, now, b["pilotLimits"], snap=snap)
     # Same owner assertion and transaction as enablement. Isolated desk scope
     # prevents strategy terms from changing a household rebalancing mandate.
     from app.models.mandate import Mandate
@@ -335,6 +375,8 @@ async def enable(db, user, b, ref, *, snap, now, owner_cli=False, admin_uid=None
         text("select baseline from standing_sleeves where native=:n"), dict(n=native)
     )
     if baseline is None:
+        if b.get("automation"):
+            raise ValueError("ORIGINAL_SLEEVE_REQUIRED")
         from app.services.validation_book import no_competing_reservations
 
         await no_competing_reservations(db, desk, native)
@@ -360,12 +402,13 @@ async def enable(db, user, b, ref, *, snap, now, owner_cli=False, admin_uid=None
     await db.execute(
         text("""insert into standing_grants
         (id,scope,desk,native,generation,issued,expires,policy,term)
-        values(:i,:s,:d,:n,0,:a,:e,cast(:p as jsonb),:term)"""),
+        values(:i,:s,:d,:n,:generation,:a,:e,cast(:p as jsonb),:term)"""),
         dict(
             i=ref,
             s=scope,
             d=desk,
             n=native,
+            generation=b["generation"],
             a=at,
             e=dated.END if is_dated else None if continuous or admin else p.stamp(b["expires"]),
             p=json.dumps(b),
