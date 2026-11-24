@@ -26,9 +26,11 @@ from app.validation_worker import enabled, request
 
 now = lambda: datetime.now(UTC)
 terminal = {"filled", "expired", "canceled", "rejected"}
+BOUNDED = "SPY_SINGLE_BOUNDED_V2"
+DATES = ("2026-11-24", "2026-11-25")
 
 
-async def validate(db, desk, n):
+async def binding(db, desk, n):
     if not n.endswith("7e7f"):
         raise ValueError("SMOKE_ACCOUNT_CHANGED")
     await pinned(db, s.gate_scope, desk, n)
@@ -52,6 +54,11 @@ async def validate(db, desk, n):
         dict(s=s.gate_scope, n=n, old=digest([old, "TIMED_EXIT_PENDING"])),
     ):
         raise ValueError("OTHER_GRANT_OR_INCIDENT")
+    return old, client, order
+
+
+async def validate(db, desk, n):
+    old, client, order = await binding(db, desk, n)
     reader = ReceiptReader()
     try:
         if await reader.parent(client) is not None:
@@ -130,6 +137,103 @@ def prices(ask):
     )
 
 
+async def policy(db, desk):
+    """Immutable bounds; neither the review nor the grant contains an executable price."""
+    await require_control_login(db)
+    n = s.MOMENTUM_VALIDATION_ACCOUNT_ID
+    old, _, _ = await binding(db, desk, n)
+    await p.identity(n)
+    asset = await p.read("/assets/SPY")
+    if (asset["symbol"], asset["class"], asset["status"], asset["tradable"]) != (
+        "SPY",
+        "us_equity",
+        "active",
+        True,
+    ):
+        raise ValueError("ASSET_CHANGED")
+    calendar = await p.read("/calendar", dict(start=DATES[0], end=DATES[-1]), shape=list)
+    if tuple(x["date"] for x in calendar) != DATES:
+        raise ValueError("POLICY_CALENDAR_CHANGED")
+    windows = []
+    for x in calendar:
+        start, close = [
+            datetime.fromisoformat(x["date"] + "T" + x[k]).replace(tzinfo=ET)
+            for k in ("open", "close")
+        ]
+        if start.strftime("%H:%M") != "09:30" or not start + timedelta(
+            minutes=5
+        ) < close <= start.replace(hour=16, minute=0):
+            raise ValueError("POLICY_CALENDAR_CHANGED")
+        windows.append([start.isoformat(), (close - timedelta(minutes=5)).isoformat()])
+    if now() >= p.stamp(windows[-1][1]):
+        raise ValueError("POLICY_EXPIRED")
+    return dict(
+        profile=BOUNDED,
+        native=n,
+        scope=s.gate_scope,
+        desk=desk,
+        original=old,
+        asset=str(UUID(asset["id"])),
+        image=s.PAPER_EXECUTOR_IMAGE,
+        symbol="SPY",
+        side="buy",
+        qty=1,
+        maxLimit="1000",
+        maxRisk="10",
+        limitAskMultiplier="1.001",
+        maxLimitAskMultiplier="1.002",
+        maxSpreadFraction=".0015",
+        stopMultiplier=".99",
+        targetMultiplier="1.01",
+        tif="gtc",
+        orderClass="bracket",
+        cancelSeconds=120,
+        forcedExit=False,
+        incident="HALT_AND_ALERT",
+        invalidatesZeroOrderClose=True,
+        windows=windows,
+        expires=windows[-1][1],
+    )
+
+
+def window(b, at):
+    return next(
+        ((p.stamp(lo), p.stamp(hi)) for lo, hi in b["windows"] if p.stamp(lo) <= at < p.stamp(hi)),
+        None,
+    )
+
+
+async def resolve(db, b):
+    old, asset, ask, book, q, close = await validate(db, b["desk"], b["native"])
+    slot = window(b, now())
+    if (
+        not slot
+        or old != b["original"]
+        or asset != b["asset"]
+        or not slot[0] <= q < slot[1]
+        or slot[1] != close - timedelta(minutes=5)
+    ):
+        raise ValueError("OUTSIDE_APPROVED_SESSION")
+    price, stop, target = prices(ask)
+    if (
+        not 0 < stop < price < target
+        or price > D(b["maxLimit"])
+        or price - stop > D(b["maxRisk"])
+        or price > ask * D("1.002")
+    ):
+        raise ValueError("OUTSIDE_APPROVED_BOUNDS")
+    return (
+        dict(
+            limit=str(price),
+            stop=str(stop),
+            target=str(target),
+            cash=book["bookedCash"],
+            quoteAt=q.isoformat(),
+        ),
+        min(slot[1], q + timedelta(seconds=5), book["start"] + timedelta(seconds=5)),
+    )
+
+
 async def terms(db, desk):
     await require_control_login(db)
     n = s.MOMENTUM_VALIDATION_ACCOUNT_ID
@@ -203,7 +307,11 @@ async def approve(db, b, ref):
     if digest(b) != ref:
         raise ValueError("SMOKE_DIGEST_CHANGED")
     await fence(db, b["scope"], b["native"], b["asset"])
-    await check(db, b)
+    if b.get("profile") == BOUNDED:
+        if b != await policy(db, b["desk"]):
+            raise ValueError("POLICY_BINDING_CHANGED")
+    else:
+        await check(db, b)
     await db.execute(
         text("insert into spy_smoke_approval(native,ref,body) values(:n,:r,cast(:b as jsonb))"),
         dict(n=b["native"], r=ref, b=json.dumps(b)),
@@ -215,6 +323,21 @@ async def event(db, ref, key, body):
         text("""insert into spy_smoke_events(ref,event,body) values(:r,:k,cast(:b as jsonb))
         on conflict do nothing returning at"""),
         dict(r=ref, k=key, b=json.dumps(body)),
+    )
+
+
+async def notice(db, ref, b, kind, message):
+    await db.execute(
+        insert(Alert)
+        .values(
+            id=digest([ref, "SPY_NOTICE", kind]),
+            scope=b["scope"],
+            account_id=b["desk"],
+            alert_type="SPY_SMOKE_" + kind,
+            severity="INFO",
+            message=message,
+        )
+        .on_conflict_do_nothing()
     )
 
 
@@ -345,18 +468,38 @@ async def cycle():
                 raise ValueError("SMOKE_BINDING_CHANGED")
             await fence(cx, b["scope"], b["native"], b["asset"], session=True)
             async with f.begin() as db:
-                at = await db.scalar(
-                    text("select at from spy_smoke_events where ref=:r and event='ENTRY'"),
+                entry = await db.scalar(
+                    text("select body from spy_smoke_events where ref=:r and event='ENTRY'"),
                     dict(r=ref),
                 )
-                if at is None:
+                if entry is None:
                     if now() >= p.stamp(b["expires"]):
+                        if b["profile"] == BOUNDED:
+                            await notice(
+                                db, ref, b, "EXPIRED", "Single-use SPY entry window expired unused."
+                            )
                         return True
-                    deadline = await check(db, b)
-                    at = await event(db, ref, "ENTRY", dict(client=cid, outcome="UNKNOWN"))
+                    if b["profile"] == BOUNDED:
+                        if not window(b, now()):
+                            return False
+                        exact, deadline = await resolve(db, b)
+                        b = b | exact
+                    else:
+                        deadline = await check(db, b)
+                        exact = {}
+                    at = await event(
+                        db, ref, "ENTRY", dict(client=cid, outcome="UNKNOWN", terms=exact)
+                    )
                     send = at is not None
                 else:
                     send = False
+                    if b["profile"] == BOUNDED:
+                        if entry["client"] != cid:
+                            raise ValueError("ENTRY_BINDING_CHANGED")
+                        b = b | {
+                            k: entry["terms"][k]
+                            for k in ("limit", "stop", "target", "cash", "quoteAt")
+                        }
             if send:
                 await request(
                     "POST",
@@ -384,6 +527,40 @@ async def cycle():
                 obs = observation(b, cid, parent, book)
                 async with f.begin() as db:
                     await event(db, ref, "READ:" + digest(obs), obs)
+                    if obs.get("parent"):
+                        await notice(
+                            db,
+                            ref,
+                            b,
+                            "IDENTIFIED",
+                            "Alpaca Paper identified the SPY parent order.",
+                        )
+                    if D(obs.get("bought", "0")) > 0:
+                        await notice(
+                            db,
+                            ref,
+                            b,
+                            "FILL",
+                            "SPY entry execution corroborated by broker activity.",
+                        )
+                    if obs["state"] == "PROTECTED":
+                        await notice(
+                            db,
+                            ref,
+                            b,
+                            "PROTECTED",
+                            "Broker-held SPY stop and target verified for one share.",
+                        )
+                    if obs["state"] in {"FLAT", "NO_FILL"} and obs.get("cashTied"):
+                        await notice(
+                            db,
+                            ref,
+                            b,
+                            obs["state"],
+                            "SPY terminal state and cash reconciled: " + obs["state"],
+                        )
+                if obs["state"] == "UNKNOWN":
+                    raise ValueError("SPY_SUBMISSION_OUTCOME_UNKNOWN")
                 if obs["state"] == "UNPROTECTED":
                     raise ValueError("UNPROTECTED_SPY_POSITION")
                 if obs["state"] == "UNFILLED" and now() >= p.stamp(
