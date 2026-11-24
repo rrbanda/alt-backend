@@ -95,10 +95,12 @@ def aggregate(trials, parents, snap, now, *, unknown_sells=frozenset(), exits=No
 
 
 def _aggregate(trials, parents, snap, now, unknown_sells, exits):
+    holds = unknown_sells if isinstance(unknown_sells, dict) else dict.fromkeys(unknown_sells, 1)
     if (
         len(trials) != 2
         or set(parents) != set(trials)
-        or unknown_sells - trials.keys()
+        or holds.keys() - trials.keys()
+        or any(type(n) is not int or n <= 0 for n in holds.values())
         or exits.keys() - trials.keys()
     ):
         raise ValueError("TRIAL_SET_CHANGED")
@@ -201,7 +203,7 @@ def _aggregate(trials, parents, snap, now, unknown_sells, exits):
                 if r["status"] not in {"filled", "rejected"}
             ),
             default=D(0),
-        ) + int(ticket in unknown_sells)
+        ) + holds.get(ticket, 0)
         if "ioc" in group:
             sell_hold += D(group["ioc"]["qty"]) - D(group["ioc"]["filled_qty"])
         if "ocoTarget" in group:
