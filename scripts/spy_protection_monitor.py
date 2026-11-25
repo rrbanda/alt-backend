@@ -40,8 +40,10 @@ async def observe():
 
             try:
                 obs = await monitor_cash(
-                    db, b["scope"], b["desk"], b["native"], book, r, obs, m.now
+                    db, b["scope"], b["desk"], b["native"], book, r, obs, m.now, save_terminal=True
                 )
+                if obs.get("partitionDigest") and obs["state"] == "FLAT":
+                    await db.commit()
             except ValueError as exc:
                 # An ambiguous ranked handoff blocks fresh ownership proof.
                 # Preserve the incident, but do not relabel it a SPY stop failure.
