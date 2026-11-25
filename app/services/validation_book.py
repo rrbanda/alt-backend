@@ -14,7 +14,7 @@ from scripts.paper_funding_history import activities
 
 class _ValuationMoved(ValueError):
     def __init__(self, identity):
-        super().__init__("BROKER_BOOK_CHANGED")
+        super().__init__("BROKER_VALUATION_MOVED")
         self.identity = identity
 
 
@@ -38,12 +38,16 @@ async def account_sample(native, *, read=None, clock=lambda: datetime.now(UTC)):
     from fastapi import HTTPException
 
     prior = None
-    for attempt in range(2):
+    began = clock()
+    for attempt in range(3):
         session = p.BookReader()
         try:
-            return await _sample(native, session, clock, prior)
+            result = await _sample(native, session, clock, prior)
+            if not began <= clock() <= began + timedelta(seconds=5):
+                raise ValueError("BROKER_SNAPSHOT_TIMEOUT")
+            return result
         except _ValuationMoved as exc:
-            if attempt:
+            if attempt == 2 or clock() >= began + timedelta(seconds=5):
                 raise
             prior = exc.identity
         except HTTPException as exc:
@@ -64,13 +68,14 @@ async def _sample(native, read, clock, prior=None):
     a = await read("/account")
     p.check_identity(a, native)
     now = clock()
-    if (
-        len(orders) >= 500
-        or cfg["suspend_trade"] is not False
-        or a["cash"] != first["cash"]
-        or not start <= now <= start + timedelta(seconds=5)
-    ):
-        raise ValueError("BROKER_BOOK_CHANGED")
+    if len(orders) >= 500:
+        raise ValueError("BROKER_OPEN_ORDER_LIST_INCOMPLETE")
+    if cfg["suspend_trade"] is not False:
+        raise ValueError("BROKER_TRADING_SUSPENDED")
+    if a["cash"] != first["cash"]:
+        raise ValueError("BROKER_CASH_CHANGED")
+    if not start <= now <= start + timedelta(seconds=5):
+        raise ValueError("BROKER_SNAPSHOT_TIMEOUT")
     _, net, cash = flows_and_inventory(rows)
     if D(a["cash"]) != cash or cash < 0:
         raise ValueError("CASH_NOT_RECONCILED")
@@ -79,7 +84,7 @@ async def _sample(native, read, clock, prior=None):
     if moved or prior is not None:
         identity = _economic_identity(a, positions, orders, rows)
         if prior is not None and identity != prior:
-            raise ValueError("BROKER_BOOK_CHANGED")
+            raise ValueError("BROKER_ECONOMIC_BOOK_CHANGED")
         if moved:
             raise _ValuationMoved(identity)
     # The prior attempt was discarded, not revalued. Only a fresh stable
