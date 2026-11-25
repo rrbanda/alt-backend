@@ -51,7 +51,8 @@ class ReceiptReader:
             and response.status_code == 404
             and isinstance(body, dict)
             and type(body.get("code")) is int
-            and body in (
+            and body
+            in (
                 {"code": 40410000, "message": "order not found"},
                 {"code": 40410000, "message": "order not found for " + params["client_order_id"]},
             )
@@ -76,6 +77,14 @@ class ReceiptReader:
     async def parent(self, client):
         if not re.fullmatch(r"(?:pv2?|vx|spy)-[0-9a-f]{40}", client):
             raise ValueError("IMMUTABLE_CLIENT_REQUIRED")
+        return await self._parent(client)
+
+    async def ranked_parent(self, client):
+        if not re.fullmatch(r"mom-[0-9a-f]{40}", client):
+            raise ValueError("RANKED_CLIENT_REQUIRED")
+        return await self._parent(client)
+
+    async def _parent(self, client):
         row = await self._get(
             "/orders:by_client_order_id", dict(client_order_id=client), dict, exact=True
         )

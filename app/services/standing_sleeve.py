@@ -138,7 +138,12 @@ def executions(snap, lot, began):
         side = r["side"]
         qty, px = D(r["qty"]), D(r["price"])
         if (
-            not began <= at <= snap["at"]
+            not (
+                began <= at <= snap["at"]
+                or at < began
+                and lot.get("carryBuy", {}).get(r["id"]) == receipts[r["id"]]
+                and side == "buy"
+            )
             or side not in {"buy", "sell"}
             or qty <= 0
             or qty != int(qty)
@@ -169,6 +174,8 @@ def replay(base, history, snap, lots):
 
 
 def minute_series(base):
+    if "legacyCommissioning" in base:
+        return ":protected-legacy-minutes"
     return (
         ":forward-minutes"
         if base.get("riskEpoch") == "PILOT_RISK_EPOCH_V2"
@@ -233,7 +240,7 @@ def value_observed(base, history, snap, lots):
             start = last_hi
             daily = False
             day = current
-        cash = opening
+        cash = D(base.get("replayCapital", opening))
         fee_uncertain = D(0)
         quantities = {}
         for lot in lots:
@@ -247,6 +254,16 @@ def value_observed(base, history, snap, lots):
             asset = lot["asset"]
             quantities[asset] = quantities.get(asset, D(0)) + n
         equity = cash
+        if legacy := base.get("legacyCommissioning"):
+            ext = legacy["externalAsset"]
+            outside = r["holdings"].get(ext)
+            if (
+                not outside
+                or outside[0] != "AMZN"
+                or D(outside[1]) != 74
+                or set(r["holdings"]) - {ext} != {asset for asset, n in quantities.items() if n}
+            ):
+                raise ValueError("HISTORICAL_PARTITION_NOT_RECONCILED")
         for asset, n in quantities.items():
             pos = r["holdings"].get(asset)
             if n != (D(pos[1]) if pos else 0):
@@ -383,14 +400,15 @@ async def portfolio(db, desk, native, proof, snap, base, *, free=False, isolated
     else:
         if not isolated or not free or snap.get("checkedHistoricalHold") != digest(hold):
             raise ValueError("HISTORICAL_RESERVATION_BINDING_CHANGED")
-        row = await pilot.terminal(db, scope, desk, native)
-        if proof != pilot.receipt(row) or hold != await pilot.original_hold(
-            db, scope, desk, native
-        ):
+        legacy = base.get("legacyCommissioning")
+        row = None if legacy else await pilot.terminal(db, scope, desk, native)
+        if proof != (
+            digest(legacy) if legacy else pilot.receipt(row)
+        ) or hold != await pilot.original_hold(db, scope, desk, native):
             raise ValueError("PILOT_PROOF_CHANGED")
         # Replay actual smoke executions, not a fictitious AAPL zero-fill lot.
         # Account fees are a conservative downside hold, never final net P&L.
-        flat = row[-1]
+        flat = None if legacy else row[-1]
         lots = (
             []
             if "riskEpoch" in base
@@ -408,6 +426,23 @@ async def portfolio(db, desk, native, proof, snap, base, *, free=False, isolated
                 )
             ]
         )
+        if legacy:
+            l = snap["legacyLot"]
+            f = snap["v2Ledger"]["trades"][l["id"]]
+            lots = [
+                dict(
+                    asset=l["asset"],
+                    symbol="SPY",
+                    owned=D(l["owned"]),
+                    ids=l["orders"],
+                    executions=l["executions"],
+                    gross=l["gross"],
+                    fee=D(f["postedUsd"]) + D(f["reserveUsd"]),
+                    feeRef=digest(f),
+                    costPending=True,
+                    carryBuy=legacy["buyExecutions"],
+                )
+            ]
     md = await db.scalar(
         select(Mandate)
         .where(Mandate.scope == scope + (":standing-free-v2" if free else ":standing-sleeve"))
@@ -620,6 +655,11 @@ async def portfolio(db, desk, native, proof, snap, base, *, free=False, isolated
                 costPending=cost_pending,
             )
         )
+    if base.get("legacyCommissioning"):
+        owned_orders.update(snap["legacyLot"]["working"])
+        sectors[free_paper.BUCKET] = sectors.get(free_paper.BUCKET, D(0)) + D(
+            snap["legacyLot"]["mark"]
+        )
     if set(snap["openOrderIds"]) != owned_orders:
         raise ValueError("UNATTRIBUTED_OPEN_ORDER")
     hist = (
@@ -636,7 +676,7 @@ async def portfolio(db, desk, native, proof, snap, base, *, free=False, isolated
     if current not in sequence:
         sequence.append(current)
     stats = replay(base, sequence, snap, lots)
-    if "riskEpoch" in base:
+    if "riskEpoch" in base and not base.get("legacyCommissioning"):
         spy = snap["v2Ledger"]["trades"][base["commissioningLot"]["id"]]
         # The opening debit is already in openingEquity. Only a later increase
         # is additionally charged. Do not spend released historical reserves.
@@ -656,6 +696,11 @@ async def portfolio(db, desk, native, proof, snap, base, *, free=False, isolated
         historyComplete=True,
         blockers=[],
         openAndReservedRisk=str(heat),
+        **(
+            {"legacyStateRef": snap["legacyStateRef"], "rankedRoom": snap["rankedRoom"]}
+            if base.get("legacyCommissioning")
+            else {}
+        ),
         occupiedSleeveAssets=sorted(held),
         sectorExposure={k: str(v) for k, v in sectors.items()},
         occupiedTerms=occupied_terms,
@@ -687,6 +732,7 @@ async def publish(db, desk, native, snap, now):
             snap=snap,
             hold=g["policy"].get("historicalReservation"),
             forward="riskEpochTerms" in g["policy"],
+            legacy=g["policy"].get("legacyCommissioning"),
         )
     else:
         proof = await grant.require_validation(

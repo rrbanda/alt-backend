@@ -36,6 +36,24 @@ async def observe():
 
         async with m.sessions() as db:
             obs = await observe_chain(db, ref, b, r, parent, book, direct)
+            from app.services.protected_commissioning import monitor_cash
+
+            try:
+                obs = await monitor_cash(
+                    db, b["scope"], b["desk"], b["native"], book, r, obs, m.now
+                )
+            except ValueError as exc:
+                # An ambiguous ranked handoff blocks fresh ownership proof.
+                # Preserve the incident, but do not relabel it a SPY stop failure.
+                detail = {
+                    "reason": str(exc) if str(exc).isupper() else "UNVERIFIED_PARTITION",
+                    "checkedAt": m.now().isoformat(),
+                    "state": "BLOCKED_ACCOUNT_PARTITION",
+                }
+                await m.event(db, ref, "PARTITION_BLOCKED:" + m.digest(detail), detail)
+                await db.commit()
+                print(json.dumps(detail), flush=True)
+                return False
         obs["directLegs"] = [
             {k: v.get(k) for k in ("id", "status", "type", "limit_price", "stop_price", "qty")}
             for v in direct

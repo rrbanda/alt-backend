@@ -202,7 +202,7 @@ async def main(args):
             raise ValueError("LOCAL_PILOT_FIXED_VALIDITY")
         async with async_session_factory() as db:
             policy = await pending.review(
-                db, args.desk, datetime.now(UTC), "infinity", local=True, forward=True
+                db, args.desk, datetime.now(UTC), "infinity", local=True, forward=True, coexist=True
             )
             if getattr(args, "floor", None) is not None:
                 from app.services.spy_target_reprice import review

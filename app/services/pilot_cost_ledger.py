@@ -11,8 +11,30 @@ from app.research.alt_mom import ET
 from app.research.decisions import digest
 
 
-def reconcile(base, snap, lots):
-    if (
+def reconcile(base, snap, lots, *, partitioned=False):
+    if partitioned:
+        positions = {(base["externalAssets"][0], "AMZN", "long", D(74))}
+        order_ids = set()
+        for lot in lots:
+            if lot["owned"]:
+                pos = (lot["asset"], lot["symbol"], "long", D(lot["owned"]))
+                if pos in positions or lot["owned"] != 1:
+                    raise ValueError("AMBIGUOUS_OWNED_POSITION")
+                positions.add(pos)
+            if order_ids.intersection(lot["working"]):
+                raise ValueError("AMBIGUOUS_WORKING_ORDER")
+            order_ids.update(lot["working"])
+        actual = [(p["asset_id"], p["symbol"], p["side"], D(p["qty"])) for p in snap["positions"]]
+        if (
+            not snap["reconciled"]
+            or len(base["externalAssets"]) != 1
+            or len(actual) != len(positions)
+            or set(actual) != positions
+            or sorted(snap["openOrderIds"]) != sorted(order_ids)
+            or sorted(o["id"] for o in snap["orders"]) != sorted(order_ids)
+        ):
+            raise ValueError("UNPARTITIONED_ACCOUNT_EXPOSURE")
+    elif (
         not snap["reconciled"]
         or snap["orders"]
         or snap["openOrderIds"]
@@ -88,13 +110,33 @@ def reconcile(base, snap, lots):
     daily = {}
     for lot in lots:
         rows = [fills[i] for i in lot["executions"]]
-        if sorted(r["side"] for r in rows) != ["buy", "sell"] or any(
+        owned = partitioned and lot["owned"] == 1
+        if partitioned and lot.get("pendingEntry"):
+            if (
+                rows
+                or lot["owned"]
+                or not lot["working"]
+                or any(k == lot["id"] for k, _, _, _ in fees.values())
+            ):
+                raise ValueError("UNRECONCILED_PENDING_ENTRY")
+            results[lot["id"]] = dict(
+                exitSession=None,
+                grossUsd="0",
+                postedUsd="0",
+                reserveUsd=lot["bound"],
+                provisionalNetUsd=None,
+                finalNetUsd=None,
+                finalEvidenceRef=None,
+            )
+            continue
+        if sorted(r["side"] for r in rows) != (["buy"] if owned else ["buy", "sell"]) or any(
             r["symbol"] != lot["symbol"] for r in rows
         ):
             raise ValueError("V2_FLAT_ROUND_TRIP_REQUIRED")
-        sell = next(r for r in rows if r["side"] == "sell")
-        gross = D(sell["price"]) - D(next(r for r in rows if r["side"] == "buy")["price"])
-        if gross != D(lot["gross"]):
+        sell = next((r for r in rows if r["side"] == "sell"), None)
+        paid = D(next(r for r in rows if r["side"] == "buy")["price"])
+        gross = D(0) if owned else D(sell["price"]) - paid
+        if (not owned and gross != D(lot["gross"])) or (owned and lot["gross"] is not None):
             raise ValueError("V2_GROSS_MISMATCH")
         posted = sum((v for k, v, _, _ in fees.values() if k == lot["id"]), D(0))
         budget = D(lot["bound"])
@@ -108,8 +150,9 @@ def reconcile(base, snap, lots):
         ):
             raise ValueError("V2_FINAL_COST_POSTING_CONFLICT")
         reserve = D(0) if final else budget
-        day = stamp(sell["transaction_time"]).astimezone(ET).date().isoformat()
-        daily[day] = daily.get(day, D(0)) + gross - reserve
+        day = None if owned else stamp(sell["transaction_time"]).astimezone(ET).date().isoformat()
+        if day is not None:
+            daily[day] = daily.get(day, D(0)) + gross - reserve
         for k, v, _, date_ in fees.values():
             if k == lot["id"]:
                 daily[date_] = daily.get(date_, D(0)) - v
@@ -122,6 +165,12 @@ def reconcile(base, snap, lots):
             finalNetUsd=str(gross - posted) if final else None,
             finalEvidenceRef=final["feeEvidenceRef"] if final else None,
         )
+        if owned:
+            results[lot["id"]].update(
+                unrealizedUsd=str(D(lot["mark"]) - paid),
+                paidUsd=str(paid),
+                marketValueUsd=lot["mark"],
+            )
     return dict(
         basis="RECONCILED_PAPER_LEDGER",
         native=snap["native"],
@@ -211,7 +260,10 @@ async def current(db, scope, desk, native, snap, epoch):
 def loss_headroom(ledger, day):
     # Unfinalized earlier costs can still post today. Today's trade reserves
     # are already included in the current session projection.
-    return D(ledger["daily"].get(str(day), "0")) - sum(
+    return (
+        D(ledger["daily"].get(str(day), "0"))
+        + sum((min(D(0), D(t.get("unrealizedUsd", "0"))) for t in ledger["trades"].values()), D(0))
+    ) - sum(
         (D(t["reserveUsd"]) for t in ledger["trades"].values() if t["exitSession"] != str(day)),
         D(0),
     )
@@ -225,12 +277,30 @@ async def heartbeat(scope, desk, native):
 
     async with sessions() as db:
         epoch = await load(db, scope, desk, native)
-        if epoch is None or await db.scalar(
-            text("""select exists(select from momentum_run_positions
+        if (
+            epoch is None
+            or not epoch.get("legacyCommissioning")
+            and await db.scalar(
+                text("""select exists(select from momentum_run_positions
             where scope=:s and account_id=:d and state not in ('ENTRY_SKIPPED','CLOSED'))"""),
-            dict(s=scope, d=desk),
+                dict(s=scope, d=desk),
+            )
         ):
             return
     snap = await account_sample(native)
+    if legacy := epoch.get("legacyCommissioning"):
+        from datetime import UTC, datetime
+
+        from app.services import auto_ranked_pilot as pilot
+        from app.services.protected_commissioning import persist
+
+        async with sessions() as db:
+            hold = await pilot.original_hold(db, scope, desk, native)
+        snap = await pilot.corroborate(
+            sessions, scope, desk, native, snap, lambda: datetime.now(UTC), hold=hold, legacy=legacy
+        )
+        async with sessions.begin() as db:
+            await persist(db, snap["v2Ledger"])
+        return
     async with sessions.begin() as db:
         await current(db, scope, desk, native, snap, epoch)
