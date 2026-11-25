@@ -1,0 +1,60 @@
+name: Isolated Paper release signer
+on: workflow_call
+permissions: {}
+jobs:
+  qualify:
+    if: github.repository_id == '1463559224' && github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+      packages: write
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: fixture
+          POSTGRES_DB: release_test
+        ports: ['5432:5432']
+        options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 12
+    outputs:
+      manifest: ${{ steps.publish.outputs.manifest }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Build and qualify Paper artifact with disposable services only
+        run: |
+          set -eu
+          docker build -t paper-artifact .
+          docker run --rm --network host -v "$PWD/tests:/app/tests:ro" \
+            -e TEST_DATABASE_URL=postgresql+asyncpg://postgres:fixture@127.0.0.1/release_test \
+            paper-artifact sh -ec 'pip install --quiet -e ".[dev,research]" && python -m pytest -q'
+          docker run --rm --network host \
+            -e DATABASE_URL=postgresql+asyncpg://postgres:fixture@127.0.0.1/release_test \
+            paper-artifact alembic upgrade head
+      - id: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          image="ghcr.io/rrbanda/alt-backend-paper"
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker tag paper-artifact "$image:$GITHUB_SHA"
+          docker push "$image:$GITHUB_SHA"
+          ref=$(docker image inspect "$image:$GITHUB_SHA" --format '{{index .RepoDigests 0}}')
+          [[ "$ref" =~ ^ghcr\.io/rrbanda/alt-backend-paper@(sha256:[0-9a-f]{64})$ ]]
+          echo "manifest=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
+  attest:
+    needs: qualify
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      # Fresh hosted runner. No checkout, broker credentials, application code
+      # or arbitrary caller parameters. Only this job has signing capability.
+      - uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a
+        with:
+          subject-name: ghcr.io/rrbanda/alt-backend-paper
+          subject-digest: ${{ needs.qualify.outputs.manifest }}
