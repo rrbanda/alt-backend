@@ -73,8 +73,6 @@ def verify_candidate(pin, policy, image, source, execute=subprocess.run):
         "github.com",
         "--repo",
         REPO,
-        "--signer-workflow",
-        f"{REPO}/{PATH}",
         "--signer-digest",
         signer,
         "--cert-oidc-issuer",
