@@ -52,6 +52,7 @@ def policy(
     historical_reservation=None,
     activation_window=None,
     local_pilot=False,
+    forward_risk=False,
 ):
     from app.services.aapl_public_reserve import ACCEPT
 
@@ -170,6 +171,10 @@ def policy(
                     body.update(
                         ownerConsent="MAC_OWNER_AUTO_PAPER_V1", validity="UNTIL_PAUSED_OR_STOPPED"
                     )
+                    if forward_risk:
+                        from app.services.pilot_risk_epoch import TERMS
+
+                        body["riskEpochTerms"] = TERMS.copy()
     return body
 
 
@@ -293,6 +298,7 @@ async def active(db, scope, desk, native, now, *, for_entry=True, grant_id=None)
             if "activateBefore" in row["policy"]
             else None,
             local_pilot=row["policy"].get("ownerConsent") == "MAC_OWNER_AUTO_PAPER_V1",
+            forward_risk="riskEpochTerms" in row["policy"],
         )
     ):
         raise ValueError("STANDING_GRANT_REQUIRED")
@@ -448,6 +454,7 @@ async def enable(db, user, b, ref, *, snap, now, owner_cli=False, admin_uid=None
             historical_reservation=b.get("historicalReservation"),
             activation_window=(b["activateBefore"], b["releaseImage"]) if pending else None,
             local_pilot=b.get("ownerConsent") == "MAC_OWNER_AUTO_PAPER_V1",
+            forward_risk="riskEpochTerms" in b,
         )
         or not (
             at <= now
@@ -514,6 +521,7 @@ async def enable(db, user, b, ref, *, snap, now, owner_cli=False, admin_uid=None
             b["pilotLimits"],
             snap=snap,
             hold=b.get("historicalReservation"),
+            forward="riskEpochTerms" in b,
         )
     # Same owner assertion and transaction as enablement. Isolated desk scope
     # prevents strategy terms from changing a household rebalancing mandate.
