@@ -55,6 +55,28 @@ async def witness(db, scope, desk, native):
     if not start <= book["start"] <= book["at"] <= end <= start + timedelta(seconds=15):
         raise ValueError("BROKER_WITNESS_STALE")
     obs = observation(terms, entry["client"], parent, book, children)
+    if obs.get("state") == "FLAT" and obs.get("cashTied") is False:
+        from app.services.pilot_cost_ledger import reconcile
+        from app.services.pilot_risk_epoch import TERMS
+
+        original = await db.scalar(
+            text("select baseline from standing_sleeves where native=:n"), {"n": native}
+        )
+        ledger = reconcile(
+            original,
+            book,
+            [
+                dict(
+                    id=ref,
+                    symbol="SPY",
+                    orders=[parent["id"], *obs["checkedChildren"]],
+                    gross=obs["gross"],
+                    executions=obs["executions"],
+                    bound=TERMS["commissioningReserveUsd"],
+                )
+            ],
+        )
+        obs["postedCashTie"] = ledger
     ids = sorted(x["id"] for x in children)
     external = sorted(
         (x["symbol"], x["side"], str(Decimal(x["qty"]).normalize()))
@@ -64,7 +86,7 @@ async def witness(db, scope, desk, native):
     if (
         book["native"] != native
         or not book["reconciled"]
-        or not obs.get("cashTied")
+        or not (obs.get("cashTied") or obs.get("postedCashTie"))
         or external != [("AMZN", "long", "74")]
         or obs.get("state") not in ("PROTECTED", "FLAT")
         or len(ids) != 2
@@ -139,7 +161,11 @@ def matches(proof, ref, event, flat, native):
         and w["native"] == native
         and w["client"] == "spy-" + ref[:40]
         and obs["state"] in ("PROTECTED", "FLAT")
-        and obs["cashTied"] is True
+        and (
+            obs["cashTied"] is True
+            or obs.get("postedCashTie", {}).get("cashUsd") == obs.get("bookedCash")
+            and obs.get("postedCashTie") is not None
+        )
         and obs["parent"] == flat["parent"]
         and w["children"] == flat["checkedChildren"]
         and obs["executions"].items() <= flat["executions"].items()

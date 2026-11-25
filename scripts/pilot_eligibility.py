@@ -102,7 +102,43 @@ async def step(desk):
         raise ValueError("AMBIGUOUS_PENDING_AUTHORIZATION")
     ref = refs[0]
     try:
+        async with async_session_factory.begin() as db:
+            # Only for V2: one exact transport timeout per tick, with the
+            # existing full independent exposure witness. Never clear a
+            # broker inconsistency, protection failure or ambiguous order.
+            event = (
+                (
+                    await db.execute(
+                        text("""select a.ref,e.event,e.at from pilot_pending_consents c
+                join spy_smoke_approval a on a.native=c.native and a.body->>'desk'=c.desk
+                join spy_smoke_events e on e.ref=a.ref left join pilot_incident_proofs p
+                on (p.ref,p.event)=(e.ref,e.event)
+                where c.ref=:ref and c.body->'riskEpochTerms'->>'accounting'='RECONCILED_PAPER_LEDGER'
+                and e.body->>'reason'='ConnectTimeout' and e.event like 'INCIDENT:%:occ:%'
+                and p.ref is null order by e.at limit 1"""),
+                        {"ref": ref},
+                    )
+                ).one_or_none()
+                if (
+                    await db.scalar(
+                        text(
+                            "select body ? 'riskEpochTerms' from pilot_pending_consents where ref=:ref"
+                        ),
+                        {"ref": ref},
+                    )
+                )
+                else None
+            )
+            if event is not None:
+                from app.services.pilot_incidents import record
+
+                await record(db, args["s"], desk, args["n"], event.ref, event.event, event.at)
         state = await pending.activate(ref)
+        if state == "ALREADY_CONSUMED":
+            # The ledger heartbeat is deliberately read-only at the broker.
+            from app.services.pilot_cost_ledger import heartbeat
+
+            await heartbeat(settings.gate_scope, desk, args["n"])
     except (ValueError, HTTPException, httpx.TransportError, TimeoutError) as exc:
         reason = str(exc)
         if reason == "SPY_TERMINAL_CASH_RECONCILIATION_REQUIRED":
@@ -134,7 +170,9 @@ async def main(args):
         if args.activate_before:
             raise ValueError("LOCAL_PILOT_FIXED_VALIDITY")
         async with async_session_factory() as db:
-            policy = await pending.review(db, args.desk, datetime.now(UTC), "infinity", local=True)
+            policy = await pending.review(
+                db, args.desk, datetime.now(UTC), "infinity", local=True, forward=True
+            )
             return {"policy": policy, "ref": digest(policy)}
     if args.command == "review":
         if not args.activate_before:
