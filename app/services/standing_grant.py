@@ -19,6 +19,7 @@ from app.services import free_paper
 from app.services.audit import append_audit_event
 from app.services.standing_paper_window import entry_blockers
 from app.services.validation_gate import ACK, LIMITS, owner
+from app.services.session_scan import MOMENTUM as _STRATEGY_VERSION
 
 MODE = "ALT_MOM_STANDING_PAPER_V1"
 ADMIN_PROFILE = "ALT_MOM_LOCAL_ADMIN_PAPER_V1"
@@ -62,7 +63,7 @@ def policy(
     issued = issued.astimezone(UTC)
     body = dict(
         profile=MODE,
-        version="ALT-MOM-01.1.0.0",
+        version=_STRATEGY_VERSION,
         scope=scope,
         desk=desk,
         account=native,
