@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -41,6 +42,22 @@ async def run():
         price = entry["terms"]["target"]
         selltime = "2026-11-24T20:59:59+00:00"
         target = next(x for x in kids if x["type"] == "limit")
+        original = None
+        if os.getenv("REPRICE_SCENARIO") == "1":
+            from app.services.spy_target_reprice import replacement_read
+            from tests.tickets.reprice_clone_race import simulate
+
+            a, cmd, new, exit_at = await simulate(w)
+            original = target | dict(replaced_by=new, status="replaced")
+            original.pop("parent_order_id", None)
+            target.update(
+                id=new,
+                replaces=original["id"],
+                client_order_id=cmd["client_order_id"],
+                limit_price=cmd["limit_price"],
+            )
+            price = cmd["limit_price"]
+            selltime = exit_at.isoformat()
         for x in kids:
             if x.get("parent_order_id") is None:
                 x.pop("parent_order_id", None)
@@ -69,6 +86,30 @@ async def run():
             executions=obs["executions"]
             | {sell["id"]: digest([target["id"], "1", price, selltime])},
         )
+        if original:
+            terms = (
+                await db.scalar(
+                    text("select body from spy_smoke_approval where ref=:r"), {"r": w["ref"]}
+                )
+            ) | entry["terms"]
+            flat, link = replacement_read(
+                a,
+                cmd,
+                terms,
+                parent,
+                original,
+                kids,
+                dict(
+                    native=n,
+                    reconciled=True,
+                    positions=[],
+                    orders=[],
+                    activities=[buy, sell],
+                    bookedCash=cash,
+                ),
+            )
+            flat["targetReprice"] = link | {"consent": digest(a)}
+            flat["fixtureExecutionTime"] = selltime
         await db.execute(
             text(
                 "insert into spy_smoke_events(ref,event,body) values(:r,:e,cast(:b as jsonb)) on conflict do nothing"
@@ -88,6 +129,8 @@ async def run():
             return parent
 
         async def order(self, ident):
+            if original and ident == original["id"]:
+                return original
             return next(x for x in kids if x["id"] == ident)
 
         async def close(self):
@@ -95,7 +138,7 @@ async def run():
 
     async def book(account):
         assert account == n
-        t = datetime.now(UTC)
+        t = exit_at if original else datetime.now(UTC)
         ext = (await getbase())["externalAssets"][0]
         return dict(
             native=n,
@@ -133,6 +176,13 @@ async def run():
 
     mechanical_reader.ReceiptReader = Broker
     pending.account_sample = book
+    if original:
+        activate = pending.activate
+
+        async def fixture_activate(ref):
+            return await activate(ref, clock=lambda: exit_at)
+
+        pending.activate = fixture_activate
     from app.services import validation_book
 
     validation_book.account_sample = book
@@ -157,7 +207,9 @@ async def run():
             print("clone: verifying", ev.split(":")[0])
             await incidents.record(db, settings.gate_scope, d, n, w["ref"], ev, t)
         ref = await db.scalar(
-            text("select ref from pilot_pending_consents where body ? 'riskEpochTerms'")
+            text("""select ref from pilot_pending_consents where body ? 'riskEpochTerms'
+                and body->>'releaseImage'=:image"""),
+            {"image": settings.PAPER_EXECUTOR_IMAGE},
         )
         if not ref:
             p = await pending.review(db, d, datetime.now(UTC), "infinity", local=True, forward=True)

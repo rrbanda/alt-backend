@@ -44,8 +44,14 @@ def main():
         help="Paper entry minute in New York time (legacy default 09:45)",
     )
     parser.add_argument("--review-ref")
+    parser.add_argument("--floor")
     parsed = parser.parse_args()
     action = parsed.action
+    if parsed.floor is not None and (
+        action != "review-auto-paper"
+        or not re.fullmatch(r"[1-9][0-9]{0,6}(?:\.[0-9]{1,2})?", parsed.floor)
+    ):
+        parser.error("A positive dollar floor in cents is for the exceptional review only.")
     if (action == "activate-paper") != bool(parsed.scope):
         parser.error("Select --scope mechanical or --scope swing for activation only.")
     if parsed.entry_time and action != "activate-paper":
@@ -75,6 +81,7 @@ def main():
                     "-Bm",
                     "scripts.pilot_eligibility",
                     "local-review",
+                    *(["--floor", parsed.floor] if parsed.floor is not None else []),
                     "--desk",
                     desk,
                 ],

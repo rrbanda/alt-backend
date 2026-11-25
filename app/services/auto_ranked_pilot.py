@@ -139,6 +139,16 @@ def spy_chain(ref, approval, entry, protected, flat, *, posted=None):
         return ids
 
     cash = entry["terms"].get("cash", approval.get("cash"))
+    prior, current = legs(protected), legs(flat)
+    link = flat.get("targetReprice")
+    same_pair = (
+        prior == current
+        if not link
+        else (
+            prior == {"stop": link["stop"], "limit": link["old"]}
+            and current == {"stop": link["stop"], "limit": link["new"]}
+        )
+    )
     if (
         ref != digest(approval)
         or approval["symbol"] != "SPY"
@@ -147,7 +157,7 @@ def spy_chain(ref, approval, entry, protected, flat, *, posted=None):
         or D(protected["owned"]) != 1
         or D(protected["bought"]) != 1
         or flat["parent"] != protected["parent"]
-        or legs(flat) != legs(protected)
+        or not same_pair
         or sorted(x[2] for x in flat["legs"]) not in (["canceled", "filled"], ["expired", "filled"])
         or flat["brokerStatus"] != "filled"
         or flat.get("state") != "FLAT"
@@ -231,12 +241,27 @@ async def resolved_alert(db, row):
     )
     by_event = {p["event"]: p for p in proofs}
     remaining = []
+    historical = row[-1]
+    if link := historical.get("targetReprice"):
+        # Historical proof describes the original children. Compare against
+        # their verified lineage, never against the successor's ID.
+        historical = historical | dict(
+            checkedChildren=sorted([link["old"], link["stop"]]),
+            legs=[[link["old"], "limit", "replaced"], [link["stop"], "stop", "held"]],
+        )
     for event in events:
         p = by_event.get(event["event"])
-        if p is not None and matches(p, row[0], event, row[-1], row[1]["native"]):
+        basis = historical
+        if (
+            p is not None
+            and link
+            and p["body"]["witness"]["observation"].get("targetReprice") == link
+        ):
+            basis = row[-1]
+        if p is not None and matches(p, row[0], event, basis, row[1]["native"]):
             continue
         remaining.append(event)
-    return digest([row[0], "SPY_HALTED"]) if check_resolution(remaining, row[-1]) else None
+    return digest([row[0], "SPY_HALTED"]) if check_resolution(remaining, historical) else None
 
 
 async def terminal_row(db, scope, desk, native):
@@ -247,7 +272,8 @@ async def terminal_row(db, scope, desk, native):
         join lateral (select body,at from spy_smoke_events where ref=a.ref and event like 'READ:%'
                       order by at desc,event desc limit 1) f on true
         join lateral (select body from spy_smoke_events where ref=a.ref and event like 'READ:%'
-                      and body->>'state'='PROTECTED' and at>e.at and at<f.at
+                      and body->>'state'='PROTECTED' and not body ? 'targetReprice'
+                      and at>e.at and at<f.at
                       order by at desc,event desc limit 1) p on true
         where a.native=:n and a.issuer='alt_paper_control' and a.body->>'scope'=:s
         and a.body->>'desk'=:d and a.body->>'native'=:n"""),
@@ -256,6 +282,10 @@ async def terminal_row(db, scope, desk, native):
     ).one_or_none()
     if not row:
         raise ValueError("SPY_TERMINAL_CASH_RECONCILIATION_REQUIRED")
+    if "targetReprice" in row[-1]:
+        from app.services.spy_target_reprice import origin, validate_terminal_origin
+
+        validate_terminal_origin(row, await origin(db, row[0]))
     return row
 
 
@@ -342,9 +372,27 @@ def check_book(snap, native, now, row):
         raise ValueError("SPY_EXECUTION_HISTORY_CHANGED")
 
 
-def verify_native(row, parent, direct):
+def verify_native(row, parent, direct, old=None):
     _, approval, entry, _, flat = row
     terms = approval | entry["terms"]
+    link = flat.get("targetReprice")
+    if link:
+        if (
+            not old
+            or old["id"] != link["old"]
+            or old["status"] != "replaced"
+            or old.get("replaced_by") != link["new"]
+            or old.get("replaces")
+            or old["symbol"] != "SPY"
+            or old["asset_id"] != terms["asset"]
+            or old["side"] != "sell"
+            or old["type"] != "limit"
+            or D(old["limit_price"]) != D(terms["target"])
+            or D(old["qty"]) != 1
+            or D(old["filled_qty"]) != 0
+        ):
+            raise ValueError("REPRICE_PREDECESSOR_CHANGED")
+        terms = terms | {"target": link["limit"]}
     if (
         not parent
         or parent.get("client_order_id") != entry["client"]
@@ -373,7 +421,11 @@ def verify_native(row, parent, direct):
             or r["time_in_force"] != "gtc"
             or r["extended_hours"] is not False
             or r.get("replaced_by")
-            or r.get("replaces")
+            or (
+                r.get("replaces") != link["old"] or r["client_order_id"] != link["client"]
+                if link and r["id"] == link["new"]
+                else bool(r.get("replaces"))
+            )
             or D(r["filled_qty"]) != int(r["status"] == "filled")
         ):
             raise ValueError("SPY_ORDER_CHANGED")
@@ -411,10 +463,15 @@ async def corroborate(sessions, scope, desk, native, snap, clock, *, hold=None):
             snap = snap | {"checkedHistoricalHold": digest(hold)}
         parent = await reader.parent(row[2]["client"])
         direct = [await reader.order(i) for i in row[-1]["checkedChildren"]]
+        old = (
+            await reader.order(row[-1]["targetReprice"]["old"])
+            if "targetReprice" in row[-1]
+            else None
+        )
         paper.check_identity(await reader("/account"), native)
     finally:
         await reader.close()
-    verify_native(row, parent, direct)
+    verify_native(row, parent, direct, old)
     snap = snap | {"pilotTerminalRef": receipt(row)}
     check_book(snap, native, clock(), row)
     return snap
