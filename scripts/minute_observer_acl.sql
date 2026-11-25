@@ -4,6 +4,8 @@
 -- no password, memberships or broker credentials for the observer login.
 CREATE ROLE alt_paper_minute_observer LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE
     NOREPLICATION NOBYPASSRLS PASSWORD NULL;
+CREATE ROLE alt_minute_append NOLOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE
+    NOREPLICATION NOBYPASSRLS;
 CREATE SCHEMA risk_capture;
 REVOKE ALL ON SCHEMA risk_capture FROM PUBLIC;
 GRANT USAGE ON SCHEMA risk_capture TO alt_paper_minute_observer;
@@ -11,9 +13,19 @@ CREATE VIEW risk_capture.bound AS
     SELECT e.scope,e.desk,e.native,e.ref,e.baseline FROM public.pilot_risk_epochs e
     JOIN public.accounts a ON a.id=e.desk AND a.scope=e.scope AND a.broker_account_ref=e.native
     WHERE e.scope='paper:local-strategy-shadow' AND right(e.native,4)='7e7f'
+    AND e.ref=:'epoch_ref' AND e.native=:'native_id' AND e.desk=:'desk_id'
     AND e.baseline->>'riskEpoch'='PILOT_RISK_EPOCH_PROTECTED_LEGACY_V1'
     AND a.method='BROKER_READ' AND a.provider='ALPACA' AND a.disconnected_at IS NULL;
 GRANT SELECT ON risk_capture.bound TO alt_paper_minute_observer;
+DO $$ BEGIN
+  IF (SELECT count(*) FROM risk_capture.bound) <> 1 THEN
+    RAISE EXCEPTION 'EXACT_OBSERVER_BINDING_REQUIRED';
+  END IF;
+END $$;
+GRANT USAGE,CREATE ON SCHEMA risk_capture TO alt_minute_append;
+GRANT SELECT ON risk_capture.bound TO alt_minute_append;
+GRANT SELECT(id,scope,account_id,body), INSERT(id,scope,account_id,body)
+  ON public.momentum_risk_reads TO alt_minute_append;
 CREATE FUNCTION risk_capture.append_minute(ident text, sample_start timestamptz, b jsonb)
 RETURNS text LANGUAGE plpgsql SECURITY DEFINER
 SET search_path=pg_catalog,risk_capture,pg_temp AS $$
@@ -51,3 +63,5 @@ BEGIN
 END $$;
 REVOKE ALL ON FUNCTION risk_capture.append_minute(text,timestamptz,jsonb) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION risk_capture.append_minute(text,timestamptz,jsonb) TO alt_paper_minute_observer;
+ALTER FUNCTION risk_capture.append_minute(text,timestamptz,jsonb) OWNER TO alt_minute_append;
+REVOKE CREATE ON SCHEMA risk_capture FROM alt_minute_append;
