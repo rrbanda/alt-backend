@@ -11,7 +11,63 @@ from app.research.alt_mom import ET
 from app.research.decisions import digest
 
 
-def reconcile(base, snap, lots, *, partitioned=False):
+async def single_trade_cat(base, snap, account, reader):
+    """Attribute a closed-day CAT posting only by exhaustive, independently matched fills."""
+    from app.brokers.alpaca_paper import check_identity
+
+    check_identity(account, snap["native"])
+    proofs = {}
+    rows = snap["activities"]
+    first = stamp(base["at"]).astimezone(ET).date().isoformat()
+    today = snap["at"].astimezone(ET).date().isoformat()
+    for r in rows:
+        if r["activity_type"] != "FEE" or r.get("symbol") or r.get("order_id"):
+            continue
+        day = r["date"]
+        if not first <= day < today:
+            continue
+        desc = f"CAT fee for proceed of 1 trades on {day} by {account['account_number']}"
+        if (
+            r.get("description") != desc
+            or r.get("status") != "executed"
+            or r.get("currency") != "USD"
+            or D(r["net_amount"]) != D("-.01")
+        ):
+            continue
+        if sum(f.get("description") == desc for f in rows) != 1:
+            raise ValueError("V2_AMBIGUOUS_CAT_POSTINGS")
+        # Include fills before the sleeve baseline in this count: an external
+        # or earlier same-day fill makes the broker's one-trade note ambiguous.
+        cohort = [
+            f
+            for f in rows
+            if f["activity_type"] == "FILL"
+            and stamp(f["transaction_time"]).astimezone(ET).date().isoformat() == day
+        ]
+        independent = await reader.day_fills(day)
+        if (
+            len(cohort) != 1
+            or len(independent) != 1
+            or independent[0] != cohort[0]
+            or D(cohort[0]["qty"]) != 1
+            or not cohort[0].get("order_id")
+        ):
+            raise ValueError("V2_CAT_FILL_COHORT_NOT_UNIQUE")
+        f = cohort[0]
+        proofs[r["id"]] = dict(
+            basis="AUTHENTICATED_SINGLE_TRADE_CAT_V1",
+            native=snap["native"],
+            day=day,
+            fee=digest(r),
+            fill=f["id"],
+            fillEvidence=digest(f),
+            order=f["order_id"],
+            dayResponse=digest(independent),
+        )
+    return proofs
+
+
+def reconcile(base, snap, lots, *, partitioned=False, cat_proofs=None):
     if partitioned:
         positions = {(base["externalAssets"][0], "AMZN", "long", D(74))}
         order_ids = set()
@@ -98,6 +154,17 @@ def reconcile(base, snap, lots, *, partitioned=False):
                     else (r.get("symbol") == l["symbol"])
                 )
             ]
+            proof = (cat_proofs or {}).get(i)
+            if proof and not matches and not r.get("symbol") and not r.get("order_id"):
+                f_id = proof["fill"]
+                if (
+                    f_id not in expected
+                    or proof["fee"] != digest(r)
+                    or proof["native"] != snap["native"]
+                    or expected[f_id][0] != owners.get(proof["order"])
+                ):
+                    raise ValueError("V2_CAT_LOT_BINDING_CONFLICT")
+                matches = [l for l in lots if l["id"] == expected[f_id][0]]
             if len(matches) != 1:
                 raise ValueError("V2_UNATTRIBUTED_POSTED_FEE")
             if r.get("symbol") not in (None, "", matches[0]["symbol"]):
@@ -177,6 +244,7 @@ def reconcile(base, snap, lots, *, partitioned=False):
         cashUsd=str(cash),
         fills={i: h for i, (_, h) in expected.items()},
         fees={i: f[2] for i, f in fees.items()},
+        **({"feeAttribution": cat_proofs} if cat_proofs else {}),
         trades=results,
         daily={d: str(v) for d, v in daily.items()},
     )
