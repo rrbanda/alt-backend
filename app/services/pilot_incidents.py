@@ -200,13 +200,14 @@ async def record(db, scope, desk, native, ref, event, occurred):
         "PAPER_GET_UNVERIFIED",
         "ConnectTimeout",
         "HTTPException",
+        "RemoteProtocolError",
     ):
         raise ValueError("INCIDENT_CAUSE_NOT_SUPPORTED")
     w = await witness(db, scope, desk, native)
     body = dict(
         ref=ref, event=event, incident=row["body"], occurred=row["at"].isoformat(), witness=w
     )
-    if reason == "HTTPException":
+    if reason in ("HTTPException", "RemoteProtocolError"):
         # The exception lost its HTTP detail. Only reconcile *exposure*, after
         # independently proving the submission was already known before this
         # occurrence; never infer which original endpoint failed.

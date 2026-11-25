@@ -252,7 +252,7 @@ def bracket(pin, parent, direct, snap, *, commissioning):
 
 
 async def account_partition(db, pin, hold, snap, reader, clock, *, own=None):
-    from app.services.pilot_cost_ledger import reconcile
+    from app.services.pilot_cost_ledger import reconcile, single_trade_cat
 
     n = pin["account"]
     scope, desk = (
@@ -271,7 +271,8 @@ async def account_partition(db, pin, hold, snap, reader, clock, *, own=None):
         or snap["native"] != n
     ):
         raise ValueError("COEXISTENCE_CONTRACT_CHANGED")
-    paper.check_identity(await reader("/account"), n)
+    account = await reader("/account")
+    paper.check_identity(account, n)
     if await reader.parent(hold["client"]) is not None:
         raise ValueError("HISTORICAL_AAPL_ORDER_IDENTIFIED")
     spy = await bracket_read(reader, pin | dict(id=pin["smoke"], bound=".06"), snap, True)
@@ -408,7 +409,8 @@ async def account_partition(db, pin, hold, snap, reader, clock, *, own=None):
     if live > 1:
         raise ValueError("MULTIPLE_RANKED_LOTS")
     base = await db.scalar(text("select baseline from standing_sleeves where native=:n"), dict(n=n))
-    ledger = reconcile(base, snap, lots, partitioned=True)
+    proofs = await single_trade_cat(base, snap, account, reader)
+    ledger = reconcile(base, snap, lots, partitioned=True, cat_proofs=proofs)
     paper.check_identity(await reader("/account"), n)
     if not clock() - timedelta(seconds=5) <= snap["start"] <= snap["at"] <= clock():
         raise ValueError("COEXISTENCE_BOOK_STALE")
