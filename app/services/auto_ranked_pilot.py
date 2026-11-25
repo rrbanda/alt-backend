@@ -78,7 +78,7 @@ def check_plan(p, caps):
         raise ValueError("AUTO_PAPER_PILOT_SIZE_OR_RISK")
 
 
-def check_ledger(rows, now, caps, own=None):
+def check_ledger(rows, now, caps, own=None, ledger=None):
     """A working/unknown buy owns the slot; no resume or renewal resets daily history."""
     day = now.astimezone(ET).date()
     realized = D(0)
@@ -107,17 +107,23 @@ def check_ledger(rows, now, caps, own=None):
             ):
                 raise ValueError("AUTO_PAPER_REALIZATION_UNKNOWN")
             if stamp(obs["exitExecutionAt"]).astimezone(ET).date() == day:
+                if ledger is not None and row["id"] in ledger["trades"]:
+                    continue
                 if not obs.get("feeEvidenceRef") or obs.get("realizedNetUsd") is None:
                     raise ValueError("AUTO_PAPER_DAILY_NET_UNKNOWN")
                 net = D(obs["realizedNetUsd"])
                 if not net.is_finite():
                     raise ValueError("AUTO_PAPER_DAILY_NET_UNKNOWN")
                 realized += net
+    if ledger is not None:
+        from app.services.pilot_cost_ledger import loss_headroom
+
+        realized += loss_headroom(ledger, day)
     if realized <= -D(caps["dailyRealizedLossUsd"]):
         raise ValueError("AUTO_PAPER_DAILY_LOSS_CUTOFF")
 
 
-def spy_chain(ref, approval, entry, protected, flat):
+def spy_chain(ref, approval, entry, protected, flat, *, posted=None):
     """The earlier protected bracket and latest read must identify the same native legs."""
 
     def legs(obs):
@@ -145,13 +151,13 @@ def spy_chain(ref, approval, entry, protected, flat):
         or sorted(x[2] for x in flat["legs"]) not in (["canceled", "filled"], ["expired", "filled"])
         or flat["brokerStatus"] != "filled"
         or flat.get("state") != "FLAT"
-        or flat.get("cashTied") is not True
+        or (flat.get("cashTied") is not True and posted is None)
         or D(flat["owned"]) != 0
         or D(flat["bought"]) != 1
         or len(protected["executions"]) != 1
         or len(flat["executions"]) != 2
         or not protected["executions"].items() <= flat["executions"].items()
-        or D(flat["bookedCash"]) != D(cash) + D(flat["gross"])
+        or D(flat["bookedCash"]) != D(cash) + D(flat["gross"]) - (posted or D(0))
     ):
         raise ValueError("SPY_TERMINAL_CASH_RECONCILIATION_REQUIRED")
 
@@ -233,7 +239,7 @@ async def resolved_alert(db, row):
     return digest([row[0], "SPY_HALTED"]) if check_resolution(remaining, row[-1]) else None
 
 
-async def terminal(db, scope, desk, native):
+async def terminal_row(db, scope, desk, native):
     row = (
         await db.execute(
             text("""select a.ref,a.body,e.body,p.body,f.body from spy_smoke_approval a
@@ -250,7 +256,32 @@ async def terminal(db, scope, desk, native):
     ).one_or_none()
     if not row:
         raise ValueError("SPY_TERMINAL_CASH_RECONCILIATION_REQUIRED")
-    spy_chain(*row)
+    return row
+
+
+async def terminal(db, scope, desk, native):
+    row = await terminal_row(db, scope, desk, native)
+    posted = None
+    if row[-1].get("state") == "FLAT" and row[-1].get("cashTied") is not True:
+        from app.config import settings
+
+        r = (
+            await db.execute(
+                text("""select t.body,t.ref from pilot_cash_ties t
+            join pilot_pending_consents c on c.ref=t.consent where c.native=:n
+            and c.scope=:s and c.desk=:d and c.body->>'releaseImage'=:img
+            and t.observation=:o and c.body->'riskEpochTerms'->>'accounting'='RECONCILED_PAPER_LEDGER'
+            order by t.at desc limit 1"""),
+                dict(
+                    n=native, s=scope, d=desk, img=settings.PAPER_EXECUTOR_IMAGE, o=digest(row[-1])
+                ),
+            )
+        ).one_or_none()
+        if r and digest(r.body) == r.ref:
+            posted = D(r.body["trades"][row[0]]["postedUsd"])
+            if posted <= 0:
+                raise ValueError("POSITIVE_POSTED_COST_REQUIRED")
+    spy_chain(*row, posted=posted)
     await resolved_alert(db, row)
     return row
 
@@ -389,7 +420,9 @@ async def corroborate(sessions, scope, desk, native, snap, clock, *, hold=None):
     return snap
 
 
-async def admission(db, scope, desk, native, now, caps, own=None, *, snap, hold=None):
+async def admission(
+    db, scope, desk, native, now, caps, own=None, *, snap, hold=None, forward=False
+):
     if caps != CAPS:
         raise ValueError("AUTO_PAPER_POLICY_CHANGED")
     row = await terminal(db, scope, desk, native)
@@ -443,7 +476,16 @@ async def admission(db, scope, desk, native, now, caps, own=None, *, snap, hold=
         .mappings()
         .all()
     )
-    check_ledger(rows, now, caps, own)
+    ledger = None
+    if forward:
+        from app.services import pilot_cost_ledger, pilot_risk_epoch
+
+        epoch = await pilot_risk_epoch.load(db, scope, desk, native)
+        if not epoch:
+            raise ValueError("FORWARD_EPOCH_REQUIRED")
+        ledger = await pilot_cost_ledger.current(db, scope, desk, native, snap, epoch)
+        snap["v2Ledger"] = ledger
+    check_ledger(rows, now, caps, own, ledger)
     return receipt(row)
 
 

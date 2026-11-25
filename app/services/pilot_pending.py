@@ -17,7 +17,7 @@ from app.services.validation_book import account_sample
 LOCAL = "MAC_OWNER_AUTO_PAPER_V1"
 
 
-async def review(db, desk, issued, activate_before, *, local=False):
+async def review(db, desk, issued, activate_before, *, local=False, forward=False):
     await grant.require_control_login(db)
     scope, native = settings.gate_scope, settings.MOMENTUM_VALIDATION_ACCOUNT_ID
     epoch = await db.scalar(
@@ -40,6 +40,7 @@ async def review(db, desk, issued, activate_before, *, local=False):
         historical_reservation=hold,
         activation_window=(activate_before, settings.PAPER_EXECUTOR_IMAGE),
         local_pilot=local,
+        forward_risk=forward,
     )
 
 
@@ -58,7 +59,12 @@ async def accept(db, body, now, *, host_uid):
     issued = stamp(body["issued"])
     local = body.get("ownerConsent") == LOCAL
     if (body if local else grant.unsigned(body)) != await review(
-        db, body["desk"], issued, body["activateBefore"], local=local
+        db,
+        body["desk"],
+        issued,
+        body["activateBefore"],
+        local=local,
+        forward="riskEpochTerms" in body,
     ):
         raise ValueError("PENDING_POLICY_CHANGED")
     if (
@@ -178,6 +184,13 @@ async def activate(ref, *, sessions=async_session_factory, clock=lambda: datetim
         await require_pending(db, b, ref, clock())
         await grant.verify_pilot_owner(db, b)
         await grant.pinned(db, b["scope"], b["desk"], b["account"], pilot_epoch=b["generation"])
+        if "riskEpochTerms" in b:
+            latest = await pilot.terminal_row(db, b["scope"], b["desk"], b["account"])
+            if latest[-1].get("state") == "FLAT" and latest[-1].get("cashTied") is not True:
+                from app.services.pilot_risk_epoch import tie_posted_spy_cost
+
+                await tie_posted_spy_cost(db, b, ref, await account_sample(b["account"]))
+                await db.commit()
         await pilot.terminal(db, b["scope"], b["desk"], b["account"])
     # Broker GETs only until qualified. Revalidate after the independent reads.
     snap = await pilot.corroborate(
@@ -197,6 +210,10 @@ async def activate(ref, *, sessions=async_session_factory, clock=lambda: datetim
         await require_pending(db, b, ref, clock())
         if await db.scalar(text("select 1 from standing_grants where id=:r"), dict(r=ref)):
             return "ALREADY_CONSUMED"
+        if "riskEpochTerms" in b:
+            from app.services.pilot_risk_epoch import establish
+
+            await establish(db, b, ref, snap, clock())
         await grant.enable(
             db,
             User(settings.OWNER_SUBJECT, None, settings.gate_scope),
