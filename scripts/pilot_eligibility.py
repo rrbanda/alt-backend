@@ -149,7 +149,38 @@ async def step(desk):
 
                     await resolved_alert(db, (w["ref"], {"native": w["native"]}, w["observation"]))
                 if w["observation"]["state"] == "PROTECTED":
-                    return {"state": "WAITING_FOR_SPY_EXIT", "checkedAt": w["end"], "ref": ref}
+                    async with async_session_factory() as db:
+                        action = await db.scalar(
+                            text("""select a.ref from spy_reprice_consents a
+                            where a.recurring=:r and not exists(select from spy_reprice_claims t
+                            where t.consent=a.ref) and clock_timestamp() between
+                            (a.body->>'validFrom')::timestamptz and (a.body->>'validUntil')::timestamptz"""),
+                            {"r": ref},
+                        )
+                        used = (
+                            await db.execute(
+                                text("""select r.body from spy_reprice_consents a
+                            join spy_reprice_claims t on t.consent=a.ref
+                            left join spy_reprice_responses r on r.consent=t.consent
+                            where a.recurring=:r"""),
+                                {"r": ref},
+                            )
+                        ).one_or_none()
+                    status = "WAITING_FOR_SPY_EXIT"
+                    if w["observation"].get("targetReprice"):
+                        status = "REPRICED_TARGET_WORKING_STOP_VERIFIED"
+                    elif used:
+                        status = (
+                            "REPRICE_REJECTED_ORIGINAL_PROTECTED"
+                            if used.body and used.body.get("httpStatus") in (403, 422)
+                            else "REPRICE_OUTCOME_UNCONFIRMED_ORIGINAL_PROTECTED"
+                        )
+                    return {
+                        "state": status,
+                        "checkedAt": w["end"],
+                        "ref": ref,
+                        **({"repriceRef": action} if action else {}),
+                    }
             except (ValueError, HTTPException, httpx.TransportError, TimeoutError) as read:
                 exc = read
                 reason = str(read)
@@ -173,6 +204,13 @@ async def main(args):
             policy = await pending.review(
                 db, args.desk, datetime.now(UTC), "infinity", local=True, forward=True
             )
+            if getattr(args, "floor", None) is not None:
+                from app.services.spy_target_reprice import review
+
+                policy = {
+                    "recurring": policy,
+                    "exceptionalExit": await review(db, policy, args.floor),
+                }
             return {"policy": policy, "ref": digest(policy)}
     if args.command == "review":
         if not args.activate_before:
@@ -189,4 +227,5 @@ if __name__ == "__main__":
     parser.add_argument("command", choices=("review", "local-review", "tick"))
     parser.add_argument("--desk", required=True)
     parser.add_argument("--activate-before")
+    parser.add_argument("--floor")
     print(json.dumps(asyncio.run(main(parser.parse_args()))))

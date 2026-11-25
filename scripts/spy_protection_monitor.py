@@ -3,7 +3,9 @@
 import asyncio
 import json
 import sys
+
 from sqlalchemy import text
+
 from app.brokers import alpaca_paper as p
 from app.brokers.mechanical_reader import ReceiptReader
 from app.services import spy_smoke as m
@@ -30,7 +32,10 @@ async def observe():
         parent = await r.parent(cid)
         direct = await m.child_reads(r, parent)
         book = await m.account_sample(b["native"])
-        obs = m.observation(b, cid, parent, book, direct)
+        from app.services.spy_target_reprice import observe_chain
+
+        async with m.sessions() as db:
+            obs = await observe_chain(db, ref, b, r, parent, book, direct)
         obs["directLegs"] = [
             {k: v.get(k) for k in ("id", "status", "type", "limit_price", "stop_price", "qty")}
             for v in direct
@@ -40,7 +45,11 @@ async def observe():
         p.check_identity(await r("/account"), b["native"])
         async with m.sessions.begin() as db:
             await m.event(db, ref, "READ:" + m.digest(obs), obs)
-            if obs["state"] == "PROTECTED" and obs["protectionBasis"] == "NATIVE_CONTINGENT_STOP":
+            if (
+                obs["state"] == "PROTECTED"
+                and obs["protectionBasis"] == "NATIVE_CONTINGENT_STOP"
+                and "targetReprice" not in obs
+            ):
                 await m.event(
                     db,
                     ref,
