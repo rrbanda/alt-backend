@@ -19,6 +19,7 @@ from scripts.pilot_eligibility import step
 
 
 async def run():
+    coexist = os.getenv("COEXIST_SCENARIO") == "1"
     assert settings.DATABASE_URL == "postgresql+asyncpg://alt_paper_control@127.0.0.1/scenario"
     assert not settings.ALPACA_SECRET_KEY and not settings.ALPACA_KEY_ID
     assert "00000000" not in [
@@ -110,12 +111,18 @@ async def run():
             )
             flat["targetReprice"] = link | {"consent": digest(a)}
             flat["fixtureExecutionTime"] = selltime
-        await db.execute(
-            text(
-                "insert into spy_smoke_events(ref,event,body) values(:r,:e,cast(:b as jsonb)) on conflict do nothing"
-            ),
-            dict(r=w["ref"], e="READ:" + digest(flat), b=json.dumps(flat)),
-        )
+        if not coexist:
+            await db.execute(
+                text(
+                    "insert into spy_smoke_events(ref,event,body) values(:r,:e,cast(:b as jsonb)) on conflict do nothing"
+                ),
+                dict(r=w["ref"], e="READ:" + digest(flat), b=json.dumps(flat)),
+            )
+
+    if coexist:
+        for x in kids:
+            x.update(status="new" if x is target else "held", filled_qty="0")
+        cash = obs["bookedCash"]
 
     class Broker:
         async def __call__(self, path):
@@ -140,7 +147,7 @@ async def run():
         assert account == n
         t = exit_at if original else datetime.now(UTC)
         ext = (await getbase())["externalAssets"][0]
-        return dict(
+        snapshot = dict(
             native=n,
             start=t,
             at=t,
@@ -170,6 +177,21 @@ async def run():
                 ),
             ],
         )
+
+        if coexist:
+            snapshot.update(activities=[buy], orders=[target], openOrderIds=[target["id"]])
+            snapshot["positions"].append(
+                dict(
+                    asset_id=parent["asset_id"],
+                    symbol="SPY",
+                    side="long",
+                    qty="1",
+                    current_price="718.78",
+                    market_value="718.78",
+                )
+            )
+            snapshot["externalAssets"].append(parent["asset_id"])
+        return snapshot
 
     pilot.ReceiptReader = Broker
     from app.brokers import mechanical_reader
@@ -212,7 +234,9 @@ async def run():
             {"image": settings.PAPER_EXECUTOR_IMAGE},
         )
         if not ref:
-            p = await pending.review(db, d, datetime.now(UTC), "infinity", local=True, forward=True)
+            p = await pending.review(
+                db, d, datetime.now(UTC), "infinity", local=True, forward=True, coexist=coexist
+            )
             ref = await pending.accept(db, p, datetime.now(UTC), host_uid=501)
     for expected in ["ACTIVATED", "ALREADY_CONSUMED"]:
         result = await step(d)

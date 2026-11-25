@@ -50,6 +50,11 @@ async def witness(db, scope, desk, native):
         children = await child_reads(reader, parent)
         book = await account_sample(native)
         obs = await observe_chain(db, ref, terms, reader, parent, book, children)
+        from app.services.protected_commissioning import monitor_cash
+
+        obs = await monitor_cash(
+            db, scope, desk, native, book, reader, obs, lambda: datetime.now(UTC)
+        )
         paper.check_identity(await reader("/account"), native)
     finally:
         await reader.close()
@@ -88,11 +93,11 @@ async def witness(db, scope, desk, native):
         book["native"] != native
         or not book["reconciled"]
         or not (obs.get("cashTied") or obs.get("postedCashTie"))
-        or external != [("AMZN", "long", "74")]
+        or (not obs.get("partitionDigest") and external != [("AMZN", "long", "74")])
         or obs.get("state") not in ("PROTECTED", "FLAT")
         or len(ids) != 2
         or ids != obs["checkedChildren"]
-        or not set(book["openOrderIds"]) <= set(ids)
+        or (not obs.get("partitionDigest") and not set(book["openOrderIds"]) <= set(ids))
         or any(
             x.get("symbol") == "AAPL"
             and x["activity_type"] == "FILL"

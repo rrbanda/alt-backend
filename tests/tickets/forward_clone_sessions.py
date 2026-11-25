@@ -45,8 +45,13 @@ async def run():
         )
         d, n, s = w["desk"], w["native"], settings.gate_scope
         base = await sleeve.baseline(db, d, n)
+        legacy = base.get("legacyCommissioning")
+        if legacy:
+            assert flat is None
+            flat = w["observation"]
         assert (
-            base["riskEpoch"] == "PILOT_RISK_EPOCH_V2"
+            base["riskEpoch"]
+            == ("PILOT_RISK_EPOCH_PROTECTED_LEGACY_V1" if legacy else "PILOT_RISK_EPOCH_V2")
             and base["historyStatus"] == "INCOMPLETE_UNKNOWN"
         )
         assert (
@@ -66,6 +71,10 @@ async def run():
             filled_qty="1" if leg["type"] == "limit" else "0",
         )
     tp = next(x for x in kids if x["type"] == "limit")
+    if legacy:
+        for leg in kids:
+            leg.update(status="new" if leg is tp else "held", filled_qty="0")
+    ranked_parent = None
     original = None
     if link := flat.get("targetReprice"):
         original = tp | dict(
@@ -99,9 +108,18 @@ async def run():
             return parent
 
         async def order(self, ident):
+            if ranked_parent:
+                for k in ranked_parent["legs"]:
+                    if k["id"] == ident:
+                        return k
             if original and original["id"] == ident:
                 return original
             return next(x for x in kids if x["id"] == ident)
+
+        async def ranked_parent(self, cid):
+            if ranked_parent:
+                assert cid == ranked_parent["client_order_id"]
+            return ranked_parent
 
         async def close(self):
             pass
@@ -110,7 +128,7 @@ async def run():
     ext = base["externalAssets"][0]
 
     def snapshot(t):
-        return dict(
+        snap = dict(
             native=n,
             start=t,
             at=t,
@@ -140,6 +158,21 @@ async def run():
                 ),
             ],
         )
+
+        if legacy:
+            snap.update(activities=[buy], orders=[tp], openOrderIds=[tp["id"]])
+            snap["positions"].append(
+                dict(
+                    asset_id=parent["asset_id"],
+                    symbol="SPY",
+                    side="long",
+                    qty="1",
+                    market_value="718.78",
+                    current_price="718.78",
+                )
+            )
+            snap["externalAssets"].append(parent["asset_id"])
+        return snap
 
     async def account(native):
         assert native == n
@@ -297,7 +330,7 @@ async def run():
                     .on_conflict_do_nothing()
                 )
             snap = await pilot.corroborate(
-                sessions, s, d, n, snapshot(now), lambda: now, hold=w["hold"]
+                sessions, s, d, n, snapshot(now), lambda: now, hold=w["hold"], legacy=legacy
             )
             await sleeve.publish(db, d, n, snap, now)
         result = await swing.opening(
@@ -312,6 +345,32 @@ async def run():
         p = pos.terms["plan"]
         ident = pos.id
     assert p["units"] == 1 and p["symbol"] == "FIX"
+    if legacy:
+        # Counterfactual branch at final handoff: the original target fills
+        # between allocation and the fresh submission check. No send transport.
+        from copy import deepcopy
+
+        saved = deepcopy(kids)
+        tp.update(status="filled", filled_qty="1")
+        next(k for k in kids if k["type"] == "stop").update(status="canceled")
+        changed = snapshot(now)
+        changed.update(orders=[], openOrderIds=[], positions=changed["positions"][:1])
+        changed["activities"].append(sell | dict(transaction_time=now.isoformat()))
+        changed["bookedCash"] = str(D(changed["bookedCash"]) + D(sell["price"]))
+        changed = await pilot.corroborate(
+            sessions, s, d, n, changed, lambda: now, hold=w["hold"], legacy=legacy, own=ident
+        )
+        async with sessions() as db:
+            try:
+                await swing.permitted(db, pos, "ENTRY", now, snap=changed)
+            except ValueError as e:
+                assert str(e) == "COMBINED_RISK_OR_LEGACY_STATE_CHANGED", e
+            else:
+                raise AssertionError("commissioning exit race did not block")
+            assert not await db.scalar(select(MomentumWrite.id))
+        for k, prior_leg in zip(kids, saved, strict=True):
+            k.update(prior_leg)
+        print("clone: SPY fill race blocked prewrite; zero entry claims")
     momentum_updates.updates.changed(True, n)
     sent = []
     book = dict(owned=0, orders={}, workingIds=[], activities=[])
@@ -391,6 +450,58 @@ async def run():
     )
     state, _ = await cycle()
     assert state == "PROTECTED"
+    if legacy:
+        from app.services.protected_commissioning import monitor_cash
+        from app.services.spy_smoke import observation
+
+        ranked_parent = par
+        both = snapshot(now)
+        both["orders"].append(t)
+        both["openOrderIds"].append(t["id"])
+        both["positions"].append(
+            dict(
+                asset_id=p["asset"],
+                symbol="FIX",
+                side="long",
+                qty="1",
+                market_value=p["limit"],
+                current_price=p["limit"],
+            )
+        )
+        both["activities"].append(fill)
+        both["bookedCash"] = str(D(both["bookedCash"]) - D(p["limit"]))
+        terms = dict(
+            asset=parent["asset_id"],
+            limit=parent["limit_price"],
+            target=tp["limit_price"],
+            stop=legacy["stopPrice"],
+            cash=str(D(w["observation"]["bookedCash"]) + D(buy["price"])),
+            quoteAt=buy["transaction_time"],
+        )
+
+        async def monitor(snap):
+            obs = observation(terms, w["client"], parent, snap, kids)
+            async with sessions() as db:
+                return await monitor_cash(db, s, d, n, snap, Broker(), obs, lambda: now)
+
+        assert (await monitor(both))["cashBasis"] == "ACCOUNT_WIDE_VERIFIED_OWNERSHIP_PARTITION"
+        tp.update(status="filled", filled_qty="1")
+        next(k for k in kids if k["type"] == "stop").update(status="canceled")
+        both.update(
+            orders=[t],
+            openOrderIds=[t["id"]],
+            positions=[r for r in both["positions"] if r["symbol"] != "SPY"],
+        )
+        sell["transaction_time"] = now.isoformat()
+        both["activities"].append(sell)
+        both["bookedCash"] = str(D(both["bookedCash"]) + D(sell["price"]))
+        confirmed = await monitor(both)
+        assert (
+            confirmed["state"] == "FLAT"
+            and confirmed["cashTied"]
+            and not confirmed["legacyOnlyCashComparison"]
+        )
+        print("clone: SPY exited and cash reconciled while FIX remained protected")
     # Exercise the installed control path in a separate process/DB login.
     # Recovery remains attached to the prior position and never starts an entry.
     import os
@@ -451,6 +562,19 @@ async def run():
 
     gross = D(p["target"]) - D(p["limit"])
     snap = snapshot(now)
+    if legacy:
+        snap["positions"] = snap["positions"][:1]
+        snap.update(orders=[], openOrderIds=[])
+        snap["activities"].append(sell)
+        snap["bookedCash"] = str(D(snap["bookedCash"]) + D(sell["price"]))
+
+        async def current(db, s, d, n, snap, base):
+            from app.services.protected_commissioning import account_partition, persist
+
+            parts = await account_partition(db, legacy, w["hold"], snap, Broker(), lambda: now)
+            await persist(db, parts["v2Ledger"])
+            return parts["v2Ledger"]
+
     snap["activities"] += book["activities"]
     snap["bookedCash"] = str(D(snap["bookedCash"]) + gross)
     async with sessions.begin() as db:

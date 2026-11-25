@@ -37,7 +37,11 @@ async def load(db, scope, desk, native):
             dict(s=scope, d=desk, n=native),
         )
     ).one_or_none()
-    if row and (digest(row.baseline) != row.ref or row.baseline["riskEpoch"] != VERSION):
+    from app.services.protected_commissioning import EPOCH
+
+    if row and (
+        digest(row.baseline) != row.ref or row.baseline["riskEpoch"] not in (VERSION, EPOCH)
+    ):
         raise ValueError("FORWARD_BASELINE_CHANGED")
     return row.baseline if row else None
 
@@ -87,9 +91,19 @@ async def establish(db, b, ref, snap, now):
     from app.services import standing_sleeve as sleeve
 
     scope, desk, n = b["scope"], b["desk"], b["account"]
-    if b.get("riskEpochTerms") != TERMS or b.get("ownerConsent") != "MAC_OWNER_AUTO_PAPER_V1":
+    from app.services.protected_commissioning import EPOCH
+    from app.services.protected_commissioning import VERSION as ADMIT
+
+    legacy = b.get("legacyCommissioning")
+    term = TERMS | dict(version=EPOCH, effective=ADMIT) if legacy else TERMS
+    if b.get("riskEpochTerms") != term or b.get("ownerConsent") != "MAC_OWNER_AUTO_PAPER_V1":
         raise ValueError("EXPLICIT_FORWARD_EPOCH_REQUIRED")
-    if await load(db, scope, desk, n):
+    existing = await load(db, scope, desk, n)
+    if existing and (
+        existing["riskEpoch"] != term["version"] or existing.get("legacyCommissioning") != legacy
+    ):
+        raise ValueError("EXISTING_EPOCH_NOT_COMPATIBLE")
+    if existing:
         return  # pause, stop and a new release do not move the epoch
     kw = dict(s=scope, d=desk, n=n)
     original = await db.scalar(
@@ -113,27 +127,44 @@ async def establish(db, b, ref, snap, now):
         kw | dict(ticket=b["historicalReservation"]["ticket"], now=now),
     ):
         raise ValueError("EPOCH_PREDECESSOR_COMMITMENT_UNRESOLVED")
-    row = await pilot.terminal(db, scope, desk, n)
+    row = None if legacy else await pilot.terminal(db, scope, desk, n)
     await pilot.admission(
-        db, scope, desk, n, now, b["pilotLimits"], snap=snap, hold=b["historicalReservation"]
+        db,
+        scope,
+        desk,
+        n,
+        now,
+        b["pilotLimits"],
+        snap=snap,
+        hold=b["historicalReservation"],
+        legacy=legacy,
     )
-    flat = row[-1]
-    spy_lot = dict(
-        id=row[0],
-        symbol="SPY",
-        orders=[flat["parent"], *flat["checkedChildren"]],
-        executions=flat["executions"],
-        gross=flat["gross"],
-        bound=TERMS["commissioningReserveUsd"],
+    flat = snap["legacyLot"] if legacy else row[-1]
+    spy_lot = (
+        flat
+        if legacy
+        else dict(
+            id=row[0],
+            symbol="SPY",
+            orders=[flat["parent"], *flat["checkedChildren"]],
+            executions=flat["executions"],
+            gross=flat["gross"],
+            bound=TERMS["commissioningReserveUsd"],
+        )
     )
-    ledger = reconcile(original, snap, [spy_lot])
-    fees = ledger["trades"][row[0]]
-    sell = next(
-        f for f in snap["activities"] if f["id"] in flat["executions"] and f["side"] == "sell"
+    ledger = snap["v2Ledger"] if legacy else reconcile(original, snap, [spy_lot])
+    fees = ledger["trades"][spy_lot["id"]]
+    sell = (
+        None
+        if legacy and flat["owned"]
+        else next(
+            f for f in snap["activities"] if f["id"] in flat["executions"] and f["side"] == "sell"
+        )
     )
     if (
         not now - timedelta(seconds=5) <= snap["start"] <= snap["at"] <= now
-        or snap["externalAssets"] != original["externalAssets"]
+        or not legacy
+        and snap["externalAssets"] != original["externalAssets"]
     ):
         raise ValueError("FORWARD_EPOCH_BOOK_OR_COST_MISMATCH")
     day = now.astimezone(ET).date()
@@ -151,9 +182,11 @@ async def establish(db, b, ref, snap, now):
         D(original["allocation"]) + D(b["historicalReservation"]["cashHoldUsd"])
     ):
         raise ValueError("FORWARD_EPOCH_SETTLED_CAPACITY_REQUIRED")
-    if stamp(sell["transaction_time"]).astimezone(ET).date() == day and D(
-        fees["provisionalNetUsd"]
-    ) <= -D(b["pilotLimits"]["dailyRealizedLossUsd"]):
+    if (
+        sell
+        and stamp(sell["transaction_time"]).astimezone(ET).date() == day
+        and D(fees["provisionalNetUsd"]) <= -D(b["pilotLimits"]["dailyRealizedLossUsd"])
+    ):
         raise ValueError("AUTO_PAPER_DAILY_LOSS_CUTOFF")
     hist = (
         await db.scalars(
@@ -165,10 +198,10 @@ async def establish(db, b, ref, snap, now):
     # Only value observations that exist. Their extrema are lower bounds on
     # historical risk; never represent this result as a complete replay.
     lot = dict(
-        asset=row[1]["asset"],
+        asset=legacy["asset"] if legacy else row[1]["asset"],
         symbol="SPY",
-        owned=D(0),
-        ids=[flat["parent"], *flat["checkedChildren"]],
+        owned=D(flat["owned"]) if legacy else D(0),
+        ids=spy_lot["orders"],
         executions=flat["executions"],
         gross=flat["gross"],
         fee=str(D(fees["postedUsd"]) + D(fees["reserveUsd"])),
@@ -202,7 +235,7 @@ async def establish(db, b, ref, snap, now):
     if start <= peak * D(".92"):
         raise ValueError("PREDECESSOR_KNOWN_RISK_BREACH")
     base = dict(
-        riskEpoch=VERSION,
+        riskEpoch=term["version"],
         native=n,
         consent=ref,
         historyStatus="INCOMPLETE_UNKNOWN",
@@ -214,21 +247,39 @@ async def establish(db, b, ref, snap, now):
         initialCash=snap["bookedCash"],
         accountEquity=snap["accountEquity"],
         at=snap["at"].isoformat(),
-        externalAssets=snap["externalAssets"],
+        externalAssets=original["externalAssets"],
         stopEpoch=b["generation"],
-        terminal=pilot.receipt(row),
+        terminal=digest(legacy) if legacy else pilot.receipt(row),
         fees=fees,
         commissioningLot=spy_lot,
         openingLedger=ledger,
         gross=flat["gross"],
         unsettledUsd=str(unsettled),
-        saleSession=str(stamp(sell["transaction_time"]).astimezone(ET).date()),
-        commissioningGrossProceedsUsd=str(D(sell["qty"]) * D(sell["price"])),
+        saleSession=str(stamp(sell["transaction_time"]).astimezone(ET).date())
+        if sell and not legacy
+        else None,
+        commissioningGrossProceedsUsd=str(D(sell["qty"]) * D(sell["price"]))
+        if sell and not legacy
+        else "0",
         hold=digest(b["historicalReservation"]),
         book=sleeve.swing.native_ref(snap),
         activities=digest(sorted((r["id"], digest(r)) for r in snap["activities"])),
         observedHistory=digest(sorted(digest(r) for r in hist)),
     )
+    if legacy:
+        if not flat["owned"]:
+            raise ValueError("PROTECTED_LEGACY_OPEN_AT_INCEPTION_REQUIRED")
+        base.update(
+            legacyCommissioning=legacy,
+            openingLegacyMark=flat["mark"],
+            openingLegacyCharge=snap["legacyCharge"],
+            openingLegacyUnrealized=fees["unrealizedUsd"],
+            # Replay the actual purchase once, starting from capital before
+            # that purchase. Forward observations still begin at base.at.
+            replayCapital=str(
+                start - D(fees["unrealizedUsd"]) + D(fees["postedUsd"]) + D(fees["reserveUsd"])
+            ),
+        )
     if sleeve.expected(snap["at"], snap["at"]):
         seed = sleeve.raw_sample(snap, original, now)
         base["openingObservation"] = {k: v for k, v in seed.items() if k != "baselineRef"}
