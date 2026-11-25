@@ -47,7 +47,12 @@ async def main():
                             )
                         await swing.tick(desk, native)
                     except Exception as e:
-                        logging.error("Ranked Paper check blocked: %s", type(e).__name__)
+                        reason = (
+                            str(e)
+                            if isinstance(e, ValueError) and str(e).isupper() and len(str(e)) <= 100
+                            else type(e).__name__
+                        )
+                        logging.error("Ranked Paper check blocked: %s", reason)
                     await ws.updates.wait(2)
 
             await asyncio.gather(ws.listen(validation=True), loop())

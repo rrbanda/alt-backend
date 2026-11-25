@@ -53,6 +53,7 @@ def policy(
     activation_window=None,
     local_pilot=False,
     forward_risk=False,
+    legacy_commissioning=None,
 ):
     from app.services.aapl_public_reserve import ACCEPT
 
@@ -175,6 +176,21 @@ def policy(
                         from app.services.pilot_risk_epoch import TERMS
 
                         body["riskEpochTerms"] = TERMS.copy()
+                        if legacy_commissioning is not None:
+                            from app.services.protected_commissioning import EPOCH, VERSION
+                            from app.services.protected_commissioning import LIMITS as COMBINED
+
+                            if (
+                                legacy_commissioning["limits"] != COMBINED
+                                or legacy_commissioning["version"] != VERSION
+                            ):
+                                raise ValueError("PROTECTED_LEGACY_TERMS_CHANGED")
+                            body.update(
+                                commissioning=VERSION,
+                                legacyCommissioning=legacy_commissioning,
+                                excludedSymbols=["AAPL", "AMZN", "SPY"],
+                            )
+                            body["riskEpochTerms"].update(version=EPOCH, effective=VERSION)
     return body
 
 
@@ -299,6 +315,7 @@ async def active(db, scope, desk, native, now, *, for_entry=True, grant_id=None)
             else None,
             local_pilot=row["policy"].get("ownerConsent") == "MAC_OWNER_AUTO_PAPER_V1",
             forward_risk="riskEpochTerms" in row["policy"],
+            legacy_commissioning=row["policy"].get("legacyCommissioning"),
         )
     ):
         raise ValueError("STANDING_GRANT_REQUIRED")
@@ -315,7 +332,9 @@ async def active(db, scope, desk, native, now, *, for_entry=True, grant_id=None)
             if row["generation"] != row["policy"]["generation"]:
                 raise ValueError("PILOT_EPOCH_MISMATCH")
             if isolated:
-                cleared = await pilot.superseded_alert(db, scope, desk, native)
+                cleared = await pilot.superseded_alert(
+                    db, scope, desk, native, legacy=row["policy"].get("legacyCommissioning")
+                )
                 held_alert = await reserved_alert(db, row["policy"])
         is_dated = row["term"] == dated.TERM
         if is_dated and (
@@ -455,6 +474,7 @@ async def enable(db, user, b, ref, *, snap, now, owner_cli=False, admin_uid=None
             activation_window=(b["activateBefore"], b["releaseImage"]) if pending else None,
             local_pilot=b.get("ownerConsent") == "MAC_OWNER_AUTO_PAPER_V1",
             forward_risk="riskEpochTerms" in b,
+            legacy_commissioning=b.get("legacyCommissioning"),
         )
         or not (
             at <= now
@@ -476,7 +496,9 @@ async def enable(db, user, b, ref, *, snap, now, owner_cli=False, admin_uid=None
     held_alert = None
     if isolated:
         await verify_pilot_owner(db, b)
-        cleared = await pilot.superseded_alert(db, scope, desk, native)
+        cleared = await pilot.superseded_alert(
+            db, scope, desk, native, legacy=b.get("legacyCommissioning")
+        )
         held_alert = await reserved_alert(db, b)
     busy = await db.scalar(
         text("""select exists(select 1 from standing_grants where native=:n
@@ -522,6 +544,7 @@ async def enable(db, user, b, ref, *, snap, now, owner_cli=False, admin_uid=None
             snap=snap,
             hold=b.get("historicalReservation"),
             forward="riskEpochTerms" in b,
+            legacy=b.get("legacyCommissioning"),
         )
     # Same owner assertion and transaction as enablement. Isolated desk scope
     # prevents strategy terms from changing a household rebalancing mandate.

@@ -78,7 +78,9 @@ async def authority(db, desk, native, now, *, origin=None, entry=True):
         raise ValueError("ORIGINATING_SWING_GRANT_REQUIRED")
     free = policy.get("riskPolicy") == free_paper.VERSION
     ref = None
-    if entry and policy.get("pilotPolicy") == pilot.POLICY:
+    if entry and policy.get("legacyCommissioning"):
+        ref = digest(policy["legacyCommissioning"])
+    elif entry and policy.get("pilotPolicy") == pilot.POLICY:
         row = await pilot.terminal(db, s, desk, native)
         ref = pilot.receipt(row)
     elif entry:
@@ -513,6 +515,7 @@ async def opening(
             snap,
             clock,
             hold=g["policy"].get("historicalReservation"),
+            legacy=g["policy"].get("legacyCommissioning"),
         )
     async with sessions.begin() as db:
         await db.execute(FENCE, dict(s=scope))
@@ -547,6 +550,7 @@ async def opening(
                 snap=snap,
                 hold=g["policy"].get("historicalReservation"),
                 forward="riskEpochTerms" in g["policy"],
+                legacy=g["policy"].get("legacyCommissioning"),
             )
         for asset, prior_terms in mark["occupiedTerms"].items():
             if free:
@@ -599,6 +603,25 @@ async def opening(
                 for r in b["ranked"]
             )
         ]
+        if legacy := g["policy"].get("legacyCommissioning"):
+            if snap["legacyStateRef"] != mark["legacyStateRef"]:
+                raise ValueError("LEGACY_STATE_CHANGED")
+            # Allocate against the narrower remaining budget while preserving
+            # the original ranked risk/slot accounting.
+            used = D(mark["openAndReservedRisk"])
+            for r in b["ranked"]:
+                if r.get("termsSkip"):
+                    continue
+                risk = D(r["limit"]) - D(r["stop"]) + D(r["fee"])
+                if r["symbol"] in ("SPY", "AMZN", "AAPL") or risk + used > min(
+                    D(mark["rankedRoom"]), D(snap["rankedRoom"]), D(10)
+                ):
+                    r.update(termsSkip="COMBINED_PLANNED_RISK_OR_EXCLUDED", maxQty=0)
+            qs = [
+                q
+                for q in qs
+                if not any(q.assetId == r["asset"] and r.get("termsSkip") for r in b["ranked"])
+            ]
         rows = morning.bounded(b, batch, qs, book, now, charge_fees_to_risk=True)
         if free:
             free_paper.check_batch(book, rows)
@@ -673,6 +696,11 @@ async def opening(
                 revision=a.revision,
                 standingGrant=g["id"],
                 **({"riskEpoch": base["consent"]} if "riskEpoch" in base else {}),
+                **(
+                    {"legacyCommissioning": legacy, "legacyStateRef": snap["legacyStateRef"]}
+                    if legacy
+                    else {}
+                ),
                 **({"historicalReservation": hold} if hold else {}),
                 **(
                     {"automation": pilot.VERSION}
@@ -825,7 +853,12 @@ async def permitted(db, row, kind, now, *, snap=None):
             snap=snap,
             hold=hold,
             forward="riskEpoch" in p,
+            legacy=origin["policy"].get("legacyCommissioning"),
         )
+        if origin["policy"].get("legacyCommissioning"):
+            from app.services.protected_commissioning import guard_handoff
+
+            guard_handoff(origin["policy"]["legacyCommissioning"], p, snap)
         if "riskEpoch" in p:
             from app.services.pilot_cost_ledger import loss_headroom
 
@@ -976,6 +1009,7 @@ async def tick(desk, native, *, sessions=async_session_factory, clock=lambda: da
             snap,
             clock,
             hold=g["policy"].get("historicalReservation"),
+            legacy=g["policy"].get("legacyCommissioning"),
         )
     # Do not change the mark consumed by an already allocated batch during handoff.
     async with sessions.begin() as db:
