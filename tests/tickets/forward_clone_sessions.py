@@ -4,7 +4,6 @@ import asyncio
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal as D
 from pathlib import Path
-from types import SimpleNamespace
 from uuid import uuid4
 
 from sqlalchemy import select, text
@@ -19,7 +18,6 @@ from app.database import engine
 from app.models.momentum_worker import MomentumRunPosition as Position
 from app.models.momentum_worker import MomentumWrite
 from app.models.ranked_opening import RankedOpening
-from app.models.strategy import ActivationRun, DeskScan, StrategyActivation
 from app.research import alt_mom as m
 from app.services import auto_ranked_pilot as pilot
 from app.services import standing_sleeve as sleeve
@@ -197,22 +195,9 @@ async def run():
     swing.fetch_terms = terms
 
     async def quotes(body):
-        return [
-            m.OpeningQuote(
-                assetId=r["asset"],
-                asOf=now,
-                receivedAt=now,
-                validUntil=now + timedelta(seconds=8),
-                bid=D(r["limit"]) - D(".01"),
-                ask=r["limit"],
-                tick=r["tick"],
-                feeBound=r["fee"],
-                sector=r["sector"],
-                sourceRef="fixture",
-            )
-            for r in body["ranked"]
-            if r["maxQty"]
-        ]
+        from tests.tickets.adapter_clone_transport import morning_quotes
+
+        return await morning_quotes(body, now)
 
     real_archive = swing.ranked.archive
     for day, trading_day, valid in [
@@ -249,7 +234,7 @@ async def run():
 
             security = batch.securities[0].model_copy(
                 update=dict(
-                    assetId="fixture-common",
+                    assetId="00000000-0000-4000-8000-000000000007",
                     ticker="FIX",
                     earningsCoverageThrough=day + timedelta(days=30),
                     scheduledEarnings=(),
@@ -267,51 +252,10 @@ async def run():
             )
             scan = m.scan(batch)
             assert len(scan["ranked"]) == 1, scan["evaluated"]
-            async with admin.begin() as db:
-                a = (
-                    await db.scalars(
-                        select(StrategyActivation).where(
-                            StrategyActivation.account_id == d,
-                            StrategyActivation.scope == s,
-                            StrategyActivation.active.is_(True),
-                        )
-                    )
-                ).one()
-                r = scan["ranked"][0]
-                db.add(
-                    DeskScan(
-                        id="fixture-later-scan",
-                        scope=s,
-                        mode="PAPER",
-                        session=day,
-                        created=batch.decisionAt,
-                        result=dict(
-                            strategyVersion=a.version, status="COMPLETE", coverage="COMPLETE"
-                        ),
-                        selections=[
-                            dict(
-                                signalId=r["signalId"],
-                                instrumentId=r["assetId"],
-                                symbol=r["ticker"],
-                            )
-                        ],
-                        evidence={r["signalId"]: dict(snapshotId=scan["sourceDigest"])},
-                    )
-                )
-                await db.flush()
-                db.add(
-                    ActivationRun(
-                        id="fixture-later-run",
-                        activation_id=a.id,
-                        scan_id="fixture-later-scan",
-                        session=day,
-                        revision=a.revision,
-                        version=a.version,
-                        result={},
-                        observed=batch.decisionAt,
-                    )
-                )
-            swing.ranked.archive = lambda day, **kwargs: batch
+            from tests.tickets.adapter_clone_transport import publish_fixture
+
+            published = await publish_fixture(admin, batch)
+            swing.ranked.archive = lambda day, **kwargs: published
         candidates = sleeve.expected(datetime.fromisoformat(base["at"]), now)
         async with sessions.begin() as db:
             # Market-minute fixture input. Existing raw rows retain their original timestamps/IDs.
@@ -375,30 +319,16 @@ async def run():
     sent = []
     book = dict(owned=0, orders={}, workingIds=[], activities=[])
 
-    async def sample(plan, claims, at):
-        return book | dict(
-            isOpen=True,
-            clockAt=at,
-            sessionClose=m.schedule(trading_day, trading_day)[trading_day],
-            bid=D(p["limit"]) - D(".01"),
-            ask=D(p["limit"]),
-            earningsDue=False,
-            quoteUntil=at + timedelta(seconds=8),
-        )
+    from tests.tickets.adapter_clone_transport import fixture_transport
 
-    async def send(plan, cmd, prewrite):
-        await prewrite()
-        assert not sent and cmd["kind"] == "ENTRY"
-        async with sessions() as db:
-            assert (await db.get(MomentumWrite, cmd["id"])).position_id == ident
-        sent.append(cmd["id"])
+    wire = fixture_transport(p, lambda: now, lambda: book, snapshot, sent, sessions)
 
     async def cycle():
         await momentum_worker.cycle(
             ident,
             sessions=async_sessionmaker(engine, expire_on_commit=False),
             clock=lambda: now,
-            transport=SimpleNamespace(sample=sample, send=send),
+            transport=wire,
         )
         async with sessions() as db:
             row = await db.get(Position, ident)
