@@ -31,6 +31,15 @@ def versions():
     ]
 
 
+def registry() -> dict[str, object]:
+    """Internal dispatch map: version string → scanner callable.
+
+    Being in this registry authorizes scan dispatch only. Execution authority
+    requires a separately issued grant that names the same version explicitly.
+    """
+    return {v["version"]: session_scan.scan for v in versions()}
+
+
 def discover(horizon: Horizon | None):
     items = [s for s in versions() if horizon is None or s["profile"]["holdingHorizon"] == horizon]
     return dict(

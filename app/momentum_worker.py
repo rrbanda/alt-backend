@@ -21,8 +21,8 @@ from app.services.momentum_lifecycle import next_step
 from app.services.momentum_incident import latch
 from sqlalchemy.exc import SQLAlchemyError
 from app.services.ticket_service import locked_gate
+from app.services.session_scan import MOMENTUM as VERSION
 
-VERSION = "ALT-MOM-01.1.0.0"
 # Independent release of both the research study and actual native order procedure.
 RELEASES = {}
 
