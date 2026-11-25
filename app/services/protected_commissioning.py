@@ -438,7 +438,7 @@ async def bracket_read(reader, pin, snap, commissioning):
     return bracket(pin, parent, direct, snap, commissioning=commissioning)
 
 
-async def monitor_cash(db, scope, desk, native, snap, reader, obs, clock):
+async def monitor_cash(db, scope, desk, native, snap, reader, obs, clock, *, save_terminal=False):
     from app.services.pilot_risk_epoch import load
 
     epoch = await load(db, scope, desk, native)
@@ -453,6 +453,8 @@ async def monitor_cash(db, scope, desk, native, snap, reader, obs, clock):
         or obs["state"] != ("PROTECTED" if l["owned"] else "FLAT")
     ):
         raise ValueError("LEGACY_CHANGED_DURING_RECONCILIATION")
+    if save_terminal and obs["state"] == "FLAT":
+        await persist(db, parts["v2Ledger"])
     return obs | dict(
         legacyOnlyCashComparison=obs["cashTied"],
         cashTied=True,
