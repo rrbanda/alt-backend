@@ -1,5 +1,6 @@
 """Bounded ALT-MOM-01 observations and one committed Paper write."""
 
+import re
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal as D
 from uuid import UUID
@@ -18,11 +19,22 @@ def verify_profile(plan, *, lookup=False):
         from app.services.standing_swing import worker_binding
 
         worker_binding(plan["account"])
-        if (
-            not plan.get("standingGrant")
-            or not plan.get("mechanicalReceipt")
-            or plan["scope"] != settings.gate_scope
-        ):
+        proof = plan.get("mechanicalReceipt")
+        if plan.get("automation"):
+            from app.research.decisions import digest
+            from app.services import auto_ranked_pilot as pilot
+
+            proof = plan.get("spyTerminalReceipt")
+            if (
+                not settings.PAPER_RANKED_PILOT_WORKER
+                or plan["automation"] != pilot.VERSION
+                or plan.get("mechanicalReceipt") is not None
+                or not re.fullmatch(r"[a-f0-9]{64}", proof or "")
+                or ("legacyCommissioning" in plan and proof != digest(plan["legacyCommissioning"]))
+            ):
+                raise ValueError("PILOT_ADAPTER_PROOF_REQUIRED")
+            pilot.check_plan(plan, pilot.CAPS)
+        if not plan.get("standingGrant") or not proof or plan["scope"] != settings.gate_scope:
             raise ValueError("STANDING_RANKED_AUTHORITY_REQUIRED")
         return
     raise ValueError("STANDING_RANKED_AUTHORITY_REQUIRED")
