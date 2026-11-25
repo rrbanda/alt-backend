@@ -1,17 +1,20 @@
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from decimal import Decimal as D
 from uuid import uuid4
+
 import pytest
-from sqlalchemy import text
 from alembic import command
 from alembic.config import Config
+from sqlalchemy import text
+
 from app.auth import User
 from app.config import settings
 from app.research.decisions import digest
-from app.services import standing_grant as g, standing_probe as probe
+from app.services import standing_grant as g
+from app.services import standing_probe as probe
 from app.services import validation_exit_recovery as exits
 from tests.tickets.test_one_recovery_oco import sample_case
-from tests.tickets.standing_fixture import original
+from tests.tickets.standing_fixture import original  # noqa: F401
 
 
 async def test_one_owner_consent_expiry_disable_and_renewal(original, engine, monkeypatch):
@@ -101,10 +104,15 @@ def test_ioc_uses_fresh_bid_and_fallback_is_exclusive(fallback):
     assert exits.classify(t, o, s, claims, {"IOC": ioc}, c, q, tr, now)[1] is None
 
 
-async def test_compiled_prices_use_only_prior_completed_bars():
+@pytest.mark.parametrize("minute", [30, 45])
+async def test_compiled_prices_use_only_prior_completed_bars(minute):
     from app.research import alt_mom as m
 
     now = datetime.fromisoformat("2026-11-23T09:45:02-05:00")
+    now = now.replace(minute=minute)
+    from app.research import entry_timing as timing
+
+    policy = {"entryTiming": timing.OPEN} if minute == 30 else {}
     cal = m.schedule(now.date() - timedelta(days=430), now.date())
     days = sorted(d for d in cal if d < now.date())[-252:]
     rows = [dict(t=cal[d].isoformat(), o="100", c="100", h="101", l="99", v=10000) for d in days]
@@ -143,7 +151,9 @@ async def test_compiled_prices_use_only_prior_completed_bars():
             validUntil=(at + timedelta(seconds=20)).isoformat(),
         )
 
-    result = await probe.order_at(now, False, read=read, native="fixture", resolver=resolver)
+    result = await probe.order_at(
+        now, False, read=read, native="fixture", resolver=resolver, policy=policy
+    )
     assert result["feeBound"] == "0.50"
     assert tuple(D(result[k]) for k in ("limit", "stop", "target")) == (
         D("100.50"),
@@ -152,4 +162,6 @@ async def test_compiled_prices_use_only_prior_completed_bars():
     )
     rows.pop()
     with pytest.raises(ValueError, match="BAR_COVERAGE"):
-        await probe.order_at(now, False, read=read, native="fixture", resolver=resolver)
+        await probe.order_at(
+            now, False, read=read, native="fixture", resolver=resolver, policy=policy
+        )

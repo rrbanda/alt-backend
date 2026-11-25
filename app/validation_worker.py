@@ -3,9 +3,10 @@
 import asyncio
 import json
 import logging
-from datetime import UTC, datetime
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal as D
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import httpx
 from sqlalchemy import text
@@ -16,7 +17,7 @@ from app.config import settings as s
 from app.database import async_session_factory as sessions
 from app.database import engine
 from app.research.decisions import digest
-from app.services.fill_evidence import observed_fills
+from app.services.mechanical_history import execution_book
 from app.services.momentum_pnl import settlement
 from app.services.validation_book import account_sample, first_entry_book
 from app.services.validation_gate import dispatch_once
@@ -81,8 +82,117 @@ async def request(method, path, **kw):
         await _request(method, path, **kw)
 
 
-async def _request(method, path, **kw):
+class EntryTrace:
+    """Per-attempt diagnostics only; never consulted for dispatch or recovery."""
+
+    def __init__(self, ticket, *, asset=None, factory=sessions):
+        self.ticket = ticket
+        self.asset = asset
+        self.factory = factory
+        self.recheck = None
+        self.ref = uuid4().hex
+        self.stage = "GATE"
+        self.status = None
+        self.outcome = "BLOCKED_BEFORE_SUBMISSION"
+
+    async def record(self, stage, outcome, *, client=None):
+        async with asyncio.timeout(2), self.factory.begin() as db:
+            saved = await db.scalar(
+                text("""INSERT INTO paper_entry_diagnostics
+                    (ticket,attempt,client_id,stage,outcome,http_status)
+                    SELECT id,:ref,client_id,:stage,:outcome,:status
+                    FROM paper_validation_tickets WHERE id=:ticket
+                    AND (cast(:client AS text) IS NULL OR client_id=:client)
+                    RETURNING attempt"""),
+                dict(
+                    ticket=self.ticket,
+                    ref=self.ref,
+                    client=client,
+                    stage=stage,
+                    outcome=outcome,
+                    status=self.status,
+                ),
+            )
+            if not saved:
+                raise ValueError("ENTRY_DIAGNOSTIC_CORRELATION_FAILED")
+        logging.warning("Paper entry: %s trace=%s", outcome, self.ref)
+
+    @asynccontextmanager
+    async def observe(self):
+        try:
+            yield
+        except BaseException:
+            try:
+                await self.record(self.stage, self.outcome)
+            except Exception as exc:
+                logging.error("Final entry diagnostic unavailable: %s", type(exc).__name__)
+            raise
+        else:
+            await self.record(self.stage, self.outcome)
+
+    def start(self):
+        self.stage = "HTTP_NO_RESPONSE"
+        self.outcome = "SUBMISSION_OUTCOME_UNKNOWN"
+
+    def response(self, res, order):
+        # An error envelope (including a duplicate client ID), proxy status,
+        # or bare 2xx cannot establish the disposition of the exact parent.
+        if not res.is_success or len(res.content) > 65536:
+            return
+        try:
+            body = res.json()
+            if not isinstance(body, dict) or not UUID(body["id"]).int:
+                return
+            if not self.asset or body.get("asset_id") != self.asset:
+                return
+            if any(
+                body[k] != order[k]
+                for k in (
+                    "client_order_id",
+                    "symbol",
+                    "side",
+                    "type",
+                    "order_class",
+                    "time_in_force",
+                )
+            ):
+                return
+            if body["extended_hours"] is not False or any(
+                D(str(body[k])) != D(str(order[k])) for k in ("qty", "limit_price")
+            ):
+                return
+            status = body["status"]
+            if status == "rejected" and D(str(body["filled_qty"])) != 0:
+                return
+        except (ValueError, KeyError, TypeError, AttributeError, ArithmeticError, RecursionError):
+            return
+        if status == "rejected":
+            self.outcome = "REJECTED"
+        elif status in ("accepted", "pending_new", "new", "partially_filled", "filled"):
+            self.outcome = "SUBMITTED_ACKNOWLEDGED"
+
+
+async def _request(method, path, *, deadline=None, entry_trace=None, recheck=None, **kw):
     async with httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=2) as c:
+        if entry_trace is not None:
+            entry_trace.stage = "FINAL_DEADLINE"
+            if deadline is None or datetime.now(UTC) >= deadline:
+                raise ValueError("OPEN_HANDOFF_EXPIRED")
+            entry_trace.recheck()
+            recheck()
+            # Fail closed on audit failure. Re-check the volatile inputs after
+            # this await, still inside both submission fences.
+            await entry_trace.record(
+                "FINAL_CHECKS_HANDOFF_INTENT",
+                "SUBMISSION_OUTCOME_UNKNOWN",
+                client=kw["json"]["client_order_id"],
+            )
+            entry_trace.recheck()
+            recheck()
+        if deadline is not None and datetime.now(UTC) >= deadline:
+            raise ValueError("OPEN_HANDOFF_EXPIRED")
+        if entry_trace is not None:
+            entry_trace.start()
         res = await c.request(
             method,
             p.PAPER + "/v2/orders" + path,
@@ -92,6 +202,10 @@ async def _request(method, path, **kw):
             },
             **kw,
         )
+        if entry_trace is not None:
+            entry_trace.stage = "HTTP_RESPONSE"
+            entry_trace.status = res.status_code
+            entry_trace.response(res, kw["json"])
         res.raise_for_status()
 
 
@@ -101,31 +215,27 @@ def disposition(o, terms, snap):
     asset = b["asset"]
     kids = o.get("legs") or []
     ids = set()
-    owned = sum(D(r["qty"]) for r in snap["positions"] if r["asset_id"] == asset)
-    fills = {}
-    gross = D(0)
+    inventory = sum(D(r["qty"]) for r in snap["positions"] if r["asset_id"] == asset)
     for r in [o, *kids]:
         oid = str(UUID(r["id"]))
         if oid in ids or r["asset_id"] != asset or r["symbol"] != b["symbol"]:
             raise ValueError("NATIVE_ORDER_CONFLICT")
         ids.add(oid)
-        records = [
-            a
-            for a in snap["activities"]
-            if a.get("order_id") == oid and a["activity_type"] == "FILL"
-        ]
-        if D(r["filled_qty"]) or records:
-            _, _, _, gap = observed_fills(r, records)
-            if gap:
-                raise ValueError(gap)
-            for f in records:
-                gross += D(f["qty"]) * D(f["price"]) * (1 if f["side"] == "sell" else -1)
-                fills[f["id"]] = digest([oid, f["qty"], f["price"], f["transaction_time"]])
-    bought = D(o["filled_qty"])
-    sold = sum(D(k["filled_qty"]) for k in kids)
+    if o["side"] != "buy" or any(k["side"] != "sell" for k in kids):
+        raise ValueError("NATIVE_ORDER_CONFLICT")
+    bought, sold, gross, fills = execution_book([o, *kids], snap["activities"])
+    owned = bought - sold
     work = {r["id"] for r in snap["orders"] if r["asset_id"] == asset}
-    if owned != bought - sold or work - ids or bought > D(b["qty"]):
+    if owned != inventory or owned < 0 or work - ids or bought > D(b["qty"]):
         raise ValueError("BROKER_POSITION_CONFLICT")
+    if "validFrom" in b and any(
+        f["activity_type"] == "FILL"
+        and f["symbol"] == b["symbol"]
+        and p.stamp(f["transaction_time"]) >= p.stamp(b["validFrom"])
+        and f["order_id"] not in ids
+        for f in snap["activities"]
+    ):
+        raise ValueError("OWNERSHIP_CONFLICT")
     if kids:
         pair = {k["type"]: k for k in kids}
         if (
@@ -259,6 +369,25 @@ async def recover(t):
 
 
 async def cycle():
+    if s.PAPER_SUCCESSOR_WORKER:
+        enabled()
+        from app.services.mechanical_successor_exit import tick
+
+        async with sessions() as db:
+            pair = (
+                await db.execute(
+                    text("""select v.original,v.successor
+                from mechanical_pairs_v2 v join mechanical_authority_v2 a using(successor)
+                where v.native=:n"""),
+                    {"n": s.MOMENTUM_VALIDATION_ACCOUNT_ID},
+                )
+            ).one_or_none()
+        if pair:
+            from app.services.mechanical_successor_entry import tick as enter
+
+            await enter(*pair)
+            await tick(*pair)
+        return
     try:
         await probe_cycle()
     finally:
@@ -314,12 +443,13 @@ async def probe_cycle():
                 raise
         elif len(rows) == 1 and t["terms"]["order"]["kind"] == "MECHANICAL":
             gen = None
+            quote_deadline = None
 
             def clock():
                 return datetime.now(UTC)
 
             async def sample():
-                nonlocal gen
+                nonlocal gen, quote_deadline
                 async with sessions() as db:
                     book = await first_entry_book(
                         db,
@@ -331,23 +461,39 @@ async def probe_cycle():
                         stream=ws.updates,
                     )
                 gen = book["streamGeneration"]
+                quote_deadline = book["quoteAt"] + timedelta(seconds=10)
                 return book
 
-            async def send(cid, terms):
+            def stream_check():
                 if not ws.updates.connected or ws.updates.generation != gen:
                     raise ValueError("STREAM_CHANGED")
-                await request("POST", "", json=wire(cid, terms))
 
-            await dispatch_once(
-                sessions,
-                engine,
-                t["desk"],
-                t["native"],
-                t["id"],
-                sample=sample,
-                send=send,
-                clock=clock,
-            )
+            async def send(cid, terms):
+                trace.stage = "FINAL_CALLBACK"
+                stream_check()
+                deadline = min(p.stamp(terms["expires"]), quote_deadline)
+                await request(
+                    "POST",
+                    "",
+                    deadline=deadline,
+                    json=wire(cid, terms),
+                    entry_trace=trace,
+                    recheck=stream_check,
+                )
+
+            trace = EntryTrace(t["id"], asset=t["terms"]["order"]["asset"])
+            async with trace.observe():
+                await dispatch_once(
+                    sessions,
+                    engine,
+                    t["desk"],
+                    t["native"],
+                    t["id"],
+                    sample=sample,
+                    send=send,
+                    clock=clock,
+                    trace=trace,
+                )
 
 
 async def run():
@@ -358,18 +504,47 @@ async def run():
         async with sessions() as db:
             await verify(db)
 
-    async def loop():
+    async def loop(lease=None):
         from app.services.momentum_incident import flush
 
         while True:
             try:
+                if lease is not None:
+                    from app.services.dated_trial import BOOT
+
+                    label = (
+                        f"pv2:{BOOT}:{ws.updates.generation}"
+                        if ws.updates.connected
+                        and ws.updates.native == s.MOMENTUM_VALIDATION_ACCOUNT_ID
+                        else "pv2:disconnected"
+                    )
+                    await lease.execute(
+                        text("select set_config('application_name',:label,false)"), {"label": label}
+                    )
+                    await lease.commit()
                 await flush(sessions)
+                from app.services import dated_trial
+
+                await dated_trial.poll(sessions)
                 await cycle()
             except Exception as e:
                 logging.error("validation reconciliation required: %s", type(e).__name__)
             await ws.updates.wait(2)
 
-    await asyncio.gather(ws.listen(validation=True), loop())
+    if s.PAPER_SUCCESSOR_WORKER:
+        async with engine.connect() as lease:
+            try:
+                if not await lease.scalar(
+                    text("select pg_try_advisory_lock(hashtextextended(:key,0))"),
+                    {"key": "pv2-stream:" + s.MOMENTUM_VALIDATION_ACCOUNT_ID},
+                ):
+                    raise ValueError("SUCCESSOR_WORKER_ALREADY_RUNNING")
+                await lease.commit()
+                await asyncio.gather(ws.listen(validation=True), loop(lease))
+            finally:
+                await lease.invalidate()
+    else:
+        await asyncio.gather(ws.listen(validation=True), loop())
 
 
 if __name__ == "__main__":

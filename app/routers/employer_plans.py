@@ -32,7 +32,7 @@ from app.services.desk_commands import IntentKey, run_command
 
 router = APIRouter(tags=["employer_plans"])
 Owner = Annotated[User, Depends(require_auth)]
-DB = Annotated[AsyncSession, Depends(get_db)]
+DB = Annotated[AsyncSession, Depends(get_db, scope="function")]
 
 
 class Selection(BaseModel):

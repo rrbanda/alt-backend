@@ -88,7 +88,8 @@ def selections_for(day):
             ],
             vetoes=["RESEARCH_ONLY"],
             citations=refs,
-            commentary="Next entry check: 09:45 ET on " + result["entrySession"],
+            commentary="Entry minute determined by standing timing policy on "
+            + result["entrySession"],
         )
     return (
         rows,

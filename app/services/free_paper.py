@@ -3,12 +3,12 @@
 import hashlib
 import json
 import re
-from datetime import timedelta, UTC
+from datetime import UTC, timedelta
 from decimal import Decimal as D
 from pathlib import Path
 
-from app.config import settings
 from app.brokers import alpaca_paper as p
+from app.config import settings
 from app.research import alt_mom as m
 from app.research.decisions import digest
 from app.services import aapl_public_reserve as public
@@ -36,11 +36,26 @@ def check_batch(book, rows):
 def handoff_exposure(plans, snap, external):
     """Reserve every still-open plan's original unfilled capacity at limit.
     Over-reserve a canceled remainder rather than reuse it during handoff."""
+    legacy = snap.get("legacyLot")
+    extra = D(0)
+    if legacy:
+        if not plans or any(
+            digest(p.get("legacyCommissioning")) != snap.get("ownerPartitionRef")
+            or p["legacyCommissioning"]["asset"] != legacy["asset"]
+            or p["asset"] == legacy["asset"]
+            for p in plans
+        ):
+            raise ValueError("UNKNOWN_LEGACY_HANDOFF")
+        extra = D(legacy["mark"])
+        snap = snap | dict(
+            positions=[p for p in snap["positions"] if p["asset_id"] != legacy["asset"]],
+            orders=[o for o in snap["orders"] if o["id"] not in legacy["working"]],
+        )
     positions = {x["asset_id"]: x for x in snap["positions"]}
     if len(positions) != len(snap["positions"]):
         raise ValueError("DUPLICATE_NATIVE_POSITION")
     active = {}
-    exposure = D(0)
+    exposure = extra
     for plan in plans:
         asset = plan["asset"]
         if asset in active or asset in external or plan["underwriting"].get("feePolicy") != VERSION:
