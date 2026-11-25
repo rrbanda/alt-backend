@@ -4,6 +4,8 @@ ALT-MOM-01 is the only supported trading strategy. Household allocations, employ
 
 ## Trading code map
 
+**Container startup:** [Run the commissioned Paper desk and verify its scan-to-executor handoff](docs/container-paper-e2e.md). The guide also covers clean Compose bootstrap on a separate database.
+
 | Stage | Authoritative implementation |
 |---|---|
 | Dated close inputs | `scripts.capture_momentum_session` |
