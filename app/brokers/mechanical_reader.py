@@ -84,6 +84,13 @@ class ReceiptReader:
             raise ValueError("RANKED_CLIENT_REQUIRED")
         return await self._parent(client)
 
+    async def day_fills(self, day):
+        from datetime import date
+
+        if date.fromisoformat(day).isoformat() != day:
+            raise ValueError("EXACT_ACTIVITY_DAY_REQUIRED")
+        return await self._get("/account/activities/FILL", {"date": day, "page_size": 100}, list)
+
     async def _parent(self, client):
         row = await self._get(
             "/orders:by_client_order_id", dict(client_order_id=client), dict, exact=True
