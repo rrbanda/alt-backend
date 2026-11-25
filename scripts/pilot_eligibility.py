@@ -46,6 +46,21 @@ async def recovery_ref(db, args):
             args | {"version": VERSION},
         )
     ).all()
+    if not refs and await db.scalar(
+        text("select to_regclass('public.validation_once_attempts') is not null")
+    ):
+        refs = (
+            await db.scalars(
+                text("""select c.ref from validation_once_reviews r join
+            validation_once_consents c using(ref,native) join validation_once_attempts t using(ref)
+            join momentum_run_positions p on p.id=c.ref
+            where r.native=:n and r.scope=:s and r.desk=:d and r.body->>'image'=:image
+            and p.state not in ('CLOSED','ENTRY_SKIPPED') and p.terms->'plan'->>'validationConsent'=c.ref
+            and exists(select from momentum_writes w where w.position_id=p.id and w.id=t.client
+            and w.command->>'kind'='ENTRY')"""),
+                args,
+            )
+        ).all()
     if len(refs) > 1:
         raise ValueError("AMBIGUOUS_RECOVERY_GRANT")
     return refs[0] if refs else None

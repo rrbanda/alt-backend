@@ -294,13 +294,22 @@ async def account_partition(db, pin, hold, snap, reader, clock, *, own=None):
     live = 0
     for row in rows:
         p = row["terms"]["plan"]
+        from app.services.one_shot_validation import PROFILE, receipt, plan_bound
+
+        validation = p.get("groupMode") == PROFILE
+        if validation:
+            owner_terms = await receipt(db, row["id"], desk, n)
+            plan_bound(p, owner_terms, row["id"])
         if (
             row["account_id"] != desk
             or row["scope"] != scope
             or p.get("legacyCommissioning") != pin
-            or not row["policy"]
-            or row["policy"].get("legacyCommissioning") != pin
-            or digest(row["policy"]) != row["grant_id"]
+            or not validation
+            and (
+                not row["policy"]
+                or row["policy"].get("legacyCommissioning") != pin
+                or digest(row["policy"]) != row["grant_id"]
+            )
             or p["id"] != row["id"]
             or p["symbol"] in ("AAPL", "SPY", "AMZN")
             or p["asset"] in (pin["asset"], pin["externalAsset"])
@@ -403,6 +412,8 @@ async def account_partition(db, pin, hold, snap, reader, clock, *, own=None):
         else:
             lot = bracket(rp, par, direct, snap, commissioning=False)
         lots.append(lot)
+        if validation:
+            lot["resultClass"] = "EXECUTION_VALIDATION_ONLY"
         if row["state"] in ("CLOSED", "ENTRY_SKIPPED") and (lot["owned"] or lot["working"]):
             raise ValueError("CLOSED_RANKED_POSITION_HAS_EXPOSURE")
         live += int(bool(lot["owned"] or lot.get("pendingEntry")))

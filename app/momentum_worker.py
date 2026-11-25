@@ -25,7 +25,6 @@ from app.services.strategy_catalog import EXECUTION_GATE_MODES
 from app.services.momentum_incident import latch
 from app.services.momentum_lifecycle import next_step
 from app.services.ticket_service import locked_gate
-from app.services.session_scan import MOMENTUM as VERSION
 
 # Independent release of both the research study and actual native order procedure.
 RELEASES = {}
@@ -69,7 +68,7 @@ async def cycle(
             return
         if row.terms["plan"]["groupMode"] not in {
             v["bracket_profile"] for v in catalog.execution_registry().values()
-        }:
+        } | {cert.VALIDATION}:
             raise ValueError("STANDING_RANKED_AUTHORITY_REQUIRED")
         if row.state == "CLOSED":
             from app.services.momentum_pnl import reconcile_closed
@@ -82,12 +81,20 @@ async def cycle(
         _registered_brackets = frozenset(
             v["bracket_profile"] for v in catalog.execution_registry().values()
         )
-        standing = p["groupMode"] in _registered_brackets
+        validation = p["groupMode"] == cert.VALIDATION
+        standing = p["groupMode"] in _registered_brackets | {cert.VALIDATION}
         if standing:
             from app.services import standing_swing
 
             standing_swing.worker_binding(p["account"])
         seen = await history(db, ident)
+        if validation and seen:
+            anchor = await db.scalar(
+                text("select at from validation_once_attempts where ref=:r"), {"r": ident}
+            )
+            if anchor is None:
+                raise ValueError("VALIDATION_ATTEMPT_NOT_COMMITTED")
+            p["cancelAt"] = anchor + timedelta(seconds=120)
     # No broker handoff is possible without a durable write. A missed opening
     # cannot acquire more time or strand a phantom reservation on restart.
     if standing and not seen and clock() >= p["entryDeadline"]:
@@ -99,7 +106,13 @@ async def cycle(
     ctx = SimpleNamespace(scope=row.scope, leg_id=ident, terms=dict(deskAccount=row.account_id))
     try:
 
-        async def allowed(db, current, kind, snap=None):
+        async def allowed(db, current, kind, snap=None, *, check_book=None):
+            if validation:
+                from app.services.one_shot_validation import check_write
+
+                return await check_write(
+                    db, current.terms["plan"], cmd, clock(), check_book, seen, snap
+                )
             if snap is not None and p.get("automation"):
                 return await standing_swing.permitted(db, current, kind, clock(), snap=snap)
             return await standing_swing.permitted(db, current, kind, clock())
@@ -157,7 +170,9 @@ async def cycle(
 
         (state, cmd), book = await inspect(seen)
         claim_book = (
-            await pilot_book() if p.get("automation") and cmd and cmd["kind"] == "ENTRY" else None
+            await pilot_book()
+            if (p.get("automation") or validation) and cmd and cmd["kind"] == "ENTRY"
+            else None
         )
         async with sessions.begin() as db:
             gate = None if standing else await locked_gate(db, row.scope, momentum_self=ident)
@@ -307,7 +322,7 @@ async def cycle(
             if p["groupMode"] in EXECUTION_GATE_MODES and gate != "OPEN":
                 return
             if (not standing and cmd["kind"] == "ENTRY" and gate != "OPEN") or not await allowed(
-                db, current, cmd["kind"], claim_book
+                db, current, cmd["kind"], claim_book, check_book=book
             ):
                 await latch(ctx, "MOM_AUTHORITY_REQUIRED", sessions)
                 return
@@ -327,6 +342,12 @@ async def cycle(
             )
             if not inserted:
                 return
+            if validation and cmd["kind"] == "ENTRY":
+                await db.execute(
+                    text("""insert into validation_once_attempts(ref,client)
+                    values(:r,:c)"""),
+                    dict(r=ident, c=cmd["id"]),
+                )
             current.state = "DISPATCH_UNKNOWN"
 
         async def prewrite():
@@ -344,7 +365,7 @@ async def cycle(
                 from app.services.validation_book import account_sample
 
                 final_book = await account_sample(p["account"])
-                if p.get("automation"):
+                if p.get("automation") or validation:
                     final_book = await pilot_book(final_book)
             async with sessions.begin() as db:
                 if guard := portable_fence.get():
@@ -378,14 +399,14 @@ async def cycle(
                         raise ValueError("AGGREGATE_HANDOFF_BLOCKED")
                 if (
                     await history(db, ident) != seen | {cmd["id"]: durable}
-                    or not await allowed(db, current, cmd["kind"], final_book)
+                    or not await allowed(db, current, cmd["kind"], final_book, check_book=fresh)
                     or (not standing and cmd["kind"] == "ENTRY" and gate != "OPEN")
                     or (p["groupMode"] in EXECUTION_GATE_MODES and gate != "OPEN")
                 ):
                     raise ValueError("MOM_PREWRITE_AUTHORITY_CHANGED")
             # Reject a cutoff crossed while the DB authorization check ran.
             if (
-                p.get("automation")
+                (p.get("automation") or validation)
                 and cmd["kind"] == "ENTRY"
                 and (
                     not final_book

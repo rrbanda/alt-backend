@@ -238,6 +238,8 @@ def reconcile(base, snap, lots, *, partitioned=False, cat_proofs=None):
                 paidUsd=str(paid),
                 marketValueUsd=lot["mark"],
             )
+        if lot.get("resultClass") == "EXECUTION_VALIDATION_ONLY":
+            results[lot["id"]]["resultClass"] = "EXECUTION_VALIDATION_ONLY"
     return dict(
         basis="RECONCILED_PAPER_LEDGER",
         native=snap["native"],

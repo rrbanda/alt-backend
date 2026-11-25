@@ -67,7 +67,7 @@ async def test_pending_is_not_executable_and_is_single_use(engine, db, monkeypat
     roles = ["alt_paper_control", "alt_paper_reader", "alt_paper_executor"]
     for r in roles:
         await db.execute(text(f"create role {r} login noinherit password 'fixture'"))
-    for file in ("standing_control_acl.sql", "pilot_pending_acl.sql"):
+    for file in ("standing_control_acl.sql", "pilot_pending_acl.sql","protected_legacy_acl.sql","validation_once_acl.sql"):
         for sql in Path("scripts", file).read_text().split(";"):
             if sql.strip():
                 await db.execute(text(sql))

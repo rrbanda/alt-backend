@@ -30,6 +30,8 @@ def main():
             "activate-paper",
             "enable-auto-paper",
             "review-auto-paper",
+            "review-validation-once",
+            "approve-validation-once",
             "pause-auto-paper",
             "stop-auto-paper",
             "approve-nov24-mechanical",
@@ -45,6 +47,7 @@ def main():
     )
     parser.add_argument("--review-ref")
     parser.add_argument("--floor")
+    parser.add_argument("--ceiling")
     parsed = parser.parse_args()
     action = parsed.action
     if parsed.floor is not None and (
@@ -57,7 +60,7 @@ def main():
     if parsed.entry_time and action != "activate-paper":
         parser.error("entry time is for activation only")
     private(ROOT, True)
-    if action.endswith("-auto-paper"):
+    if action.endswith("-auto-paper") or action.endswith("-validation-once"):
         from scripts.pilot_supervisor import pinned_worker
 
         if not os.getuid() or os.stat("/dev/console").st_uid != os.getuid():
@@ -67,6 +70,58 @@ def main():
         cfg = json.loads(path.read_bytes())
         desk, native = binding()
         image = cfg["image"]
+        if action.endswith("-validation-once"):
+            pinned_worker(cfg, (desk, native), capture)
+            if action == "review-validation-once":
+                if not re.fullmatch(r"[1-9][0-9]{0,2}(?:\.[0-9]{1,2})?", parsed.ceiling or ""):
+                    raise ValueError("EXPLICIT_PRICE_CEILING_REQUIRED")
+                subprocess.run(
+                    [
+                        "podman",
+                        "run",
+                        "--rm",
+                        *args_for("control", native, image, admin=True),
+                        image,
+                        "python",
+                        "-Bm",
+                        "scripts.validation_once_control",
+                        "review",
+                        "--desk",
+                        desk,
+                        "--ceiling",
+                        parsed.ceiling,
+                    ],
+                    check=True,
+                )
+            else:
+                if not re.fullmatch("[0-9a-f]{64}", parsed.review_ref or ""):
+                    raise ValueError("EXACT_VALIDATION_RECEIPT_REQUIRED")
+                packet = sys.stdin.buffer.read(65537)
+                if not 0 < len(packet) <= 65536:
+                    raise ValueError("EXACT_VALIDATION_RECEIPT_REQUIRED")
+                subprocess.run(
+                    [
+                        "podman",
+                        "run",
+                        "--rm",
+                        "-i",
+                        *args_for("control", native, image, admin=True, stop=True),
+                        image,
+                        "python",
+                        "-Bm",
+                        "scripts.validation_once_control",
+                        "accept",
+                        "--desk",
+                        desk,
+                        "--uid",
+                        str(os.getuid()),
+                        "--ref",
+                        parsed.review_ref,
+                    ],
+                    input=packet,
+                    check=True,
+                )
+            return
         if action in ("review-auto-paper", "enable-auto-paper"):
             pinned_worker(cfg, (desk, native), capture)
         elif (desk, native) != (cfg["desk"], cfg["native"]) or not native.endswith("7e7f"):
