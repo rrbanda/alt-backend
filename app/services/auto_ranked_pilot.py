@@ -316,6 +316,41 @@ async def terminal(db, scope, desk, native):
     return row
 
 
+def terminal_incident_basis(legacy, event, obs, receipt_ref, ledger):
+    """Extend the incident comparison to the sell only with the immutable terminal partition."""
+    smoke = legacy["smoke"]
+    legs = {(i, role): status for i, role, status in obs["legs"]}
+    trade = ledger["trades"].get(smoke, {}) if ledger else {}
+    if (
+        event != "READ:" + digest(obs)
+        or obs.get("targetReprice")
+        or obs["state"] != "FLAT"
+        or obs["parent"] != legacy["parent"]
+        or obs["brokerStatus"] != "filled"
+        or obs["owned"] != "0"
+        or obs["bought"] != "1"
+        or obs["cashTied"] is not True
+        or obs.get("cashBasis") != "ACCOUNT_WIDE_VERIFIED_OWNERSHIP_PARTITION"
+        or not ledger
+        or receipt_ref != digest(ledger)
+        or obs.get("partitionDigest") != receipt_ref
+        or ledger["native"] != legacy["account"]
+        or ledger["basis"] != "RECONCILED_PAPER_LEDGER"
+        or ledger["cashUsd"] != obs["bookedCash"]
+        or trade.get("grossUsd") != obs["gross"]
+        or not trade.get("exitSession")
+        or len(obs["executions"]) != 2
+        or not legacy["buyExecutions"].items() <= obs["executions"].items()
+        or not obs["executions"].items() <= ledger["fills"].items()
+        or len(obs["legs"]) != 2
+        or set(legs) != {(legacy["target"], "limit"), (legacy["stop"], "stop")}
+        or sorted(legs.values()) not in (["canceled", "filled"], ["expired", "filled"])
+        or obs["checkedChildren"] != sorted([legacy["target"], legacy["stop"]])
+    ):
+        raise ValueError("SPY_TERMINAL_INCIDENT_BASIS_UNVERIFIED")
+    return obs
+
+
 async def superseded_alert(db, scope, desk, native, *, legacy=None):
     """Ignore only the precise alert after proving both terminal and resolution receipts."""
     if not await db.scalar(
@@ -335,6 +370,19 @@ async def superseded_alert(db, scope, desk, native, *, legacy=None):
             legs=[[legacy["target"], "limit", "new"], [legacy["stop"], "stop", "held"]],
             executions=legacy["buyExecutions"],
         )
+        latest = (
+            await db.execute(
+                text("""select e.event,e.body,l.ref,l.body as ledger
+            from spy_smoke_events e left join pilot_cost_receipts l
+            on l.ref=e.body->>'partitionDigest' and l.native=:n
+            where e.ref=:r and e.event like 'READ:%' order by e.at desc,e.event desc limit 1"""),
+                dict(r=legacy["smoke"], n=native),
+            )
+        ).one_or_none()
+        if latest and latest.body.get("state") == "FLAT":
+            original = terminal_incident_basis(
+                legacy, latest.event, latest.body, latest.ref, latest.ledger
+            )
         return await resolved_alert(db, (legacy["smoke"], {"native": native}, original))
     return await resolved_alert(db, await terminal(db, scope, desk, native))
 
