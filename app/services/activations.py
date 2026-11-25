@@ -14,6 +14,7 @@ from app.models.account import Account
 from app.models.activity import ActivityEvent
 from app.models.strategy import ActivationRun, DeskScan, StrategyActivation
 from app.services import session_scan as scanner
+from app.services import strategy_catalog as catalog
 from app.services.audit import append_audit_event
 
 
@@ -57,7 +58,7 @@ def view(a):
 async def change(db, user, account_id, cmd):
     if settings.TRADING_MODE != "PAPER" or settings.ENVIRONMENT not in {"paper", "test"}:
         raise HTTPException(403, {"error": "PAPER_DEPLOYMENT_REQUIRED"})
-    if cmd.strategyVersion != scanner.MOMENTUM:
+    if cmd.strategyVersion not in catalog.registry():
         raise HTTPException(404, {"error": "STRATEGY_NOT_FOUND"})
     limits = None
     account = await db.scalar(
@@ -141,6 +142,7 @@ def history(a):
 
 
 async def process_one(db, now, *, only_version=None):
+    _registry = catalog.registry()
     a = await db.scalar(
         select(StrategyActivation)
         .where(
@@ -149,7 +151,7 @@ async def process_one(db, now, *, only_version=None):
             StrategyActivation.mode == "PAPER",
             StrategyActivation.active.is_(True),
             StrategyActivation.next_check <= now,
-            StrategyActivation.version == scanner.MOMENTUM,
+            StrategyActivation.version.in_(list(_registry)),
             *([StrategyActivation.version == only_version] if only_version else []),
         )
         .order_by(StrategyActivation.next_check, StrategyActivation.id)
@@ -194,7 +196,8 @@ async def process_one(db, now, *, only_version=None):
         ):
             a.active = False
             raise HTTPException(409, {"error": "ACCOUNT_UNAVAILABLE"})
-        result = await scanner.scan(
+        scan_fn = _registry[a.version]
+        result = await scan_fn(
             db, user, scanner.ScanRequest(strategyVersion=a.version, session=day)
         )
         await db.flush()
