@@ -119,6 +119,7 @@ def next_step(plan, book, claims, now):
     assigned = set()
     closing = False
     dormant = set()
+    confirmed_contingent = False
     if bracket:
         children = parent.get("legs") or []
         pair = {k["type"]: k for k in children}
@@ -152,10 +153,63 @@ def next_step(plan, book, claims, now):
             else:
                 sold += check(child, "sell", plan["units"], None, child["type"], "gtc")
         openlegs = [k for k in children if k["id"] in working]
+        if plan.get("automation") and bought and parent["status"] == "filled" and openlegs:
+            from app.services.auto_ranked_pilot import VERSION
+
+            direct = book.get("directChildren", {})
+            by_id = {r["id"]: r for r in book.get("openRows", [])}
+            fields = (
+                "id",
+                "asset_id",
+                "symbol",
+                "side",
+                "qty",
+                "filled_qty",
+                "status",
+                "type",
+                "time_in_force",
+                "extended_hours",
+                "limit_price",
+                "stop_price",
+                "client_order_id",
+                "order_class",
+            )
+            if (
+                plan["automation"] != VERSION
+                or set(direct) != {tp["id"], sl["id"]}
+                or any(
+                    any(k.get(f) != direct[k["id"]].get(f) for f in fields)
+                    or any(
+                        r.get("parent_order_id", parent["id"]) != parent["id"]
+                        or r.get("replaced_by")
+                        or r.get("replaces")
+                        for r in (k, direct[k["id"]])
+                    )
+                    or (
+                        k["id"] in book["workingIds"]
+                        and (
+                            k["id"] not in by_id
+                            or any(k.get(f) != by_id[k["id"]].get(f) for f in fields)
+                        )
+                    )
+                    for k in children
+                )
+            ):
+                raise ValueError("PILOT_DIRECT_BRACKET_PROOF_MISSING")
+            confirmed_contingent = (
+                bought == plan["units"] == 1
+                and sold == 0
+                and tp["status"] == "new"
+                and sl["status"] == "held"
+                and tp["id"] in book["workingIds"]
+                and all(whole(k["qty"]) == 1 and whole(k["filled_qty"]) == 0 for k in children)
+            )
+            if confirmed_contingent:
+                openlegs = children
         if openlegs:
             if (
                 len(openlegs) != 2
-                or dormant
+                or (dormant and not confirmed_contingent)
                 or any(whole(k["qty"]) - whole(k["filled_qty"]) != bought - sold for k in openlegs)
             ):
                 raise ValueError("BRACKET_COVERAGE_UNKNOWN")
@@ -229,7 +283,7 @@ def next_step(plan, book, claims, now):
         step = action("CANCEL_PARENT", parent["id"])
         if step[1] or resizing:
             return step
-    if bracket and dormant and (owned or not parent_live):
+    if bracket and dormant and not confirmed_contingent and (owned or not parent_live):
         return (
             "BRACKET_PARTIAL_UNPROTECTED" if parent_live else "BRACKET_CONTINGENCY_UNKNOWN"
         ), None

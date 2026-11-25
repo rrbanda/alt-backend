@@ -87,7 +87,10 @@ class Settings(BaseSettings):
     MOMENTUM_VALIDATION_WORKER: bool = False
     MOMENTUM_PAPER_AUTO: bool = False  # dedicated Nov 23 procedure only; never grants authority
     MOMENTUM_STANDING_PAPER: bool = False
+    PAPER_SUCCESSOR_WORKER: bool = False
+    PAPER_RANKED_PILOT_WORKER: bool = False
     PAPER_SERVICE_KEY_DIR: str = ""
+    PAPER_EXECUTOR_IMAGE: str = ""
     PAPER_INCIDENT_DIR: str = ""
     PAPER_COST_STATEMENT_DIR: str = ""
     PAPER_COST_STATEMENT_PUBLIC_KEY: str = ""

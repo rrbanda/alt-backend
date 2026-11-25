@@ -55,6 +55,10 @@ def args_for(role, native, image, *, admin=False, stop=False):
         "--network",
         "podman",
     ]
+    # Prefer the verified lower-metric outbound route while retaining private
+    # DB DNS/connectivity. Never grant a container NET_ADMIN to change routes.
+    if (ROOT / "prefer-paper-egress").is_file():
+        args += ["--network", "alt-paper-egress-verified"]
     for key, value in dict(
         ENVIRONMENT="paper",
         TRADING_MODE="PAPER",
@@ -67,6 +71,7 @@ def args_for(role, native, image, *, admin=False, stop=False):
         MOMENTUM_VALIDATION_ACCOUNT_ID=native,
         INSTALLATION_ID="local-strategy-shadow",
         OWNER_SUBJECT="local-shadow-owner",
+        PAPER_EXECUTOR_IMAGE=image,
         POSTGRES_HOST=DB,
         POSTGRES_DB="observer",
         POSTGRES_USER="alt_paper_" + role,

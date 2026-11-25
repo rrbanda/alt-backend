@@ -1,5 +1,6 @@
 """Bounded ALT-MOM-01 observations and one committed Paper write."""
 
+import re
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal as D
 from uuid import UUID
@@ -8,6 +9,7 @@ import httpx
 
 from app.brokers import alpaca_paper as p
 from app.config import settings
+from app.research import entry_timing as timing
 from app.services import bracket_certification as cert
 from app.services.momentum_lifecycle import whole
 
@@ -17,11 +19,22 @@ def verify_profile(plan, *, lookup=False):
         from app.services.standing_swing import worker_binding
 
         worker_binding(plan["account"])
-        if (
-            not plan.get("standingGrant")
-            or not plan.get("mechanicalReceipt")
-            or plan["scope"] != settings.gate_scope
-        ):
+        proof = plan.get("mechanicalReceipt")
+        if plan.get("automation"):
+            from app.research.decisions import digest
+            from app.services import auto_ranked_pilot as pilot
+
+            proof = plan.get("spyTerminalReceipt")
+            if (
+                not settings.PAPER_RANKED_PILOT_WORKER
+                or plan["automation"] != pilot.VERSION
+                or plan.get("mechanicalReceipt") is not None
+                or not re.fullmatch(r"[a-f0-9]{64}", proof or "")
+                or ("legacyCommissioning" in plan and proof != digest(plan["legacyCommissioning"]))
+            ):
+                raise ValueError("PILOT_ADAPTER_PROOF_REQUIRED")
+            pilot.check_plan(plan, pilot.CAPS)
+        if not plan.get("standingGrant") or not proof or plan["scope"] != settings.gate_scope:
             raise ValueError("STANDING_RANKED_AUTHORITY_REQUIRED")
         return
     raise ValueError("STANDING_RANKED_AUTHORITY_REQUIRED")
@@ -42,6 +55,7 @@ async def sample(plan, claims, now):
     if len(owned) > 1 or any(r["side"] != "long" for r in owned):
         raise ValueError("MOM_POSITION_CONFLICT")
     observed = {}
+    direct_children = {}
     for c in claims.values():
         if c["kind"] in {"ENTRY", "OCO", "CLOSE"}:
             row = await p.read("/orders:by_client_order_id", dict(client_order_id=c["id"]))
@@ -52,6 +66,12 @@ async def sample(plan, claims, now):
                     raise ValueError("MOM_ORDER_ID_CONFLICT")
             if row["client_order_id"] != c["id"]:
                 raise ValueError("MOM_ORDER_ID_CONFLICT")
+            if plan.get("automation") and c["kind"] == "ENTRY" and row["status"] == "filled":
+                for child in row.get("legs") or []:
+                    oid = str(UUID(child["id"]))
+                    if oid in direct_children or len(direct_children) >= 2:
+                        raise ValueError("MOM_CHILD_ID_CONFLICT")
+                    direct_children[oid] = await p.read("/orders/" + oid)
             observed[c["id"]] = row
     fills = (
         await p.read(
@@ -68,6 +88,8 @@ async def sample(plan, claims, now):
         owned=whole(owned[0]["qty"]) if owned else 0,
         workingIds=[r["id"] for r in orders if r["asset_id"] == plan["asset"]],
         orders=observed,
+        directChildren=direct_children,
+        openRows=orders,
         activities=fills,
         sessionClose=p.stamp(clock["next_close"]),
         clockAt=p.stamp(clock["timestamp"]),
@@ -115,6 +137,7 @@ async def sample(plan, claims, now):
         )
         v = q["quote"]
         at = p.stamp(v["t"])
+        timing.check_open(plan, datetime.now(UTC), book["clockAt"], at)
         if (
             q["symbol"] != plan["symbol"]
             or v.get("c") != ["R"]
@@ -174,6 +197,12 @@ async def send(plan, cmd, prewrite):
         from app.services.incident_journal import handoff
 
         with handoff():
+            if (
+                kind == "ENTRY"
+                and timing.fields(plan)
+                and not datetime.now(UTC) < plan["entryDeadline"]
+            ):
+                raise ValueError("OPEN_HANDOFF_EXPIRED")
             response = await client.request(
                 method,
                 p.PAPER + path,

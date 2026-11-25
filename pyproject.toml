@@ -9,7 +9,7 @@ description = "alt-backend — Python FastAPI trading platform backend."
 requires-python = ">=3.12"
 dependencies = [
     # Web framework
-    "fastapi>=0.115",
+    "fastapi>=0.121",
     "uvicorn[standard]>=0.30",
 
     # Database
@@ -65,6 +65,7 @@ line-length = 100
 select = ["E", "F", "I", "UP"]
 
 [tool.mypy]
+explicit_package_bases = true
 python_version = "3.12"
 strict = true
 ignore_missing_imports = true

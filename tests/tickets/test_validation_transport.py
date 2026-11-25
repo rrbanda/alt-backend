@@ -159,3 +159,70 @@ async def test_cash_book_caps_margin_and_rejects_unexplained_movement(monkeypatc
     a["cash"] = "39999"
     with pytest.raises(ValueError, match="CASH_NOT_RECONCILED"):
         await account_sample(native, read=read)
+
+
+@pytest.mark.parametrize(
+    "case,expected_attempts",
+    [("stable_retry", 2), ("moved_twice", 2), ("cash_moves", 1), ("different_history", 2)],
+)
+async def test_market_marks_retry_only_a_whole_consistent_book(
+    monkeypatch, case, expected_attempts
+):
+    from app.services import validation_book as book
+
+    native = str(uuid4())
+    monkeypatch.setattr(settings, "ALPACA_EXPECTED_ACCOUNT_NUMBER", "fixture")
+    attempts = []
+
+    class Reader:
+        def __init__(self):
+            attempts.append([])
+            self.calls = attempts[-1]
+
+        def close(self):
+            pass
+
+        async def __call__(self, path, params=None, *, shape=dict):
+            self.calls.append(path)
+            if path == "/account":
+                end = self.calls.count(path) == 2
+                change = end and (len(attempts) == 1 or case == "moved_twice")
+                return dict(
+                    id=native,
+                    account_number="fixture",
+                    cash="30001" if change and case == "cash_moves" else "30000",
+                    equity="29998"
+                    if not end and (len(attempts) == 1 or case == "moved_twice")
+                    else "30000",
+                    buying_power="60000",
+                    status="ACTIVE",
+                    currency="USD",
+                    account_blocked=False,
+                    trading_blocked=False,
+                    trade_suspended_by_user=False,
+                )
+            if path == "/account/configurations":
+                return {"suspend_trade": False}
+            if path == "/account/activities":
+                return [
+                    dict(
+                        id="other"
+                        if case == "different_history" and len(attempts) == 2
+                        else "funding",
+                        activity_type="CSD",
+                        date="2026-11-20",
+                        net_amount="30000",
+                        status="executed",
+                        currency="USD",
+                    )
+                ]
+            assert path in ("/positions", "/orders")
+            return []
+
+    monkeypatch.setattr(book.p, "BookReader", Reader)
+    if case == "stable_retry":
+        assert (await book.account_sample(native))["reconciled"] is True
+    else:
+        with pytest.raises(ValueError, match="BROKER_BOOK_CHANGED"):
+            await book.account_sample(native)
+    assert len(attempts) == expected_attempts and all(c.count("/account") == 2 for c in attempts)
