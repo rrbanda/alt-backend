@@ -274,10 +274,9 @@ async def fetch_terms(native, selections, now, *, batch=None):
 async def risk_mark(db, desk, native, now, receipt):
     """Only the separate, historical sleeve projection qualifies. Never account-equity history."""
     scope = settings.gate_scope
-    baseline = await db.scalar(
-        text("select baseline from standing_sleeves where scope=:s and desk=:d and native=:n"),
-        dict(s=scope, d=desk, n=native),
-    )
+    from app.services.standing_sleeve import baseline as load_baseline
+
+    baseline = await load_baseline(db, desk, native)
     # Dedicated projection namespace: other profiles consume the latest snapshot
     # in their account scope and must never mistake sleeve equity for account equity.
     series = select(RiskSnapshot).where(
@@ -285,6 +284,10 @@ async def risk_mark(db, desk, native, now, receipt):
         RiskSnapshot.funded_account_id == desk,
         RiskSnapshot.momentum_marks["sourcePolicy"].as_string() == MARK,
     )
+    if "riskEpoch" in baseline:
+        series = series.where(
+            RiskSnapshot.momentum_marks["baselineRef"].as_string() == digest(baseline)
+        )
     risk = await db.scalar(
         series.order_by(RiskSnapshot.as_of_utc.desc(), RiskSnapshot.id.desc()).limit(1)
     )
@@ -317,7 +320,7 @@ async def risk_mark(db, desk, native, now, receipt):
             )
         )
     ).all()
-    peak = D(baseline["allocation"])
+    peak = D(baseline.get("carriedPeak", baseline["allocation"]))
     session_starts = {}
     for obs in history:
         v = obs.momentum_marks
@@ -543,6 +546,7 @@ async def opening(
                 g["policy"]["pilotLimits"],
                 snap=snap,
                 hold=g["policy"].get("historicalReservation"),
+                forward="riskEpochTerms" in g["policy"],
             )
         for asset, prior_terms in mark["occupiedTerms"].items():
             if free:
@@ -668,6 +672,7 @@ async def opening(
                 activation=a.id,
                 revision=a.revision,
                 standingGrant=g["id"],
+                **({"riskEpoch": base["consent"]} if "riskEpoch" in base else {}),
                 **({"historicalReservation": hold} if hold else {}),
                 **(
                     {"automation": pilot.VERSION}
@@ -819,7 +824,15 @@ async def permitted(db, row, kind, now, *, snap=None):
             own=row.id,
             snap=snap,
             hold=hold,
+            forward="riskEpoch" in p,
         )
+        if "riskEpoch" in p:
+            from app.services.pilot_cost_ledger import loss_headroom
+
+            if loss_headroom(snap["v2Ledger"], now.astimezone(m.ET).date()) - D(
+                p["feeBoundUsd"]
+            ) <= -D(origin["policy"]["pilotLimits"]["dailyRealizedLossUsd"]):
+                raise ValueError("V2_DAILY_COST_CAPACITY_EXHAUSTED")
     if (
         timing.fields(p) != timing.fields(origin["policy"])
         or timing.fields(g.body) != timing.fields(p)
