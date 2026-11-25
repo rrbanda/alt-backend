@@ -467,6 +467,7 @@ async def portfolio(db, desk, native, proof, snap, base, *, free=False, isolated
                 Position.account_id == desk,
                 Position.terms["plan"]["groupMode"].as_string().in_(
                     [v["bracket_profile"] for v in catalog.execution_registry().values()]
+                    + ["OWNER_ONCE_PAPER_BRACKET_VALIDATION_V1"]
                 ),
             )
         )

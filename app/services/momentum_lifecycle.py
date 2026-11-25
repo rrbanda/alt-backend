@@ -6,7 +6,7 @@ from uuid import UUID
 
 from app.research import alt_mom as m
 from app.research.decisions import digest
-from app.services.bracket_certification import BRACKETS, STANDING
+from app.services.bracket_certification import BRACKETS, STANDING, VALIDATION
 from app.services.fill_evidence import observed_fills
 
 
@@ -33,11 +33,14 @@ def next_step(plan, book, claims, now):
         return "SESSION_UNAVAILABLE", None
     due, cutoff = m.exit_window(session)
     expired = now >= plan["expires"]
-    if now < plan["approvedFrom"] or (expired and (plan["groupMode"] != STANDING or not claims)):
+    validation = plan["groupMode"] == VALIDATION
+    if now < plan["approvedFrom"] or (
+        expired and (plan["groupMode"] not in (STANDING, VALIDATION) or not claims)
+    ):
         return "AUTHORITY_EXPIRED", None
 
     def action(kind, key, **kw):
-        if expired:  # Continue attributing later native fills, without a new write.
+        if expired and not (validation and kind == "CANCEL_PARENT"):
             return "AUTHORITY_EXPIRED", None
         id = "mom-" + digest([plan["scope"], plan["account"], plan["id"], kind, key])[:40]
         if id in claims:
@@ -153,7 +156,12 @@ def next_step(plan, book, claims, now):
             else:
                 sold += check(child, "sell", plan["units"], None, child["type"], "gtc")
         openlegs = [k for k in children if k["id"] in working]
-        if plan.get("automation") and bought and parent["status"] == "filled" and openlegs:
+        if (
+            (plan.get("automation") or validation)
+            and bought
+            and parent["status"] == "filled"
+            and openlegs
+        ):
             from app.services.auto_ranked_pilot import VERSION
 
             direct = book.get("directChildren", {})
@@ -175,7 +183,7 @@ def next_step(plan, book, claims, now):
                 "order_class",
             )
             if (
-                plan["automation"] != VERSION
+                (not validation and plan["automation"] != VERSION)
                 or set(direct) != {tp["id"], sl["id"]}
                 or any(
                     any(k.get(f) != direct[k["id"]].get(f) for f in fields)
@@ -277,7 +285,7 @@ def next_step(plan, book, claims, now):
     if closing:
         return ("CLOSED" if not owned and not working else "EXIT_PENDING"), None
     missed_parent = now >= plan["cancelAt"]
-    eligible_exit = session >= plan["session15"] or book["earningsDue"]
+    eligible_exit = not validation and (session >= plan["session15"] or book["earningsDue"])
     resizing = plan["groupMode"] == "AGGREGATE" and bool(active) and covered < owned
     if parent_live and (missed_parent or resizing):
         step = action("CANCEL_PARENT", parent["id"])
@@ -308,6 +316,8 @@ def next_step(plan, book, claims, now):
     if exiting and owned and not parent_live and not working:
         return action("CLOSE", "close", qty=owned)
     if owned > covered:
+        if validation:
+            raise ValueError("VALIDATION_NATIVE_PROTECTION_UNVERIFIED")
         if bracket and parent_live:
             return "BRACKET_PARTIAL_UNPROTECTED", None
         new = sorted(fills.keys() - assigned)

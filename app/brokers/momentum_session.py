@@ -15,6 +15,20 @@ from app.services.momentum_lifecycle import whole
 
 
 def verify_profile(plan, *, lookup=False):
+    if plan.get("groupMode") == cert.VALIDATION:
+        from app.services.one_shot_validation import plan_bound
+        from app.services.standing_swing import worker_binding
+
+        worker_binding(plan["account"])
+        a = plan["ownerTerms"]
+        if (
+            not settings.PAPER_RANKED_PILOT_WORKER
+            or a["image"] != settings.PAPER_EXECUTOR_IMAGE
+            or plan["scope"] != settings.gate_scope
+        ):
+            raise ValueError("VALIDATION_DEPLOYMENT_CHANGED")
+        plan_bound(plan, a, plan["validationConsent"])
+        return
     if plan.get("groupMode") == cert.STANDING:
         from app.services.standing_swing import worker_binding
 
@@ -66,7 +80,11 @@ async def sample(plan, claims, now):
                     raise ValueError("MOM_ORDER_ID_CONFLICT")
             if row["client_order_id"] != c["id"]:
                 raise ValueError("MOM_ORDER_ID_CONFLICT")
-            if plan.get("automation") and c["kind"] == "ENTRY" and row["status"] == "filled":
+            if (
+                (plan.get("automation") or plan.get("groupMode") == cert.VALIDATION)
+                and c["kind"] == "ENTRY"
+                and row["status"] == "filled"
+            ):
                 for child in row.get("legs") or []:
                     oid = str(UUID(child["id"]))
                     if oid in direct_children or len(direct_children) >= 2:
@@ -158,6 +176,8 @@ async def send(plan, cmd, prewrite):
     verify_profile(plan)
     await p.identity(plan["account"])
     kind = cmd["kind"]
+    if plan["groupMode"] == cert.VALIDATION and kind not in ("ENTRY", "CANCEL_PARENT"):
+        raise ValueError("VALIDATION_NATIVE_EXIT_ONLY")
     if kind in {"CANCEL_PARENT", "CANCEL_GROUP"}:
         method, path, kw = "DELETE", "/v2/orders/" + str(UUID(cmd["key"])), {}
     else:
@@ -194,12 +214,43 @@ async def send(plan, cmd, prewrite):
         trust_env=False, follow_redirects=False, timeout=settings.ALPACA_READ_TIMEOUT_SECONDS
     ) as client:
         await prewrite()
+        if plan["groupMode"] == cert.VALIDATION:
+            from sqlalchemy import text
+
+            from app.database import async_session_factory
+            from app.research.decisions import digest
+            from app.services.one_shot_validation import authorized, plan_bound
+
+            async with async_session_factory() as db:
+                a = await authorized(
+                    db,
+                    plan["id"],
+                    plan["desk"],
+                    plan["account"],
+                    entry=kind == "ENTRY",
+                    now=datetime.now(UTC),
+                )
+                plan_bound(plan, a, plan["id"])
+                row = (
+                    await db.execute(
+                        text("""select w.command,t.client from momentum_writes w
+                    join validation_once_attempts t on t.ref=w.position_id
+                    where w.id=:w and w.position_id=:r"""),
+                        dict(w=cmd["id"], r=plan["id"]),
+                    )
+                ).one_or_none()
+                expected = (
+                    "mom-"
+                    + digest([plan["scope"], plan["account"], plan["id"], "ENTRY", "entry"])[:40]
+                )
+                if not row or row.command != cmd or row.client != expected:
+                    raise ValueError("VALIDATION_COMMITTED_COMMAND_REQUIRED")
         from app.services.incident_journal import handoff
 
         with handoff():
             if (
                 kind == "ENTRY"
-                and timing.fields(plan)
+                and (timing.fields(plan) or plan["groupMode"] == cert.VALIDATION)
                 and not datetime.now(UTC) < plan["entryDeadline"]
             ):
                 raise ValueError("OPEN_HANDOFF_EXPIRED")
