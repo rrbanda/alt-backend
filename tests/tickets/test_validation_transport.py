@@ -163,7 +163,14 @@ async def test_cash_book_caps_margin_and_rejects_unexplained_movement(monkeypatc
 
 @pytest.mark.parametrize(
     "case,expected_attempts",
-    [("stable_retry", 2), ("moved_twice", 2), ("cash_moves", 1), ("different_history", 2)],
+    [
+        ("stable_retry", 2),
+        ("stable_third", 3),
+        ("moves_all", 3),
+        ("cash_moves", 1),
+        ("different_history", 2),
+        ("changed_third", 3),
+    ],
 )
 async def test_market_marks_retry_only_a_whole_consistent_book(
     monkeypatch, case, expected_attempts
@@ -186,14 +193,18 @@ async def test_market_marks_retry_only_a_whole_consistent_book(
             self.calls.append(path)
             if path == "/account":
                 end = self.calls.count(path) == 2
-                change = end and (len(attempts) == 1 or case == "moved_twice")
+                moved = (
+                    len(attempts) == 1
+                    or case == "moves_all"
+                    or case in ("stable_third", "changed_third")
+                    and len(attempts) <= 2
+                )
+                change = end and moved
                 return dict(
                     id=native,
                     account_number="fixture",
                     cash="30001" if change and case == "cash_moves" else "30000",
-                    equity="29998"
-                    if not end and (len(attempts) == 1 or case == "moved_twice")
-                    else "30000",
+                    equity="29998" if not end and moved else "30000",
                     buying_power="60000",
                     status="ACTIVE",
                     currency="USD",
@@ -207,7 +218,12 @@ async def test_market_marks_retry_only_a_whole_consistent_book(
                 return [
                     dict(
                         id="other"
-                        if case == "different_history" and len(attempts) == 2
+                        if (
+                            case == "different_history"
+                            and len(attempts) == 2
+                            or case == "changed_third"
+                            and len(attempts) == 3
+                        )
                         else "funding",
                         activity_type="CSD",
                         date="2026-11-20",
@@ -220,9 +236,10 @@ async def test_market_marks_retry_only_a_whole_consistent_book(
             return []
 
     monkeypatch.setattr(book.p, "BookReader", Reader)
-    if case == "stable_retry":
+    if case in ("stable_retry", "stable_third"):
         assert (await book.account_sample(native))["reconciled"] is True
     else:
-        with pytest.raises(ValueError, match="BROKER_BOOK_CHANGED"):
+        expected = {"cash_moves": "BROKER_CASH_CHANGED", "moves_all": "BROKER_VALUATION_MOVED"}
+        with pytest.raises(ValueError, match=expected.get(case, "BROKER_ECONOMIC_BOOK_CHANGED")):
             await book.account_sample(native)
     assert len(attempts) == expected_attempts and all(c.count("/account") == 2 for c in attempts)
