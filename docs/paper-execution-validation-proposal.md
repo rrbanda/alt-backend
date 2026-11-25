@@ -1,4 +1,4 @@
-# One-shot execution check (proposal only; AR-002/004, E04, BT1/BT3)
+# One-shot execution check (separate candidate release; AR-002/004, E04, BT1/BT3)
 
 Purpose: exercise the actual `momentum_session` Paper adapter and lifecycle
 worker with a separately identified validation position. A successful result
@@ -28,10 +28,22 @@ owned share. Allow natural bracket exit across sessions; no guaranteed finish
 date. Halt on ambiguous protection. Reconcile both children, exact executions,
 inventory, posted fees and cash; keep provisional net and final net distinct.
 
-**Not enabled by this document.** Before offering local approval, a separate
-validation profile must pass the production adapter's profile check, persist
-its own attribution (including in the shared account ledger), reserve/release
-capacity atomically and recover without duplicate writes. It must not enter
-the ranked signal tables or satisfy the ALT-MOM-01 grant. No reuse of a SPY
-or ranked approval. Require isolated failure/race tests and a separate
-explicit local-owner approval of the populated terms.
+**Unavailable in the pinned #34 image.** The candidate adds a dedicated review
+and consent table and a unique attempt per receipt. The Mac review freezes the
+named session, asset, quote, exact prices and assessed reserve. Acceptance
+requires the displayed hash within 60 seconds and before underwriting expiry;
+only the shared executor can insert the execution attempt. The evidence class
+is `EXECUTION_VALIDATION_ONLY`. A recurring grant is a health interlock, not
+positive order authority. Fills can race cancellation, and an outage can leave
+the parent working beyond 120 seconds. No retry, fallback sell or guaranteed
+time-to-flat may be inferred from an approval.
+
+The disconnected `tests.tickets.validation_once_clone` rehearsal calls the
+production review, consent, seed, worker, HTTP adapter and ledger against a
+separate PostgreSQL restore. Its labeled fixtures exercise a lost response,
+a fresh interpreter with a failed exact lookup, verified native children,
+natural exit and posted-versus-reserved costs. None of these are provider order
+receipts. Before installing this follow-up, qualify the pinned #34 deployment
+on the operating account, review this change and schedule the image transition
+without interrupting risk-minute capture. Only a fresh local review for an
+eligible session can authorize the one-shot test.

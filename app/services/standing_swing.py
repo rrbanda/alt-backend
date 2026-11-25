@@ -368,6 +368,13 @@ async def commitments(db, desk, native, mark, now, opening=None):
           (not t.revoked and t.expires>:at)))"""),
         dict(n=native, at=now),
     )
+    if settings.PAPER_RANKED_PILOT_WORKER and await db.scalar(text("""select exists(
+        select from validation_once_consents c join validation_once_reviews r using(ref,native)
+        where c.native=:n and r.desk=:d and r.scope=:s and r.body->>'image'=:image
+        and cast(r.body->>'untilET' as timestamptz)>:t and not exists(
+        select from momentum_run_positions p where p.id=c.ref and p.state in ('CLOSED','ENTRY_SKIPPED')))"""),
+        dict(n=native,d=desk,s=settings.gate_scope,image=settings.PAPER_EXECUTOR_IMAGE,t=now)):
+        raise ValueError("SLOT_RESERVED_FOR_OWNER_EXECUTION_VALIDATION")
     positions = (
         await db.scalars(
             select(Position)
@@ -381,7 +388,7 @@ async def commitments(db, desk, native, mark, now, opening=None):
     for x in positions:
         if opening and x.terms.get("standingOpening") == opening:
             continue
-        if x.terms["plan"]["groupMode"] not in _registered_brackets:
+        if x.terms["plan"]["groupMode"] not in _registered_brackets | {"OWNER_ONCE_PAPER_BRACKET_VALIDATION_V1"}:
             if x.state not in {"CLOSED", "ENTRY_SKIPPED"}:
                 raise ValueError("COMPETING_MOMENTUM_POSITION")
             continue
@@ -952,6 +959,9 @@ async def tick(desk, native, *, sessions=async_session_factory, clock=lambda: da
     from app.services.momentum_pnl import FINAL_FEES
 
     worker_binding(native)
+    from app.services import one_shot_validation as validation
+    from app.services import standing_sleeve
+
     if settings.PAPER_COST_STATEMENT_DIR:
         from app.services.momentum_pnl import reconcile_closed
 
@@ -998,12 +1008,17 @@ async def tick(desk, native, *, sessions=async_session_factory, clock=lambda: da
                     .where(
                         Position.scope == settings.gate_scope,
                         Position.account_id == desk,
-                        Position.terms["plan"]["groupMode"].as_string().in_(
-                            [v["bracket_profile"] for v in catalog.execution_registry().values()]
+                        (
+                            Position.terms["plan"]["groupMode"].as_string().in_(
+                                [v["bracket_profile"] for v in catalog.execution_registry().values()]
+                            )
+                            & (kind == pilot.VERSION if settings.PAPER_RANKED_PILOT_WORKER else kind.is_(None))
+                        )
+                        | (
+                            (Position.terms["plan"]["groupMode"].as_string() == validation.PROFILE)
+                            if settings.PAPER_RANKED_PILOT_WORKER
+                            else False
                         ),
-                        kind == pilot.VERSION
-                        if settings.PAPER_RANKED_PILOT_WORKER
-                        else kind.is_(None),
                         Position.state.not_in(["CLOSED", "ENTRY_SKIPPED"]),
                     )
                     .order_by(
@@ -1016,9 +1031,15 @@ async def tick(desk, native, *, sessions=async_session_factory, clock=lambda: da
     seen = await outstanding()
     for ident in seen:
         await cycle(ident, sessions=sessions, clock=clock)
-    from app.services import standing_sleeve
-
     snap = await standing_sleeve.capture(desk, native, sessions=sessions, clock=clock)
+    if (
+        settings.PAPER_RANKED_PILOT_WORKER
+        and clock().astimezone(m.ET).hour == 10
+        and clock().astimezone(m.ET).minute < 5
+    ):
+        seeded = await validation.seed(desk, native, sessions, clock)
+        if seeded:
+            await cycle(seeded, sessions=sessions, clock=clock)
     if snap is None or not timing.possible(clock()):
         return
     async with sessions() as db:
