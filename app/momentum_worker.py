@@ -105,6 +105,8 @@ async def cycle(
                 snap,
                 clock,
                 hold=p.get("historicalReservation"),
+                legacy=p.get("legacyCommissioning"),
+                own=ident,
             )
 
         async def inspect(claims):

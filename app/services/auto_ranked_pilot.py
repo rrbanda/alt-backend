@@ -316,7 +316,7 @@ async def terminal(db, scope, desk, native):
     return row
 
 
-async def superseded_alert(db, scope, desk, native):
+async def superseded_alert(db, scope, desk, native, *, legacy=None):
     """Ignore only the precise alert after proving both terminal and resolution receipts."""
     if not await db.scalar(
         text("""select exists(select 1 from alerts where scope=:s
@@ -324,6 +324,18 @@ async def superseded_alert(db, scope, desk, native):
         dict(s=scope, d=desk),
     ):
         return None
+    if legacy:
+        from app.services.protected_commissioning import contract
+
+        if legacy != await contract(db, scope, desk, native):
+            raise ValueError("LEGACY_RECEIPT_CHANGED")
+        original = dict(
+            parent=legacy["parent"],
+            checkedChildren=sorted([legacy["target"], legacy["stop"]]),
+            legs=[[legacy["target"], "limit", "new"], [legacy["stop"], "stop", "held"]],
+            executions=legacy["buyExecutions"],
+        )
+        return await resolved_alert(db, (legacy["smoke"], {"native": native}, original))
     return await resolved_alert(db, await terminal(db, scope, desk, native))
 
 
@@ -443,8 +455,19 @@ def verify_native(row, parent, direct, old=None):
             raise ValueError("SPY_CHILD_CHANGED")
 
 
-async def corroborate(sessions, scope, desk, native, snap, clock, *, hold=None):
+async def corroborate(
+    sessions, scope, desk, native, snap, clock, *, hold=None, legacy=None, own=None
+):
     """Paper GETs outside the DB transaction. Tie independent orders to the same fresh book."""
+    if legacy:
+        from app.services.protected_commissioning import account_partition
+
+        r = ReceiptReader()
+        try:
+            async with sessions() as db:
+                return snap | await account_partition(db, legacy, hold, snap, r, clock, own=own)
+        finally:
+            await r.close()
     async with sessions() as db:
         row = await terminal(db, scope, desk, native)
     reader = ReceiptReader()
@@ -478,22 +501,34 @@ async def corroborate(sessions, scope, desk, native, snap, clock, *, hold=None):
 
 
 async def admission(
-    db, scope, desk, native, now, caps, own=None, *, snap, hold=None, forward=False
+    db, scope, desk, native, now, caps, own=None, *, snap, hold=None, forward=False, legacy=None
 ):
     if caps != CAPS:
         raise ValueError("AUTO_PAPER_POLICY_CHANGED")
-    row = await terminal(db, scope, desk, native)
-    check_book(snap, native, now, row)
+    row = None if legacy else await terminal(db, scope, desk, native)
+    if legacy:
+        if (
+            snap.get("ownerPartitionRef") != digest(legacy)
+            or hold is None
+            or snap["native"] != native
+            or not now - timedelta(seconds=5) <= snap["start"] <= snap["at"] <= now
+        ):
+            raise ValueError("FRESH_PROTECTED_PARTITION_REQUIRED")
+        if snap["rankedOutstanding"]:
+            raise ValueError("AUTO_PAPER_POSITION_SLOT_OCCUPIED")
+    else:
+        check_book(snap, native, now, row)
     # Absence, revocation and even BROKER_ORDER_IDENTIFIED alone cannot release
     # the original cash/risk reservation. A missing receipt consumes the sole slot.
-    original = row[1]["original"]
+    original = legacy["originalTicket"] if legacy else row[1]["original"]
     if hold is not None:
         if (
             not native.endswith("7e7f")
             or hold != await original_hold(db, scope, desk, native)
             or hold["ticket"] != original
             or snap.get("checkedHistoricalHold") != digest(hold)
-            or [(x["symbol"], x["side"], D(x["qty"])) for x in snap["positions"]]
+            or not legacy
+            and [(x["symbol"], x["side"], D(x["qty"])) for x in snap["positions"]]
             != [("AMZN", "long", D(74))]
             or D(snap["availableCash"]) < D(hold["combinedCashCapUsd"])
         ):
@@ -534,7 +569,13 @@ async def admission(
         .all()
     )
     ledger = None
-    if forward:
+    if legacy:
+        ledger = snap["v2Ledger"]
+        if forward:
+            from app.services.protected_commissioning import persist
+
+            await persist(db, ledger)
+    elif forward:
         from app.services import pilot_cost_ledger, pilot_risk_epoch
 
         epoch = await pilot_risk_epoch.load(db, scope, desk, native)
@@ -543,7 +584,7 @@ async def admission(
         ledger = await pilot_cost_ledger.current(db, scope, desk, native, snap, epoch)
         snap["v2Ledger"] = ledger
     check_ledger(rows, now, caps, own, ledger)
-    return receipt(row)
+    return digest(legacy) if legacy else receipt(row)
 
 
 def receipt(row):

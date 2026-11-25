@@ -20,6 +20,8 @@ async def review(db, recurring, floor):
     from app.services.standing_grant import require_control_login
 
     await require_control_login(db)
+    if recurring.get("legacyCommissioning"):
+        raise ValueError("COEXISTENCE_IS_OBSERVATION_ONLY")
     row = (
         await db.execute(
             text("""select a.ref,a.body,e.body as entry,p.body as protected
@@ -403,8 +405,8 @@ def validate_terminal_origin(row, claim):
 
 async def once(sessions, ref, native, image, observe, replace, now):
     """Only the commit winner reaches the price-only transport. No retry after commit."""
-    from app.services.standing_worker_identity import verify
     from app.services.standing_grant import pinned
+    from app.services.standing_worker_identity import verify
 
     async with sessions() as db:
         await verify(db)

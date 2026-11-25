@@ -17,7 +17,7 @@ from app.services.validation_book import account_sample
 LOCAL = "MAC_OWNER_AUTO_PAPER_V1"
 
 
-async def review(db, desk, issued, activate_before, *, local=False, forward=False):
+async def review(db, desk, issued, activate_before, *, local=False, forward=False, coexist=False):
     await grant.require_control_login(db)
     scope, native = settings.gate_scope, settings.MOMENTUM_VALIDATION_ACCOUNT_ID
     epoch = await db.scalar(
@@ -27,6 +27,8 @@ async def review(db, desk, issued, activate_before, *, local=False, forward=Fals
         raise ValueError("PILOT_EPOCH_REQUIRED")
     await grant.pinned(db, scope, desk, native, pilot_epoch=epoch)
     hold = await pilot.original_hold(db, scope, desk, native)
+    from app.services import protected_commissioning as legacy
+
     return grant.policy(
         scope,
         desk,
@@ -41,6 +43,7 @@ async def review(db, desk, issued, activate_before, *, local=False, forward=Fals
         activation_window=(activate_before, settings.PAPER_EXECUTOR_IMAGE),
         local_pilot=local,
         forward_risk=forward,
+        legacy_commissioning=await legacy.contract(db, scope, desk, native) if coexist else None,
     )
 
 
@@ -65,6 +68,7 @@ async def accept(db, body, now, *, host_uid):
         body["activateBefore"],
         local=local,
         forward="riskEpochTerms" in body,
+        coexist="legacyCommissioning" in body,
     ):
         raise ValueError("PENDING_POLICY_CHANGED")
     if (
@@ -184,14 +188,15 @@ async def activate(ref, *, sessions=async_session_factory, clock=lambda: datetim
         await require_pending(db, b, ref, clock())
         await grant.verify_pilot_owner(db, b)
         await grant.pinned(db, b["scope"], b["desk"], b["account"], pilot_epoch=b["generation"])
-        if "riskEpochTerms" in b:
+        if "riskEpochTerms" in b and "legacyCommissioning" not in b:
             latest = await pilot.terminal_row(db, b["scope"], b["desk"], b["account"])
             if latest[-1].get("state") == "FLAT" and latest[-1].get("cashTied") is not True:
                 from app.services.pilot_risk_epoch import tie_posted_spy_cost
 
                 await tie_posted_spy_cost(db, b, ref, await account_sample(b["account"]))
                 await db.commit()
-        await pilot.terminal(db, b["scope"], b["desk"], b["account"])
+        if "legacyCommissioning" not in b:
+            await pilot.terminal(db, b["scope"], b["desk"], b["account"])
     # Broker GETs only until qualified. Revalidate after the independent reads.
     snap = await pilot.corroborate(
         sessions,
@@ -201,6 +206,7 @@ async def activate(ref, *, sessions=async_session_factory, clock=lambda: datetim
         await account_sample(b["account"]),
         clock,
         hold=b["historicalReservation"],
+        legacy=b.get("legacyCommissioning"),
     )
     async with sessions.begin() as db:
         await grant.pinned(
