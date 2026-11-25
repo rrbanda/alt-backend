@@ -12,9 +12,9 @@ from app.research import alt_mom as m
 from app.research.decisions import Frozen, digest
 from app.services import ticket_service as ts
 from app.services.momentum_archive import Archive
+from app.services.session_scan import MOMENTUM as VERSION
 
 PROFILE = "ALT_MOM_RANKED_OPENING_PAPER_V1"
-VERSION = "ALT-MOM-01.1.0.0"
 EXISTING_BRACKET = "ALT_MOM_EXISTING_ACCOUNT_BRACKET_V1"
 
 
