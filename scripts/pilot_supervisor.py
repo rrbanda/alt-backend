@@ -10,6 +10,33 @@ WORKER = "alpharadar-ranked-paper-worker"
 WORKER_CMD = ["python", "-B", "-m", "scripts.ranked_pilot_worker"]
 
 
+def handover_monitor(cfg, podman):
+    """Only after a committed exceptional review, before the one-time PATCH."""
+    cmd = ["python", "-B", "-u", "-m", "scripts.spy_protection_monitor"]
+    pins = cfg.get("repriceMonitors") or {}
+    ids = []
+    for name, key in (
+        ("alpharadar-spy-protection-monitor", "original"),
+        ("alpharadar-spy-reprice-monitor", "replacement"),
+    ):
+        ident = podman("inspect", name, "--format", "{{.Id}}")
+        if (
+            not re.fullmatch("[0-9a-f]{64}", ident)
+            or ident != pins.get(key)
+            or json.loads(podman("inspect", ident, "--format", "{{json .Config.Cmd}}")) != cmd
+            or "sha256:" + podman("inspect", ident, "--format", "{{.Image}}")
+            != (cfg["image"] if key == "replacement" else pins.get("originalImage"))
+        ):
+            raise ValueError("MONITOR_HANDOVER_PIN_CHANGED")
+        ids.append(ident)
+    if podman("inspect", ids[0], "--format", "{{.State.Running}}") == "true":
+        podman("stop", ids[0])
+    if podman("inspect", ids[1], "--format", "{{.State.Running}}") == "false":
+        podman("start", ids[1])
+    if podman("inspect", ids[1], "--format", "{{.State.Running}}") != "true":
+        raise ValueError("MONITOR_HANDOVER_UNCONFIRMED")
+
+
 def pinned_worker(cfg, bound, podman):
     desk, native = bound
     image = cfg["image"]
@@ -52,6 +79,23 @@ def supervise(cfg, bound, podman):
         )
     )
     recovery = result.get("state") in {"PAUSED", "DISABLED"} and "recoveryRef" in result
+    if result.get("state") == "WAITING_FOR_SPY_EXIT" and "repriceRef" in result:
+        ref = result["repriceRef"]
+        if not re.fullmatch(r"[0-9a-f]{64}", ref):
+            raise ValueError("EXACT_REPRICE_CONSENT_REQUIRED")
+        handover_monitor(cfg, podman)
+        return podman(
+            "run",
+            "--rm",
+            *args_for("executor", native, image),
+            image,
+            "python",
+            "-B",
+            "-m",
+            "scripts.spy_reprice_tick",
+            "--ref",
+            ref,
+        )
     if not recovery and result.get("state") not in {"ACTIVATED", "ALREADY_CONSUMED"}:
         if result.get("state") == "INCIDENT":
             raise ValueError(result.get("reason") or "QUALIFICATION_FAILED")

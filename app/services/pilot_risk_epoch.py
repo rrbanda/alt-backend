@@ -56,10 +56,11 @@ async def tie_posted_spy_cost(db, b, consent, snap):
         check_identity(await r("/account"), b["account"])
         parent = await r.parent(row[2]["client"])
         direct = [await r.order(i) for i in flat["checkedChildren"]]
+        old = await r.order(flat["targetReprice"]["old"]) if "targetReprice" in flat else None
         check_identity(await r("/account"), b["account"])
     finally:
         await r.close()
-    pilot.verify_native(row, parent, direct)
+    pilot.verify_native(row, parent, direct, old)
     original = await db.scalar(
         text("select baseline from standing_sleeves where native=:n"), dict(n=b["account"])
     )

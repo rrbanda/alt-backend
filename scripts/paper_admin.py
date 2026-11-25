@@ -44,6 +44,15 @@ async def perform(
             raise ValueError("FIXED_RANKED_PILOT_REQUIRED")
         if command == "accept-local-review":
             body = local_review
+            if isinstance(body, dict) and "exceptionalExit" in body:
+                from app.services.spy_target_reprice import accept_pair
+
+                if (
+                    body.get("recurring", {}).get("desk") != desk
+                    or body["recurring"].get("account") != native
+                ):
+                    raise ValueError("EXCEPTIONAL_REVIEW_BINDING_CHANGED")
+                return await accept_pair(db, body, review_ref, datetime.now(UTC), uid)
             if (
                 not isinstance(body, dict)
                 or body.get("ownerConsent") != pending.LOCAL
