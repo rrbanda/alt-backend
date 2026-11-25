@@ -66,6 +66,17 @@ async def run():
             filled_qty="1" if leg["type"] == "limit" else "0",
         )
     tp = next(x for x in kids if x["type"] == "limit")
+    original = None
+    if link := flat.get("targetReprice"):
+        original = tp | dict(
+            id=link["old"], status="replaced", replaced_by=link["new"], filled_qty="0"
+        )
+        tp.update(
+            id=link["new"],
+            replaces=link["old"],
+            client_order_id=link["client"],
+            limit_price=link["limit"],
+        )
     parent.update(legs=kids, order_class="bracket")
     buy = w["fills"][0] | dict(symbol="SPY", activity_type="FILL")
     sell = buy | dict(
@@ -73,7 +84,7 @@ async def run():
         side="sell",
         order_id=tp["id"],
         price=tp["limit_price"],
-        transaction_time="2026-11-24T20:59:59+00:00",
+        transaction_time=flat.get("fixtureExecutionTime", "2026-11-24T20:59:59+00:00"),
     )
 
     class Broker:
@@ -88,6 +99,8 @@ async def run():
             return parent
 
         async def order(self, ident):
+            if original and original["id"] == ident:
+                return original
             return next(x for x in kids if x["id"] == ident)
 
         async def close(self):
@@ -270,6 +283,9 @@ async def run():
         async with sessions.begin() as db:
             # Market-minute fixture input. Existing raw rows retain their original timestamps/IDs.
             for t in sorted(candidates):
+                if t < datetime.fromisoformat(base["at"]):
+                    assert "openingObservation" in base
+                    continue
                 await db.execute(
                     insert(sleeve.Raw)
                     .values(

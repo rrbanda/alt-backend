@@ -15,7 +15,8 @@ from app.services.validation_book import account_sample
 
 
 async def witness(db, scope, desk, native):
-    from app.services.spy_smoke import child_reads, observation
+    from app.services.spy_smoke import child_reads
+    from app.services.spy_target_reprice import observe_chain
 
     ref, policy, entry = (
         await db.execute(
@@ -48,13 +49,13 @@ async def witness(db, scope, desk, native):
             raise ValueError("SPY_PARENT_NOT_CORROBORATED")
         children = await child_reads(reader, parent)
         book = await account_sample(native)
+        obs = await observe_chain(db, ref, terms, reader, parent, book, children)
         paper.check_identity(await reader("/account"), native)
     finally:
         await reader.close()
     end = datetime.now(UTC)
     if not start <= book["start"] <= book["at"] <= end <= start + timedelta(seconds=15):
         raise ValueError("BROKER_WITNESS_STALE")
-    obs = observation(terms, entry["client"], parent, book, children)
     if obs.get("state") == "FLAT" and obs.get("cashTied") is False:
         from app.services.pilot_cost_ledger import reconcile
         from app.services.pilot_risk_epoch import TERMS
