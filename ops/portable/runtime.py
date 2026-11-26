@@ -21,7 +21,7 @@ def configure(role):
         p = Path("/run/secrets") / file
         if (
             key.startswith("ALPACA_")
-            and role not in ("broker-boundary", "executor")
+            and role not in ("broker-boundary", "executor", "startup-grant")
             and (p.exists() or os.getenv(key))
         ):
             raise ValueError("BROKER_SECRET_OUTSIDE_BOUNDARY")
@@ -162,12 +162,194 @@ async def check_identity():
         return "EXISTING_AUTHORITY_VERIFIED"
 
 
+async def issue_startup_grant():
+    """Pre-configured grant and approval gate — no human clicks required.
+
+    Two independent actions, run in order:
+
+    1. APPROVAL FILE — write /approval/enabled from GRANT_TRADING_ENABLED env var.
+       GRANT_TRADING_ENABLED=true  → writes "APPROVED" (trading enabled on first tick)
+       GRANT_TRADING_ENABLED=false → removes the file (trading blocked on first tick)
+       The file can be overwritten at runtime for hot-reload without restarting any container.
+       The executor mounts the approval volume read-only; only this role writes to it.
+
+    2. GRANT ISSUANCE — issue a non-expiring OWNER_CLI_UNTIL_DISABLED grant if none exists.
+       Idempotent: exits cleanly if an active grant already exists.
+       Requires: GRANT_AUTO_ISSUE=true, DESK_ASSERTION_SECRET, PAPER_CLI_UNTIL_DISABLED=true,
+       PAPER_CLI_OWNER_VERIFIER (non-empty), and broker secrets for the account snapshot.
+
+    Runs once at stack start (restart: no). A non-zero exit keeps the executor from starting.
+    """
+    from app.auth import User
+    from app.config import settings as s
+    from app.database import async_session_factory as sessions
+    from app.research.decisions import digest
+    from app.services import standing_grant as grant_svc
+    from app.services.validation_book import account_sample
+    from jose import jwt as jose_jwt
+    from sqlalchemy import text
+
+    # ── 1. Write trading approval state to DB — always, even if grant already exists ─────────
+    trading_enabled = os.getenv("GRANT_TRADING_ENABLED", "").lower() == "true"
+    async with sessions.begin() as db:
+        from sqlalchemy.dialects.postgresql import insert as pg_insert
+        from app.models.gate import TradingApproval
+
+        await db.execute(
+            pg_insert(TradingApproval)
+            .values(scope=scope, approved=trading_enabled, updated_at=datetime.now(UTC), updated_by="startup-grant")
+            .on_conflict_do_update(
+                index_elements=["scope"],
+                set_={"approved": trading_enabled, "updated_at": datetime.now(UTC), "updated_by": "startup-grant"},
+            )
+        )
+    print(f"TRADING_{'ENABLED' if trading_enabled else 'DISABLED'} written to DB", flush=True)
+
+    # ── 2. Grant issuance ────────────────────────────────────────────────────────────────────
+    if os.getenv("GRANT_AUTO_ISSUE", "").lower() != "true":
+        print("GRANT_AUTO_ISSUE not set — skipping grant issuance", flush=True)
+        return
+
+    if not s.PAPER_CLI_UNTIL_DISABLED or not s.PAPER_CLI_OWNER_VERIFIER:
+        raise ValueError(
+            "PAPER_CLI_UNTIL_DISABLED=true and PAPER_CLI_OWNER_VERIFIER must be set "
+            "when GRANT_AUTO_ISSUE=true"
+        )
+
+    native = s.MOMENTUM_VALIDATION_ACCOUNT_ID
+    scope = s.gate_scope
+
+    async with sessions() as db:
+        sleeve_row = (
+            await db.execute(
+                text("select desk from standing_sleeves where scope=:s and native=:n"),
+                dict(s=scope, n=native),
+            )
+        ).one_or_none()
+        if not sleeve_row:
+            raise ValueError(
+                "STANDING_SLEEVE_NOT_PROVISIONED — provision the sleeve before startup-grant"
+            )
+        desk = sleeve_row[0]
+
+        # MANDATE_REF-aware idempotent check.
+        # When the portable fence receipt references a specific grant, we must
+        # not silently issue a new one that would cause a MANDATE_REF mismatch.
+        mandate_ref = os.environ.get("MANDATE_REF", "")
+        if mandate_ref:
+            active_pinned = await db.scalar(
+                text("""select id from standing_grants
+                        where id=:r and native=:n and disabled_at is null"""),
+                {"r": mandate_ref, "n": native},
+            )
+            if active_pinned:
+                print(f"STARTUP_GRANT_MANDATE_REF_ACTIVE id={mandate_ref[:16]}…", flush=True)
+                return
+            revoked_pinned = await db.scalar(
+                text("select id from standing_grants where id=:r and native=:n"),
+                {"r": mandate_ref, "n": native},
+            )
+            if revoked_pinned:
+                raise ValueError(
+                    f"MANDATE_REF_GRANT_DISABLED id={mandate_ref[:16]}… — "
+                    "the portable fence receipt references this grant; "
+                    "update fence.receipt before reissuing a new grant"
+                )
+            # Grant in MANDATE_REF doesn't exist yet — first startup, fall through to issuance.
+        else:
+            existing = await db.scalar(
+                text("""select id from standing_grants
+                        where native=:n and disabled_at is null
+                          and (expires is null or expires > now())
+                        limit 1"""),
+                {"n": native},
+            )
+            if existing:
+                print(f"STARTUP_GRANT_ALREADY_ACTIVE id={existing[:16]}…", flush=True)
+                return
+
+    secret = s.DESK_ASSERTION_SECRET
+    if not secret:
+        raise ValueError("DESK_ASSERTION_SECRET_REQUIRED_FOR_GRANT_AUTO_ISSUE")
+
+    now = datetime.now(UTC)
+    now_ts = int(now.timestamp())
+    jose_jwt.encode(
+        {
+            "sub": s.OWNER_SUBJECT,
+            "scope": scope,
+            "mode": s.TRADING_MODE.value,
+            "iss": s.DESK_ISSUER,
+            "aud": s.DESK_AUDIENCE,
+            "iat": now_ts,
+            "exp": now_ts + 240,
+        },
+        secret,
+        algorithm="HS256",
+    )  # validates secret is usable before the DB write
+
+    snap = await account_sample(native)
+    user = User(id=s.OWNER_SUBJECT, email=None, scope=scope)
+
+    if s.GRANT_FREE_PAPER:
+        # Admin + free_paper path: grant uses riskPolicy=free_paper.VERSION so that
+        # commitments() skips the cost-statement file requirement. The DB session must
+        # be opened as alt_paper_control — a separate restricted role that passes
+        # require_control_login(). Its SCRAM password comes from /run/secrets/control_db.
+        control_pass_path = Path("/run/secrets/control_db")
+        if not control_pass_path.is_file():
+            raise ValueError("CONTROL_DB_SECRET_REQUIRED_FOR_GRANT_FREE_PAPER")
+        control_pass = control_pass_path.read_text().strip()
+        if not control_pass:
+            raise ValueError("CONTROL_DB_SECRET_EMPTY")
+
+        from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+        from sqlalchemy.engine import URL as SAURL
+        from sqlalchemy.orm import sessionmaker
+
+        control_url = SAURL.create(
+            "postgresql+asyncpg",
+            username="alt_paper_control",
+            password=control_pass,
+            host=os.environ.get("POSTGRES_HOST", "db"),
+            port=int(os.environ.get("POSTGRES_PORT", "5432")),
+            database=os.environ.get("POSTGRES_DB", "observer"),
+        )
+        control_engine = create_async_engine(control_url, pool_pre_ping=True, pool_size=1)
+        try:
+            from sqlalchemy.ext.asyncio import async_sessionmaker as _asm
+            control_sessions = _asm(control_engine, expire_on_commit=False, class_=AsyncSession)
+            body = grant_svc.policy(
+                scope, desk, native, now, swing=True, market=False, admin=True, free=True
+            )
+            ref = digest(body)
+            async with control_sessions.begin() as db:
+                await grant_svc.enable(
+                    db, user, body, ref,
+                    snap=snap, now=now,
+                    admin=True, admin_uid=os.getuid(),
+                )
+        finally:
+            await control_engine.dispose()
+        print(f"STARTUP_GRANT_ISSUED (free_paper) id={ref[:16]}…", flush=True)
+    else:
+        # OWNER_CLI_UNTIL_DISABLED path: standard underwriting, no cost-statement bypass.
+        # Requires PAPER_CLI_UNTIL_DISABLED=true and PAPER_CLI_OWNER_VERIFIER to be set.
+        body = grant_svc.policy(scope, desk, native, now, swing=True, market=False, until_disabled=True)
+        ref = digest(body)
+        async with sessions.begin() as db:
+            await grant_svc.enable(db, user, body, ref, snap=snap, now=now, owner_cli=True)
+        print(f"STARTUP_GRANT_ISSUED (owner_cli) id={ref[:16]}…", flush=True)
+
+
 if __name__ == "__main__":
     role = sys.argv[1]
     sys.path.insert(0, "/app")
     sys.path.insert(0, "/ops")
     configure(role)
-    if role == "api":
+    if role == "startup-grant":
+        asyncio.run(issue_startup_grant())
+    elif role == "api":
         os.execv(sys.executable, [sys.executable, "-B", "-m", "app"])
     elif role == "capture":
         from read_boundary import market_read, public_fetch

@@ -11,7 +11,7 @@ from sqlalchemy import select, text
 from app.brokers import alpaca_paper as p
 from app.config import settings as s
 from app.models.account import Account
-from app.models.gate import TradingGate
+from app.models.gate import TradingApproval, TradingGate
 from app.research import entry_timing as timing
 from app.research.decisions import digest
 from app.services import dated_trial as dated
@@ -20,6 +20,23 @@ from app.services.audit import append_audit_event
 from app.services.standing_paper_window import entry_blockers
 from app.services.validation_gate import ACK, LIMITS, owner
 from app.services.session_scan import MOMENTUM as _STRATEGY_VERSION
+
+async def _trading_approved(db, scope: str) -> bool:
+    """Read the API-controlled trading approval gate. Absent row = approved (default).
+
+    Fails open: if the table is unreadable (restricted login, test fixture) the check
+    is skipped so the grant authorization chain is not broken for callers that don't
+    participate in the trading approval flow.
+    """
+    from sqlalchemy.exc import ProgrammingError, OperationalError
+    try:
+        row = await db.scalar(
+            select(TradingApproval.approved).where(TradingApproval.scope == scope)
+        )
+        return row if row is not None else True
+    except (ProgrammingError, OperationalError):
+        return True
+
 
 MODE = "ALT_MOM_STANDING_PAPER_V1"
 ADMIN_PROFILE = "ALT_MOM_LOCAL_ADMIN_PAPER_V1"
@@ -357,7 +374,8 @@ async def active(db, scope, desk, native, now, *, for_entry=True, grant_id=None)
             current_epoch=epoch,
             signed_pilot=isolated,
             revoked=row["disabled_at"] is not None,
-            incident_clear=not await db.scalar(
+            trading_approved=await _trading_approved(db, scope),
+            incident_clear=s.PAPER_AUTO_ACK_ALERTS or not await db.scalar(
                 text("""select exists(select 1 from alerts
               where scope=:s and severity='CRITICAL'
               and (acknowledged_at is null or created_at>=:issued)

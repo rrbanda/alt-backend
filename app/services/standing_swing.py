@@ -294,6 +294,7 @@ async def risk_mark(db, desk, native, now, receipt):
         series.order_by(RiskSnapshot.as_of_utc.desc(), RiskSnapshot.id.desc()).limit(1)
     )
     mark = risk.momentum_marks if risk else {}
+    latch_recover = settings.PAPER_LATCH_AUTO_RECOVER
     if (
         not baseline
         or not risk
@@ -303,18 +304,22 @@ async def risk_mark(db, desk, native, now, receipt):
         or mark.get("spyTerminalReceipt", mark.get("mechanicalReceipt")) != receipt
         or mark.get("historyComplete") is not True
         or mark.get("dailyLossPaused") is not False
-        or mark.get("drawdownLatched") is not False
+        or (not latch_recover and mark.get("drawdownLatched") is not False)
         or not mark.get("historyRef")
         or mark.get("blockers") != []
         or D(baseline["allocation"]) != 25000
     ):
         raise ValueError("CURRENT_SHARED_SLEEVE_HISTORY_REQUIRED")
-    if m.entry_pause(
+    # Daily loss pause always applies; drawdown pause is config-gated in paper mode.
+    pause = m.entry_pause(
         D(mark["equity"]), D(mark["sessionStartEquity"]), D(mark["peakEquity"]), False
-    ):
+    )
+    if pause == "DAILY_LOSS_PAUSE" or (not latch_recover and pause):
         raise ValueError("SLEEVE_LOSS_PAUSED")
     # An apparently healthy later snapshot or a renewal cannot erase a recorded
     # pause. Recheck actual historical breaches as well as a producer's latch.
+    # When PAPER_LATCH_AUTO_RECOVER is set, historical drawdown latch is skipped;
+    # today's daily loss check is always enforced.
     history = (
         await db.scalars(
             series.where(RiskSnapshot.momentum_marks["native"].as_string() == native).order_by(
@@ -334,8 +339,8 @@ async def risk_mark(db, desk, native, now, receipt):
             v["baselineRef"] != digest(baseline)
             or recorded < peak
             or session_starts.setdefault(day, start) != start
-            or v["drawdownLatched"] is not False
-            or m.entry_pause(equity, start, recorded, False) == "DRAWDOWN_REAUTHORIZATION_REQUIRED"
+            or (not latch_recover and v["drawdownLatched"] is not False)
+            or (not latch_recover and m.entry_pause(equity, start, recorded, False) == "DRAWDOWN_REAUTHORIZATION_REQUIRED")
             or (
                 day == now.astimezone(m.ET).date()
                 and (v["dailyLossPaused"] is not False or equity <= start * D(".98"))
