@@ -148,9 +148,19 @@ No secret values or authorization headers in receipts, logs, PRs or tickets.
   for the rollback binary. Keep the latest authoritative DB and all claims.
   Neither an old backup, old grant nor retired key is a rollback mechanism.
 
-**Release gate:** the current isolated Compose graph mounts fixture broker
-secrets directly into capture and observer. It is not the production grant
-graph. Until read-access qualification, durable fence consumption by the
-final binary, and end-to-end interruption/restart tests pass, there is no
-approved production window. No real key retirement or replacement fill has
-been demonstrated by these exercises.
+**Portable read implementation:** `broker-boundary` holds the credential and
+uses the existing authenticated GET adapter. Private Unix sockets on distinct
+named volumes expose only fixed capture, risk-minute, and existing API read
+operations to their respective consumers. No consumer supplies an arbitrary
+broker URL, HTTP method, headers, credentials or order request. Capture and
+observation were exercised from credential-free, network-none containers on
+real Paper account and SIP data; the after-hours observation is **not** a
+regular-session risk-minute receipt. API view authorization still uses the
+existing service-key records. Restore those private verifier records to the
+`reader-scopes` volume for production parity.
+
+**Release gate:** production dispatch must belong to the same credential
+boundary without exposing an order RPC to these consumers. The standalone
+portable executor still refuses dispatch. Verify market-hours observation
+continuity, exact final executable, durable fence consumption and recovery
+before asking for retirement or release approval.

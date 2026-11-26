@@ -1,5 +1,6 @@
 """Read-only service API for the exact configured Paper desk."""
 
+import os
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Literal
@@ -87,6 +88,13 @@ async def report(
                 for x in rows
             ],
         )
+    if os.getenv("PORTABLE_PAPER_READ_PROJECTIONS") == "1":
+        # Existing authorization, desk binding and output shape are unchanged.
+        # The private reader validates the exact native binding independently.
+        from ops.portable.read_boundary import request
+
+        result = await request("api", dict(op=view, account=r["native"]))
+        return base | dict(basis="BROKER_ACCOUNT", **result)
     snap = await account_sample(r["native"])
     payload = {
         "positions": snap["positions"],

@@ -65,8 +65,8 @@ services:
   api:
     <<: *service
     command: [api]
-    environment: {<<: *env, POSTGRES_USER: alt_paper_reader, API_HOST: 0.0.0.0}
-    volumes: [archive:/archive:ro]
+    environment: {<<: *env, POSTGRES_USER: alt_paper_reader, API_HOST: 0.0.0.0, PORTABLE_PAPER_READ_PROJECTIONS: "1", PAPER_SERVICE_KEY_DIR: /readers}
+    volumes: [archive:/archive:ro, api-reads:/reads/api:ro, reader-scopes:/readers:ro]
     secrets: [{source: read_db, target: db_login}]
     healthcheck:
       test: ["CMD","python","-c","import json,urllib.request; assert json.load(urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=2))=={'status':'UP'}"]
@@ -75,7 +75,12 @@ services:
     <<: *service
     command: [capture]
     environment: *env
-    volumes: [archive:/archive]
+    volumes: [archive:/archive, feed-reads:/reads/feed:ro]
+  broker-boundary:
+    <<: *service
+    command: [broker-boundary]
+    environment: *env
+    volumes: [feed-reads:/reads/feed, book-reads:/reads/book, api-reads:/reads/api]
     secrets: [broker_key, broker_secret, broker_number]
   scanner:
     <<: *service
@@ -88,8 +93,8 @@ services:
     <<: *service
     command: [observer]
     environment: {<<: *env, POSTGRES_USER: alt_paper_minute_observer}
-    volumes: [pg-socket:/var/run/postgresql:ro]
-    secrets: [{source: observer_db, target: db_login},broker_key,broker_secret,broker_number]
+    volumes: [pg-socket:/var/run/postgresql:ro, book-reads:/reads/book:ro]
+    secrets: [{source: observer_db, target: db_login}]
     healthcheck: *health
   supervisor:
     <<: *service
@@ -102,7 +107,7 @@ services:
     profiles: [writer]
     command: [executor]
     environment: *worker
-    secrets: [{source: executor_db, target: db_login},broker_key,broker_secret,broker_number]
+    secrets: [{source: executor_db, target: db_login}]
     volumes: [archive:/archive:ro, incidents:/incidents, reference:/reference:ro]
     depends_on: {supervisor: {condition: service_healthy}, observer: {condition: service_healthy}}
     restart: "no"
@@ -114,6 +119,10 @@ volumes:
   archive:
   reference:
   incidents:
+  feed-reads:
+  book-reads:
+  api-reads:
+  reader-scopes:
 secrets:
   db_admin: {file: "${SECRET_DIR:?private secrets directory required}/db_admin"}
   read_db: {file: "${SECRET_DIR}/read_db"}
