@@ -1,0 +1,100 @@
+"""AR-004: one-time operator CLI for production Compose; no grant or retirement operations."""
+
+import argparse
+import json
+import os
+import re
+import subprocess
+from pathlib import Path
+
+CONFIG = Path(__file__).resolve().parents[2] / "compose.paper.handoff.yaml"
+PROJECT = "altoguarda-paper-production"
+PLATFORMS = {
+    "arm64": "sha256:7e20eda6eb959f77db472b6039d9c1c89db9726b084b4c71f5406a754d37c6d5",
+    "amd64": "sha256:4d70be431408ad1f0c778e92a91b012f367668d3379d7fb8edc95138cdae3709",
+}
+
+
+def call(*argv):
+    p = subprocess.run(argv, capture_output=True, text=True, timeout=120)
+    if p.returncode:
+        raise SystemExit(f"{argv[0]} {argv[1]} failed ({p.returncode})")
+    return p.stdout.strip()
+
+
+def check(c):
+    cfg = json.loads(call(*c, "config", "--format", "json"))
+    services = cfg["services"]
+    db = services["db"]
+    ex = services["executor"]
+    plat = call("podman", "info", "--format", "{{.Host.Arch}}")
+    pin = PLATFORMS[plat]
+    for service in ("executor", "supervisor", "observer", "scanner", "api", "capture"):
+        item = services[service]
+        if item["image"] != pin or item["pull_policy"] != "never":
+            raise SystemExit("IMMUTABLE_IMAGE_REQUIRED: " + service)
+    if ex["environment"]["PAPER_EXECUTOR_IMAGE"] != pin:
+        raise SystemExit("RELEASE_BINDING_MISMATCH")
+    if (
+        "sha256:"
+        + call("podman", "image", "inspect", pin, "--format", "{{.Id}}").removeprefix("sha256:")
+        != pin
+    ):
+        raise SystemExit("LOCAL_CONFIG_ID_MISMATCH")
+    for volume in cfg["volumes"].values():
+        if volume.get("external"):
+            call("podman", "volume", "inspect", volume["name"], "--format", "{{.Name}}")
+    ledger = cfg["volumes"]["data"]["name"]
+    # Include STOPPED containers: they can be restarted later. Name alone
+    # is insufficient; require the project/service labels of the managed DB.
+    users = call("podman", "ps", "-aq", "--filter", "volume=" + ledger).split()
+    if len(users) > 1:
+        raise SystemExit("MULTIPLE_LEDGER_ATTACHMENTS")
+    for cid in users:
+        labels = (
+            json.loads(call("podman", "inspect", cid, "--format", "{{json .Config.Labels}}")) or {}
+        )
+        if (labels.get("com.docker.compose.project"), labels.get("com.docker.compose.service")) != (
+            PROJECT,
+            "db",
+        ):
+            raise SystemExit("OLD_LEDGER_ATTACHMENT_PRESENT")
+        if (
+            call("podman", "inspect", cid, "--format", "{{.Name}}").lstrip("/")
+            != db["container_name"]
+        ):
+            raise SystemExit("LEDGER_CONTAINER_NAME_CHANGED")
+    if not re.fullmatch("sha256:[0-9a-f]{64}", db["image"]):
+        raise SystemExit("PG_IMAGE_ID_REQUIRED")
+    print(f"config verified: linux/{plat}, {pin}. Not a grant or broker receipt.")
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("action", choices=("check", "up", "status"))
+    p.add_argument("--env-file", type=Path, required=True)
+    a = p.parse_args()
+    if a.env_file.stat().st_mode & 0o077:
+        raise SystemExit("PRIVATE_ENV_FILE_REQUIRED")
+    c = (
+        "podman",
+        "compose",
+        "--env-file",
+        os.fspath(a.env_file.resolve()),
+        "-p",
+        PROJECT,
+        "-f",
+        os.fspath(CONFIG),
+    )
+    if a.action == "status":
+        print(call(*c, "ps", "-a"))
+        return
+    check(c)
+    if a.action == "up":
+        print(
+            call(*c, "up", "--pull", "never", "--no-build", "-d", "--wait", "--wait-timeout", "90")
+        )
+
+
+if __name__ == "__main__":
+    main()
