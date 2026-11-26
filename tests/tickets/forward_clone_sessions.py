@@ -208,9 +208,12 @@ async def run():
     # Use the actual Nov 25 zero scan followed by a later fixture session;
     # never backdate the grant or waive its time window.
     import os
+
     if os.environ.get("PORTABLE_REHEARSAL") == "1":
-        days = [(date(2026,11,25),date(2026,11,27),False),
-                (date(2026,11,27),date(2026,11,30),True)]
+        days = [
+            (date(2026, 11, 25), date(2026, 11, 27), False),
+            (date(2026, 11, 27), date(2026, 11, 30), True),
+        ]
     for day, trading_day, valid in days:
         now = (
             datetime.combine(trading_day, datetime.min.time(), m.ET)
@@ -297,6 +300,16 @@ async def run():
         p = pos.terms["plan"]
         ident = pos.id
     assert p["units"] == 1 and p["symbol"] == "FIX"
+    portable = os.getenv("PORTABLE_FENCE_REHEARSAL") == "1"
+    if portable:
+        from tests.tickets.portable_wake_fixture import install
+        from ops.portable import wake
+        from tempfile import TemporaryDirectory
+
+        tmp = TemporaryDirectory()
+        path = Path(tmp.name) / "wake.sock"
+        receiver = wake.receiver(path)
+        listener = receiver.__enter__()
     if legacy:
         # Counterfactual branch at final handoff: the original target fills
         # between allocation and the fresh submission check. No send transport.
@@ -330,8 +343,13 @@ async def run():
     from tests.tickets.adapter_clone_transport import fixture_transport
 
     wire = fixture_transport(p, lambda: now, lambda: book, snapshot, sent, sessions)
+    if portable:
+        lease, token, checks = await install(admin, d, n, base, p["standingGrant"])
 
     async def cycle():
+        if portable:
+            wake.pulse(path)
+            await asyncio.wait_for(wake.wait(listener), 1)
         await momentum_worker.cycle(
             ident,
             sessions=async_sessionmaker(engine, expire_on_commit=False),
@@ -539,6 +557,14 @@ async def run():
     assert D(c["provisionalNetUsd"]) == gross - D(".01") - D(p["feeBoundUsd"])
     assert D(c["provisionalNetUsd"]) == D(a["provisionalNetUsd"]) - D(".01")
     print("fixture accounting:", c, "claims:", len(sent))
+    if portable:
+        assert checks.count(True) >= 2, "Missing preclaim or prewrite fence"
+        receiver.__exit__(None, None, None)
+        tmp.cleanup()
+        momentum_worker.portable_fence.reset(token)
+        await lease.invalidate()
+        await lease.close()
+        print("wake-only fixture: preclaim and prewrite verified on authoritative fixture lease")
     await owner.dispose()
 
 

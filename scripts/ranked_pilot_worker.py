@@ -14,7 +14,7 @@ from app.services.momentum_incident import flush
 from app.services.standing_worker_identity import verify
 
 
-async def main():
+async def main(*, on_lease=None, next_pulse=None):
     native = settings.MOMENTUM_VALIDATION_ACCOUNT_ID
     swing.worker_binding(native)
     if (
@@ -33,9 +33,13 @@ async def main():
             ):
                 raise ValueError("PILOT_WORKER_ALREADY_RUNNING")
             await lease.commit()
+            if on_lease is not None:
+                await on_lease(lease)
 
             async def loop():
                 while True:
+                    if next_pulse is not None:
+                        await next_pulse(lease)
                     try:
                         await flush(sessions)
                         async with sessions() as db:
@@ -55,7 +59,13 @@ async def main():
                         logging.error("Ranked Paper check blocked: %s", reason)
                     await ws.updates.wait(2)
 
-            await asyncio.gather(ws.listen(validation=True), loop())
+            tasks = [asyncio.create_task(ws.listen(validation=True)), asyncio.create_task(loop())]
+            try:
+                await asyncio.gather(*tasks)
+            finally:
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
         finally:
             await lease.invalidate()
 

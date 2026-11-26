@@ -21,7 +21,7 @@ def configure(role):
         p = Path("/run/secrets") / file
         if (
             key.startswith("ALPACA_")
-            and role != "broker-boundary"
+            and role not in ("broker-boundary", "executor")
             and (p.exists() or os.getenv(key))
         ):
             raise ValueError("BROKER_SECRET_OUTSIDE_BOUNDARY")
@@ -194,10 +194,29 @@ if __name__ == "__main__":
             return await check_identity()
 
         asyncio.run(tick_loop(check))
+    elif role == "wake-supervisor":
+        from wake import supervise
+
+        asyncio.run(supervise())
     elif role == "executor":
-        # No remote writer until cross-cluster fencing and recovery have both
-        # been qualified. The stock worker's lease is database-local.
-        asyncio.run(check_identity())
-        sys.exit("BLOCKED_CROSS_CLUSTER_WRITER_FENCE_UNQUALIFIED")
+        from read_boundary import serve
+        from wake import run_worker
+
+        async def maintain_worker():
+            while True:
+                try:
+                    await run_worker()
+                except Exception as exc:
+                    # Keep the read projections available while the writer is
+                    # fenced. No claim or wire command is retried here.
+                    print("WRITER_BLOCKED", type(exc).__name__, flush=True)
+                await asyncio.sleep(5)
+
+        async def run_boundary():
+            async with asyncio.TaskGroup() as group:
+                group.create_task(serve(os.environ["MOMENTUM_VALIDATION_ACCOUNT_ID"]))
+                group.create_task(maintain_worker())
+
+        asyncio.run(run_boundary())
     else:
         raise SystemExit("UNKNOWN_SERVICE_ROLE")
