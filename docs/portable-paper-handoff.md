@@ -54,6 +54,25 @@ its private environment, secrets, image and restored volumes. The optional
 existing single-platform application image where builder storage is limited;
 that repack and the full build are distinct artifacts.
 
+For the disconnected trading-path acceptance run on the commissioned Mac,
+set `REPLAY_DUMP` to the preserved pre-#33 (November 25 morning) fixture
+backup, `REPLAY_ARCHIVE` to the restored provider archive directory and
+`PAPER_IMAGE` to the loaded qualification image. Run:
+
+```sh
+sh ops/portable/replay-lifecycle.sh
+```
+
+This creates a temporary isolated DB container, restores and migrates no
+production data in place, binds a fixture-only consent to the inspected
+image, runs the existing locked scanner, and exercises the worker's risk
+and transport paths. An authenticated production session is never used.
+Acceptance requires the archived zero-signal session, a later synthetic
+qualifier, one committed entry despite a lost broker acknowledgement,
+confirmed native stop/target in the mock exchange, pause/stop-safe recovery,
+exit and provisional P&L. The test fails on missing or duplicate claims.
+Only the qualification run mounts tests; the runtime has no source mount.
+
 For transfer, copy the multi-platform OCI layout/archive through a private
 artifact store. For example, with a trusted local archive:
 
