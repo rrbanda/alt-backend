@@ -28,6 +28,7 @@ async def run():
     owner = create_async_engine("postgresql+asyncpg://observer@127.0.0.1/scenario")
     async with async_sessionmaker(owner).begin() as db:
         assert await db.scalar(text("select current_database()")) == "scenario"
+        prior_grants = set(await db.scalars(text("select id from standing_grants")))
         w = (await db.scalar(text("select body from pilot_incident_proofs limit 1")))["witness"]
         n = w["native"]
         d = w["desk"]
@@ -243,12 +244,12 @@ async def run():
         print("clone:", result["state"], result.get("reason", ""))
         assert result["state"] == expected
     async with control() as db:
-        assert (
-            await db.scalar(
-                text("select count(*) from standing_grants where policy ? 'pilotPolicy'")
-            )
-            == 1
-        )
+        # A restored desk retains disabled historical grants. Prove the exact
+        # added row and single active authority without deleting that history.
+        grants = set(await db.scalars(text("select id from standing_grants")))
+        assert grants == prior_grants | {ref} and ref not in prior_grants
+        assert list(await db.scalars(text("""select id from standing_grants
+            where policy ? 'pilotPolicy' and disabled_at is null"""))) == [ref]
     await owner.dispose()
 
 

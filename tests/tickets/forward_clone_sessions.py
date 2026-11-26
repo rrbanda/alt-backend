@@ -200,10 +200,18 @@ async def run():
         return await morning_quotes(body, now)
 
     real_archive = swing.ranked.archive
-    for day, trading_day, valid in [
+    days = [
         (date(2026, 11, 24), date(2026, 11, 25), False),
         (date(2026, 11, 25), date(2026, 11, 27), True),
-    ]:
+    ]
+    # Portable replay enrolls a new fixture receipt after the Nov 25 close.
+    # Use the actual Nov 25 zero scan followed by a later fixture session;
+    # never backdate the grant or waive its time window.
+    import os
+    if os.environ.get("PORTABLE_REHEARSAL") == "1":
+        days = [(date(2026,11,25),date(2026,11,27),False),
+                (date(2026,11,27),date(2026,11,30),True)]
+    for day, trading_day, valid in days:
         now = (
             datetime.combine(trading_day, datetime.min.time(), m.ET)
             .replace(hour=9, minute=45)
