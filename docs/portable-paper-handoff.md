@@ -122,6 +122,48 @@ a mock broker to qualify the complete lifecycle before production takeover.
 
 ## Exclusive maintenance fence
 
+### Wake-only supervisor (PR #40)
+
+The supervisor has no network, database login or broker credential. Its only
+mount is the dedicated wake volume, read-only. Every two seconds it can send
+exactly the five-byte Unix datagram `WAKE\n`. There is no reply, order queue,
+claim identifier or parameter parser. Lost wakes are harmless; repeated
+wakes ask the existing worker to inspect the ledger again. A fresh receiver
+owns an exclusive local socket lock. Account and market-data sockets use
+different named volumes.
+
+The `executor` entrypoint is the sole credential boundary: it serves the fixed
+read projections while its worker independently checks `portable_fence` in
+the pinned authoritative DB. Missing receipts keep only reads available.
+Install `ops/portable/fence.sql` **only inside the fixture DB during qualification**.
+Future production receipt installation and issuance are separately controlled
+operator steps. Receipts/evidence are append-only, latest account receipt
+wins, and app roles cannot issue them. The retirement receipt requires exact
+cluster, DB OID, account, risk epoch, old and new grants and images, incident
+set, new key commitment and content-addressed operator evidence. An existing
+owner grant alone is insufficient. The original worker acquires its account
+lease. Before each tick it checks the same lease connection and PID. Before a
+durable claim and during the final prewrite check under the submission lock,
+it repeats the DB fence checks. Original claim reconciliation, owner-grant,
+time-window, market, risk, protection and exit predicates still apply.
+
+For a qualification run against the restored DB, set `LEDGER_SYSTEM_ID` and
+`LEDGER_DB_OID` to the **clone's** verified values and set `PAPER_IMAGE` and
+`EXECUTOR_CONFIG_DIGEST` to the actual inspected candidate. Then use:
+
+```sh
+podman compose --env-file "$PAPER_ENV" -p alt-portable-qual \
+  -f compose.paper.yaml -f compose.paper.wake-qualification.yaml up -d --wait
+```
+
+The overlay replaces the command on the existing credential holder; it does
+not start a second one. A healthy wake loop or read socket is not evidence of
+an armed writer. Rehearse positive dispatch only in the separate disconnected
+fixture using `ops/portable/replay-lifecycle.sh`: it exercises the guard
+twice, loses the ACK at the mock exchange and requires one claim, protection,
+exit and reconciled provisional costs. Never run fixture SQL against the
+operating database. The external-ledger Compose file remains verification-only.
+
 ### Existing authoritative service, read-only production verification
 
 `compose.paper.production.yaml` is standalone. Do not layer it on top of

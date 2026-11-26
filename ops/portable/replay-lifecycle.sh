@@ -17,6 +17,7 @@ podman exec "$r" psql -Xq -v ON_ERROR_STOP=1 -U postgres postgres -c \
   'create role observer login; create role alt_paper_control login noinherit; create role alt_paper_executor login noinherit; create role alt_paper_reader login noinherit; create role alt_paper_receipts login noinherit'
 podman exec "$r" createdb -U postgres -O observer scenario
 podman exec -i "$r" pg_restore -U postgres -d scenario --exit-on-error < "$REPLAY_DUMP"
+podman exec -i "$r" psql -Xq1 -U observer -v ON_ERROR_STOP=1 scenario < ops/portable/fence.sql
 query() { podman exec "$r" psql -XAtq -v ON_ERROR_STOP=1 -U observer scenario -c "$1"; }
 n=$(query "select native from pilot_risk_epochs")
 d=$(query "select desk from pilot_risk_epochs")
@@ -37,5 +38,5 @@ run -e "$ctl" -e "PAPER_EXECUTOR_IMAGE=$id" -e COEXIST_SCENARIO=1 "$PAPER_IMAGE"
 run -e DATABASE_URL=postgresql+asyncpg://observer@127.0.0.1/scenario "$PAPER_IMAGE" -Bm app.strategy_worker --once
 run -e DATABASE_URL=postgresql+asyncpg://alt_paper_executor@127.0.0.1/scenario \
     -e BOT_MODE=PAPER -e PAPER_RANKED_PILOT_WORKER=True -e MOMENTUM_VALIDATION_WORKER=True \
-    -e "PAPER_EXECUTOR_IMAGE=$id" -e PORTABLE_REHEARSAL=1 "$PAPER_IMAGE" -Bm tests.tickets.forward_clone_sessions
+    -e "PAPER_EXECUTOR_IMAGE=$id" -e PORTABLE_REHEARSAL=1 -e PORTABLE_FENCE_REHEARSAL=1 "$PAPER_IMAGE" -Bm tests.tickets.forward_clone_sessions
 test "$(query 'select count(*) from momentum_writes')" = 1

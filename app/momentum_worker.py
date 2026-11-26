@@ -1,5 +1,6 @@
 """AR-002/003: deterministic multi-session Paper worker, independent of UI and Hermes."""
 
+from contextvars import ContextVar
 from datetime import UTC, date, datetime, timedelta
 from types import SimpleNamespace
 
@@ -44,6 +45,11 @@ async def history(db, ident):
         x.id: x.command
         for x in (await db.scalars(select(Write).where(Write.position_id == ident))).all()
     }
+
+
+# A portable dispatch process installs its additional ledger/lease predicate
+# before starting the original worker. Original #34 installations are unchanged.
+portable_fence = ContextVar("portable_fence", default=None)
 
 
 async def cycle(
@@ -299,6 +305,8 @@ async def cycle(
                     clock() + timedelta(seconds=p["resizeSeconds"]),
                     m.exit_window(clock().astimezone(m.ET).date())[1],
                 ).isoformat()
+            if guard := portable_fence.get():
+                await guard(db, cmd["kind"] == "ENTRY")
             inserted = await db.scalar(
                 insert(Write)
                 .values(id=cmd["id"], position_id=ident, command=durable)
@@ -327,6 +335,8 @@ async def cycle(
                 if p.get("automation"):
                     final_book = await pilot_book(final_book)
             async with sessions.begin() as db:
+                if guard := portable_fence.get():
+                    await guard(db, cmd["kind"] == "ENTRY")
                 gate = None if standing else await locked_gate(db, row.scope, momentum_self=ident)
                 current = await db.get(Position, ident, with_for_update=True)
                 if final_book is not None:

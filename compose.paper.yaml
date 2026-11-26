@@ -98,19 +98,11 @@ services:
     healthcheck: *health
   supervisor:
     <<: *service
-    command: [supervisor]
-    environment: *worker
-    secrets: [{source: executor_db, target: db_login}]
+    command: [wake-supervisor]
+    environment: *env
+    network_mode: none
+    volumes: [wake:/wake:ro]
     healthcheck: *health
-  executor:
-    <<: *service
-    profiles: [writer]
-    command: [executor]
-    environment: *worker
-    secrets: [{source: executor_db, target: db_login}]
-    volumes: [archive:/archive:ro, incidents:/incidents, reference:/reference:ro]
-    depends_on: {supervisor: {condition: service_healthy}, observer: {condition: service_healthy}}
-    restart: "no"
 networks:
   default: {internal: true}
 volumes:
@@ -123,6 +115,7 @@ volumes:
   book-reads:
   api-reads:
   reader-scopes:
+  wake:
 secrets:
   db_admin: {file: "${SECRET_DIR:?private secrets directory required}/db_admin"}
   read_db: {file: "${SECRET_DIR}/read_db"}
