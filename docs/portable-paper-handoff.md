@@ -103,6 +103,61 @@ a mock broker to qualify the complete lifecycle before production takeover.
 
 ## Exclusive maintenance fence
 
+### Existing authoritative service, read-only production verification
+
+`compose.paper.production.yaml` is standalone. Do not layer it on top of
+`compose.paper.yaml`. It has **no PostgreSQL service and no data volume**.
+Its candidate joins the external ledger network, receives only the audit DB
+secret, and exits after one read-only repeatable-read transaction. On the
+commissioned desk, use:
+
+```sh
+podman compose --env-file "$HOME/.config/altoguarda/production-verify/ledger.env" \
+  -f compose.paper.production.yaml run --rm --no-deps candidate
+```
+
+The private file pins the externally configured DNS host, port, network,
+database name/OID, PG system identifier, preserved account/epoch, incumbent
+grant and image, incident-set fingerprint and inspected candidate config ID.
+Independently obtain these pins from the source **before** connecting the
+candidate. For initial provisioning the DBA applies `ops/portable/audit-login.sql`
+in one transaction with a fresh SCRAM verifier. Store its matching password
+in the Compose secret file, never in the repository. The role has SELECT
+only; the probe verifies its privileges and deliberately attempts the same
+transaction-scoped advisory lock while the incumbent holds its session lock.
+A successful competing acquisition is a failure. The observed state
+`LEDGER_VERIFIED_ENTRIES_DISABLED` authorizes nothing.
+
+### Writer exclusion and reversal
+
+Inventory both the 30-second ranked supervisor and the dated cutover/recovery
+job, their Podman owner, the operator's `paper_stack up`/launch commands, all
+old named containers including rollback containers, restart policies and the
+unique backend PID actually holding the lease. Privileged Podman/DB operators
+remain inside the trusted administrative perimeter. Merely changing the
+worker name, setting `restart: no`, or dropping a lease does not retire the
+old login. Before any production transition require complete required minutes,
+no unexplained orders or unknown acknowledgments, and preserved native protection.
+
+At an approved cutover: inhibit old launchers and container restarts;
+stop and verify the old writer. Block new executor logins, drain all
+existing executor DB sessions, verify lease absence, and ensure **every**
+route available to the retired worker requires the retired credential.
+Account specifically for PostgreSQL `trust` rules on loopback and Unix
+sockets. Issue a distinct restricted executor credential to the approved
+replacement only. Retire or isolate prior broker-writing access, including
+old containers with it mounted. Confirm the old DB credential cannot log
+in and fresh broker reconciliation still passes before releasing the fence.
+Never copy a grant or set `disabled_at` back to NULL.
+
+`ops/portable/rehearse_fence.py` checks NOLOGIN, drain, rotated SCRAM,
+mutual exclusion and reverse rotation on an isolated fixture. It requires
+a dedicated `fence_test` DB, a trusted fixture admin socket, authenticated
+loopback TCP, and no outbound route. This is **database-level** evidence,
+not proof of broker credential isolation or production rollout. For rollback,
+repeat the exclusion steps in reverse with a *fresh* credential and an
+explicitly valid release grant. Never revive a retired credential.
+
 1. Verify the destination hardware, backups, restore, secrets isolation,
    restart and broker-lifecycle qualification. Schedule a session-closed
    window; require complete minutes and reconciled account commitments.
