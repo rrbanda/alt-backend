@@ -2,6 +2,7 @@
 
 import hashlib
 import hmac
+import json
 import time
 from datetime import UTC, datetime
 
@@ -42,21 +43,37 @@ def witness_before(client, credential, native):
     return dict(account=native, oldTag=tag(credential), at=datetime.now(UTC).isoformat())
 
 
-def witness_after(client, old, new, native, prior):
+def receipt_ref(prior):
+    return hashlib.sha256((json.dumps(prior, sort_keys=True) + "\n").encode()).hexdigest()
+
+
+def witness_after(client, old, new, native, prior, *, approved_ref, window_start, window_end):
     # `prior` must come from immutable pre-retirement evidence, NOT from the
     # candidate's environment or an owner-entered assertion.
+    if not hmac.compare_digest(receipt_ref(prior), approved_ref):
+        raise ValueError("RETIREMENT_RECEIPT_CHANGED")
+    if not window_start <= datetime.fromisoformat(prior["at"]) <= datetime.now(UTC) < window_end:
+        raise ValueError("RETIREMENT_WINDOW_NOT_CURRENT")
     if prior["account"] != native or not hmac.compare_digest(prior["oldTag"], tag(old)):
         raise ValueError("RETIRED_CREDENTIAL_NOT_BOUND")
-    if old[0] == new[0] or old[1] == new[1]:
+    # Some providers may retain an identifier during secret rotation.
+    # Require different secret material and independent rejection of the old pair.
+    if hmac.compare_digest(old[1], new[1]):
         raise ValueError("DISTINCT_BROKER_CREDENTIAL_REQUIRED")
     began = time.monotonic()
     active(client, new, native)
     if get(client, old).status_code != 401:
         raise ValueError("BROKER_RETIREMENT_NOT_CONFIRMED")
     active(client, new, native)
-    if time.monotonic() - began > 10:
+    if time.monotonic() - began > 10 or datetime.now(UTC) >= window_end:
         raise ValueError("BROKER_RETIREMENT_WITNESS_STALE")
-    return dict(account=native, oldTag=tag(old), newTag=tag(new), at=datetime.now(UTC).isoformat())
+    return dict(
+        account=native,
+        beforeRef=approved_ref,
+        oldTag=tag(old),
+        newTag=tag(new),
+        at=datetime.now(UTC).isoformat(),
+    )
 
 
 def paper_client():
