@@ -86,7 +86,9 @@ def put(path, raw):
             tmp.unlink(missing_ok=True)
 
 
-async def capture(day, root):
+async def capture(day, root, *, broker_read=None, public_fetch=None):
+    broker_read = broker_read or market.read
+    public_fetch = public_fetch or fetch
     start = datetime.now(UTC)
     cal = schedule(day - timedelta(days=430), day)
     past = [d for d in cal if d <= day][-252:]
@@ -106,13 +108,15 @@ async def capture(day, root):
 
     raw = await asyncio.gather(
         *(
-            asyncio.to_thread(fetch, "https://www.nasdaqtrader.com/dynamic/SymDir/" + name + ".txt")
+            asyncio.to_thread(
+                public_fetch, "https://www.nasdaqtrader.com/dynamic/SymDir/" + name + ".txt"
+            )
             for name in ("nasdaqlisted", "otherlisted")
         )
     )
     names = listing(raw[0], False, day) | listing(raw[1], True, day)
     directory = [keep(x) for x in raw]
-    assets = await market.read(
+    assets = await broker_read(
         "/assets", dict(asset_class="us_equity", status="active"), shape=list
     )
     native = {
@@ -135,7 +139,7 @@ async def capture(day, root):
             raise ValueError("MASTER_BINDING_INCOMPLETE")
         master, raw_master, sig = load(master_root, master_key, day, cal[day], universe_at)
         # Use the complete broker directory (includes inactive US equities).
-        all_assets = await market.read("/assets", dict(asset_class="us_equity"), shape=list)
+        all_assets = await broker_read("/assets", dict(asset_class="us_equity"), shape=list)
         native, excluded = reconcile(master, all_assets, past[0])
         if not names <= ({r.symbol for r in master.listings}):
             raise ValueError("UNRESOLVED_DIRECTORY_DIFFERENCE")
@@ -161,7 +165,7 @@ async def capture(day, root):
     for d in future:
         try:
             data = await asyncio.to_thread(
-                fetch, "https://api.nasdaq.com/api/calendar/earnings?date=" + str(d)
+                public_fetch, "https://api.nasdaq.com/api/calendar/earnings?date=" + str(d)
             )
             news_refs[str(d)] = keep(data)
             for s in calendar_rows(data, d):
@@ -185,7 +189,7 @@ async def capture(day, root):
         series = {s: {} for s in syms}
         tokens = set()
         for _ in range(15):
-            result = await market.read("/stocks/bars", args, market=True)
+            result = await broker_read("/stocks/bars", args, market=True)
             for s, rows in (result["bars"] or {}).items():
                 for row in rows:
                     d = market.stamp(row["t"]).astimezone(ET).date()
@@ -340,7 +344,9 @@ async def capture(day, root):
     return audit
 
 
-async def refresh_events(day, root):
+async def refresh_events(day, root, *, broker_read=None, public_fetch=None):
+    broker_read = broker_read or market.read
+    public_fetch = public_fetch or fetch
     """Keep dated revision receipts for the operational monitor and replay supplier."""
     if datetime.now(ET).date() != day:
         raise ValueError("PROSPECTIVE_EVENTS_ONLY")
@@ -356,7 +362,7 @@ async def refresh_events(day, root):
     for d in list(schedule(day, day))[:8]:
         try:
             raw = await asyncio.to_thread(
-                fetch, "https://api.nasdaq.com/api/calendar/earnings?date=" + str(d)
+                public_fetch, "https://api.nasdaq.com/api/calendar/earnings?date=" + str(d)
             )
             pages[str(d)] = keep(raw)
             symbols[str(d)] = sorted(calendar_rows(raw, d))
@@ -376,7 +382,7 @@ async def refresh_events(day, root):
     refs = []
     tokens = set()
     for _ in range(20):
-        data = await market.read("/corporate-actions", args, market=True, version="v1")
+        data = await broker_read("/corporate-actions", args, market=True, version="v1")
         if not isinstance(data.get("corporate_actions"), dict):
             raise ValueError("CORPORATE_ACTION_FEED_UNKNOWN")
         refs.append(keep(encode(data)))
@@ -405,19 +411,19 @@ async def refresh_events(day, root):
     )
 
 
-async def daily(root):
+async def daily(root, **reads):
     while True:
         now = datetime.now(UTC)
         d = now.astimezone(ET).date()
         cal = schedule(d, d)
         if d in cal and now >= cal[d] - timedelta(hours=6, minutes=35):
             try:
-                await refresh_events(d, root)
+                await refresh_events(d, root, **reads)
             except Exception as exc:
                 print("MOMENTUM_EVENT_REFRESH_UNAVAILABLE", type(exc).__name__, flush=True)
             if now >= cal[d] + timedelta(minutes=15):
                 try:
-                    await capture(d, root)
+                    await capture(d, root, **reads)
                 except Exception as exc:
                     print("MOMENTUM_CAPTURE_UNAVAILABLE", type(exc).__name__, flush=True)
         await asyncio.sleep(600)

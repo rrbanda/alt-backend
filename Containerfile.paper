@@ -7,6 +7,7 @@ COPY migrations migrations
 COPY alembic.ini .
 RUN pip install --no-cache-dir .
 COPY ops/portable /ops
+COPY ops/portable/read_boundary.py /app/ops/portable/read_boundary.py
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 ENVIRONMENT=paper TRADING_MODE=PAPER BOT_MODE=DISABLED
 ENTRYPOINT ["python","-IB","/ops/runtime.py"]
 CMD ["api"]

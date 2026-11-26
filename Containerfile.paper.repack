@@ -3,5 +3,8 @@
 ARG BASE_IMAGE
 FROM ${BASE_IMAGE}
 COPY ops/portable/ /ops/
+COPY ops/portable/read_boundary.py /app/ops/portable/read_boundary.py
+COPY app/routers/paper_backend.py /app/app/routers/paper_backend.py
+COPY scripts/capture_momentum_session.py /app/scripts/capture_momentum_session.py
 ENTRYPOINT ["python","-IB","/ops/runtime.py"]
 CMD ["api"]
