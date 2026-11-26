@@ -11,6 +11,7 @@ from app.config import TradingMode, settings
 from app.main import create_app
 from app.models.strategy import ActivationRun, StrategyActivation
 from app.services import activations, session_scan, strategy_catalog
+from app.config import settings
 from app.services.ranked_opening import VERSION as _EXECUTION_VERSION
 from app.services.standing_grant import _STRATEGY_VERSION as _GRANT_VERSION
 

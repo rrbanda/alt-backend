@@ -23,6 +23,7 @@ def entry_blockers(
     until_disabled: bool = False,
     dated: bool = False,
     signed_pilot: bool = False,
+    trading_approved: bool = True,
 ) -> tuple[str, ...]:
     if any(
         t.tzinfo is None or t.utcoffset() is None
@@ -53,4 +54,6 @@ def entry_blockers(
         reasons.append("EMERGENCY_GENERATION_INVALID")
     if revoked is not False or incident_clear is not True:
         reasons.append("DISABLED_OR_INCIDENT_UNRESOLVED")
+    if not trading_approved:
+        reasons.append("GRANT_NOT_APPROVED_BY_CONFIG")
     return tuple(reasons)

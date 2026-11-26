@@ -97,6 +97,9 @@ class Settings(BaseSettings):
     MOMENTUM_SWING_REFERENCE_STORE: str = ""
     PAPER_CLI_OWNER_VERIFIER: str = ""
     PAPER_CLI_UNTIL_DISABLED: bool = False
+    GRANT_FREE_PAPER: bool = False          # issue free_paper admin grant (bypasses cost statement requirement)
+    PAPER_LATCH_AUTO_RECOVER: bool = False  # skip historical drawdown latch in paper mode
+    PAPER_AUTO_ACK_ALERTS: bool = False     # bypass unacknowledged CRITICAL alert gate in paper mode
     MOMENTUM_EXCLUDED_ACCOUNT_ID: str = ""  # independently pinned legacy account
     MOMENTUM_UNDERWRITING_ORIGIN: str = ""  # trusted read-only HTTPS reference publisher
     MOMENTUM_UNDERWRITING_CA_FILE: str = ""  # optional CA pin for private reference origin only
