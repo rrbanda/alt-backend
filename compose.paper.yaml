@@ -1,0 +1,126 @@
+# Portable Paper runtime qualification. Internal network by default; no host
+# socket, host network, launchd, broker secrets from the operating Mac, or GUI.
+name: altoguarda-paper
+x-env: &env
+  ENVIRONMENT: paper
+  TRADING_MODE: PAPER
+  BOT_MODE: DISABLED
+  INSTALLATION_ID: local-strategy-shadow
+  OWNER_SUBJECT: local-shadow-owner
+  POSTGRES_HOST: db
+  POSTGRES_DB: observer
+  ALT_MOM_SCAN_ARCHIVE: /archive
+  MOMENTUM_VALIDATION_ACCOUNT_ID: ${PAPER_ACCOUNT_ID:?exact commissioned native account required}
+  RISK_EPOCH_REF: ${RISK_EPOCH_REF:?exact preserved epoch required}
+  MANDATE_REF: ${MANDATE_REF:?exact persisted owner grant required}
+  PAPER_EXECUTOR_IMAGE: ${EXECUTOR_CONFIG_DIGEST:?pinned image config digest required}
+  ALPACA_BASE_URL: https://paper-api.alpaca.markets
+x-worker: &worker
+  <<: *env
+  POSTGRES_USER: alt_paper_executor
+  BOT_MODE: PAPER
+  MOMENTUM_STANDING_PAPER: "true"
+  MOMENTUM_VALIDATION_WORKER: "true"
+  PAPER_RANKED_PILOT_WORKER: "true"
+  PAPER_INCIDENT_DIR: /incidents
+  MOMENTUM_SWING_REFERENCE_STORE: /reference
+x-service: &service
+  image: ${PAPER_IMAGE:?local exact inspected image required}
+  platform: linux/arm64
+  entrypoint: ["python","-IB","/ops/runtime.py"]
+  restart: unless-stopped
+  read_only: true
+  tmpfs: [/tmp]
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  volumes: [./ops/portable:/ops:ro]
+  depends_on:
+    migrate: {condition: service_completed_successfully}
+x-health: &health
+  test: ["CMD","python","-c","import os,time; assert 0 <= time.time()-os.stat('/tmp/runtime-health').st_mtime < 50"]
+  interval: 15s
+  timeout: 5s
+  retries: 3
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: observer
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_admin
+      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256 --auth-local=scram-sha-256
+    secrets: [db_admin]
+    volumes: [data:/var/lib/postgresql/data, pg-socket:/var/run/postgresql]
+    healthcheck:
+      test: ["CMD","pg_isready","-U","postgres","-d","observer"]
+      interval: 5s
+      retries: 10
+  migrate:
+    image: postgres:16-alpine
+    restart: "no"
+    depends_on: {db: {condition: service_healthy}}
+    secrets: [db_admin]
+    environment: {PGHOST: db, PGUSER: postgres, PGDATABASE: observer}
+    command: ["sh","-ec","export PGPASSWORD=\"$$(cat /run/secrets/db_admin)\"; test \"$$(psql -XAt -v ON_ERROR_STOP=1 -c 'select version_num from alembic_version')\" = 0063_protected_legacy; test \"$$(psql -XAt -v ON_ERROR_STOP=1 -c 'select count(*) from risk_capture.bound')\" = 1"]
+  api:
+    <<: *service
+    command: [api]
+    environment: {<<: *env, POSTGRES_USER: alt_paper_reader, API_HOST: 0.0.0.0}
+    volumes: [./ops/portable:/ops:ro, archive:/archive:ro]
+    secrets: [{source: read_db, target: db_login}]
+    healthcheck:
+      test: ["CMD","python","-c","import json,urllib.request; assert json.load(urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=2))=={'status':'UP'}"]
+      interval: 15s
+  capture:
+    <<: *service
+    command: [capture]
+    environment: *env
+    volumes: [./ops/portable:/ops:ro, archive:/archive]
+    secrets: [broker_key, broker_secret, broker_number]
+  scanner:
+    <<: *service
+    command: [scanner]
+    environment: {<<: *env, POSTGRES_USER: alt_paper_scanner}
+    secrets: [{source: scanner_db, target: db_login}]
+    volumes: [./ops/portable:/ops:ro, archive:/archive:ro]
+    healthcheck: *health
+  observer:
+    <<: *service
+    command: [observer]
+    environment: {<<: *env, POSTGRES_USER: alt_paper_minute_observer}
+    volumes: [./ops/portable:/ops:ro, pg-socket:/var/run/postgresql:ro]
+    secrets: [{source: observer_db, target: db_login},broker_key,broker_secret,broker_number]
+    healthcheck: *health
+  supervisor:
+    <<: *service
+    command: [supervisor]
+    environment: *worker
+    secrets: [{source: executor_db, target: db_login}]
+    healthcheck: *health
+  executor:
+    <<: *service
+    profiles: [writer]
+    command: [executor]
+    environment: *worker
+    secrets: [{source: executor_db, target: db_login},broker_key,broker_secret,broker_number]
+    volumes: [./ops/portable:/ops:ro, archive:/archive:ro, incidents:/incidents, reference:/reference:ro]
+    depends_on: {supervisor: {condition: service_healthy}, observer: {condition: service_healthy}}
+    restart: "no"
+networks:
+  default: {internal: true}
+volumes:
+  data:
+  pg-socket:
+  archive:
+  reference:
+  incidents:
+secrets:
+  db_admin: {file: "${SECRET_DIR:?private secrets directory required}/db_admin"}
+  read_db: {file: "${SECRET_DIR}/read_db"}
+  scanner_db: {file: "${SECRET_DIR}/scanner_db"}
+  observer_db: {file: "${SECRET_DIR}/observer_db"}
+  executor_db: {file: "${SECRET_DIR}/executor_db"}
+  broker_key: {file: "${SECRET_DIR}/broker_key"}
+  broker_secret: {file: "${SECRET_DIR}/broker_secret"}
+  broker_number: {file: "${SECRET_DIR}/broker_number"}
