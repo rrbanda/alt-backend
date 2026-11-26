@@ -13,6 +13,10 @@ PLATFORMS = {
     "arm64": "sha256:7e20eda6eb959f77db472b6039d9c1c89db9726b084b4c71f5406a754d37c6d5",
     "amd64": "sha256:4d70be431408ad1f0c778e92a91b012f367668d3379d7fb8edc95138cdae3709",
 }
+MANIFESTS = {
+    "arm64": "sha256:3ad03fd902cc7cd0106a6a15203f0c9af4b7e72708b67ede36945b1751fd867e",
+    "amd64": "sha256:73f7026ed67333e752677b825c88d6f8f56652b6652fab60c4887dd2858d6644",
+}
 
 
 def call(*argv):
@@ -35,12 +39,20 @@ def check(c):
             raise SystemExit("IMMUTABLE_IMAGE_REQUIRED: " + service)
     if ex["environment"]["PAPER_EXECUTOR_IMAGE"] != pin:
         raise SystemExit("RELEASE_BINDING_MISMATCH")
+    actual = call(
+        "podman",
+        "image",
+        "inspect",
+        pin,
+        "--format",
+        "{{.Os}} {{.Architecture}} {{.Digest}} {{.Id}}",
+    ).split()
     if (
-        "sha256:"
-        + call("podman", "image", "inspect", pin, "--format", "{{.Id}}").removeprefix("sha256:")
-        != pin
+        len(actual) != 4
+        or actual[:3] != ["linux", plat, MANIFESTS[plat]]
+        or ("sha256:" + actual[3].removeprefix("sha256:") != pin)
     ):
-        raise SystemExit("LOCAL_CONFIG_ID_MISMATCH")
+        raise SystemExit("LOCAL_PLATFORM_MANIFEST_OR_CONFIG_MISMATCH")
     for volume in cfg["volumes"].values():
         if volume.get("external"):
             call("podman", "volume", "inspect", volume["name"], "--format", "{{.Name}}")
