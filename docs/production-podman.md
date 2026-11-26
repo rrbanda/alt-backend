@@ -76,6 +76,44 @@ The previous shared-key generation must not be used as the successor.
    parked legacy containers fenced. Health of the API or wake loop alone
    cannot establish readiness.
 
+**Moving the same state to another Podman host.** After the approved
+exclusive shutdown, make and checksum a final PostgreSQL custom dump plus
+role definitions in addition to the cold PGDATA backup. For a compatible
+PostgreSQL 16 physical transfer, export the *stopped* external volumes:
+
+```sh
+umask 077
+mkdir -m 700 "$BACKUP"
+for v in "$DATA_VOLUME" "$ARCHIVE_VOLUME" "$REFERENCE_VOLUME" \
+         "$INCIDENTS_VOLUME" "$READER_SCOPES_VOLUME"; do
+  podman volume export "$v" --output "$BACKUP/$v.tar" || exit 1
+done
+(cd "$BACKUP" && shasum -a 256 ./*.tar > SHA256SUMS)
+```
+
+Use private transport. On the destination verify `SHA256SUMS`, inspect the
+image, then import **only into new empty volumes**. Refuse existing volume
+names; do not overwrite the old ledger or restore while its writer could run.
+
+```sh
+(cd "$BACKUP" && shasum -a 256 -c SHA256SUMS) || exit 1
+for v in "$DATA_VOLUME" "$ARCHIVE_VOLUME" "$REFERENCE_VOLUME" \
+         "$INCIDENTS_VOLUME" "$READER_SCOPES_VOLUME"; do
+  if podman volume exists "$v"; then exit 1; fi
+  podman volume create "$v" >/dev/null &&
+    podman volume import "$v" "$BACKUP/$v.tar" || exit 1
+done
+```
+
+Verify ownership, archive hashes, PostgreSQL compatibility, cluster ID/OID,
+schema, grants, reservations and recent claims before `up`. If physical
+transfer is not supported on the destination, use an independently qualified
+logical restore and a **new** verified cluster binding and handoff receipt.
+Do not edit the old receipt to fit a restored cluster. On Linux
+`sha256sum` can be used in place of `shasum -a 256`. Reprovision versioned
+secrets separately. A second machine must never trade against an independent
+copy of this ledger.
+
 ## Commands (only after the corresponding approvals)
 
 Using the backend checkout on macOS Podman or Linux:
