@@ -1,0 +1,33 @@
+# Standalone production PRE-PROMOTION configuration. Never combine with the
+# qualification file. No postgres service, database volume, or broker secret.
+name: altoguarda-ledger-verify
+services:
+  candidate:
+    image: ${CANDIDATE_IMAGE:?immutable local config digest required}
+    pull_policy: never
+    entrypoint: ["python","-IB","/gate/ledger_probe.py"]
+    read_only: true
+    restart: "no"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    configs: [{source: ledger_probe, target: /gate/ledger_probe.py}]
+    secrets: [audit_db]
+    environment:
+      LEDGER_HOST: ${LEDGER_HOST:?authoritative PostgreSQL endpoint}
+      LEDGER_PORT: ${LEDGER_PORT:-5432}
+      LEDGER_NAME: ${LEDGER_NAME:?database name}
+      LEDGER_SYSTEM_ID: ${LEDGER_SYSTEM_ID:?PG system identifier}
+      LEDGER_DB_OID: ${LEDGER_DB_OID:?database OID}
+      RISK_EPOCH_REF: ${RISK_EPOCH_REF:?}
+      PAPER_ACCOUNT_ID: ${PAPER_ACCOUNT_ID:?}
+      INCUMBENT_GRANT: ${INCUMBENT_GRANT:?}
+      INCUMBENT_IMAGE: ${INCUMBENT_IMAGE:?}
+      INCIDENT_SET_REF: ${INCIDENT_SET_REF:?}
+networks:
+  default:
+    external: true
+    name: ${LEDGER_NETWORK:?existing Podman network}
+configs:
+  ledger_probe: {file: ./ops/portable/ledger_probe.py}
+secrets:
+  audit_db: {file: "${AUDIT_SECRET_FILE:?private read-only login}"}
