@@ -8,11 +8,18 @@ secrets to work around this gate.
 
 ## Qualification environment
 
-Use an independently powered Linux ARM64 host for final deployment. A Linux
-VM running on the source Mac is useful for rehearsal but does not meet the
-availability requirement. Verify image config digest **and** OCI manifest
+Use the current Podman connection on macOS or a compatible Linux host. No
+separate server or SSH session is needed. Verify image config digest **and** OCI manifest
 before supplying credentials; a tag, Compose environment variable or a
-healthy API does not attest the image.
+healthy API does not attest the image. `Containerfile.paper` bakes in the
+application, dependencies and service entrypoints. No application source
+is bind-mounted from the host. For the current architecture use
+`podman build -f Containerfile.paper -t localhost/altoguarda-paper:portable .`.
+For a portable index use `sh ops/portable/build-images.sh` with a Podman
+builder supporting both platforms (native or configured binfmt emulation).
+Each platform has its own image config digest; the index is not an extension
+of the existing trading grant. Use secrets files accessible to Compose,
+not inline values. Set `PAPER_IMAGE` to the verified image name for startup.
 
 For an isolated restore, copy the approved OCI archive, PostgreSQL custom
 dump, password-free role definitions, archive/source blobs, reference data,
@@ -30,6 +37,37 @@ write a key into an image layer or mount the container-engine socket.
 Use `docker compose` on Linux Docker or `podman compose` on Podman.
 On macOS Podman, start the Podman VM before these same commands. In the
 examples `PAPER_ENV` points to the private environment file.
+
+For the locally provisioned qualification stack, the complete invocation is:
+
+```sh
+podman compose -p alt-portable-qual \
+  --env-file "$HOME/.config/altoguarda/qualification.env" \
+  -f compose.paper.yaml up -d --wait
+```
+
+Use the same project and env-file for `ps -a`, `logs scanner` and `stop`.
+The external env-file selects the verified local repack image; it does not
+contain a grant or broker key. Linux uses the same command after provisioning
+its private environment, secrets, image and restored volumes. The optional
+`Containerfile.paper.repack` adds only the packaged `/ops` entrypoints to an
+existing single-platform application image where builder storage is limited;
+that repack and the full build are distinct artifacts.
+
+For transfer, copy the multi-platform OCI layout/archive through a private
+artifact store. For example, with a trusted local archive:
+
+```sh
+skopeo copy --all oci-archive:altoguarda-paper.oci.tar \
+  docker://"$REGISTRY"/altoguarda-paper:"$RELEASE"
+podman pull "$REGISTRY"/altoguarda-paper@"$EXPECTED_INDEX_DIGEST"
+```
+
+Supply that pulled digest as `PAPER_IMAGE`. The registry is not needed to
+operate the locally loaded stack. Verify the OS, architecture and config
+digest selected on the target. Restart was tested by restarting service
+containers and rereading the dated scan from the named archive volume;
+host power-cycle recovery is a separate acceptance check.
 
 ```sh
 pc() { podman compose --env-file "$PAPER_ENV" -f compose.paper.yaml "$@"; }
@@ -84,10 +122,11 @@ a mock broker to qualify the complete lifecycle before production takeover.
    unresolved claims, cash, positions, orders, fills, fees and protection.
    Verify the next-session archive consumer and schedule. Verify the source
    cannot resume on reboot.
-5. Only after the destination-specific fence has passed independent
+5. Only after the runtime-specific fence has passed independent
    qualification, start the sole production executor. Require exactly one
    granted lease and an independently evidenced readiness receipt. Powering
-   down the old Mac must not affect destination operation.
+   down a Mac stops services hosted on that Mac. Restart policies apply once
+   the container runtime is running again; no application GUI is involved.
 
 For rollback, disable and isolate the destination first. Reconcile the
 broker, including any claim with unknown outcome. Move the **latest**

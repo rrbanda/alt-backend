@@ -1,0 +1,7 @@
+# Space-efficient packaging for an already installed, independently verified
+# single-platform application image. This produces a NEW config digest.
+ARG BASE_IMAGE
+FROM ${BASE_IMAGE}
+COPY ops/portable/ /ops/
+ENTRYPOINT ["python","-IB","/ops/runtime.py"]
+CMD ["api"]

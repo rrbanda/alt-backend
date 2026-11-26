@@ -25,15 +25,14 @@ x-worker: &worker
   PAPER_INCIDENT_DIR: /incidents
   MOMENTUM_SWING_REFERENCE_STORE: /reference
 x-service: &service
-  image: ${PAPER_IMAGE:?local exact inspected image required}
-  platform: linux/arm64
+  image: ${PAPER_IMAGE:?inspected portable OCI image required}
+  pull_policy: never
   entrypoint: ["python","-IB","/ops/runtime.py"]
   restart: unless-stopped
   read_only: true
   tmpfs: [/tmp]
   cap_drop: [ALL]
   security_opt: ["no-new-privileges:true"]
-  volumes: [./ops/portable:/ops:ro]
   depends_on:
     migrate: {condition: service_completed_successfully}
 x-health: &health
@@ -67,7 +66,7 @@ services:
     <<: *service
     command: [api]
     environment: {<<: *env, POSTGRES_USER: alt_paper_reader, API_HOST: 0.0.0.0}
-    volumes: [./ops/portable:/ops:ro, archive:/archive:ro]
+    volumes: [archive:/archive:ro]
     secrets: [{source: read_db, target: db_login}]
     healthcheck:
       test: ["CMD","python","-c","import json,urllib.request; assert json.load(urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=2))=={'status':'UP'}"]
@@ -76,20 +75,20 @@ services:
     <<: *service
     command: [capture]
     environment: *env
-    volumes: [./ops/portable:/ops:ro, archive:/archive]
+    volumes: [archive:/archive]
     secrets: [broker_key, broker_secret, broker_number]
   scanner:
     <<: *service
     command: [scanner]
     environment: {<<: *env, POSTGRES_USER: alt_paper_scanner}
     secrets: [{source: scanner_db, target: db_login}]
-    volumes: [./ops/portable:/ops:ro, archive:/archive:ro]
+    volumes: [archive:/archive:ro]
     healthcheck: *health
   observer:
     <<: *service
     command: [observer]
     environment: {<<: *env, POSTGRES_USER: alt_paper_minute_observer}
-    volumes: [./ops/portable:/ops:ro, pg-socket:/var/run/postgresql:ro]
+    volumes: [pg-socket:/var/run/postgresql:ro]
     secrets: [{source: observer_db, target: db_login},broker_key,broker_secret,broker_number]
     healthcheck: *health
   supervisor:
@@ -104,7 +103,7 @@ services:
     command: [executor]
     environment: *worker
     secrets: [{source: executor_db, target: db_login},broker_key,broker_secret,broker_number]
-    volumes: [./ops/portable:/ops:ro, archive:/archive:ro, incidents:/incidents, reference:/reference:ro]
+    volumes: [archive:/archive:ro, incidents:/incidents, reference:/reference:ro]
     depends_on: {supervisor: {condition: service_healthy}, observer: {condition: service_healthy}}
     restart: "no"
 networks:
