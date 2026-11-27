@@ -190,6 +190,7 @@ async def issue_startup_grant():
     from sqlalchemy import text
 
     # ── 1. Write trading approval state to DB — always, even if grant already exists ─────────
+    scope = s.gate_scope
     trading_enabled = os.getenv("GRANT_TRADING_ENABLED", "").lower() == "true"
     async with sessions.begin() as db:
         from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -217,7 +218,6 @@ async def issue_startup_grant():
         )
 
     native = s.MOMENTUM_VALIDATION_ACCOUNT_ID
-    scope = s.gate_scope
 
     async with sessions() as db:
         sleeve_row = (

@@ -53,7 +53,7 @@ services:
     - sh
     - -ec
     - export PGPASSWORD="$$(cat /run/secrets/db_admin)"; test "$$(psql -XAt -v ON_ERROR_STOP=1 -c 'select version_num from
-      alembic_version')" = 0063_protected_legacy; test "$$(psql -XAt -v ON_ERROR_STOP=1 -c 'select count(*) from risk_capture.bound')"
+      alembic_version')" = 0065_validation_once; test "$$(psql -XAt -v ON_ERROR_STOP=1 -c 'select count(*) from risk_capture.bound')"
       = 1; test "$$(psql -XAt -v ON_ERROR_STOP=1 -c "select (pg_control_system()).system_identifier")" = "$$LEDGER_SYSTEM_ID";
       test "$$(psql -XAt -v ON_ERROR_STOP=1 -c "select oid from pg_database where datname=current_database()")" = "$$LEDGER_DB_OID";
       test "$$(psql -XAt -v ON_ERROR_STOP=1 -c "select to_regclass('portable_fence.receipt') is not null and to_regclass('portable_fence.evidence')

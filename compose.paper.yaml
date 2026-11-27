@@ -1,5 +1,6 @@
-# Portable Paper runtime qualification. Internal network by default; no host
-# socket, host network, launchd, broker secrets from the operating Mac, or GUI.
+# Portable Paper runtime for a commissioned desk. Requires the DB to have
+# been initialized with ops/portable/init-db.sql and the risk epoch / observer
+# schema provisioned (ops/portable/observer.sql) before first start.
 name: altoguarda-paper
 x-env: &env
   ENVIRONMENT: paper
@@ -15,15 +16,6 @@ x-env: &env
   MANDATE_REF: ${MANDATE_REF:?exact persisted owner grant required}
   PAPER_EXECUTOR_IMAGE: ${EXECUTOR_CONFIG_DIGEST:?pinned image config digest required}
   ALPACA_BASE_URL: https://paper-api.alpaca.markets
-x-worker: &worker
-  <<: *env
-  POSTGRES_USER: alt_paper_executor
-  BOT_MODE: PAPER
-  MOMENTUM_STANDING_PAPER: "true"
-  MOMENTUM_VALIDATION_WORKER: "true"
-  PAPER_RANKED_PILOT_WORKER: "true"
-  PAPER_INCIDENT_DIR: /incidents
-  MOMENTUM_SWING_REFERENCE_STORE: /reference
 x-service: &service
   image: ${PAPER_IMAGE:?inspected portable OCI image required}
   pull_policy: never
@@ -56,12 +48,77 @@ services:
       interval: 5s
       retries: 10
   migrate:
-    image: postgres:16-alpine
+    # Runs alembic upgrade head (paper image has migrations/ and alembic.ini)
+    # then verifies the final DB state before any service starts.
+    image: ${PAPER_IMAGE:?inspected portable OCI image required}
+    pull_policy: never
+    entrypoint: ["sh", "-ec"]
+    command:
+      - |
+        export DATABASE_URL="postgresql+asyncpg://postgres:$(cat /run/secrets/db_admin)@db/observer"
+        alembic upgrade head
+        python -c "
+import os,asyncio
+from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy import text
+async def verify():
+    e=create_async_engine(os.environ['DATABASE_URL'])
+    async with e.connect() as c:
+        ver=(await c.execute(text('select version_num from alembic_version'))).scalar()
+        bnd=int((await c.execute(text('select count(*) from risk_capture.bound'))).scalar())
+    assert ver=='0065_validation_once',f'migration={ver}'
+    assert bnd==1,f'bound={bnd}'
+asyncio.run(verify())
+"
     restart: "no"
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
     depends_on: {db: {condition: service_healthy}}
     secrets: [db_admin]
-    environment: {PGHOST: db, PGUSER: postgres, PGDATABASE: observer}
-    command: ["sh","-ec","export PGPASSWORD=\"$$(cat /run/secrets/db_admin)\"; test \"$$(psql -XAt -v ON_ERROR_STOP=1 -c 'select version_num from alembic_version')\" = 0063_protected_legacy; test \"$$(psql -XAt -v ON_ERROR_STOP=1 -c 'select count(*) from risk_capture.bound')\" = 1"]
+  startup-grant:
+    # Issues the trading grant and sets the trading approval flag in DB.
+    # Runs once at stack start. Executor does not start if this exits non-zero.
+    image: ${PAPER_IMAGE:?inspected portable OCI image required}
+    pull_policy: never
+    entrypoint: ["python","-IB","/ops/runtime.py"]
+    command: [startup-grant]
+    restart: "no"
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+    environment:
+      ENVIRONMENT: paper
+      TRADING_MODE: PAPER
+      BOT_MODE: DISABLED
+      INSTALLATION_ID: local-strategy-shadow
+      OWNER_SUBJECT: local-shadow-owner
+      POSTGRES_HOST: db
+      POSTGRES_DB: observer
+      POSTGRES_USER: alt_paper_executor
+      ALT_MOM_SCAN_ARCHIVE: /archive
+      MOMENTUM_VALIDATION_ACCOUNT_ID: ${PAPER_ACCOUNT_ID:?exact commissioned native account required}
+      RISK_EPOCH_REF: ${RISK_EPOCH_REF:?exact preserved epoch required}
+      MANDATE_REF: ${MANDATE_REF:?exact persisted owner grant required}
+      PAPER_EXECUTOR_IMAGE: ${EXECUTOR_CONFIG_DIGEST:?pinned image config digest required}
+      ALPACA_BASE_URL: https://paper-api.alpaca.markets
+      MOMENTUM_STANDING_PAPER: "true"
+      GRANT_AUTO_ISSUE: ${GRANT_AUTO_ISSUE:-false}
+      GRANT_TRADING_ENABLED: ${GRANT_TRADING_ENABLED:-false}
+      GRANT_FREE_PAPER: ${GRANT_FREE_PAPER:-false}
+      PAPER_CLI_UNTIL_DISABLED: ${PAPER_CLI_UNTIL_DISABLED:-false}
+      PAPER_CLI_OWNER_VERIFIER: ${PAPER_CLI_OWNER_VERIFIER:-}
+    secrets:
+      - broker_key
+      - broker_secret
+      - broker_number
+      - {source: executor_db, target: db_login}
+      - desk_assertion
+      - control_db
   api:
     <<: *service
     command: [api]
@@ -76,12 +133,59 @@ services:
     command: [capture]
     environment: *env
     volumes: [archive:/archive, feed-reads:/reads/feed:ro]
-  broker-boundary:
-    <<: *service
-    command: [broker-boundary]
-    environment: *env
-    volumes: [feed-reads:/reads/feed, book-reads:/reads/book, api-reads:/reads/api]
-    secrets: [broker_key, broker_secret, broker_number]
+  executor:
+    # Combines broker-boundary (stream) and trading worker. Depends on startup-grant.
+    image: ${PAPER_IMAGE:?inspected portable OCI image required}
+    pull_policy: never
+    entrypoint: ["python","-IB","/ops/runtime.py"]
+    command: [executor]
+    restart: unless-stopped
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+      startup-grant: {condition: service_completed_successfully}
+    environment:
+      ENVIRONMENT: paper
+      TRADING_MODE: PAPER
+      BOT_MODE: PAPER
+      INSTALLATION_ID: local-strategy-shadow
+      OWNER_SUBJECT: local-shadow-owner
+      POSTGRES_HOST: db
+      POSTGRES_DB: observer
+      POSTGRES_USER: alt_paper_executor
+      ALT_MOM_SCAN_ARCHIVE: /archive
+      MOMENTUM_VALIDATION_ACCOUNT_ID: ${PAPER_ACCOUNT_ID:?exact commissioned native account required}
+      RISK_EPOCH_REF: ${RISK_EPOCH_REF:?exact preserved epoch required}
+      MANDATE_REF: ${MANDATE_REF:?exact persisted owner grant required}
+      PAPER_EXECUTOR_IMAGE: ${EXECUTOR_CONFIG_DIGEST:?pinned image config digest required}
+      ALPACA_BASE_URL: https://paper-api.alpaca.markets
+      MOMENTUM_STANDING_PAPER: "true"
+      MOMENTUM_VALIDATION_WORKER: "true"
+      PAPER_RANKED_PILOT_WORKER: "true"
+      LEDGER_NAME: observer
+      LEDGER_SYSTEM_ID: ${LEDGER_SYSTEM_ID:-}
+      LEDGER_DB_OID: ${LEDGER_DB_OID:-}
+      PAPER_INCIDENT_DIR: /incidents
+      MOMENTUM_SWING_REFERENCE_STORE: /reference
+      PAPER_CLI_UNTIL_DISABLED: ${PAPER_CLI_UNTIL_DISABLED:-false}
+      PAPER_LATCH_AUTO_RECOVER: ${PAPER_LATCH_AUTO_RECOVER:-false}
+      PAPER_AUTO_ACK_ALERTS: ${PAPER_AUTO_ACK_ALERTS:-false}
+    volumes:
+      - feed-reads:/reads/feed
+      - book-reads:/reads/book
+      - api-reads:/reads/api
+      - wake:/wake
+      - archive:/archive:ro
+      - incidents:/incidents
+      - reference:/reference:ro
+    secrets:
+      - broker_key
+      - broker_secret
+      - broker_number
+      - {source: executor_db, target: db_login}
   scanner:
     <<: *service
     command: [scanner]
@@ -125,3 +229,5 @@ secrets:
   broker_key: {file: "${SECRET_DIR}/broker_key"}
   broker_secret: {file: "${SECRET_DIR}/broker_secret"}
   broker_number: {file: "${SECRET_DIR}/broker_number"}
+  desk_assertion: {file: "${SECRET_DIR}/desk_assertion"}
+  control_db: {file: "${SECRET_DIR}/control_db"}
