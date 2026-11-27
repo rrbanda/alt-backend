@@ -21,7 +21,7 @@ def configure(role):
         p = Path("/run/secrets") / file
         if (
             key.startswith("ALPACA_")
-            and role not in ("broker-boundary", "executor", "startup-grant")
+            and role not in ("broker-boundary", "executor", "startup-grant", "orb-worker")
             and (p.exists() or os.getenv(key))
         ):
             raise ValueError("BROKER_SECRET_OUTSIDE_BOUNDARY")
@@ -392,6 +392,10 @@ if __name__ == "__main__":
         from wake import supervise
 
         asyncio.run(supervise())
+    elif role == "orb-worker":
+        from app.orb_worker import main as orb_main
+
+        asyncio.run(orb_main())
     elif role == "executor":
         from read_boundary import serve
         from wake import run_worker

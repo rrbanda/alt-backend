@@ -186,6 +186,49 @@ services:
       - broker_secret
       - broker_number
       - {source: executor_db, target: db_login}
+  orb-worker:
+    # ALT-ORB-01 intraday opening range breakout executor.
+    # Authorization: ALTOGUARDA_PAPER_AUTONOMOUS_APPROVED=true (env-based, no grant required).
+    # Manages its own orb_positions table; never touches momentum_run_positions.
+    image: ${PAPER_IMAGE:?inspected portable OCI image required}
+    pull_policy: never
+    entrypoint: ["python","-IB","/ops/runtime.py"]
+    command: [orb-worker]
+    restart: unless-stopped
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+    environment:
+      ENVIRONMENT: paper
+      TRADING_MODE: PAPER
+      BOT_MODE: PAPER
+      INSTALLATION_ID: local-strategy-shadow
+      OWNER_SUBJECT: local-shadow-owner
+      POSTGRES_HOST: db
+      POSTGRES_DB: observer
+      POSTGRES_USER: alt_paper_executor
+      ALPACA_BASE_URL: https://paper-api.alpaca.markets
+      ALTOGUARDA_PAPER_AUTONOMOUS_APPROVED: ${ALTOGUARDA_PAPER_AUTONOMOUS_APPROVED:-false}
+      ALTOGUARDA_PAPER_ACCOUNT_ID: ${ALTOGUARDA_PAPER_ACCOUNT_ID:?verified Alpaca Paper account ID}
+      ALTOGUARDA_PAPER_STRATEGY: ALT-ORB-01
+      ALTOGUARDA_PAPER_MAX_ALLOCATED_CAPITAL_USD: ${ALTOGUARDA_PAPER_MAX_ALLOCATED_CAPITAL_USD:-ACCOUNT_EQUITY}
+      ALTOGUARDA_PAPER_MARKET_DATA_FEED: ${ALTOGUARDA_PAPER_MARKET_DATA_FEED:-auto}
+      ALTOGUARDA_PAPER_SMOKE_TEST_ENABLED: "false"
+      ALTOGUARDA_LIVE_EXECUTION_ENABLED: "false"
+      ALTOGUARDA_LIVE_AUTONOMOUS_APPROVED: "false"
+    secrets:
+      - broker_key
+      - broker_secret
+      - broker_number
+      - {source: executor_db, target: db_login}
+    healthcheck:
+      test: ["CMD","python","-c","import os,time; assert 0 <= time.time()-os.stat('/tmp/runtime-health').st_mtime < 120"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
   scanner:
     <<: *service
     command: [scanner]
