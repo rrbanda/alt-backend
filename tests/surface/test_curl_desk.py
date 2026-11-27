@@ -218,11 +218,15 @@ async def test_curl_desk(engine,tmp_path):
             # Check ALT-MOM-01 is present; use membership check so a second registered
             # strategy doesn't break this assertion.
             assert any(s["strategyId"]=="ALT-MOM-01" for s in catalog["items"])
-            for horizon in ("MONTH","DAY"):
+            # MONTH has no strategy; DAY has ALT-ORB-01 so it no longer returns empty
+            for horizon in ("MONTH",):
                 filtered=await curl("/strategies?holdingHorizon="+horizon,"StrategyPage")
                 assert filtered==dict(items=[],nextCursor=None,requestedHorizon=horizon,discoveryStatus="NO_COMPATIBLE_STRATEGY")
+            day_filtered=await curl("/strategies?holdingHorizon=DAY","StrategyPage")
+            assert any(s["strategyId"]=="ALT-ORB-01" for s in day_filtered["items"])
             swing=await curl("/strategies?holdingHorizon=WEEK","StrategyPage")
-            assert swing["items"]==catalog["items"]
+            # WEEK only contains ALT-MOM-01; catalog has both MOM-01 and ORB-01
+            assert any(s["strategyId"]=="ALT-MOM-01" for s in swing["items"])
             from tests.research.test_alt_mom import batch as momentum_batch
             mb=momentum_batch()
             mv=swing["items"][0]["version"]
