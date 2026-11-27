@@ -938,23 +938,242 @@ async def _cancel_if_unfilled(
 
 
 # ---------------------------------------------------------------------------
+# Unified position reconciliation — single source of truth for all order types
+# ---------------------------------------------------------------------------
+
+async def reconcile_position(position_id: str, client: httpx.AsyncClient) -> None:
+    """Single authoritative reconciliation for all order types (ENTRY/STOP/EXIT/EMERGENCY_EXIT).
+
+    Fetches all orb_commands for the position, queries the broker for each by
+    client_order_id, accumulates cumulative buy and sell fills, computes
+    remaining_shares = SUM(ENTRY fills) - SUM(STOP+EXIT fills), then:
+    - If remaining == 0 and all ENTRY orders terminal → CLOSED + P&L + release reservations.
+    - If remaining > 0 and all ENTRY terminal but no active stop → place/restore stop.
+    - If remaining > 0 and active stop present → update DB actual_quantity.
+
+    Never uses planned_quantity or event-level quantities. Never substitutes
+    client_order_id for broker_order_id in DB records.
+    """
+    async with _sessions() as db:
+        cmd_rows = (await db.execute(
+            text("""SELECT id, command_type, payload, terminal_state
+                    FROM orb_commands WHERE position_id=:pid ORDER BY submitted_at"""),
+            {"pid": position_id},
+        )).mappings().all()
+
+        pos_row = (await db.execute(
+            text("""SELECT symbol, state, actual_quantity, actual_avg_entry,
+                           actual_stop_price, broker_order_id, stop_order_id, session_id,
+                           planned_quantity, planned_entry_price, planned_stop_price, planned_risk_usd
+                    FROM orb_positions WHERE id=:pid"""),
+            {"pid": position_id},
+        )).mappings().one_or_none()
+
+        # Fetch ATR from universe table
+        atr_row = None
+        if pos_row:
+            atr_row = await db.scalar(
+                text("SELECT atr14 FROM orb_universe WHERE session_id=:sid AND symbol=:sym"),
+                {"sid": pos_row["session_id"], "sym": pos_row["symbol"]},
+            )
+
+    if not pos_row:
+        return
+
+    sym = pos_row["symbol"]
+    atr = Decimal(str(atr_row or 0))
+
+    cum_buy_qty = 0
+    cum_buy_cost = Decimal("0")
+    cum_sell_qty = 0
+    cum_sell_proceeds = Decimal("0")
+    all_entries_terminal = True
+    has_active_stop = False
+
+    for cmd in cmd_rows:
+        payload = cmd["payload"] if isinstance(cmd["payload"], dict) else json.loads(cmd["payload"] or "{}")
+        client_oid = cmd["id"]  # command ID == client_order_id by construction
+
+        try:
+            r = await client.get(
+                f"{PAPER_BASE}/v2/orders:by_client_order_id",
+                params={"client_order_id": client_oid},
+            )
+            if r.status_code == 404:
+                # Try direct broker ID lookup for ENTRY
+                broker_oid = (payload.get("broker_order_id")
+                              or (pos_row["broker_order_id"] if cmd["command_type"] == "ENTRY" else None)
+                              or (pos_row["stop_order_id"] if cmd["command_type"] != "ENTRY" else None))
+                if broker_oid:
+                    r2 = await client.get(f"{PAPER_BASE}/v2/orders/{broker_oid}")
+                    r = r2 if r2.status_code == 200 else r
+            if r.status_code != 200:
+                if cmd["command_type"] == "ENTRY":
+                    all_entries_terminal = False
+                continue
+            order = r.json()
+        except Exception as exc:
+            logger.debug("reconcile_fetch_failed cmd=%s err=%s", client_oid[:8], exc)
+            if cmd["command_type"] == "ENTRY":
+                all_entries_terminal = False
+            continue
+
+        status = order.get("status", "")
+        filled = int(float(order.get("filled_qty", 0) or 0))
+        avg_p_str = order.get("filled_avg_price") or "0"
+        avg_p = Decimal(str(avg_p_str)) if float(avg_p_str) > 0 else Decimal("0")
+        is_terminal = status in ("filled", "canceled", "expired", "rejected")
+
+        ctype = cmd["command_type"]
+        if ctype == "ENTRY":
+            cum_buy_qty += filled
+            if avg_p > 0:
+                cum_buy_cost += avg_p * filled
+            if not is_terminal:
+                all_entries_terminal = False
+        elif ctype in ("STOP", "EXIT", "EMERGENCY_EXIT"):
+            cum_sell_qty += filled
+            if avg_p > 0:
+                cum_sell_proceeds += avg_p * filled
+            if not is_terminal and status in ("new", "partially_filled", "accepted", "pending_new"):
+                has_active_stop = True
+
+    remaining_shares = max(0, cum_buy_qty - cum_sell_qty)
+    avg_entry = (cum_buy_cost / cum_buy_qty) if cum_buy_qty > 0 else Decimal("0")
+    avg_exit = (cum_sell_proceeds / cum_sell_qty) if cum_sell_qty > 0 else Decimal("0")
+
+    logger.debug(
+        "reconcile pos=%s sym=%s remaining=%d buy=%d sell=%d all_entry_terminal=%s has_stop=%s",
+        position_id[:8], sym, remaining_shares, cum_buy_qty, cum_sell_qty,
+        all_entries_terminal, has_active_stop,
+    )
+
+    if remaining_shares == 0 and all_entries_terminal:
+        pnl_gross = (avg_exit - avg_entry) * cum_buy_qty if avg_exit > 0 and avg_entry > 0 else Decimal("0")
+        async with _sessions.begin() as db:
+            await db.execute(
+                text("""UPDATE orb_positions
+                        SET state='CLOSED', actual_quantity=:qty, actual_avg_entry=:entry,
+                            realized_pnl_usd=:pnl, closed_at=coalesce(closed_at, now())
+                        WHERE id=:pid AND state NOT IN ('CLOSED')"""),
+                dict(qty=cum_buy_qty, entry=str(avg_entry), pnl=str(pnl_gross), pid=position_id),
+            )
+            await db.execute(
+                text("""UPDATE orb_reservations SET state='RELEASED', released_at=now()
+                        WHERE position_id=:pid AND state!='RELEASED'"""),
+                {"pid": position_id},
+            )
+        if position_id in _active_positions:
+            _active_positions[position_id]["state"] = "CLOSED"
+        logger.info("position_closed symbol=%s qty=%d pnl=%s", sym, cum_buy_qty, pnl_gross)
+        return
+
+    if remaining_shares > 0 and all_entries_terminal and not has_active_stop:
+        # Own shares but no active protection — compute and submit stop
+        actual_stop_price: Decimal | None = None
+        if atr > 0 and avg_entry > 0:
+            actual_stop_price = alt_orb.stop_reference_price(avg_entry, atr)
+        elif pos_row.get("actual_stop_price"):
+            actual_stop_price = Decimal(str(pos_row["actual_stop_price"]))
+        elif pos_row.get("planned_stop_price"):
+            actual_stop_price = Decimal(str(pos_row["planned_stop_price"]))
+
+        if not actual_stop_price or actual_stop_price <= 0:
+            logger.error("cannot_protect symbol=%s no_valid_stop_price", sym)
+            asyncio.create_task(_emergency_close(position_id, sym, remaining_shares, client))
+            return
+
+        stop_cmd_id = hashlib.sha256(f"stop:{position_id}:{remaining_shares}".encode()).hexdigest()[:32]
+        try:
+            r = await client.post(f"{PAPER_BASE}/v2/orders", json={
+                "symbol": sym, "qty": str(remaining_shares), "side": "sell",
+                "type": "stop", "time_in_force": "day",
+                "stop_price": str(actual_stop_price),
+                "client_order_id": stop_cmd_id,
+            })
+            if r.status_code not in (200, 201):
+                # Verify by client_order_id — do not treat 422 as success without checking
+                vr = await client.get(
+                    f"{PAPER_BASE}/v2/orders:by_client_order_id",
+                    params={"client_order_id": stop_cmd_id},
+                )
+                if vr.status_code == 200:
+                    r = vr
+                else:
+                    logger.error("stop_submit_failed symbol=%s http=%d", sym, r.status_code)
+                    asyncio.create_task(_emergency_close(position_id, sym, remaining_shares, client))
+                    return
+
+            stop_order = r.json()
+            # Persist real broker order ID — never substitute client_order_id
+            broker_stop_id = stop_order.get("id", "")
+
+            async with _sessions.begin() as db:
+                await db.execute(
+                    text("""INSERT INTO orb_commands (id, position_id, command_type, payload, submitted_at)
+                            VALUES (:id, :pid, 'STOP', :payload, now())
+                            ON CONFLICT (id) DO UPDATE SET terminal_state=NULL"""),
+                    dict(id=stop_cmd_id, pid=position_id,
+                         payload=json.dumps({"symbol": sym, "qty": remaining_shares,
+                                             "stop_price": str(actual_stop_price),
+                                             "broker_order_id": broker_stop_id})),
+                )
+                await db.execute(
+                    text("""UPDATE orb_positions
+                            SET state='PROTECTED', stop_order_id=:soid,
+                                actual_quantity=:qty, actual_avg_entry=:entry,
+                                actual_stop_price=:stop,
+                                protected_at=coalesce(protected_at, now())
+                            WHERE id=:pid"""),
+                    dict(soid=broker_stop_id, qty=cum_buy_qty, entry=str(avg_entry),
+                         stop=str(actual_stop_price), pid=position_id),
+                )
+                await db.execute(
+                    text("UPDATE orb_reservations SET state='CONSUMED' WHERE position_id=:pid AND state='PENDING'"),
+                    {"pid": position_id},
+                )
+            _active_positions.get(position_id, {}).update({
+                "state": "PROTECTED", "stop_order_id": broker_stop_id,
+                "actual_quantity": cum_buy_qty,
+            })
+            logger.info("protection_placed symbol=%s qty=%d stop=%s broker_id=%s",
+                        sym, remaining_shares, actual_stop_price, broker_stop_id[:8] if broker_stop_id else "?")
+
+        except Exception as exc:
+            logger.error("protection_failed symbol=%s err=%s", sym, exc)
+            asyncio.create_task(_emergency_close(position_id, sym, remaining_shares, client))
+
+    elif remaining_shares > 0 and has_active_stop:
+        # Active stop exists — sync DB actual_quantity in case of additional fills
+        async with _sessions.begin() as db:
+            await db.execute(
+                text("UPDATE orb_positions SET actual_quantity=:qty, actual_avg_entry=:entry WHERE id=:pid"),
+                dict(qty=cum_buy_qty, entry=str(avg_entry), pid=position_id),
+            )
+        _active_positions.get(position_id, {})["actual_quantity"] = cum_buy_qty
+
+
+# ---------------------------------------------------------------------------
 # F4: Fill / terminal event handling
 # ---------------------------------------------------------------------------
 
 async def handle_fill(fill_event: dict, client: httpx.AsyncClient) -> None:
-    """Process a broker fill event: submit stop-market protection.
+    """Route a broker fill/partial_fill event to reconcile_position().
 
-    Uses cumulative broker-confirmed filled_qty and weighted average price from
-    a REST GET on the order, not the individual event values which may be partial.
-    Example: 40-share partial fill + 60-share fill = 100 shares at weighted avg price.
-    Idempotent: safe to call twice for the same order (ON CONFLICT DO NOTHING on commands).
+    Does NOT short-circuit for PROTECTED state — a PROTECTED position can receive
+    additional entry fills (e.g., 40 filled → stop placed for 40 → 60 more fill).
+    reconcile_position() accumulates cumulative quantities and handles all cases.
+    Stop fills are also routed here (broker_order_id matches stop_order_id).
     """
     broker_order_id = fill_event.get("order", {}).get("id", "")
+    if not broker_order_id:
+        return
 
-    # Find position by broker_order_id (local mirror first, then DB fallback)
+    # Identify position by entry order id OR stop order id
     position_id: str | None = None
     for pid, pos in _active_positions.items():
-        if pos.get("broker_order_id") == broker_order_id:
+        if (pos.get("broker_order_id") == broker_order_id
+                or pos.get("stop_order_id") == broker_order_id):
             position_id = pid
             break
 
@@ -962,161 +1181,23 @@ async def handle_fill(fill_event: dict, client: httpx.AsyncClient) -> None:
         try:
             async with _sessions() as db:
                 position_id = await db.scalar(
-                    text("SELECT id FROM orb_positions WHERE broker_order_id=:oid"),
+                    text("""SELECT id FROM orb_positions
+                            WHERE broker_order_id=:oid OR stop_order_id=:oid LIMIT 1"""),
                     {"oid": broker_order_id},
                 )
         except Exception:
             pass
 
     if not position_id:
-        logger.warning("fill_no_position broker_id=%s",
-                       broker_order_id[:8] if broker_order_id else "?")
+        # Unknown order — reconcile all active positions to find it
+        logger.debug("fill_unknown broker_id=%s — reconciling all active",
+                     broker_order_id[:8] if broker_order_id else "?")
+        for pid in list(_active_positions.keys()):
+            if _active_positions.get(pid, {}).get("state") not in ("CLOSED", "CANCELED", "REJECTED"):
+                asyncio.create_task(reconcile_position(pid, client), name=f"reconcile-{pid[:8]}")
         return
 
-    pos = _active_positions.get(position_id, {})
-
-    # Idempotent: skip if already protected or closed
-    if pos.get("state") in ("PROTECTED", "EXITING", "CLOSED"):
-        return
-
-    # ── Fetch authoritative cumulative order state from broker REST ──────────
-    # Never trust individual fill-event qty/price — a 40-share partial fill followed
-    # by a 60-share fill must yield 100 shares at the weighted average price.
-    try:
-        ord_r = await client.get(f"{PAPER_BASE}/v2/orders/{broker_order_id}")
-        ord_r.raise_for_status()
-        order_data   = ord_r.json()
-        filled_qty_i = int(float(order_data.get("filled_qty", 0) or 0))
-        avg_str      = order_data.get("filled_avg_price") or "0"
-        fill_price   = Decimal(str(avg_str)) if float(avg_str) > 0 else Decimal(str(fill_event.get("price", "0")))
-        order_status = order_data.get("status", "")
-    except Exception as exc:
-        logger.warning("fill_order_fetch_failed broker_id=%s err=%s — using event values",
-                       broker_order_id[:8] if broker_order_id else "?", exc)
-        filled_qty_i = int(fill_event.get("qty", 0))
-        fill_price   = Decimal(str(fill_event.get("price", "0")))
-        order_status = fill_event.get("event", "")
-
-    if filled_qty_i <= 0:
-        return
-
-    # ── Retrieve ATR from DB (required to compute stop distance) ────────────
-    async with _sessions() as db:
-        row = (await db.execute(
-            text("""SELECT p.symbol, u.atr14, p.planned_quantity
-                    FROM orb_positions p
-                    JOIN orb_universe u ON u.session_id=p.session_id AND u.symbol=p.symbol
-                    WHERE p.id=:pid"""),
-            {"pid": position_id},
-        )).one_or_none()
-
-    if not row:
-        logger.error("fill_missing_atr pid=%s", position_id)
-        return
-
-    sym           = row[0]
-    atr           = Decimal(str(row[1]))
-    planned_qty   = row[2] or filled_qty_i
-
-    with localcontext() as ctx:
-        ctx.prec    = 60
-        actual_stop = alt_orb.stop_reference_price(fill_price, atr)
-
-    is_fully_filled = order_status in ("filled",) or filled_qty_i >= planned_qty
-    new_state       = "FILLED" if is_fully_filled else "PARTIAL_FILLED"
-
-    async with _sessions.begin() as db:
-        await db.execute(
-            text("""UPDATE orb_positions
-                    SET state=:state, actual_quantity=:qty,
-                        actual_avg_entry=:price, actual_stop_price=:stop,
-                        filled_at=coalesce(filled_at, now())
-                    WHERE id=:pid AND state NOT IN ('PROTECTED','EXITING','CLOSED')"""),
-            dict(state=new_state, qty=filled_qty_i,
-                 price=str(fill_price), stop=str(actual_stop), pid=position_id),
-        )
-        stop_cmd_id = hashlib.sha256(f"stop:{position_id}".encode()).hexdigest()[:32]
-        await db.execute(
-            text("""INSERT INTO orb_commands
-                        (id, position_id, command_type, payload, submitted_at)
-                    VALUES (:id, :pid, 'STOP', :payload, now())
-                    ON CONFLICT (id) DO NOTHING"""),
-            dict(
-                id=stop_cmd_id, pid=position_id,
-                payload=json.dumps({
-                    "symbol": sym, "qty": filled_qty_i,
-                    "stop_price": str(actual_stop), "side": "sell",
-                    "type": "stop", "time_in_force": "day",
-                }),
-            ),
-        )
-
-    pos_update = _active_positions.setdefault(position_id, {})
-    pos_update.update({
-        "state":           new_state,
-        "actual_quantity": filled_qty_i,
-        "actual_stop":     float(actual_stop),
-        "symbol":          sym,
-    })
-
-    if not is_fully_filled:
-        # Partial fill: cancel remaining entry before protecting confirmed shares
-        try:
-            await client.delete(f"{PAPER_BASE}/v2/orders/{broker_order_id}")
-        except Exception:
-            pass
-
-    # ── POST stop-market (idempotent via client_order_id) ───────────────────
-    try:
-        r = await client.post(f"{PAPER_BASE}/v2/orders", json={
-            "symbol":          sym,
-            "qty":             str(filled_qty_i),
-            "side":            "sell",
-            "type":            "stop",
-            "time_in_force":   "day",
-            "stop_price":      str(actual_stop),
-            "client_order_id": stop_cmd_id,
-        })
-        if r.status_code == 422:
-            # Duplicate — stop already submitted by a prior fill event
-            logger.info("stop_already_submitted symbol=%s", sym)
-            stop_order_id = stop_cmd_id  # use cmd id as stand-in
-        else:
-            r.raise_for_status()
-            stop_order_id = r.json().get("id", "")
-
-        async with _sessions.begin() as db:
-            await db.execute(
-                text("""UPDATE orb_positions
-                        SET state='PROTECTED', stop_order_id=:soid, protected_at=now()
-                        WHERE id=:pid"""),
-                {"soid": stop_order_id, "pid": position_id},
-            )
-            await db.execute(
-                text("UPDATE orb_commands SET terminal_state='SUBMITTED' WHERE id=:id"),
-                {"id": stop_cmd_id},
-            )
-            await db.execute(
-                text("UPDATE orb_reservations SET state='CONSUMED' WHERE position_id=:pid"),
-                {"pid": position_id},
-            )
-
-        pos_update["state"]         = "PROTECTED"
-        pos_update["stop_order_id"] = stop_order_id
-        logger.info("position_protected symbol=%s stop=%s qty=%d", sym, actual_stop, filled_qty_i)
-
-    except Exception as exc:
-        logger.error("stop_submit_failed symbol=%s err=%s — quarantining", sym, exc)
-        async with _sessions.begin() as db:
-            await db.execute(
-                text("UPDATE orb_positions SET state='RECOVERING' WHERE id=:pid"),
-                {"pid": position_id},
-            )
-        pos_update["state"] = "RECOVERING"
-        asyncio.create_task(
-            _emergency_close(position_id, sym, filled_qty_i, client),
-            name=f"emergency-{sym}",
-        )
+    asyncio.create_task(reconcile_position(position_id, client), name=f"reconcile-{position_id[:8]}")
 
 
 async def _handle_order_terminal(broker_order_id: str, event: str) -> None:
@@ -1235,6 +1316,33 @@ async def _poll_orders_fallback(client: httpx.AsyncClient) -> None:
         except Exception as exc:
             logger.debug("order_poll_error err=%s", exc)
         await asyncio.sleep(5)
+
+
+async def _periodic_reconciliation(client: httpx.AsyncClient) -> None:
+    """REST reconciliation every 30 s for all active positions.
+
+    Runs alongside the WebSocket trade-update stream throughout the session.
+    Catches missed events, recovers from connection drops and verifies that
+    DB PROTECTED states have corresponding active broker stops.
+    """
+    while True:
+        try:
+            await asyncio.sleep(30)
+            active_pids = [
+                pid for pid, pos in list(_active_positions.items())
+                if pos.get("state") not in ("CLOSED", "CANCELED", "REJECTED")
+            ]
+            for pid in active_pids:
+                try:
+                    await reconcile_position(pid, client)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.debug("periodic_reconcile_error pid=%s err=%s", pid[:8], exc)
+        except asyncio.CancelledError:
+            break
+        except Exception as exc:
+            logger.warning("periodic_reconciliation_loop_error err=%s", exc)
 
 
 # ---------------------------------------------------------------------------
@@ -1688,9 +1796,12 @@ async def run_session(session_date: date) -> None:  # noqa: C901 (complexity OK 
 
             logger.info("candidates_finalized count=%d", len(_candidates))
 
-        # F4: start trade-update listener alongside market-data stream
+        # Start trade-update listener and periodic REST reconciliation alongside stream
         trade_task = asyncio.create_task(
             _listen_trade_updates(client), name="orb-trade-updates",
+        )
+        recon_task = asyncio.create_task(
+            _periodic_reconciliation(client), name="orb-periodic-recon",
         )
 
         entry_cutoff  = session_close - timedelta(minutes=30)
@@ -1724,11 +1835,12 @@ async def run_session(session_date: date) -> None:  # noqa: C901 (complexity OK 
             logger.warning("post_session_reconcile_error err=%s", exc)
 
         # Cancel background tasks
-        trade_task.cancel()
-        try:
-            await trade_task
-        except asyncio.CancelledError:
-            pass
+        for t in (trade_task, recon_task):
+            t.cancel()
+            try:
+                await t
+            except asyncio.CancelledError:
+                pass
         if "stream_task" in dir() and not stream_task.done():
             stream_task.cancel()
             try:

@@ -354,12 +354,18 @@ def test_eod_uses_actual_not_planned_qty_logic():
 
 
 def test_handle_fill_fetches_order_from_broker():
-    """handle_fill must fetch the full order to get cumulative filled_qty."""
+    """handle_fill routes to reconcile_position which fetches cumulative order state."""
     import inspect, app.orb_worker as w
-    src = inspect.getsource(w.handle_fill)
-    # Must do a GET /v2/orders/{id} to get cumulative state
-    assert "v2/orders" in src, "handle_fill must fetch order from broker for cumulative qty"
-    assert "filled_qty" in src, "handle_fill must reference filled_qty from order"
+    # handle_fill now delegates to reconcile_position for authoritative cumulative state
+    fill_src = inspect.getsource(w.handle_fill)
+    recon_src = inspect.getsource(w.reconcile_position)
+    assert "reconcile_position" in fill_src, "handle_fill must route to reconcile_position"
+    # reconcile_position does the authoritative order fetch
+    assert "v2/orders" in recon_src, "reconcile_position must fetch order from broker"
+    assert "filled_qty" in recon_src, "reconcile_position must reference cumulative filled_qty"
+    # Verify handle_fill does NOT early-return for PROTECTED state
+    assert '"PROTECTED"' not in fill_src or "return" not in fill_src.split('"PROTECTED"')[0].split('\n')[-1], \
+        "handle_fill must not early-return for PROTECTED — partial fills after protection must be handled"
 
 
 def test_restart_recovery_creates_stream():
