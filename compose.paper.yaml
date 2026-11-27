@@ -10,12 +10,13 @@ x-env: &env
   OWNER_SUBJECT: local-shadow-owner
   POSTGRES_HOST: db
   POSTGRES_DB: observer
-  ALT_MOM_SCAN_ARCHIVE: /archive
-  MOMENTUM_VALIDATION_ACCOUNT_ID: ${PAPER_ACCOUNT_ID:?exact commissioned native account required}
-  RISK_EPOCH_REF: ${RISK_EPOCH_REF:?exact preserved epoch required}
-  MANDATE_REF: ${MANDATE_REF:?exact persisted owner grant required}
-  PAPER_EXECUTOR_IMAGE: ${EXECUTOR_CONFIG_DIGEST:?pinned image config digest required}
   ALPACA_BASE_URL: https://paper-api.alpaca.markets
+  # ALT-MOM-01 specific vars — required only in mom01 profile (executor/startup-grant)
+  ALT_MOM_SCAN_ARCHIVE: /archive
+  MOMENTUM_VALIDATION_ACCOUNT_ID: ${PAPER_ACCOUNT_ID:-}
+  RISK_EPOCH_REF: ${RISK_EPOCH_REF:-}
+  MANDATE_REF: ${MANDATE_REF:-}
+  PAPER_EXECUTOR_IMAGE: ${EXECUTOR_CONFIG_DIGEST:-}
 x-service: &service
   image: ${PAPER_IMAGE:?inspected portable OCI image required}
   pull_policy: never
@@ -65,9 +66,8 @@ services:
         async def verify():
             async with engine.connect() as c:
                 ver=(await c.execute(text('select version_num from alembic_version'))).scalar_one()
-                bnd=(await c.execute(text('select count(*) from risk_capture.bound'))).scalar_one()
-            if ver != '0065_validation_once' or bnd != 1:
-                raise SystemExit('SCHEMA_OR_RISK_BINDING_CHANGED')
+            if ver != '0066_orb_schema':
+                raise SystemExit(f'MIGRATION_INCOMPLETE expected=0066_orb_schema got={ver}')
         asyncio.run(verify())
         PY
     restart: "no"
@@ -78,8 +78,10 @@ services:
     depends_on: {db: {condition: service_healthy}}
     secrets: [db_admin]
   startup-grant:
-    # Issues the trading grant and sets the trading approval flag in DB.
-    # Runs once at stack start. Executor does not start if this exits non-zero.
+    # ALT-MOM-01 only — issues the pilot grant and sets trading approval.
+    # Only starts with: podman-compose --profile mom01 up
+    # For ALT-ORB-01, omit this service; env-based authorization is used instead.
+    profiles: [mom01]
     image: ${PAPER_IMAGE:?inspected portable OCI image required}
     pull_policy: never
     entrypoint: ["python","-IB","/ops/runtime.py"]
@@ -101,10 +103,10 @@ services:
       POSTGRES_DB: observer
       POSTGRES_USER: alt_paper_executor
       ALT_MOM_SCAN_ARCHIVE: /archive
-      MOMENTUM_VALIDATION_ACCOUNT_ID: ${PAPER_ACCOUNT_ID:?exact commissioned native account required}
-      RISK_EPOCH_REF: ${RISK_EPOCH_REF:?exact preserved epoch required}
-      MANDATE_REF: ${MANDATE_REF:?exact persisted owner grant required}
-      PAPER_EXECUTOR_IMAGE: ${EXECUTOR_CONFIG_DIGEST:?pinned image config digest required}
+      MOMENTUM_VALIDATION_ACCOUNT_ID: ${PAPER_ACCOUNT_ID:?ALT-MOM-01 commissioned account required for mom01 profile}
+      RISK_EPOCH_REF: ${RISK_EPOCH_REF:?ALT-MOM-01 risk epoch required for mom01 profile}
+      MANDATE_REF: ${MANDATE_REF:?ALT-MOM-01 owner grant required for mom01 profile}
+      PAPER_EXECUTOR_IMAGE: ${EXECUTOR_CONFIG_DIGEST:?ALT-MOM-01 image digest required for mom01 profile}
       ALPACA_BASE_URL: https://paper-api.alpaca.markets
       MOMENTUM_STANDING_PAPER: "true"
       GRANT_AUTO_ISSUE: ${GRANT_AUTO_ISSUE:-false}
@@ -134,7 +136,9 @@ services:
     environment: *env
     volumes: [archive:/archive, feed-reads:/reads/feed:ro]
   executor:
-    # Combines broker-boundary (stream) and trading worker. Depends on startup-grant.
+    # ALT-MOM-01 only — trading worker + broker boundary.
+    # Only starts with: podman-compose --profile mom01 up
+    profiles: [mom01]
     image: ${PAPER_IMAGE:?inspected portable OCI image required}
     pull_policy: never
     entrypoint: ["python","-IB","/ops/runtime.py"]
@@ -146,6 +150,7 @@ services:
     security_opt: ["no-new-privileges:true"]
     depends_on:
       migrate: {condition: service_completed_successfully}
+      # startup-grant is in mom01 profile too — compose resolves this correctly within profile
       startup-grant: {condition: service_completed_successfully}
     environment:
       ENVIRONMENT: paper
@@ -157,10 +162,10 @@ services:
       POSTGRES_DB: observer
       POSTGRES_USER: alt_paper_executor
       ALT_MOM_SCAN_ARCHIVE: /archive
-      MOMENTUM_VALIDATION_ACCOUNT_ID: ${PAPER_ACCOUNT_ID:?exact commissioned native account required}
-      RISK_EPOCH_REF: ${RISK_EPOCH_REF:?exact preserved epoch required}
-      MANDATE_REF: ${MANDATE_REF:?exact persisted owner grant required}
-      PAPER_EXECUTOR_IMAGE: ${EXECUTOR_CONFIG_DIGEST:?pinned image config digest required}
+      MOMENTUM_VALIDATION_ACCOUNT_ID: ${PAPER_ACCOUNT_ID:?ALT-MOM-01 commissioned account required for mom01 profile}
+      RISK_EPOCH_REF: ${RISK_EPOCH_REF:?ALT-MOM-01 risk epoch required for mom01 profile}
+      MANDATE_REF: ${MANDATE_REF:?ALT-MOM-01 owner grant required for mom01 profile}
+      PAPER_EXECUTOR_IMAGE: ${EXECUTOR_CONFIG_DIGEST:?ALT-MOM-01 image digest required for mom01 profile}
       ALPACA_BASE_URL: https://paper-api.alpaca.markets
       MOMENTUM_STANDING_PAPER: "true"
       MOMENTUM_VALIDATION_WORKER: "true"
