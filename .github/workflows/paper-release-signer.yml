@@ -25,13 +25,36 @@ jobs:
       - name: Build and qualify Paper artifact with disposable services only
         run: |
           set -eu
-          docker build -t paper-artifact .
-          docker run --rm --network host -v "$PWD/tests:/app/tests:ro" \
+          # Build from Containerfile.paper — the multi-role paper trading image.
+          # This uses a SHA256-pinned base and bakes in ops/portable/runtime.py.
+          docker build -f Containerfile.paper -t paper-artifact .
+
+          # Containerfile.paper sets ENTRYPOINT ["python","-IB","/ops/runtime.py"].
+          # Override it with --entrypoint sh so the CI commands run directly.
+
+          # Run the full test suite inside the container.
+          docker run --rm --network host --entrypoint sh \
+            -v "$PWD/tests:/app/tests:ro" \
             -e TEST_DATABASE_URL=postgresql+asyncpg://postgres:fixture@127.0.0.1/release_test \
-            paper-artifact sh -ec 'pip install --quiet -e ".[dev,research]" && python -m pytest -q'
-          docker run --rm --network host \
+            paper-artifact \
+            -ec 'pip install --quiet ".[dev,research]" && python -m pytest -q'
+
+          # Apply migrations to the disposable postgres service.
+          docker run --rm --network host --entrypoint sh \
             -e DATABASE_URL=postgresql+asyncpg://postgres:fixture@127.0.0.1/release_test \
-            paper-artifact alembic upgrade head
+            paper-artifact \
+            -ec 'alembic upgrade head'
+
+          # Verify the api role starts and responds to the health endpoint.
+          docker run -d --network host --name paper-release-verify \
+            -e ENVIRONMENT=paper -e TRADING_MODE=PAPER -e BOT_MODE=DISABLED \
+            -e INSTALLATION_ID=release-verify -e OWNER_SUBJECT=release-owner \
+            -e DATABASE_URL=postgresql+asyncpg://postgres:fixture@127.0.0.1/release_test \
+            paper-artifact api
+          sleep 10
+          curl --connect-timeout 2 --max-time 5 -fsS http://127.0.0.1:8000/api/v1/health | \
+            jq -e '.status == "UP"'
+          docker stop paper-release-verify || true
       - id: publish
         env:
           GH_TOKEN: ${{ github.token }}
