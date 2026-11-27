@@ -2,9 +2,18 @@
 
 from typing import Literal
 
+from app.research import alt_mom as _alt_mom
+from app.services import ranked_opening as _ranked
 from app.services import session_scan
+from app.services import strategy_execution_policy as _execution_policy
+from app.services.bracket_certification import STANDING as _STANDING_BRACKET
+from app.services.momentum_lifecycle import next_step as _next_step
 
 Horizon = Literal["DAY", "WEEK", "MONTH"]
+
+# Proof mechanism identifier stored in standing_grant.policy()["mechanical"].
+# Defined here so the execution registry is self-contained.
+_PROOF_AAPL_ONE_SHARE = "AAPL_ONE_SHARE_PRIOR_CLOSE_ATR_V1"
 
 
 def versions():
@@ -38,6 +47,39 @@ def registry() -> dict[str, object]:
     requires a separately issued grant that names the same version explicitly.
     """
     return {v["version"]: session_scan.scan for v in versions()}
+
+
+def execution_registry() -> dict[str, dict]:
+    """Internal registry: version string → execution policy metadata.
+
+    Maps each strategy version to the execution profile it uses.
+    Being registered here enables execution routing (dispatch_fence checks
+    grant.policy["version"] against this; standing_swing routes by bracket_profile).
+
+    Being registered does NOT grant execution authority — that still requires a
+    separately issued grant naming the same version explicitly.
+
+    Keys per entry:
+      bracket_profile  — value used in grant.policy["swingProcedure"] and
+                         position.terms["plan"]["groupMode"]
+      grant_version    — the exact version string dispatch_fence verifies in
+                         grant.policy["version"]
+      proof_mechanism  — the mechanical receipt proof type required before entry
+                         (None = no proof required for this strategy)
+    """
+    return {
+        session_scan.MOMENTUM: {
+            "bracket_profile": _STANDING_BRACKET,       # "ALT_MOM_STANDING_RANKED_BRACKET_V1"
+            "grant_version": session_scan.MOMENTUM,     # "ALT-MOM-01.1.0.0"
+            "proof_mechanism": _PROOF_AAPL_ONE_SHARE,   # "AAPL_ONE_SHARE_PRIOR_CLOSE_ATR_V1"
+            "execution_policy": _execution_policy,      # bounded_entry, size_limits, decide_exit
+            "scan_fn": _alt_mom.scan,                   # re-runs scan for execution verification
+            "allocate_fn": _alt_mom.allocate,           # computes position allocations from quotes
+            "archive_fn": _ranked.archive,              # loads the dated scan archive for this strategy
+            "cancel_window": (10, 0),                   # (hour, minute) ET to cancel unfilled entry
+            "lifecycle_fn": _next_step,                 # position state machine (ENTRY→OCO→CLOSED)
+        },
+    }
 
 
 def discover(horizon: Horizon | None):

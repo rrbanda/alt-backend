@@ -100,8 +100,8 @@ def order_identity(rows):
     )
 
 
-def bounded(b, batch, quotes, book, now, *, charge_fees_to_risk=False):
-    scan = m.scan(batch)
+def bounded(b, batch, quotes, book, now, *, charge_fees_to_risk=False, scan_fn=None, allocate_fn=None):
+    scan = (scan_fn or m.scan)(batch)
     if (
         scan["sourceDigest"] != b["source"]
         or scan["configDigest"] != b["config"]
@@ -131,7 +131,7 @@ def bounded(b, batch, quotes, book, now, *, charge_fees_to_risk=False):
             )
         )
         subset = tuple(q for q in quotes if q.assetId == r["asset"])
-        out = m.allocate(
+        out = (allocate_fn or m.allocate)(
             batch,
             at,
             subset,

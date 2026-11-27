@@ -25,6 +25,7 @@ from app.services import auto_ranked_pilot as pilot
 from app.services import free_paper
 from app.services import standing_grant as grant
 from app.services import standing_swing as swing
+from app.services import strategy_catalog as catalog
 from app.services.momentum_pnl import settlement
 from app.services.sleeve_reservations import reservation_breakdown
 from app.services.validation_book import account_sample
@@ -464,7 +465,9 @@ async def portfolio(db, desk, native, proof, snap, base, *, free=False, isolated
             select(Position).where(
                 Position.scope == scope,
                 Position.account_id == desk,
-                Position.terms["plan"]["groupMode"].as_string() == swing.STANDING,
+                Position.terms["plan"]["groupMode"].as_string().in_(
+                    [v["bracket_profile"] for v in catalog.execution_registry().values()]
+                ),
             )
         )
     ).all()

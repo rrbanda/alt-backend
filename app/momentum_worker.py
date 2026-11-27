@@ -20,6 +20,7 @@ from app.models.momentum_worker import MomentumWrite as Write
 from app.research import alt_mom as m
 from app.research.decisions import digest
 from app.services import bracket_certification as cert
+from app.services import strategy_catalog as catalog
 from app.services.momentum_incident import latch
 from app.services.momentum_lifecycle import next_step
 from app.services.ticket_service import locked_gate
@@ -65,7 +66,9 @@ async def cycle(
         row = await db.get(Position, ident)
         if not row or row.scope != settings.gate_scope or row.state == "ENTRY_SKIPPED":
             return
-        if row.terms["plan"]["groupMode"] != cert.STANDING:
+        if row.terms["plan"]["groupMode"] not in {
+            v["bracket_profile"] for v in catalog.execution_registry().values()
+        }:
             raise ValueError("STANDING_RANKED_AUTHORITY_REQUIRED")
         if row.state == "CLOSED":
             from app.services.momentum_pnl import reconcile_closed
@@ -75,7 +78,9 @@ async def cycle(
                 await reconcile_closed(ledger, closed)
             return
         p = decode(row.terms["plan"])
-        standing = p["groupMode"] == cert.STANDING
+        standing = p["groupMode"] in {
+            v["bracket_profile"] for v in catalog.execution_registry().values()
+        }
         if standing:
             from app.services import standing_swing
 
@@ -141,7 +146,10 @@ async def cycle(
                     book["earningsDue"] = earnings_due(p["symbol"], now, entry=not claims)
                 except ValueError:
                     book["earningsUnknown"] = True
-            return next_step(p, book, claims, clock()), book
+            _lifecycle = catalog.execution_registry().get(
+                p.get("version"), {}
+            ).get("lifecycle_fn", next_step)
+            return _lifecycle(p, book, claims, clock()), book
 
         (state, cmd), book = await inspect(seen)
         claim_book = (
@@ -381,7 +389,9 @@ async def cycle(
                 )
             ):
                 raise ValueError("PILOT_FRESH_HANDOFF_BOOK_REQUIRED")
-            if next_step(p, fresh, seen, clock())[1] != cmd:
+            if catalog.execution_registry().get(p.get("version"), {}).get(
+                "lifecycle_fn", next_step
+            )(p, fresh, seen, clock())[1] != cmd:
                 raise ValueError("MOM_WINDOW_ENDED")
             if "streamGeneration" in fresh:
                 from app.brokers.momentum_updates import updates
