@@ -26,6 +26,33 @@ def call(*argv):
     return p.stdout.strip()
 
 
+def verify_running(rows, arch):
+    """Engine inspection of actual container IDs, not tags or Compose intent."""
+    if not rows:
+        raise SystemExit("NO_RUNNING_CONTAINER")
+    for name, image, manifest, state in rows:
+        if (
+            "sha256:" + image.removeprefix("sha256:") != PLATFORMS[arch]
+            or manifest != MANIFESTS[arch]
+            or state != "running"
+        ):
+            raise SystemExit("RUNNING_IMAGE_OR_STATE_CHANGED: " + name)
+
+
+def verify_services(c):
+    arch = call("podman", "info", "--format", "{{.Host.Arch}}")
+    rows = []
+    for name in ("api", "capture", "scanner", "observer", "supervisor", "executor"):
+        ids = call(*c, "ps", "-q", name).split()
+        if len(ids) != 1:
+            raise SystemExit("EXACTLY_ONE_CONTAINER_REQUIRED: " + name)
+        info = call(
+            "podman", "inspect", ids[0], "--format", "{{.Image}} {{.ImageDigest}} {{.State.Status}}"
+        ).split()
+        rows.append((name, *info))
+    verify_running(rows, arch)
+
+
 def check(c):
     cfg = json.loads(call(*c, "config", "--format", "json"))
     services = cfg["services"]
@@ -83,9 +110,28 @@ def check(c):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("action", choices=("check", "up", "status"))
-    p.add_argument("--env-file", type=Path, required=True)
+    p.add_argument("action", choices=("check", "up", "status", "verify-observer"))
+    p.add_argument("--env-file", type=Path)
+    p.add_argument("--imagestore", type=Path, help="Qualification observer inspection only")
     a = p.parse_args()
+    if a.action == "verify-observer":
+        engine = ["podman"] + (["--imagestore", str(a.imagestore)] if a.imagestore else [])
+        arch = call(*engine, "info", "--format", "{{.Host.Arch}}")
+        rows = []
+        for name in ("alt-qual-exact-observer", "alt-qual-exact-boundary"):
+            values = call(
+                *engine,
+                "inspect",
+                name,
+                "--format",
+                "{{.Image}} {{.ImageDigest}} {{.State.Status}}",
+            ).split()
+            rows.append((name, *values))
+        verify_running(rows, arch)
+        print(json.dumps(rows))
+        return
+    if not a.env_file or a.imagestore:
+        p.error("Production commands require --env-file and the configured engine")
     if a.env_file.stat().st_mode & 0o077:
         raise SystemExit("PRIVATE_ENV_FILE_REQUIRED")
     c = (
@@ -100,12 +146,14 @@ def main():
     )
     if a.action == "status":
         print(call(*c, "ps", "-a"))
+        verify_services(c)
         return
     check(c)
     if a.action == "up":
         print(
             call(*c, "up", "--pull", "never", "--no-build", "-d", "--wait", "--wait-timeout", "90")
         )
+        verify_services(c)
 
 
 if __name__ == "__main__":
