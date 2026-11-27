@@ -292,10 +292,12 @@ async def issue_startup_grant():
     user = User(id=s.OWNER_SUBJECT, email=None, scope=scope)
 
     if s.GRANT_FREE_PAPER:
-        # Admin + free_paper path: grant uses riskPolicy=free_paper.VERSION so that
-        # commitments() skips the cost-statement file requirement. The DB session must
-        # be opened as alt_paper_control — a separate restricted role that passes
-        # require_control_login(). Its SCRAM password comes from /run/secrets/control_db.
+        # Ranked-pilot free-paper path: same limits as the production ranked pilot
+        # (1 slot, $10 risk, 1 share, AAPL reserve pinned) but no cost-statement file
+        # required. Policy is built from the live epoch generation and in-flight AAPL
+        # historical reservation so it is compatible with the existing commissioned desk.
+        # The DB session must be opened as alt_paper_control — require_control_login()
+        # enforces this. Its SCRAM password comes from /run/secrets/control_db.
         control_pass_path = Path("/run/secrets/control_db")
         if not control_pass_path.is_file():
             raise ValueError("CONTROL_DB_SECRET_REQUIRED_FOR_GRANT_FREE_PAPER")
@@ -303,9 +305,19 @@ async def issue_startup_grant():
         if not control_pass:
             raise ValueError("CONTROL_DB_SECRET_EMPTY")
 
+        # Read epoch generation and AAPL historical reservation from the existing desk.
+        from app.services.auto_ranked_pilot import original_hold
+        async with sessions() as db:
+            epoch_gen = await db.scalar(
+                text("select generation from paper_validation_epochs where scope=:s"),
+                {"s": scope},
+            )
+            if epoch_gen is None:
+                raise ValueError("PILOT_EPOCH_NOT_COMMISSIONED — provision the epoch before startup-grant")
+            reservation = await original_hold(db, scope, desk, native)
+
         from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
         from sqlalchemy.engine import URL as SAURL
-        from sqlalchemy.orm import sessionmaker
 
         control_url = SAURL.create(
             "postgresql+asyncpg",
@@ -320,7 +332,13 @@ async def issue_startup_grant():
             from sqlalchemy.ext.asyncio import async_sessionmaker as _asm
             control_sessions = _asm(control_engine, expire_on_commit=False, class_=AsyncSession)
             body = grant_svc.policy(
-                scope, desk, native, now, swing=True, market=False, admin=True, free=True
+                scope, desk, native, now,
+                swing=True, market=False, admin=True, free=True,
+                ranked_pilot=True,
+                pilot_epoch=epoch_gen,
+                historical_reservation=reservation,
+                activation_window=("infinity", s.PAPER_EXECUTOR_IMAGE),
+                local_pilot=True,
             )
             ref = digest(body)
             async with control_sessions.begin() as db:
@@ -331,7 +349,7 @@ async def issue_startup_grant():
                 )
         finally:
             await control_engine.dispose()
-        print(f"STARTUP_GRANT_ISSUED (free_paper) id={ref[:16]}…", flush=True)
+        print(f"STARTUP_GRANT_ISSUED (free_paper ranked_pilot) id={ref[:16]}…", flush=True)
     else:
         # OWNER_CLI_UNTIL_DISABLED path: standard underwriting, no cost-statement bypass.
         # Requires PAPER_CLI_UNTIL_DISABLED=true and PAPER_CLI_OWNER_VERIFIER to be set.
