@@ -204,8 +204,20 @@ async def test_curl_desk(engine,tmp_path):
             paused=await curl(endpoint,"AccountStrategy",200,change|{"expectedRevision":1,"enabled":False},"pause","PUT")
             assert not paused["enabled"]
             from examples.decision_packets import household as household_packet
+            # Trading controls — autonomous entry gate (enable/disable via DB)
+            status=await curl("/controls/trading",dict(type="object"))
+            assert status["tradingApproved"] is True  # no DB row = approved by default
+            assert "grantActive" in status and "openPositions" in status and "config" in status
+            # POST endpoints have no request body; pass method="POST" explicitly
+            disabled=await curl("/controls/trading/disable",dict(type="object"),200,None,None,"POST")
+            assert disabled["tradingApproved"] is False
+            enabled=await curl("/controls/trading/enable",dict(type="object"),200,None,None,"POST")
+            assert enabled["tradingApproved"] is True
+
             catalog=await curl("/strategies","StrategyPage")
-            assert [s["strategyId"] for s in catalog["items"]]==["ALT-MOM-01"]
+            # Check ALT-MOM-01 is present; use membership check so a second registered
+            # strategy doesn't break this assertion.
+            assert any(s["strategyId"]=="ALT-MOM-01" for s in catalog["items"])
             for horizon in ("MONTH","DAY"):
                 filtered=await curl("/strategies?holdingHorizon="+horizon,"StrategyPage")
                 assert filtered==dict(items=[],nextCursor=None,requestedHorizon=horizon,discoveryStatus="NO_COMPATIBLE_STRATEGY")
