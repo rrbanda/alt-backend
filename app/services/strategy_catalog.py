@@ -52,7 +52,7 @@ def versions():
             version=session_scan.ORB,
             scheduledSelection=False,  # continuous intraday; not an after-close scan
             name="ALT-ORB-01 · Opening range breakout",
-            status="PAPER_ONLY",
+            status="PAPER_ELIGIBLE",
             evidenceId=None,
             profile=dict(
                 holdingHorizon="DAY",

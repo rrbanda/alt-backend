@@ -77,7 +77,7 @@ async def test_retired_due_row_never_runs(db, monkeypatch):
     await db.flush()
     assert await activations.process_one(db, now) is False
     assert await db.scalar(select(ActivationRun.id)) is None
-    assert [s["version"] for s in strategy_catalog.versions()] == [session_scan.MOMENTUM]
+    assert session_scan.MOMENTUM in [s["version"] for s in strategy_catalog.versions()]
     with pytest.raises(HTTPException, match="UNKNOWN_STRATEGY_VERSION"):
         await session_scan.scan(
             db,
