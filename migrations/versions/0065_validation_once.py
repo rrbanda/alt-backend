@@ -2,8 +2,8 @@
 
 from alembic import op
 
-revision = "0064_validation_once"
-down_revision = "0063_protected_legacy"
+revision = "0065_validation_once"
+down_revision = "0064_trading_approval"
 
 RANKED_END = "AND p.terms->'plan'->>'groupMode'='ALT_MOM_STANDING_RANKED_BRACKET_V1'"
 VALIDATION_STOP = """ UNION ALL SELECT (r.body->>'epoch')::bigint
