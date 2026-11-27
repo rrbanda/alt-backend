@@ -21,6 +21,7 @@ from app.research import alt_mom as m
 from app.research.decisions import digest
 from app.services import bracket_certification as cert
 from app.services import strategy_catalog as catalog
+from app.services.strategy_catalog import EXECUTION_GATE_MODES
 from app.services.momentum_incident import latch
 from app.services.momentum_lifecycle import next_step
 from app.services.ticket_service import locked_gate
@@ -303,7 +304,7 @@ async def cycle(
                 return
             if not cmd:
                 return
-            if p["groupMode"] == cert.EXECUTION and gate != "OPEN":
+            if p["groupMode"] in EXECUTION_GATE_MODES and gate != "OPEN":
                 return
             if (not standing and cmd["kind"] == "ENTRY" and gate != "OPEN") or not await allowed(
                 db, current, cmd["kind"], claim_book
@@ -379,7 +380,7 @@ async def cycle(
                     await history(db, ident) != seen | {cmd["id"]: durable}
                     or not await allowed(db, current, cmd["kind"], final_book)
                     or (not standing and cmd["kind"] == "ENTRY" and gate != "OPEN")
-                    or (p["groupMode"] == cert.EXECUTION and gate != "OPEN")
+                    or (p["groupMode"] in EXECUTION_GATE_MODES and gate != "OPEN")
                 ):
                     raise ValueError("MOM_PREWRITE_AUTHORITY_CHANGED")
             # Reject a cutoff crossed while the DB authorization check ran.

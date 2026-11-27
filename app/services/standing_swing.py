@@ -649,6 +649,7 @@ async def opening(
         )
         body = b | dict(
             profile=_exec_bracket,
+            opening_profile=_exec_reg.get("opening_profile", ranked.PROFILE),
             standingGrant=g["id"],
             **{proof_key: proof},
             owner=settings.OWNER_SUBJECT,
