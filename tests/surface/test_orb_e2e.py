@@ -21,8 +21,34 @@ import pytest_asyncio
 from sqlalchemy import text
 
 ET = ZoneInfo("America/New_York")
-_HAS_DB = bool(os.environ.get("TEST_DATABASE_URL"))
-_SKIP_NO_DB = pytest.mark.skipif(not _HAS_DB, reason="requires TEST_DATABASE_URL")
+def _check_orb_db() -> bool:
+    """Return True only if TEST_DATABASE_URL is set AND the orb_sessions table exists.
+
+    The signer CI sets TEST_DATABASE_URL with a postgres:fixture DB that does not
+    have the app's 'alt' role or the ORB schema. We skip gracefully in that case.
+    """
+    url = os.environ.get("TEST_DATABASE_URL", "")
+    if not url:
+        return False
+    try:
+        import asyncio as _aio
+        from sqlalchemy.ext.asyncio import create_async_engine
+        async def _probe():
+            engine = create_async_engine(url, pool_pre_ping=True, pool_size=1)
+            try:
+                async with engine.connect() as conn:
+                    await conn.execute(text("SELECT 1 FROM orb_sessions LIMIT 0"))
+                return True
+            except Exception:
+                return False
+            finally:
+                await engine.dispose()
+        return _aio.run(_probe())
+    except Exception:
+        return False
+
+_HAS_DB = _check_orb_db()
+_SKIP_NO_DB = pytest.mark.skipif(not _HAS_DB, reason="requires TEST_DATABASE_URL with orb_sessions table")
 
 # ---------------------------------------------------------------------------
 # Simulated broker — deterministic fake Alpaca REST responses
