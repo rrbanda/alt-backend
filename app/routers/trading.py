@@ -9,7 +9,7 @@ from app.config import settings
 from app.database import get_db
 from app.models.strategy import DeskScan, ScanRun, Signal, Strategy
 from app.services import session_scan as scanner
-from app.services import activations
+from app.services import activations, strategy_catalog as catalog
 from app.services.account_service import require_account
 from app.services.desk_commands import IntentKey, run_command
 from app.services import ranked_opening as ranked
@@ -68,7 +68,7 @@ async def set_strategy(
     user: User = Depends(require_auth),
     db: AsyncSession = Depends(get_db),
 ):
-    if body.enabled and body.strategyVersion != scanner.MOMENTUM:
+    if body.enabled and body.strategyVersion not in catalog.registry():
         raise HTTPException(409, {"error": "STRATEGY_RETIRED"})
     return await run_command(
         db,
