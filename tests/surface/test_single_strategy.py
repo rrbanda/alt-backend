@@ -201,6 +201,10 @@ def test_execution_registry_metadata():
     assert entry["archive_fn"] is _archive
     assert callable(entry["archive_fn"])
 
+    # opening_profile is the canonical signing namespace for RankedOpenings
+    from app.services.ranked_opening import PROFILE as _PROFILE
+    assert entry["opening_profile"] == _PROFILE
+
     # cancel_window is (hour, minute) ET for canceling an unfilled entry
     h, m_val = entry["cancel_window"]
     assert isinstance(h, int) and isinstance(m_val, int)
@@ -214,6 +218,13 @@ def test_execution_registry_metadata():
     # Unregistered versions are not in the registry
     assert "ALT-MOM-02.1.0.0" not in reg
     assert "STRAT-002-SEC-EPS-YOY.basic-iex-v1" not in reg
+
+    # EXECUTION_GATE_MODES names legacy brackets that need the gate (not registered strategies)
+    from app.services.strategy_catalog import EXECUTION_GATE_MODES
+    from app.services.bracket_certification import EXECUTION as _EXECUTION, STANDING as _STANDING
+    assert _EXECUTION in EXECUTION_GATE_MODES       # legacy EXECUTION requires gate
+    assert _STANDING not in EXECUTION_GATE_MODES    # registered strategies use permitted() instead
+    assert "NATIVE_BRACKET_V1" not in EXECUTION_GATE_MODES  # intentionally excluded
 
 
 # ---------------------------------------------------------------------------

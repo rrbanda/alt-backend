@@ -6,6 +6,7 @@ from app.research import alt_mom as _alt_mom
 from app.services import ranked_opening as _ranked
 from app.services import session_scan
 from app.services import strategy_execution_policy as _execution_policy
+from app.services.bracket_certification import EXECUTION as _EXECUTION_BRACKET
 from app.services.bracket_certification import STANDING as _STANDING_BRACKET
 from app.services.momentum_lifecycle import next_step as _next_step
 
@@ -14,6 +15,11 @@ Horizon = Literal["DAY", "WEEK", "MONTH"]
 # Proof mechanism identifier stored in standing_grant.policy()["mechanical"].
 # Defined here so the execution registry is self-contained.
 _PROOF_AAPL_ONE_SHARE = "AAPL_ONE_SHARE_PRIOR_CLOSE_ATR_V1"
+
+# Legacy bracket modes that require the trading gate to be OPEN before dispatch.
+# Registered strategies use permitted() for authorization instead of this gate.
+# NATIVE_BRACKET_V1 is intentionally excluded — it has independent gate logic.
+EXECUTION_GATE_MODES: frozenset[str] = frozenset({_EXECUTION_BRACKET})
 
 
 def versions():
@@ -78,6 +84,7 @@ def execution_registry() -> dict[str, dict]:
             "archive_fn": _ranked.archive,              # loads the dated scan archive for this strategy
             "cancel_window": (10, 0),                   # (hour, minute) ET to cancel unfilled entry
             "lifecycle_fn": _next_step,                 # position state machine (ENTRY→OCO→CLOSED)
+            "opening_profile": _ranked.PROFILE,         # canonical signing namespace for RankedOpenings
         },
     }
 

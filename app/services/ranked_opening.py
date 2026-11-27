@@ -62,7 +62,10 @@ def archive(day, *, complete=False):
 
 
 def canonical(b):
-    return rfc8785.dumps([PROFILE, b])
+    # Use the strategy's registered opening_profile as the signing namespace.
+    # Bodies created before this field existed fall back to PROFILE (same value
+    # for ALT-MOM-01), so existing canonical bytes are unchanged.
+    return rfc8785.dumps([b.get("opening_profile", PROFILE), b])
 
 
 
