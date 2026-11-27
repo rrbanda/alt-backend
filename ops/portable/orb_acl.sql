@@ -22,7 +22,8 @@ GRANT USAGE ON SEQUENCE
     public.orb_volume_baseline_id_seq
     TO alt_paper_executor;
 
--- Read-only access for the API and scanner roles (observability only)
+-- Read-only access for the API role (observability only).
+-- alt_paper_scanner is optional — grant only if the role exists on this deployment.
 GRANT SELECT ON
     public.orb_sessions,
     public.orb_universe,
@@ -30,4 +31,11 @@ GRANT SELECT ON
     public.orb_signals,
     public.orb_positions,
     public.orb_reservations
-    TO alt_paper_reader, alt_paper_scanner;
+    TO alt_paper_reader;
+
+DO $$ BEGIN
+  IF EXISTS (SELECT FROM pg_roles WHERE rolname='alt_paper_scanner') THEN
+    GRANT SELECT ON public.orb_sessions, public.orb_universe, public.orb_opening_ranges,
+        public.orb_signals, public.orb_positions, public.orb_reservations TO alt_paper_scanner;
+  END IF;
+END $$;
