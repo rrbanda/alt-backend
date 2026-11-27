@@ -134,6 +134,13 @@ class FakeHttpxClient:
     async def get(self, url: str, **kwargs) -> FakeResponse:
         if "/v2/account" in url:
             return FakeResponse(200, self._broker.get_account())
+        if "orders:by_client_order_id" in url:
+            # reconcile_position() uses this endpoint to look up orders by client_order_id
+            cid = (kwargs.get("params") or {}).get("client_order_id", "")
+            order = self._broker.get_order(cid)
+            if order:
+                return FakeResponse(200, order)
+            return FakeResponse(404, {"message": "order not found by client_order_id"})
         if "/v2/orders/" in url:
             oid = url.split("/v2/orders/")[-1].split("?")[0]
             order = self._broker.get_order(oid)
@@ -384,6 +391,23 @@ def test_restart_recovery_creates_stream():
 # DB integration tests  (require TEST_DATABASE_URL)
 # ---------------------------------------------------------------------------
 
+@pytest.fixture(autouse=True)
+def patch_orb_sessions(request, engine, monkeypatch):
+    """Patch app.orb_worker._sessions to use the test database for all DB tests.
+
+    Without this, process_breakout_signal() and other worker functions that use
+    `async with _sessions.begin()` would connect to the production database
+    instead of the isolated test database.
+    """
+    if not _HAS_DB:
+        return  # skip patch when tests are skipped
+    if "db" not in request.fixturenames:
+        return  # only patch when the test uses the db fixture
+    from sqlalchemy.ext.asyncio import async_sessionmaker, AsyncSession
+    factory = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
+    monkeypatch.setattr("app.orb_worker._sessions", factory)
+
+
 @_SKIP_NO_DB
 @pytest.mark.asyncio
 async def test_step1_or_finalization_produces_candidates(db):
@@ -471,7 +495,7 @@ async def test_step2_breakout_persisted_in_fk_order(db, monkeypatch):
         w._resolved_feed     = "iex"
 
         trigger_time = datetime.now(UTC)
-        session_close = datetime.combine(today, time(16, 0), ET).astimezone(UTC)
+        session_close = datetime.now(UTC) + timedelta(hours=4)  # future close for test
         finalized_at  = trigger_time - timedelta(minutes=10)
 
         account = {"equity": Decimal("25000"), "cash": Decimal("25000")}
@@ -567,14 +591,26 @@ async def test_step3_complete_fill_produces_stop(db, monkeypatch):
             VALUES ('res-DDDD', :sid, 'paper:local-strategy-shadow', 'test-paper-acct',
                     'DDDD', '10105.00', '20.00', '10105.00', :pid, 'PENDING')
         """), {"sid": sid, "pid": position_id})
+        # reconcile_position() reads orb_commands to discover broker orders.
+        # The command id IS the client_order_id used when submitting to the broker.
+        await db.execute(text("""
+            INSERT INTO orb_commands (id, position_id, command_type, payload, submitted_at)
+            VALUES (:cid, :pid, 'ENTRY', :payload, now())
+        """), {"cid": position_id, "pid": position_id,
+               "payload": json.dumps({"symbol": "DDDD", "qty": 100,
+                                      "client_order_id": position_id})})
     await db.commit()
 
-    # Register in fake broker so order GET returns filled data
-    broker.orders[broker_oid] = {
+    # Register in fake broker so order GET returns filled data.
+    # Must be indexed by BOTH broker_oid AND position_id (client_order_id)
+    # because reconcile_position() fetches via GET /orders:by_client_order_id.
+    _order_data = {
         "id": broker_oid, "client_order_id": position_id,
         "symbol": "DDDD", "qty": "100", "side": "buy", "type": "limit",
         "status": "filled", "filled_qty": "100", "filled_avg_price": "101.05",
     }
+    broker.orders[broker_oid] = _order_data
+    broker.orders[position_id] = _order_data  # client_order_id lookup
 
     old_positions = w._active_positions.copy()
     try:
@@ -588,6 +624,11 @@ async def test_step3_complete_fill_produces_stop(db, monkeypatch):
             {"order": {"id": broker_oid}, "qty": "60", "price": "101.05"},
             client,
         )
+        # handle_fill creates asyncio.create_task(reconcile_position(...))
+        # Yield control enough times for the background task to complete
+        import asyncio as _aio
+        for _ in range(20):
+            await _aio.sleep(0.05)
     finally:
         w._active_positions = old_positions
 
@@ -622,7 +663,7 @@ async def test_step4_duplicate_signal_rejected(db, monkeypatch):
 
     candidate = _make_candidate("EEEE")
     trigger_time  = datetime.now(UTC)
-    session_close = datetime.combine(today, time(16, 0), ET).astimezone(UTC)
+    session_close = datetime.now(UTC) + timedelta(hours=4)  # future close for test
     finalized_at  = trigger_time - timedelta(minutes=10)
     account = {"equity": Decimal("25000"), "cash": Decimal("25000")}
 
@@ -686,11 +727,13 @@ async def test_step5_reservation_state_machine(db, monkeypatch):
     sig_id = "sig-" + "1" * 60
     pos_id = "pos-" + "1" * 28
     broker_oid = "fake-oid-fill-test"
-    broker.orders[broker_oid] = {
+    _o = {
         "id": broker_oid, "client_order_id": pos_id,
         "symbol": "FFFF", "qty": "50", "side": "buy", "type": "limit",
         "status": "filled", "filled_qty": "50", "filled_avg_price": "101.05",
     }
+    broker.orders[broker_oid] = _o
+    broker.orders[pos_id] = _o  # also index by client_order_id
 
     async with db.begin_nested():
         await db.execute(text("""
@@ -713,6 +756,13 @@ async def test_step5_reservation_state_machine(db, monkeypatch):
             VALUES ('res-FFFF', :sid, 'paper:local-strategy-shadow', 'test-paper-acct',
                     'FFFF', '5052.50', '10.00', '5052.50', :pid, 'PENDING')
         """), {"sid": sid, "pid": pos_id})
+        # ENTRY command: id = client_order_id used when submitting to broker
+        await db.execute(text("""
+            INSERT INTO orb_commands (id, position_id, command_type, payload, submitted_at)
+            VALUES (:cid, :pid, 'ENTRY', :payload, now())
+        """), {"cid": pos_id, "pid": pos_id,
+               "payload": json.dumps({"symbol": "FFFF", "qty": 50,
+                                      "client_order_id": pos_id})})
     await db.commit()
 
     old = w._active_positions.copy()
@@ -725,6 +775,9 @@ async def test_step5_reservation_state_machine(db, monkeypatch):
         await w.handle_fill(
             {"order": {"id": broker_oid}, "qty": "50", "price": "101.05"}, client
         )
+        import asyncio as _aio
+        for _ in range(20):
+            await _aio.sleep(0.05)
     finally:
         w._active_positions = old
 
