@@ -19,7 +19,7 @@ from jsonschema import Draft202012Validator, FormatChecker
 @pytest.mark.asyncio
 async def test_curl_desk(engine,tmp_path):
     raw = Path("contracts/openapi.yaml").read_bytes()
-    assert sha256(raw).hexdigest() == "f0b25ecf476388d1a14eb410d845556e2a8bc9416d1a30aec8ed7481c8a57539"
+    assert sha256(raw).hexdigest() == "e64faed8d53a753459ffc4bfde5f0403e6ddb50a2bcd8c214756f796cfdb8602"
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
     signer=Ed25519PrivateKey.generate()
     pk=signer.public_key().public_bytes_raw().hex()

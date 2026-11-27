@@ -2,11 +2,13 @@ openapi: 3.1.0
 info:
   title: AlphaRadar backend API
   version: 0.27.0
-  description: "WP-1 contract candidate for AR-001–007. Reads and commands below are scoped\nto the authenticated\
-    \ subject and authorized account. Mode is derived from the\ndeployment, never selected by a mutation. LIVE requires\
-    \ separately qualified\nstrategy, broker, signer and operator authorization (Q1/Q2/Q5). Examples are\nfictional.\
-    \ Only the isolated gateway can contact a broker to place an order.\n Canonical full V1 client/operator contract.\
-    \ See openapi-guide.md for boundaries, adoption and catalog migration."
+  description: "WP-1 contract candidate for AR-001–007. Reads and commands below are\
+    \ scoped\nto the authenticated subject and authorized account. Mode is derived\
+    \ from the\ndeployment, never selected by a mutation. LIVE requires separately\
+    \ qualified\nstrategy, broker, signer and operator authorization (Q1/Q2/Q5). Examples\
+    \ are\nfictional. Only the isolated gateway can contact a broker to place an order.\n\
+    \ Canonical full V1 client/operator contract. See openapi-guide.md for boundaries,\
+    \ adoption and catalog migration."
 servers:
 - url: /api/v1
 security:
@@ -30,75 +32,57 @@ paths:
   /paper-service/{view}:
     get:
       operationId: readPaperServiceView
-      tags: [Trading]
+      tags:
+      - Trading
       summary: Read one account-bound Paper view with a scoped integration key
-      security: [{PaperServiceKey: []}]
+      security:
+      - PaperServiceKey: []
       parameters:
-      - {name: view, in: path, required: true, schema: {type: string, enum: [status, positions, orders, fills, performance, reconciliation]}}
+      - name: view
+        in: path
+        required: true
+        schema:
+          type: string
+          enum:
+          - status
+          - positions
+          - orders
+          - fills
+          - performance
+          - reconciliation
       responses:
-        '200': {description: Account-scoped observation; missing realized net costs remain null., content: {application/json: {schema: {type: object, required: [account, brokerAccountSuffix, mode, view], properties: {account: {type: string}, brokerAccountSuffix: {type: string}, mode: {const: PAPER}, view: {type: string}}}}}}
-        default: {$ref: '#/components/responses/Error'}
+        '200':
+          description: Account-scoped observation; missing realized net costs remain
+            null.
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - account
+                - brokerAccountSuffix
+                - mode
+                - view
+                properties:
+                  account:
+                    type: string
+                  brokerAccountSuffix:
+                    type: string
+                  mode:
+                    const: PAPER
+                  view:
+                    type: string
+        default:
+          $ref: '#/components/responses/Error'
   /controls/standing-paper/preview:
     post:
       operationId: previewStandingPaper
-      tags: [Risk and controls]
+      tags:
+      - Risk and controls
       x-required-grant: owner
       summary: Preview the bound local Paper desk policy; no activation or reservation
-      parameters: [{$ref: '#/components/parameters/IntentKey'}]
-      requestBody: {required: true, content: {application/json: {schema: {type: object, additionalProperties: false, required: [swing, marketFallback], properties: {swing: {type: boolean}, marketFallback: {type: boolean}}}}}}
-      responses:
-        '200': {description: Server-derived expiring policy and canonical digest., content: {application/json: {schema: {type: object, required: [policy, digest, status], properties: {policy: {type: object}, digest: {$ref: '#/components/schemas/Digest'}, status: {const: PREVIEW_ONLY}}}}}}
-        default: {$ref: '#/components/responses/Error'}
-  /controls/standing-paper/enable:
-    post:
-      operationId: enableStandingPaper
-      tags: [Risk and controls]
-      x-required-grant: owner
-      summary: Confirm exact reviewed seven-day Paper terms; does not call broker order transport
-      parameters: [{$ref: '#/components/parameters/IntentKey'}]
-      requestBody: {required: true, content: {application/json: {schema: {type: object, additionalProperties: false, required: [policy, digest], properties: {policy: {type: object}, digest: {$ref: '#/components/schemas/Digest'}}}}}}
-      responses:
-        '200': {description: Committed grant identifier., content: {application/json: {schema: {type: object, required: [standingGrant], properties: {standingGrant: {$ref: '#/components/schemas/Digest'}}}}}}
-        default: {$ref: '#/components/responses/Error'}
-  /controls/standing-paper/disable:
-    post:
-      operationId: disableStandingPaper
-      tags: [Risk and controls]
-      x-required-grant: owner
-      summary: Stop new entries for an exact scoped grant while preserving attributable exit management
-      parameters: [{$ref: '#/components/parameters/IntentKey'}]
-      requestBody: {required: true, content: {application/json: {schema: {type: object, additionalProperties: false, required: [digest], properties: {digest: {$ref: '#/components/schemas/Digest'}}}}}}
-      responses:
-        '200': {description: Disable receipt., content: {application/json: {schema: {type: object, required: [disabled], properties: {disabled: {type: [string, 'null']}}}}}}
-        default: {$ref: '#/components/responses/Error'}
-  /trading/accounts/{account_id}/ranked-openings:
-    parameters:
-    - {in: path, name: account_id, required: true, schema: {$ref: '#/components/schemas/Id'}}
-    get:
-      operationId: readRankedOpenings
-      tags: [Trading]
-      x-required-grant: owner
-      summary: Read recent scoped ranked authorizations and momentum trade receipts
-      responses:
-        '200': {description: Latest 30 authorizations and 150 trade projections., content: {application/json: {schema: {type: object, required: [openings,trades], properties: {openings: {type: array, items: {$ref: '#/components/schemas/RankedOpening'}}, trades: {type: array, items: {$ref: '#/components/schemas/MomentumTrade'}}}}}}}
-        default: {$ref: '#/components/responses/Error'}
-  /trading/accounts/{account_id}/strategy:
-    parameters:
-    - {in: path, name: account_id, required: true, schema: {$ref: '#/components/schemas/Id'}}
-    get:
-      operationId: getAccountStrategy
-      tags: [Trading]
-      x-required-grant: owner
-      summary: Read the selected account strategy and its last 30 run slots
-      responses:
-        '200': {description: Selection and history, content: {application/json: {schema: {$ref: '#/components/schemas/AccountStrategyStatus'}}}}
-        default: {$ref: '#/components/responses/Error'}
-    put:
-      operationId: setAccountStrategy
-      tags: [Trading]
-      x-required-grant: owner
-      summary: Activate, change or pause scheduled paper strategy scans
-      parameters: [{$ref: '#/components/parameters/IntentKey'}]
+      parameters:
+      - $ref: '#/components/parameters/IntentKey'
       requestBody:
         required: true
         content:
@@ -106,54 +90,281 @@ paths:
             schema:
               type: object
               additionalProperties: false
-              required: [strategyVersion,enabled,expectedRevision]
+              required:
+              - swing
+              - marketFallback
               properties:
-                strategyVersion: {$ref: '#/components/schemas/Id'}
-                enabled: {type: boolean}
-                expectedRevision: {type: integer, minimum: 0}
-                requestedLimits: {type: 'null'}
+                swing:
+                  type: boolean
+                marketFallback:
+                  type: boolean
       responses:
-        '200': {description: Saved selection, content: {application/json: {schema: {$ref: '#/components/schemas/AccountStrategy'}}}}
-        default: {$ref: '#/components/responses/Error'}
+        '200':
+          description: Server-derived expiring policy and canonical digest.
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - policy
+                - digest
+                - status
+                properties:
+                  policy:
+                    type: object
+                  digest:
+                    $ref: '#/components/schemas/Digest'
+                  status:
+                    const: PREVIEW_ONLY
+        default:
+          $ref: '#/components/responses/Error'
+  /controls/standing-paper/enable:
+    post:
+      operationId: enableStandingPaper
+      tags:
+      - Risk and controls
+      x-required-grant: owner
+      summary: Confirm exact reviewed seven-day Paper terms; does not call broker
+        order transport
+      parameters:
+      - $ref: '#/components/parameters/IntentKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required:
+              - policy
+              - digest
+              properties:
+                policy:
+                  type: object
+                digest:
+                  $ref: '#/components/schemas/Digest'
+      responses:
+        '200':
+          description: Committed grant identifier.
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - standingGrant
+                properties:
+                  standingGrant:
+                    $ref: '#/components/schemas/Digest'
+        default:
+          $ref: '#/components/responses/Error'
+  /controls/standing-paper/disable:
+    post:
+      operationId: disableStandingPaper
+      tags:
+      - Risk and controls
+      x-required-grant: owner
+      summary: Stop new entries for an exact scoped grant while preserving attributable
+        exit management
+      parameters:
+      - $ref: '#/components/parameters/IntentKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required:
+              - digest
+              properties:
+                digest:
+                  $ref: '#/components/schemas/Digest'
+      responses:
+        '200':
+          description: Disable receipt.
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - disabled
+                properties:
+                  disabled:
+                    type:
+                    - string
+                    - 'null'
+        default:
+          $ref: '#/components/responses/Error'
+  /trading/accounts/{account_id}/ranked-openings:
+    parameters:
+    - in: path
+      name: account_id
+      required: true
+      schema:
+        $ref: '#/components/schemas/Id'
+    get:
+      operationId: readRankedOpenings
+      tags:
+      - Trading
+      x-required-grant: owner
+      summary: Read recent scoped ranked authorizations and momentum trade receipts
+      responses:
+        '200':
+          description: Latest 30 authorizations and 150 trade projections.
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - openings
+                - trades
+                properties:
+                  openings:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/RankedOpening'
+                  trades:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/MomentumTrade'
+        default:
+          $ref: '#/components/responses/Error'
+  /trading/accounts/{account_id}/strategy:
+    parameters:
+    - in: path
+      name: account_id
+      required: true
+      schema:
+        $ref: '#/components/schemas/Id'
+    get:
+      operationId: getAccountStrategy
+      tags:
+      - Trading
+      x-required-grant: owner
+      summary: Read the selected account strategy and its last 30 run slots
+      responses:
+        '200':
+          description: Selection and history
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AccountStrategyStatus'
+        default:
+          $ref: '#/components/responses/Error'
+    put:
+      operationId: setAccountStrategy
+      tags:
+      - Trading
+      x-required-grant: owner
+      summary: Activate, change or pause scheduled paper strategy scans
+      parameters:
+      - $ref: '#/components/parameters/IntentKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required:
+              - strategyVersion
+              - enabled
+              - expectedRevision
+              properties:
+                strategyVersion:
+                  $ref: '#/components/schemas/Id'
+                enabled:
+                  type: boolean
+                expectedRevision:
+                  type: integer
+                  minimum: 0
+                requestedLimits:
+                  type: 'null'
+      responses:
+        '200':
+          description: Saved selection
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AccountStrategy'
+        default:
+          $ref: '#/components/responses/Error'
   /accounts/{account_id}/imports:
     post:
       operationId: stageAccountImport
-      tags: [Accounts]
+      tags:
+      - Accounts
       summary: Preview a full statement for an IRA or taxable brokerage account
       description: Confirm the returned importId using confirmPlanImport.
       x-required-grant: owner
       parameters:
-      - {in: path, name: account_id, required: true, schema: {$ref: '#/components/schemas/Id'}}
-      - {$ref: '#/components/parameters/IntentKey'}
+      - in: path
+        name: account_id
+        required: true
+        schema:
+          $ref: '#/components/schemas/Id'
+      - $ref: '#/components/parameters/IntentKey'
       requestBody:
         required: true
         content:
           application/json:
-            schema: {$ref: '#/components/schemas/PlanImport'}
+            schema:
+              $ref: '#/components/schemas/PlanImport'
       responses:
-        '201': {description: Statement preview, content: {application/json: {schema: {$ref: '#/components/schemas/ImportPreview'}}}}
-        default: {$ref: '#/components/responses/Error'}
+        '201':
+          description: Statement preview
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ImportPreview'
+        default:
+          $ref: '#/components/responses/Error'
   /decision-contexts/{kind}/{resourceId}:
     get:
       operationId: readDecisionContext
-      tags: [Grounded chat]
+      tags:
+      - Grounded chat
       summary: Read scoped decision facts and source references
       x-required-grant: owner
       parameters:
-      - {in: path, name: kind, required: true, schema: {$ref: '#/components/schemas/ContextKind'}}
-      - {in: path, name: resourceId, required: true, schema: {$ref: '#/components/schemas/Id'}}
-      - {in: query, name: revision, required: true, schema: {$ref: '#/components/schemas/Revision'}}
-      - {in: query, name: accountId, description: Required for signals., schema: {$ref: '#/components/schemas/Id'}}
+      - in: path
+        name: kind
+        required: true
+        schema:
+          $ref: '#/components/schemas/ContextKind'
+      - in: path
+        name: resourceId
+        required: true
+        schema:
+          $ref: '#/components/schemas/Id'
+      - in: query
+        name: revision
+        required: true
+        schema:
+          $ref: '#/components/schemas/Revision'
+      - in: query
+        name: accountId
+        description: Required for signals.
+        schema:
+          $ref: '#/components/schemas/Id'
       responses:
-        '200': {description: Resolved context, content: {application/json: {schema: {$ref: '#/components/schemas/DecisionContext'}}}}
-        default: {$ref: '#/components/responses/Error'}
+        '200':
+          description: Resolved context
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DecisionContext'
+        default:
+          $ref: '#/components/responses/Error'
   /decision-contexts/commentary:
     post:
       operationId: requestHermesCommentary
-      tags: [Grounded chat]
+      tags:
+      - Grounded chat
       summary: Request optional commentary from the Hermes harness for a scoped decision
       x-required-grant: owner
-      parameters: [{$ref: '#/components/parameters/IntentKey'}]
+      parameters:
+      - $ref: '#/components/parameters/IntentKey'
       requestBody:
         required: true
         content:
@@ -161,29 +372,51 @@ paths:
             schema:
               type: object
               additionalProperties: false
-              required: [context, task]
+              required:
+              - context
+              - task
               properties:
-                context: {$ref: '#/components/schemas/DecisionContextRef'}
-                task: {enum: [EXPLAIN_OUTCOME, EXPLAIN_EVIDENCE_GAPS, COMPARE_WITH_KEEP]}
+                context:
+                  $ref: '#/components/schemas/DecisionContextRef'
+                task:
+                  enum:
+                  - EXPLAIN_OUTCOME
+                  - EXPLAIN_EVIDENCE_GAPS
+                  - COMPARE_WITH_KEEP
       responses:
-        '200': {description: Authoritative facts plus separately attributed optional commentary, content: {application/json: {schema: {$ref: '#/components/schemas/DecisionCommentary'}}}}
-        default: {$ref: '#/components/responses/Error'}
+        '200':
+          description: Authoritative facts plus separately attributed optional commentary
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DecisionCommentary'
+        default:
+          $ref: '#/components/responses/Error'
   /backtests/{id}/trace:
     get:
       operationId: getDevelopmentSimulationTrace
-      tags: [Strategy research]
-      summary: Read private simulated fills and the ending ledger of a scoped completed development trial
+      tags:
+      - Strategy research
+      summary: Read private simulated fills and the ending ledger of a scoped completed
+        development trial
       x-required-grant: owner
       parameters:
-      - {in: path, name: id, required: true, schema: {$ref: '#/components/schemas/Id'}}
+      - in: path
+        name: id
+        required: true
+        schema:
+          $ref: '#/components/schemas/Id'
       responses:
         '200':
           description: Simulated execution only; never broker execution evidence.
           content:
             application/json:
-              schema: {$ref: '#/components/schemas/DevelopmentTrace'}
-        default: {$ref: '#/components/responses/Error'}
-        '404': {$ref: '#/components/responses/Error'}
+              schema:
+                $ref: '#/components/schemas/DevelopmentTrace'
+        default:
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
   /research/decision-replays:
     post:
       tags:
@@ -260,8 +493,8 @@ paths:
       - Research replay
       operationId: readResearchDecision
       summary: Read the stored decision and private input packet
-      description: Scoped to the original owner, installation and mode. The packet can
-        contain private balances and holdings.
+      description: Scoped to the original owner, installation and mode. The packet
+        can contain private balances and holdings.
       x-required-grant: owner
       parameters:
       - in: path
@@ -290,8 +523,8 @@ paths:
       - Research replay
       operationId: verifyResearchDecision
       summary: Verify the stored decision by replay
-      description: Recompute from the stored packet with the current evaluator and compare
-        against the stored verdict. A mismatch returns matches=false.
+      description: Recompute from the stored packet with the current evaluator and
+        compare against the stored verdict. A mismatch returns matches=false.
       x-required-grant: owner
       parameters:
       - in: path
@@ -320,8 +553,8 @@ paths:
       - Research replay
       operationId: explainResearchDecision
       summary: Read the qualitative explanation for agent commentary
-      description: Returns qualitative reasons and conditions only. Never includes the
-        private packet, balances, quantities, or order permissions.
+      description: Returns qualitative reasons and conditions only. Never includes
+        the private packet, balances, quantities, or order permissions.
       x-required-grant: owner
       parameters:
       - in: path
@@ -353,10 +586,15 @@ paths:
       parameters:
       - $ref: '#/components/parameters/Account'
       - $ref: '#/components/parameters/Cursor'
-      - {in: query, name: scanId, description: Explicit ad-hoc research run when no account strategy is selected., schema: {$ref: '#/components/schemas/Id'}}
+      - in: query
+        name: scanId
+        description: Explicit ad-hoc research run when no account strategy is selected.
+        schema:
+          $ref: '#/components/schemas/Id'
       responses:
         '200':
-          description: Scan completeness and dated rows. A failed scan may include stale prior rows.
+          description: Scan completeness and dated rows. A failed scan may include
+            stale prior rows.
           content:
             application/json:
               schema:
@@ -535,8 +773,8 @@ paths:
       tags:
       - Tickets
       summary: Retire a manual ticket and request reconciliation of its reservation
-      description: Only the claimant may request clearance. Attestation, expiry or absence of holdings cannot release
-        capacity.
+      description: Only the claimant may request clearance. Attestation, expiry or
+        absence of holdings cannot release capacity.
       requestBody:
         required: true
         content:
@@ -665,9 +903,11 @@ paths:
       operationId: stagePlanImport
       tags:
       - Employer plans
-      summary: Stage normalized holdings for review; does not replace the current snapshot
-      description: id identifies a previously enrolled, account-scoped plan. Resolve source and plan-fund IDs, reject
-        ambiguities; FULL requires the provider control total.
+      summary: Stage normalized holdings for review; does not replace the current
+        snapshot
+      description: id identifies a previously enrolled, account-scoped plan. Resolve
+        source and plan-fund IDs, reject ambiguities; FULL requires the provider control
+        total.
       requestBody:
         required: true
         content:
@@ -781,7 +1021,8 @@ paths:
       tags:
       - Employer plans
       summary: Record a manual choice and return the provider instructions
-      description: Reference the server-issued option. Never send an employer-plan instruction to a brokerage gateway.
+      description: Reference the server-issued option. Never send an employer-plan
+        instruction to a brokerage gateway.
       requestBody:
         required: true
         content:
@@ -843,8 +1084,9 @@ paths:
       tags:
       - Employer plans
       summary: Attach a scoped provider record for independent comparison
-      description: Reference a previously staged, authorized document/observation. Server establishes provenance,
-        source, effective payroll and batch completeness. The caller cannot set a verification outcome.
+      description: Reference a previously staged, authorized document/observation.
+        Server establishes provenance, source, effective payroll and batch completeness.
+        The caller cannot set a verification outcome.
       requestBody:
         required: true
         content:
@@ -896,7 +1138,8 @@ paths:
       summary: Compare the exchange, election and source-specific posting independently
       responses:
         '200':
-          description: Outcome may remain pending even when the investment election is known
+          description: Outcome may remain pending even when the investment election
+            is known
           content:
             application/json:
               schema:
@@ -1030,8 +1273,8 @@ paths:
       operationId: enrollAccount
       summary: Enroll a manual account or register a read-only broker binding
       x-required-grant: owner
-      description: Credential enrollment is out of band. Verify account against deployment binding before returning
-        connected. No withdrawal or trade grant.
+      description: Credential enrollment is out of band. Verify account against deployment
+        binding before returning connected. No withdrawal or trade grant.
       parameters:
       - $ref: '#/components/parameters/IntentKey'
       requestBody:
@@ -1122,7 +1365,8 @@ paths:
               $ref: '#/components/schemas/ReviewCommand'
       responses:
         '200':
-          description: Revoke a read connection, retaining evidence and unresolved commitments.
+          description: Revoke a read connection, retaining evidence and unresolved
+            commitments.
           content:
             application/json:
               schema:
@@ -1255,8 +1499,8 @@ paths:
       operationId: streamUpdates
       summary: Stream private updates after an opaque event cursor
       x-required-grant: scoped-reader
-      description: Authenticated SSE; resume with after. Each data line is StreamEvent JSON. Re-read scoped resource
-        on sequence gaps; no client action implied.
+      description: Authenticated SSE; resume with after. Each data line is StreamEvent
+        JSON. Re-read scoped resource on sequence gaps; no client action implied.
       parameters:
       - name: after
         in: query
@@ -1616,8 +1860,9 @@ paths:
       operationId: authorizeRebalance
       summary: Authorize exact connected manifest only under approved Q1 profile
       x-required-grant: enrolled-owner-signer
-      description: Q1 gated; disabled until reviewed signature profile and broker capability exist. No plan-401k
-        leg may enter the gateway. Manual instructions and simulations cannot be promoted to live.
+      description: Q1 gated; disabled until reviewed signature profile and broker
+        capability exist. No plan-401k leg may enter the gateway. Manual instructions
+        and simulations cannot be promoted to live.
       parameters:
       - name: id
         in: path
@@ -1712,7 +1957,8 @@ paths:
           $ref: '#/components/schemas/Id'
       responses:
         '200':
-          description: Verify intended instruments, quantities and weights against observations.
+          description: Verify intended instruments, quantities and weights against
+            observations.
           content:
             application/json:
               schema:
@@ -1854,8 +2100,8 @@ paths:
       operationId: prepareExitReview
       summary: Request a fresh exact exit ticket for owned units
       x-required-grant: owner
-      description: A review request does not cancel a stop or dispatch a sell. Unsupported stop/time-exit arbitration
-        blocks issuance.
+      description: A review request does not cancel a stop or dispatch a sell. Unsupported
+        stop/time-exit arbitration blocks issuance.
       parameters:
       - name: id
         in: path
@@ -1900,7 +2146,12 @@ paths:
       summary: Read supported strategy versions and evidence status
       x-required-grant: scoped-reader
       parameters:
-      - {in: query, name: holdingHorizon, description: Intended holding period (independent of scan cadence). WEEK denotes a multi-session swing strategy., schema: {$ref: '#/components/schemas/HoldingHorizon'}}
+      - in: query
+        name: holdingHorizon
+        description: Intended holding period (independent of scan cadence). WEEK denotes
+          a multi-session swing strategy.
+        schema:
+          $ref: '#/components/schemas/HoldingHorizon'
       - $ref: '#/components/parameters/Cursor'
       responses:
         '200':
@@ -2015,7 +2266,8 @@ paths:
       tags:
       - Strategy research
       operationId: getEvidenceReport
-      summary: Read net/gross report, costs, dataset and applicable historical or operational gate results
+      summary: Read net/gross report, costs, dataset and applicable historical or
+        operational gate results
       x-required-grant: scoped-reader
       parameters:
       - name: id
@@ -2025,7 +2277,8 @@ paths:
           $ref: '#/components/schemas/Id'
       responses:
         '200':
-          description: Read net/gross report, costs, dataset and applicable historical or operational gate results.
+          description: Read net/gross report, costs, dataset and applicable historical
+            or operational gate results.
           content:
             application/json:
               schema:
@@ -2051,7 +2304,8 @@ paths:
       - $ref: '#/components/parameters/Account'
       responses:
         '200':
-          description: Read funded and household risk, limits, coverage and binding veto.
+          description: Read funded and household risk, limits, coverage and binding
+            veto.
           content:
             application/json:
               schema:
@@ -2125,7 +2379,8 @@ paths:
       tags:
       - Risk and controls
       operationId: evaluateWhatIf
-      summary: Evaluate a hypothetical exposure without changing limits or reserving capacity
+      summary: Evaluate a hypothetical exposure without changing limits or reserving
+        capacity
       x-required-grant: owner
       parameters:
       - $ref: '#/components/parameters/Account'
@@ -2138,7 +2393,8 @@ paths:
               $ref: '#/components/schemas/RiskScenario'
       responses:
         '200':
-          description: Evaluate a hypothetical exposure without changing limits or reserving capacity.
+          description: Evaluate a hypothetical exposure without changing limits or
+            reserving capacity.
           content:
             application/json:
               schema:
@@ -2190,8 +2446,8 @@ paths:
       operationId: freezeEntries
       summary: Freeze new exposure before scoped entry cancellation
       x-required-grant: operator
-      description: Never cancel all stops or liquidate all positions. An accepted freeze does not imply that in-flight
-        entries are cancelled.
+      description: Never cancel all stops or liquidate all positions. An accepted
+        freeze does not imply that in-flight entries are cancelled.
       parameters:
       - $ref: '#/components/parameters/IntentKey'
       requestBody:
@@ -2230,8 +2486,9 @@ paths:
       operationId: reopenEntries
       summary: Review reopening a frozen gate
       x-required-grant: risk-owner
-      description: Require current complete incident-specific reconciliation, clean integrity checks and trusted
-        authority. Never switch to live through this action.
+      description: Require current complete incident-specific reconciliation, clean
+        integrity checks and trusted authority. Never switch to live through this
+        action.
       parameters:
       - $ref: '#/components/parameters/IntentKey'
       requestBody:
@@ -2630,8 +2887,9 @@ paths:
       operationId: publishBriefing
       summary: Publish scoped commentary for a date and kind
       x-required-grant: briefing-publisher
-      description: DEC-16 remains operative pending owner disposition. Deterministic Home summary remains usable
-        if publication is unavailable. No gateway or user-thread grant.
+      description: DEC-16 remains operative pending owner disposition. Deterministic
+        Home summary remains usable if publication is unavailable. No gateway or user-thread
+        grant.
       parameters:
       - $ref: '#/components/parameters/IntentKey'
       security:
@@ -2825,8 +3083,8 @@ paths:
       operationId: askDecisionQuestion
       summary: Ask for an explanation tied to a decision revision
       x-required-grant: owner
-      description: Return grounded explanation or explicit unavailable status. Redact private data before inference;
-        cannot create or alter orders, limits or settings.
+      description: Return grounded explanation or explicit unavailable status. Redact
+        private data before inference; cannot create or alter orders, limits or settings.
       parameters:
       - name: id
         in: path
@@ -2956,13 +3214,15 @@ paths:
       tags:
       - Operations
       operationId: listDiagnostics
-      summary: Inspect broker sessions, workers, freshness, model and durable job heartbeats
+      summary: Inspect broker sessions, workers, freshness, model and durable job
+        heartbeats
       x-required-grant: operator
       parameters:
       - $ref: '#/components/parameters/Cursor'
       responses:
         '200':
-          description: Inspect broker sessions, workers, freshness, model and durable job heartbeats.
+          description: Inspect broker sessions, workers, freshness, model and durable
+            job heartbeats.
           content:
             application/json:
               schema:
@@ -3136,6 +3396,87 @@ paths:
           $ref: '#/components/responses/Error'
         '422':
           $ref: '#/components/responses/Error'
+  /api/v1/controls/trading:
+    get:
+      tags:
+      - trading-controls
+      summary: Get Trading Status
+      description: 'Returns the full autonomous trading system status in a single
+        call.
+
+
+        - grantActive: standing grant exists and is not disabled/expired
+
+        - tradingApproved: API-controlled on/off gate (enable/disable endpoints below)
+
+        - trading: true only when both grant and approval are active
+
+        - drawdownLatched: equity fell 8%+ from peak (sticky; cleared by latch auto-recovery)
+
+        - dailyLossPaused: session loss exceeded daily threshold
+
+        - unresolvedCriticalAlerts: count of unacknowledged CRITICAL alerts
+
+        - openPositions: positions currently managed by the executor
+
+        - config: current autonomous-mode configuration flags (read-only, set via
+        env)'
+      operationId: getTradingStatus
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                additionalProperties: true
+                type: object
+                title: Response Gettradingstatus
+      security:
+      - HTTPBearer: []
+  /api/v1/controls/trading/enable:
+    post:
+      tags:
+      - trading-controls
+      summary: Enable Trading
+      description: 'Enable new entry allocations. Sets trading_approved=True for this
+        scope.
+
+        Takes effect within 2 seconds (next executor wake cycle).'
+      operationId: enableTrading
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                additionalProperties: true
+                type: object
+                title: Response Enabletrading
+      security:
+      - HTTPBearer: []
+  /api/v1/controls/trading/disable:
+    post:
+      tags:
+      - trading-controls
+      summary: Disable Trading
+      description: 'Block new entry allocations. Sets trading_approved=False for this
+        scope.
+
+        Takes effect within 2 seconds (next executor wake cycle).
+
+        Existing open positions continue to be managed (OCO, exits).'
+      operationId: disableTrading
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                additionalProperties: true
+                type: object
+                title: Response Disabletrading
+      security:
+      - HTTPBearer: []
 components:
   securitySchemes:
     PaperServiceKey:
@@ -3145,21 +3486,26 @@ components:
     StrategyWorkerAssertion:
       type: http
       scheme: bearer
-      description: Short-lived worker assertion scoped to its installation and account. Use a distinct recipient audience for FastAPI enqueue versus outbound Hermes dispatch.
+      description: Short-lived worker assertion scoped to its installation and account.
+        Use a distinct recipient audience for FastAPI enqueue versus outbound Hermes
+        dispatch.
     HermesResultAssertion:
       type: http
       scheme: bearer
-      description: Short-lived adapter identity bound to the callback audience, deployment and evaluation. Held by the adapter, never included in model input.
+      description: Short-lived adapter identity bound to the callback audience, deployment
+        and evaluation. Held by the adapter, never included in model input.
     DeskAssertion:
       type: http
       scheme: bearer
-      description: Short-lived verified desk-to-API assertion. Enforce subject, deployment, tenant, account and
-        operation grants independently. Browser cookie mutations require CSRF protection at the desk boundary. Publisher
-        and model principals have no access to these owner commands.
+      description: Short-lived verified desk-to-API assertion. Enforce subject, deployment,
+        tenant, account and operation grants independently. Browser cookie mutations
+        require CSRF protection at the desk boundary. Publisher and model principals
+        have no access to these owner commands.
     PublisherAssertion:
       type: http
       scheme: bearer
-      description: Audience-, mode- and route-restricted publisher identity; not accepted as a desk signer.
+      description: Audience-, mode- and route-restricted publisher identity; not accepted
+        as a desk signer.
   parameters:
     Id:
       name: id
@@ -3188,8 +3534,8 @@ components:
         type: string
         minLength: 1
         maxLength: 128
-      description: Scope to actor, environment, operation and resource. Same key and request digest returns original
-        result; different terms return 409.
+      description: Scope to actor, environment, operation and resource. Same key and
+        request digest returns original result; different terms return 409.
   requestBodies:
     Revision:
       required: true
@@ -3205,9 +3551,10 @@ components:
                 $ref: '#/components/schemas/Revision'
   responses:
     Error:
-      description: Safe failure. 400 malformed, 401 unauthenticated, 403 forbidden, 404 absent or undisclosable,
-        409 conflicting state/reused key, 422 invalid/expired terms, 503 required service unavailable. Consult receipt
-        on uncertain dispatch; never blindly retry.
+      description: Safe failure. 400 malformed, 401 unauthenticated, 403 forbidden,
+        404 absent or undisclosable, 409 conflicting state/reused key, 422 invalid/expired
+        terms, 503 required service unavailable. Consult receipt on uncertain dispatch;
+        never blindly retry.
       content:
         application/json:
           schema:
@@ -3219,7 +3566,8 @@ components:
           schema:
             $ref: '#/components/schemas/CommandAccepted'
     TradeReceipt:
-      description: Scoped decision and reconciliation evidence, including unknown outcomes
+      description: Scoped decision and reconciliation evidence, including unknown
+        outcomes
       content:
         application/json:
           schema:
@@ -3272,146 +3620,400 @@ components:
     RankedLimits:
       type: object
       additionalProperties: false
-      required: [maxOrderUsd,maxOrderRiskUsd,totalUsd,totalRiskUsd,maxPositions,maxSectorFraction,maxShares]
+      required:
+      - maxOrderUsd
+      - maxOrderRiskUsd
+      - totalUsd
+      - totalRiskUsd
+      - maxPositions
+      - maxSectorFraction
+      - maxShares
       properties:
-        maxOrderUsd: {$ref: '#/components/schemas/Amount'}
-        maxOrderRiskUsd: {$ref: '#/components/schemas/Amount'}
-        totalUsd: {$ref: '#/components/schemas/Amount'}
-        totalRiskUsd: {$ref: '#/components/schemas/Amount'}
-        maxPositions: {type: integer, minimum: 1, maximum: 5}
-        maxSectorFraction: {$ref: '#/components/schemas/Decimal'}
-        maxShares: {type: integer, minimum: 1, maximum: 10000000}
+        maxOrderUsd:
+          $ref: '#/components/schemas/Amount'
+        maxOrderRiskUsd:
+          $ref: '#/components/schemas/Amount'
+        totalUsd:
+          $ref: '#/components/schemas/Amount'
+        totalRiskUsd:
+          $ref: '#/components/schemas/Amount'
+        maxPositions:
+          type: integer
+          minimum: 1
+          maximum: 5
+        maxSectorFraction:
+          $ref: '#/components/schemas/Decimal'
+        maxShares:
+          type: integer
+          minimum: 1
+          maximum: 10000000
     RankedOpening:
       type: object
-      required: [id,session,state,revoked,canonical,digest,result]
+      required:
+      - id
+      - session
+      - state
+      - revoked
+      - canonical
+      - digest
+      - result
       properties:
-        id: {$ref: '#/components/schemas/Id'}
-        session: {type: string, format: date}
-        state: {type: string}
-        revoked: {type: boolean}
-        canonical: {type: string}
-        digest: {$ref: '#/components/schemas/Digest'}
-        result: {type: [object,'null']}
+        id:
+          $ref: '#/components/schemas/Id'
+        session:
+          type: string
+          format: date
+        state:
+          type: string
+        revoked:
+          type: boolean
+        canonical:
+          type: string
+        digest:
+          $ref: '#/components/schemas/Digest'
+        result:
+          type:
+          - object
+          - 'null'
     MomentumTrade:
       type: object
-      required: [tradeId,authorizationId,signalId,symbol,plannedUnits,stop,target,state,observation]
+      required:
+      - tradeId
+      - authorizationId
+      - signalId
+      - symbol
+      - plannedUnits
+      - stop
+      - target
+      - state
+      - observation
       properties:
-        tradeId: {$ref: '#/components/schemas/Id'}
-        authorizationId: {type: [string,'null']}
-        signalId: {$ref: '#/components/schemas/Id'}
-        symbol: {type: string}
-        plannedUnits: {type: integer}
-        stop: {$ref: '#/components/schemas/Amount'}
-        target: {$ref: '#/components/schemas/Amount'}
-        state: {type: string}
-        observation: {type: [object,'null']}
+        tradeId:
+          $ref: '#/components/schemas/Id'
+        authorizationId:
+          type:
+          - string
+          - 'null'
+        signalId:
+          $ref: '#/components/schemas/Id'
+        symbol:
+          type: string
+        plannedUnits:
+          type: integer
+        stop:
+          $ref: '#/components/schemas/Amount'
+        target:
+          $ref: '#/components/schemas/Amount'
+        state:
+          type: string
+        observation:
+          type:
+          - object
+          - 'null'
     AccountOrderReview:
       type: object
       additionalProperties: false
-      required: [accountId,strategyVersion,mode,observedAt,scanStatus,strategyResult,items,nextCursor]
+      required:
+      - accountId
+      - strategyVersion
+      - mode
+      - observedAt
+      - scanStatus
+      - strategyResult
+      - items
+      - nextCursor
       properties:
-        accountId: {$ref: '#/components/schemas/Id'}
-        strategyVersion: {$ref: '#/components/schemas/Id'}
-        mode: {$ref: '#/components/schemas/Mode'}
-        observedAt: {type: string, format: date-time}
-        scanStatus: {enum: [COMPLETE, PARTIAL, FAILED, SKIPPED]}
-        strategyResult: {$ref: '#/components/schemas/StrategyResult'}
-        nextCursor: {type: [string,'null']}
+        accountId:
+          $ref: '#/components/schemas/Id'
+        strategyVersion:
+          $ref: '#/components/schemas/Id'
+        mode:
+          $ref: '#/components/schemas/Mode'
+        observedAt:
+          type: string
+          format: date-time
+        scanStatus:
+          enum:
+          - COMPLETE
+          - PARTIAL
+          - FAILED
+          - SKIPPED
+        strategyResult:
+          $ref: '#/components/schemas/StrategyResult'
+        nextCursor:
+          type:
+          - string
+          - 'null'
         items:
           type: array
           items:
             type: object
             additionalProperties: false
-            required: [signalId,symbol,strategyInstrumentId,disposition,reasonCodes,ticketId,ticket]
+            required:
+            - signalId
+            - symbol
+            - strategyInstrumentId
+            - disposition
+            - reasonCodes
+            - ticketId
+            - ticket
             properties:
-              signalId: {$ref: '#/components/schemas/Id'}
-              symbol: {type: string}
-              strategyInstrumentId: {type: [string,'null'], description: Identity reported by the strategy (may be an issuer rather than a broker asset).}
-              disposition: {enum: [READY_TO_APPROVE,BLOCKED,EXPIRED,CLOSED]}
-              reasonCodes: {type: array, minItems: 1, items: {type: string}}
-              ticketId: {type: [string,'null']}
-              ticket: {anyOf: [{$ref: '#/components/schemas/StrategyReviewTicket'}, {type: 'null'}]}
-              dayExecutionHandoff: {$ref: '#/components/schemas/DayExecutionHandoff'}
+              signalId:
+                $ref: '#/components/schemas/Id'
+              symbol:
+                type: string
+              strategyInstrumentId:
+                type:
+                - string
+                - 'null'
+                description: Identity reported by the strategy (may be an issuer rather
+                  than a broker asset).
+              disposition:
+                enum:
+                - READY_TO_APPROVE
+                - BLOCKED
+                - EXPIRED
+                - CLOSED
+              reasonCodes:
+                type: array
+                minItems: 1
+                items:
+                  type: string
+              ticketId:
+                type:
+                - string
+                - 'null'
+              ticket:
+                anyOf:
+                - $ref: '#/components/schemas/StrategyReviewTicket'
+                - type: 'null'
+              dayExecutionHandoff:
+                $ref: '#/components/schemas/DayExecutionHandoff'
             allOf:
-            - if: {properties: {disposition: {const: READY_TO_APPROVE}}}
-              then: {properties: {ticketId: {type: string}, ticket: {$ref: '#/components/schemas/StrategyReviewTicket'}}}
-              else: {properties: {ticket: {type: 'null'}}}
+            - if:
+                properties:
+                  disposition:
+                    const: READY_TO_APPROVE
+              then:
+                properties:
+                  ticketId:
+                    type: string
+                  ticket:
+                    $ref: '#/components/schemas/StrategyReviewTicket'
+              else:
+                properties:
+                  ticket:
+                    type: 'null'
     ForwardComparison:
       type: object
-      required: [strategyVersion, protocol, accountId, start, end, runs, uniqueSymbols, uniqueSymbolsWithUsableData, symbolObservations, usableObservations, breakouts, advanced, decisionStages, decisionReasons, arms, candidates, nextCursor, qualification, executionAuthority]
+      required:
+      - strategyVersion
+      - protocol
+      - accountId
+      - start
+      - end
+      - runs
+      - uniqueSymbols
+      - uniqueSymbolsWithUsableData
+      - symbolObservations
+      - usableObservations
+      - breakouts
+      - advanced
+      - decisionStages
+      - decisionReasons
+      - arms
+      - candidates
+      - nextCursor
+      - qualification
+      - executionAuthority
       properties:
-        strategyVersion: {const: STRAT-003-ORB.iex-event-v1}
-        protocol: {const: ORB-IEX-15M-V1}
-        accountId: {$ref: '#/components/schemas/Id'}
-        start: {type: string, format: date}
-        end: {type: string, format: date}
-        runs: {type: integer}
-        uniqueSymbols: {type: integer}
-        uniqueSymbolsWithUsableData: {type: integer}
-        symbolObservations: {type: integer}
-        usableObservations: {type: integer}
-        breakouts: {type: integer}
-        advanced: {type: integer}
-        decisionStages: {type: object, additionalProperties: {type: integer}}
-        decisionReasons: {type: object, additionalProperties: {type: integer}}
+        strategyVersion:
+          const: STRAT-003-ORB.iex-event-v1
+        protocol:
+          const: ORB-IEX-15M-V1
+        accountId:
+          $ref: '#/components/schemas/Id'
+        start:
+          type: string
+          format: date
+        end:
+          type: string
+          format: date
+        runs:
+          type: integer
+        uniqueSymbols:
+          type: integer
+        uniqueSymbolsWithUsableData:
+          type: integer
+        symbolObservations:
+          type: integer
+        usableObservations:
+          type: integer
+        breakouts:
+          type: integer
+        advanced:
+          type: integer
+        decisionStages:
+          type: object
+          additionalProperties:
+            type: integer
+        decisionReasons:
+          type: object
+          additionalProperties:
+            type: integer
         arms:
           type: object
-          required: [baseline, hermes]
+          required:
+          - baseline
+          - hermes
           additionalProperties:
             type: object
-            required: [states, modeledNetUsd]
+            required:
+            - states
+            - modeledNetUsd
             properties:
-              states: {type: object, additionalProperties: {type: integer}}
-              modeledNetUsd: {type: [string, 'null']}
+              states:
+                type: object
+                additionalProperties:
+                  type: integer
+              modeledNetUsd:
+                type:
+                - string
+                - 'null'
         candidates:
           type: array
           items:
             type: object
-            required: [runId, signalId, baselineSignalId, symbol, asOf, baselineDecisionAt, decisionAt, advanced, reason, decisionLatencyMs, baselineLatencyMs, outcome]
+            required:
+            - runId
+            - signalId
+            - baselineSignalId
+            - symbol
+            - asOf
+            - baselineDecisionAt
+            - decisionAt
+            - advanced
+            - reason
+            - decisionLatencyMs
+            - baselineLatencyMs
+            - outcome
             properties:
-              runId: {$ref: '#/components/schemas/Id'}
-              signalId: {$ref: '#/components/schemas/Id'}
-              baselineSignalId: {$ref: '#/components/schemas/Id'}
-              symbol: {type: string}
-              asOf: {type: string, format: date-time}
-              baselineDecisionAt: {type: [string,'null'], format: date-time}
-              decisionAt: {type: [string,'null'], format: date-time}
-              baselineLatencyMs: {type: [integer,'null']}
-              decisionLatencyMs: {type: [integer,'null'], description: Elapsed from scan observation to recorded terminal disposition, not just model network time.}
-              advanced: {type: boolean}
-              reason: {type: string}
+              runId:
+                $ref: '#/components/schemas/Id'
+              signalId:
+                $ref: '#/components/schemas/Id'
+              baselineSignalId:
+                $ref: '#/components/schemas/Id'
+              symbol:
+                type: string
+              asOf:
+                type: string
+                format: date-time
+              baselineDecisionAt:
+                type:
+                - string
+                - 'null'
+                format: date-time
+              decisionAt:
+                type:
+                - string
+                - 'null'
+                format: date-time
+              baselineLatencyMs:
+                type:
+                - integer
+                - 'null'
+              decisionLatencyMs:
+                type:
+                - integer
+                - 'null'
+                description: Elapsed from scan observation to recorded terminal disposition
+                not just model network time.: null
+              advanced:
+                type: boolean
+              reason:
+                type: string
               outcome:
                 type: object
-                required: [baseline, hermes]
+                required:
+                - baseline
+                - hermes
                 properties:
-                  baseline: {$ref: '#/components/schemas/ModeledSignalOutcome'}
-                  hermes: {$ref: '#/components/schemas/ModeledSignalOutcome'}
-        nextCursor: {type: [string,'null']}
-        qualification: {const: RESEARCH_ONLY}
-        executionAuthority: {const: NONE}
+                  baseline:
+                    $ref: '#/components/schemas/ModeledSignalOutcome'
+                  hermes:
+                    $ref: '#/components/schemas/ModeledSignalOutcome'
+        nextCursor:
+          type:
+          - string
+          - 'null'
+        qualification:
+          const: RESEARCH_ONLY
+        executionAuthority:
+          const: NONE
     ModeledSignalOutcome:
       type: object
-      required: [state]
+      required:
+      - state
       properties:
-        state: {enum: [ENTRY_QUOTES_UNAVAILABLE, MISSED_LIMIT, EXIT_QUOTES_UNAVAILABLE, MODELED_CLOSED, OUTSIDE_REGULAR_SESSION, MISSED_DECISION_WINDOW, NOT_SELECTED, DECISION_TIME_UNKNOWN, QUOTE_EVIDENCE_UNAVAILABLE, AWAITING_MEASUREMENT]}
-        entryAt: {type: string, format: date-time}
-        exitAt: {type: string, format: date-time}
-        netPnlUsd: {type: string}
+        state:
+          enum:
+          - ENTRY_QUOTES_UNAVAILABLE
+          - MISSED_LIMIT
+          - EXIT_QUOTES_UNAVAILABLE
+          - MODELED_CLOSED
+          - OUTSIDE_REGULAR_SESSION
+          - MISSED_DECISION_WINDOW
+          - NOT_SELECTED
+          - DECISION_TIME_UNKNOWN
+          - QUOTE_EVIDENCE_UNAVAILABLE
+          - AWAITING_MEASUREMENT
+        entryAt:
+          type: string
+          format: date-time
+        exitAt:
+          type: string
+          format: date-time
+        netPnlUsd:
+          type: string
     StrategyAgentPacket:
       type: object
       additionalProperties: false
-      required: [evaluationId, runId, signalId, strategyVersion, policyVersion, modelVersion, promptVersion, packetDigest, asOf, expiresAt, evidence]
+      required:
+      - evaluationId
+      - runId
+      - signalId
+      - strategyVersion
+      - policyVersion
+      - modelVersion
+      - promptVersion
+      - packetDigest
+      - asOf
+      - expiresAt
+      - evidence
       properties:
-        evaluationId: {$ref: '#/components/schemas/Id'}
-        runId: {$ref: '#/components/schemas/Id'}
-        signalId: {$ref: '#/components/schemas/Id'}
-        strategyVersion: {$ref: '#/components/schemas/Id'}
-        policyVersion: {$ref: '#/components/schemas/Id'}
-        modelVersion: {$ref: '#/components/schemas/Id'}
-        promptVersion: {$ref: '#/components/schemas/Id'}
-        packetDigest: {$ref: '#/components/schemas/Digest'}
-        asOf: {type: string, format: date-time}
-        expiresAt: {type: string, format: date-time}
+        evaluationId:
+          $ref: '#/components/schemas/Id'
+        runId:
+          $ref: '#/components/schemas/Id'
+        signalId:
+          $ref: '#/components/schemas/Id'
+        strategyVersion:
+          $ref: '#/components/schemas/Id'
+        policyVersion:
+          $ref: '#/components/schemas/Id'
+        modelVersion:
+          $ref: '#/components/schemas/Id'
+        promptVersion:
+          $ref: '#/components/schemas/Id'
+        packetDigest:
+          $ref: '#/components/schemas/Digest'
+        asOf:
+          type: string
+          format: date-time
+        expiresAt:
+          type: string
+          format: date-time
         evidence:
           type: array
           minItems: 1
@@ -3419,279 +4021,740 @@ components:
           items:
             type: object
             additionalProperties: false
-            required: [ref, observedAt, excerpt]
+            required:
+            - ref
+            - observedAt
+            - excerpt
             properties:
-              ref: {$ref: '#/components/schemas/Id'}
-              observedAt: {type: string, format: date-time}
-              excerpt: {type: string, minLength: 1, maxLength: 4000}
+              ref:
+                $ref: '#/components/schemas/Id'
+              observedAt:
+                type: string
+                format: date-time
+              excerpt:
+                type: string
+                minLength: 1
+                maxLength: 4000
     StrategyAgentFinding:
       type: object
       additionalProperties: false
-      required: [verdict, explanation, evidenceRefs]
+      required:
+      - verdict
+      - explanation
+      - evidenceRefs
       properties:
-        verdict: {enum: [SUPPORTED, CONTRADICTED, INSUFFICIENT_EVIDENCE]}
-        explanation: {type: string, minLength: 1, maxLength: 2000}
-        evidenceRefs: {type: array, uniqueItems: true, maxItems: 32, items: {$ref: '#/components/schemas/Id'}}
+        verdict:
+          enum:
+          - SUPPORTED
+          - CONTRADICTED
+          - INSUFFICIENT_EVIDENCE
+        explanation:
+          type: string
+          minLength: 1
+          maxLength: 2000
+        evidenceRefs:
+          type: array
+          uniqueItems: true
+          maxItems: 32
+          items:
+            $ref: '#/components/schemas/Id'
       allOf:
-      - if: {properties: {verdict: {enum: [SUPPORTED, CONTRADICTED]}}}
-        then: {properties: {evidenceRefs: {minItems: 1}}}
+      - if:
+          properties:
+            verdict:
+              enum:
+              - SUPPORTED
+              - CONTRADICTED
+        then:
+          properties:
+            evidenceRefs:
+              minItems: 1
     StrategyAgentResult:
       type: object
       additionalProperties: false
-      required: [evaluationId, packetDigest, finding]
+      required:
+      - evaluationId
+      - packetDigest
+      - finding
       properties:
-        evaluationId: {$ref: '#/components/schemas/Id'}
-        packetDigest: {$ref: '#/components/schemas/Digest'}
-        finding: {$ref: '#/components/schemas/StrategyAgentFinding'}
+        evaluationId:
+          $ref: '#/components/schemas/Id'
+        packetDigest:
+          $ref: '#/components/schemas/Digest'
+        finding:
+          $ref: '#/components/schemas/StrategyAgentFinding'
     StrategyAgentFailure:
       type: object
       additionalProperties: false
-      required: [evaluationId, packetDigest, failureCode]
+      required:
+      - evaluationId
+      - packetDigest
+      - failureCode
       properties:
-        evaluationId: {$ref: '#/components/schemas/Id'}
-        packetDigest: {$ref: '#/components/schemas/Digest'}
-        failureCode: {enum: [HERMES_TIMEOUT, HERMES_UNAVAILABLE, HERMES_INVALID_RESPONSE, HERMES_INVALID_CITATION, SIGNAL_EXPIRED_DURING_REVIEW, HERMES_VERDICT_LATE]}
+        evaluationId:
+          $ref: '#/components/schemas/Id'
+        packetDigest:
+          $ref: '#/components/schemas/Digest'
+        failureCode:
+          enum:
+          - HERMES_TIMEOUT
+          - HERMES_UNAVAILABLE
+          - HERMES_INVALID_RESPONSE
+          - HERMES_INVALID_CITATION
+          - SIGNAL_EXPIRED_DURING_REVIEW
+          - HERMES_VERDICT_LATE
     DayExecutionHandoff:
-      type: [object, 'null']
-      description: Research candidate frozen when Hermes support is accepted. Not a ticket or a signed grant. Null for earlier or unsupported evaluations.
+      type:
+      - object
+      - 'null'
+      description: Research candidate frozen when Hermes support is accepted. Not
+        a ticket or a signed grant. Null for earlier or unsupported evaluations.
       additionalProperties: false
-      required: [profile, executionAuthority, reasonCodes, terms]
+      required:
+      - profile
+      - executionAuthority
+      - reasonCodes
+      - terms
       properties:
-        profile: {const: ORB_RANGE_STOP_15M_V1}
-        executionAuthority: {const: NONE}
-        reasonCodes: {type: array, items: {type: string}}
+        profile:
+          const: ORB_RANGE_STOP_15M_V1
+        executionAuthority:
+          const: NONE
+        reasonCodes:
+          type: array
+          items:
+            type: string
         terms:
-          type: [object, 'null']
+          type:
+          - object
+          - 'null'
           additionalProperties: false
-          required: [profile,runId,signalId,instrumentId,symbol,sourceDigest,limitUsd,stopUsd,riskPerShareUsd,entryExpiresAt,exitTargetAt,sessionClose,protectionPolicy,expiryPolicy,exitPolicy,executionAuthority,termsDigest]
+          required:
+          - profile
+          - runId
+          - signalId
+          - instrumentId
+          - symbol
+          - sourceDigest
+          - limitUsd
+          - stopUsd
+          - riskPerShareUsd
+          - entryExpiresAt
+          - exitTargetAt
+          - sessionClose
+          - protectionPolicy
+          - expiryPolicy
+          - exitPolicy
+          - executionAuthority
+          - termsDigest
           properties:
-            profile: {const: ORB_RANGE_STOP_15M_V1}
-            runId: {$ref: '#/components/schemas/Id'}
-            signalId: {$ref: '#/components/schemas/Id'}
-            instrumentId: {type: string, format: uuid}
-            symbol: {type: string}
-            sourceDigest: {$ref: '#/components/schemas/Digest'}
-            limitUsd: {$ref: '#/components/schemas/Amount'}
-            stopUsd: {$ref: '#/components/schemas/Amount'}
-            riskPerShareUsd: {$ref: '#/components/schemas/Amount'}
-            entryExpiresAt: {type: string, format: date-time}
-            exitTargetAt: {type: string, format: date-time}
-            sessionClose: {type: string, format: date-time}
-            protectionPolicy: {const: POST_FILL_GTC_V1}
-            expiryPolicy: {const: CANCEL_UNFILLED_AND_RECONCILE}
-            exitPolicy: {const: VERIFIED_OWNED_REMAINDER_ONLY}
-            executionAuthority: {const: NONE}
-            termsDigest: {$ref: '#/components/schemas/Digest'}
+            profile:
+              const: ORB_RANGE_STOP_15M_V1
+            runId:
+              $ref: '#/components/schemas/Id'
+            signalId:
+              $ref: '#/components/schemas/Id'
+            instrumentId:
+              type: string
+              format: uuid
+            symbol:
+              type: string
+            sourceDigest:
+              $ref: '#/components/schemas/Digest'
+            limitUsd:
+              $ref: '#/components/schemas/Amount'
+            stopUsd:
+              $ref: '#/components/schemas/Amount'
+            riskPerShareUsd:
+              $ref: '#/components/schemas/Amount'
+            entryExpiresAt:
+              type: string
+              format: date-time
+            exitTargetAt:
+              type: string
+              format: date-time
+            sessionClose:
+              type: string
+              format: date-time
+            protectionPolicy:
+              const: POST_FILL_GTC_V1
+            expiryPolicy:
+              const: CANCEL_UNFILLED_AND_RECONCILE
+            exitPolicy:
+              const: VERIFIED_OWNED_REMAINDER_ONLY
+            executionAuthority:
+              const: NONE
+            termsDigest:
+              $ref: '#/components/schemas/Digest'
     StrategyAgentReceipt:
       type: object
       additionalProperties: false
-      required: [evaluationId, runId, signalId, strategyVersion, packetDigest, status, finding, reasonCodes]
+      required:
+      - evaluationId
+      - runId
+      - signalId
+      - strategyVersion
+      - packetDigest
+      - status
+      - finding
+      - reasonCodes
       properties:
-        evaluationId: {$ref: '#/components/schemas/Id'}
-        runId: {$ref: '#/components/schemas/Id'}
-        signalId: {$ref: '#/components/schemas/Id'}
-        strategyVersion: {$ref: '#/components/schemas/Id'}
-        packetDigest: {$ref: '#/components/schemas/Digest'}
-        status: {enum: [QUEUED, DISPATCHED, ACCEPTED, EXPIRED, FAILED, SUPERSEDED]}
-        candidateSymbol: {type: string, description: Supplied in scheduled run results.}
-        dayExecutionHandoff: {$ref: '#/components/schemas/DayExecutionHandoff'}
+        evaluationId:
+          $ref: '#/components/schemas/Id'
+        runId:
+          $ref: '#/components/schemas/Id'
+        signalId:
+          $ref: '#/components/schemas/Id'
+        strategyVersion:
+          $ref: '#/components/schemas/Id'
+        packetDigest:
+          $ref: '#/components/schemas/Digest'
+        status:
+          enum:
+          - QUEUED
+          - DISPATCHED
+          - ACCEPTED
+          - EXPIRED
+          - FAILED
+          - SUPERSEDED
+        candidateSymbol:
+          type: string
+          description: Supplied in scheduled run results.
+        dayExecutionHandoff:
+          $ref: '#/components/schemas/DayExecutionHandoff'
         newsReview:
-          type: [object, 'null']
-          description: Up to five provider rows from the dated request. Null for evaluations without recorded diagnostics.
+          type:
+          - object
+          - 'null'
+          description: Up to five provider rows from the dated request. Null for evaluations
+            without recorded diagnostics.
           additionalProperties: false
-          required: [start, end, returned, eligible, exclusions, outcome]
+          required:
+          - start
+          - end
+          - returned
+          - eligible
+          - exclusions
+          - outcome
           properties:
-            start: {type: string, format: date-time}
-            end: {type: string, format: date-time}
-            returned: {type: [integer, 'null'], minimum: 0}
-            eligible: {type: integer, minimum: 0}
-            exclusions: {type: object, additionalProperties: {type: integer, minimum: 1}}
-            outcome: {enum: [NEWS_SOURCE_FAILED, NEWS_SOURCE_RESPONSE_INVALID, NEWS_NONE_RETURNED, NEWS_FILTERED_OUT, NEWS_ELIGIBLE]}
-        finding: {anyOf: [{$ref: '#/components/schemas/StrategyAgentFinding'}, {type: 'null'}]}
-        reasonCodes: {type: array, items: {$ref: '#/components/schemas/Id'}}
+            start:
+              type: string
+              format: date-time
+            end:
+              type: string
+              format: date-time
+            returned:
+              type:
+              - integer
+              - 'null'
+              minimum: 0
+            eligible:
+              type: integer
+              minimum: 0
+            exclusions:
+              type: object
+              additionalProperties:
+                type: integer
+                minimum: 1
+            outcome:
+              enum:
+              - NEWS_SOURCE_FAILED
+              - NEWS_SOURCE_RESPONSE_INVALID
+              - NEWS_NONE_RETURNED
+              - NEWS_FILTERED_OUT
+              - NEWS_ELIGIBLE
+        finding:
+          anyOf:
+          - $ref: '#/components/schemas/StrategyAgentFinding'
+          - type: 'null'
+        reasonCodes:
+          type: array
+          items:
+            $ref: '#/components/schemas/Id'
       allOf:
-      - if: {properties: {status: {const: ACCEPTED}}}
-        then: {properties: {finding: {$ref: '#/components/schemas/StrategyAgentFinding'}}}
-        else: {properties: {finding: {type: 'null'}}}
+      - if:
+          properties:
+            status:
+              const: ACCEPTED
+        then:
+          properties:
+            finding:
+              $ref: '#/components/schemas/StrategyAgentFinding'
+        else:
+          properties:
+            finding:
+              type: 'null'
     BoundedPaperLimits:
       type: object
       additionalProperties: false
       allOf:
       - if:
-          required: [fundingBasis]
-          properties: {fundingBasis: {const: DAY_ALPACA_BALANCES_V1}}
+          required:
+          - fundingBasis
+          properties:
+            fundingBasis:
+              const: DAY_ALPACA_BALANCES_V1
         then:
-          required: [entryApproval, protectionPolicy]
-          properties: {entryApproval: {enum: [OWNER_REVIEW,DAY_SESSION_AUTO_V1]}, protectionPolicy: {const: POST_FILL_GTC_V1}, timedExitPolicy: {type: 'null'}}
-      - if: {required: [entryApproval], properties: {entryApproval: {const: DAY_SESSION_AUTO_V1}}}
-        then: {required: [sessionDate,fundingBasis], properties: {sessionDate: {type: string, format: date}, fundingBasis: {const: DAY_ALPACA_BALANCES_V1}}}
-        else: {properties: {sessionDate: {type: 'null'}}}
+          required:
+          - entryApproval
+          - protectionPolicy
+          properties:
+            entryApproval:
+              enum:
+              - OWNER_REVIEW
+              - DAY_SESSION_AUTO_V1
+            protectionPolicy:
+              const: POST_FILL_GTC_V1
+            timedExitPolicy:
+              type: 'null'
       - if:
-          required: [timedExitPolicy]
-          properties: {timedExitPolicy: {const: CURRENT_GRANT_SESSION20_V1}}
+          required:
+          - entryApproval
+          properties:
+            entryApproval:
+              const: DAY_SESSION_AUTO_V1
         then:
-          required: [protectionPolicy]
-          properties: {protectionPolicy: {const: POST_FILL_GTC_V1}}
-      required: [maxOrderUsd,maxTotalUsd,maxExposureUsd,maxOrders,expiresAt]
+          required:
+          - sessionDate
+          - fundingBasis
+          properties:
+            sessionDate:
+              type: string
+              format: date
+            fundingBasis:
+              const: DAY_ALPACA_BALANCES_V1
+        else:
+          properties:
+            sessionDate:
+              type: 'null'
+      - if:
+          required:
+          - timedExitPolicy
+          properties:
+            timedExitPolicy:
+              const: CURRENT_GRANT_SESSION20_V1
+        then:
+          required:
+          - protectionPolicy
+          properties:
+            protectionPolicy:
+              const: POST_FILL_GTC_V1
+      required:
+      - maxOrderUsd
+      - maxTotalUsd
+      - maxExposureUsd
+      - maxOrders
+      - expiresAt
       properties:
-        entryApproval: {enum: [OWNER_REVIEW, DAY_SESSION_AUTO_V1, null], description: OWNER_REVIEW requires approval per ticket. DAY_SESSION_AUTO_V1 authorizes entries and the scoped protection/expiry/exit procedure under one signed rules-only Paper session grant.}
-        sessionDate: {type: [string, 'null'], format: date, description: US exchange session date for automatic DAY only. expiresAt must fall inside this regular session.}
-        fundingBasis: {enum: [DAY_ALPACA_BALANCES_V1, null], description: Explicit opt-in for rules-only DAY Paper entries. Uses Alpaca cash and buying power less commitments; settlement remains unknown.}
+        entryApproval:
+          enum:
+          - OWNER_REVIEW
+          - DAY_SESSION_AUTO_V1
+          - null
+          description: OWNER_REVIEW requires approval per ticket. DAY_SESSION_AUTO_V1
+            authorizes entries and the scoped protection/expiry/exit procedure under
+            one signed rules-only Paper session grant.
+        sessionDate:
+          type:
+          - string
+          - 'null'
+          format: date
+          description: US exchange session date for automatic DAY only. expiresAt
+            must fall inside this regular session.
+        fundingBasis:
+          enum:
+          - DAY_ALPACA_BALANCES_V1
+          - null
+          description: Explicit opt-in for rules-only DAY Paper entries. Uses Alpaca
+            cash and buying power less commitments; settlement remains unknown.
         timedExitPolicy:
-          enum: [CURRENT_GRANT_SESSION20_V1, null]
-          description: STRAT-002 and explicit POST_FILL_GTC_V1 only. Requires fresh signature and a current originating grant before each exit write. Loss of authority during cancellation freezes new exposure and requires reconciliation and fresh approval.
+          enum:
+          - CURRENT_GRANT_SESSION20_V1
+          - null
+          description: STRAT-002 and explicit POST_FILL_GTC_V1 only. Requires fresh
+            signature and a current originating grant before each exit write. Loss
+            of authority during cancellation freezes new exposure and requires reconciliation
+            and fresh approval.
         protectionPolicy:
-          enum: [POST_FILL_GTC_V1, null]
-          description: Omission or null retains attached-stop terms. Explicit selection requires a new signature authorizing a GTC stop per confirmed fill. Until the stop is observed working, the shares are unprotected; the gap can be unbounded.
-        maxOrderUsd: {type: string, pattern: '^[1-9][0-9]{0,7}(\.[0-9]{1,2})?$'}
-        maxTotalUsd: {type: string, pattern: '^[1-9][0-9]{0,7}(\.[0-9]{1,2})?$'}
-        maxExposureUsd: {type: string, pattern: '^[1-9][0-9]{0,7}(\.[0-9]{1,2})?$'}
-        maxOrders: {type: integer, minimum: 1, maximum: 100}
-        expiresAt: {type: string, format: date-time}
+          enum:
+          - POST_FILL_GTC_V1
+          - null
+          description: Omission or null retains attached-stop terms. Explicit selection
+            requires a new signature authorizing a GTC stop per confirmed fill. Until
+            the stop is observed working, the shares are unprotected; the gap can
+            be unbounded.
+        maxOrderUsd:
+          type: string
+          pattern: ^[1-9][0-9]{0,7}(\.[0-9]{1,2})?$
+        maxTotalUsd:
+          type: string
+          pattern: ^[1-9][0-9]{0,7}(\.[0-9]{1,2})?$
+        maxExposureUsd:
+          type: string
+          pattern: ^[1-9][0-9]{0,7}(\.[0-9]{1,2})?$
+        maxOrders:
+          type: integer
+          minimum: 1
+          maximum: 100
+        expiresAt:
+          type: string
+          format: date-time
     AccountStrategy:
       type: object
       additionalProperties: false
-      required: [activationId,accountId,strategyVersion,revision,enabled,mode,executionAuthority,executionStatus,schedule,nextCheckAt,requestedLimits,canonicalGrant]
+      required:
+      - activationId
+      - accountId
+      - strategyVersion
+      - revision
+      - enabled
+      - mode
+      - executionAuthority
+      - executionStatus
+      - schedule
+      - nextCheckAt
+      - requestedLimits
+      - canonicalGrant
       properties:
-        activationId: {$ref: '#/components/schemas/Id'}
-        accountId: {$ref: '#/components/schemas/Id'}
-        strategyVersion: {$ref: '#/components/schemas/Id'}
-        revision: {$ref: '#/components/schemas/Revision'}
-        enabled: {type: boolean}
-        mode: {const: PAPER}
-        executionAuthority: {const: NONE}
-        executionStatus: {enum: [SCAN_ONLY,SIGNATURE_REQUIRED,GRANT_EXPIRED,GRANT_INVALID,QUALIFICATION_REQUIRED]}
-        schedule: {enum: [NYSE_SESSION_CLOSE,AFTER_FILING_DAY,REGULAR_SESSION_MINUTE]}
-        nextCheckAt: {anyOf: [{type: string,format: date-time},{type: 'null'}]}
-        requestedLimits: {anyOf: [{$ref: '#/components/schemas/BoundedPaperLimits'}, {type: 'null'}]}
-        canonicalGrant: {type: [string,'null']}
+        activationId:
+          $ref: '#/components/schemas/Id'
+        accountId:
+          $ref: '#/components/schemas/Id'
+        strategyVersion:
+          $ref: '#/components/schemas/Id'
+        revision:
+          $ref: '#/components/schemas/Revision'
+        enabled:
+          type: boolean
+        mode:
+          const: PAPER
+        executionAuthority:
+          const: NONE
+        executionStatus:
+          enum:
+          - SCAN_ONLY
+          - SIGNATURE_REQUIRED
+          - GRANT_EXPIRED
+          - GRANT_INVALID
+          - QUALIFICATION_REQUIRED
+        schedule:
+          enum:
+          - NYSE_SESSION_CLOSE
+          - AFTER_FILING_DAY
+          - REGULAR_SESSION_MINUTE
+        nextCheckAt:
+          anyOf:
+          - type: string
+            format: date-time
+          - type: 'null'
+        requestedLimits:
+          anyOf:
+          - $ref: '#/components/schemas/BoundedPaperLimits'
+          - type: 'null'
+        canonicalGrant:
+          type:
+          - string
+          - 'null'
     AccountStrategyStatus:
       type: object
       additionalProperties: false
-      required: [activation,runs]
+      required:
+      - activation
+      - runs
       properties:
-        activation: {anyOf: [{$ref: '#/components/schemas/AccountStrategy'}, {type: 'null'}]}
+        activation:
+          anyOf:
+          - $ref: '#/components/schemas/AccountStrategy'
+          - type: 'null'
         runs:
           type: array
           items:
             type: object
-            required: [runId,session,observedAt,scanId,status,coverage,matched,added,persisted,removed,reasons,executionStatus,orderDecisions]
+            required:
+            - runId
+            - session
+            - observedAt
+            - scanId
+            - status
+            - coverage
+            - matched
+            - added
+            - persisted
+            - removed
+            - reasons
+            - executionStatus
+            - orderDecisions
             properties:
-              runId: {$ref: '#/components/schemas/Id'}
-              session: {type: string,format: date}
-              observedAt: {type: string,format: date-time}
-              scanId: {type: [string,'null']}
-              issuerCoverage: {$ref: '#/components/schemas/IssuerCoverage'}
-              status: {enum: [COMPLETE,FAILED]}
-              coverage: {$ref: '#/components/schemas/Coverage'}
-              matched: {type: [integer,'null']}
-              added: {type: array,items: {type: string}}
-              persisted: {type: array,items: {type: string}}
-              removed: {type: array,items: {type: string}}
-              reasons: {type: array,items: {type: string}}
-              executionStatus: {type: string}
+              runId:
+                $ref: '#/components/schemas/Id'
+              session:
+                type: string
+                format: date
+              observedAt:
+                type: string
+                format: date-time
+              scanId:
+                type:
+                - string
+                - 'null'
+              issuerCoverage:
+                $ref: '#/components/schemas/IssuerCoverage'
+              status:
+                enum:
+                - COMPLETE
+                - FAILED
+              coverage:
+                $ref: '#/components/schemas/Coverage'
+              matched:
+                type:
+                - integer
+                - 'null'
+              added:
+                type: array
+                items:
+                  type: string
+              persisted:
+                type: array
+                items:
+                  type: string
+              removed:
+                type: array
+                items:
+                  type: string
+              reasons:
+                type: array
+                items:
+                  type: string
+              executionStatus:
+                type: string
               orderDecisions:
                 type: array
                 items:
                   type: object
-                  required: [eventKey,signalId,symbol,state,reasonCodes,brokerOrderId]
+                  required:
+                  - eventKey
+                  - signalId
+                  - symbol
+                  - state
+                  - reasonCodes
+                  - brokerOrderId
                   properties:
-                    eventKey: {$ref: '#/components/schemas/Digest'}
-                    signalId: {$ref: '#/components/schemas/Id'}
-                    symbol: {type: string}
-                    state: {enum: [BLOCKED, QUEUED, TICKET_AUTHORIZED, TICKET_REVIEWABLE]}
-                    ticketId: {$ref: '#/components/schemas/Id'}
-                    reasonCodes: {type: array,items: {type: string}}
-                    brokerOrderId: {type: 'null'}
+                    eventKey:
+                      $ref: '#/components/schemas/Digest'
+                    signalId:
+                      $ref: '#/components/schemas/Id'
+                    symbol:
+                      type: string
+                    state:
+                      enum:
+                      - BLOCKED
+                      - QUEUED
+                      - TICKET_AUTHORIZED
+                      - TICKET_REVIEWABLE
+                    ticketId:
+                      $ref: '#/components/schemas/Id'
+                    reasonCodes:
+                      type: array
+                      items:
+                        type: string
+                    brokerOrderId:
+                      type: 'null'
     SandboxOrderObservation:
       oneOf:
       - type: object
         additionalProperties: false
-        required: [clientOrderId, brokerOrderId, providerStatus, reportedFilledUnits, protection, evidenceKind]
+        required:
+        - clientOrderId
+        - brokerOrderId
+        - providerStatus
+        - reportedFilledUnits
+        - protection
+        - evidenceKind
         properties:
-          clientOrderId: {type: string}
-          brokerOrderId: {type: string, format: uuid}
-          providerStatus: {type: string}
-          reportedFilledUnits: {$ref: '#/components/schemas/Amount'}
-          protection: {const: NONE}
-          evidenceKind: {const: BROKER_PAPER_CONFORMANCE}
+          clientOrderId:
+            type: string
+          brokerOrderId:
+            type: string
+            format: uuid
+          providerStatus:
+            type: string
+          reportedFilledUnits:
+            $ref: '#/components/schemas/Amount'
+          protection:
+            const: NONE
+          evidenceKind:
+            const: BROKER_PAPER_CONFORMANCE
       - type: object
         additionalProperties: false
-        required: [clientOrderId, state, action]
+        required:
+        - clientOrderId
+        - state
+        - action
         properties:
-          clientOrderId: {type: string}
-          state: {const: UNKNOWN}
-          action: {const: RECONCILE}
-    ContextKind: {enum: [WEALTH_PLAN, REPLAY, SIGNAL, TRADE_RECEIPT]}
+          clientOrderId:
+            type: string
+          state:
+            const: UNKNOWN
+          action:
+            const: RECONCILE
+    ContextKind:
+      enum:
+      - WEALTH_PLAN
+      - REPLAY
+      - SIGNAL
+      - TRADE_RECEIPT
     DecisionContextRef:
       type: object
       additionalProperties: false
-      required: [kind, resourceId, revision]
+      required:
+      - kind
+      - resourceId
+      - revision
       properties:
-        kind: {$ref: '#/components/schemas/ContextKind'}
-        resourceId: {$ref: '#/components/schemas/Id'}
-        revision: {$ref: '#/components/schemas/Revision'}
-        accountId: {anyOf: [{$ref: '#/components/schemas/Id'}, {type: 'null'}]}
+        kind:
+          $ref: '#/components/schemas/ContextKind'
+        resourceId:
+          $ref: '#/components/schemas/Id'
+        revision:
+          $ref: '#/components/schemas/Revision'
+        accountId:
+          anyOf:
+          - $ref: '#/components/schemas/Id'
+          - type: 'null'
     DecisionContext:
       type: object
       additionalProperties: false
-      required: [kind, resourceId, revision, current, outcome, reasonCodes, citations, executionAuthority]
+      required:
+      - kind
+      - resourceId
+      - revision
+      - current
+      - outcome
+      - reasonCodes
+      - citations
+      - executionAuthority
       properties:
-        kind: {$ref: '#/components/schemas/ContextKind'}
-        resourceId: {$ref: '#/components/schemas/Id'}
-        revision: {$ref: '#/components/schemas/Revision'}
-        current: {type: boolean}
-        outcome: {type: string}
-        reasonCodes: {type: array, items: {type: string}}
-        citations: {type: array, items: {type: string}}
-        executionAuthority: {const: NONE}
+        kind:
+          $ref: '#/components/schemas/ContextKind'
+        resourceId:
+          $ref: '#/components/schemas/Id'
+        revision:
+          $ref: '#/components/schemas/Revision'
+        current:
+          type: boolean
+        outcome:
+          type: string
+        reasonCodes:
+          type: array
+          items:
+            type: string
+        citations:
+          type: array
+          items:
+            type: string
+        executionAuthority:
+          const: NONE
     DecisionCommentary:
       type: object
       additionalProperties: false
-      required: [context, commentary, source, status]
+      required:
+      - context
+      - commentary
+      - source
+      - status
       properties:
-        context: {$ref: '#/components/schemas/DecisionContext'}
-        commentary: {type: [string, 'null']}
-        source: {enum: [HERMES, null]}
-        status: {enum: [AVAILABLE, HERMES_UNAVAILABLE, STALE_CONTEXT]}
+        context:
+          $ref: '#/components/schemas/DecisionContext'
+        commentary:
+          type:
+          - string
+          - 'null'
+        source:
+          enum:
+          - HERMES
+          - null
+        status:
+          enum:
+          - AVAILABLE
+          - HERMES_UNAVAILABLE
+          - STALE_CONTEXT
     DevelopmentTrace:
       type: object
       additionalProperties: false
-      required: [evidenceKind, decision, fills, endingUnits, endingCashUsd, netRealizedUsd]
+      required:
+      - evidenceKind
+      - decision
+      - fills
+      - endingUnits
+      - endingCashUsd
+      - netRealizedUsd
       properties:
-        evidenceKind: {const: SYNTHETIC_NAUTILUS_SIMULATION}
+        evidenceKind:
+          const: SYNTHETIC_NAUTILUS_SIMULATION
         decision:
           type: object
-          required: [engineVersion, policyVersion, policyDigest, inputDigest, evidenceKind, executionAuthority, policy, result]
+          required:
+          - engineVersion
+          - policyVersion
+          - policyDigest
+          - inputDigest
+          - evidenceKind
+          - executionAuthority
+          - policy
+          - result
           properties:
-            executionAuthority: {const: NONE}
-            evidenceKind: {const: USER_SUPPLIED_REPLAY}
-            engineVersion: {type: string}
-            policyVersion: {type: string}
-            inputDigest: {$ref: '#/components/schemas/Digest'}
-            policyDigest: {$ref: '#/components/schemas/Digest'}
-            policy: {type: object}
+            executionAuthority:
+              const: NONE
+            evidenceKind:
+              const: USER_SUPPLIED_REPLAY
+            engineVersion:
+              type: string
+            policyVersion:
+              type: string
+            inputDigest:
+              $ref: '#/components/schemas/Digest'
+            policyDigest:
+              $ref: '#/components/schemas/Digest'
+            policy:
+              type: object
             result:
               anyOf:
-              - {$ref: '#/components/schemas/ReplaySize'}
-              - {$ref: '#/components/schemas/ReplayBlocked'}
-              - {$ref: '#/components/schemas/ReplaySetup'}
+              - $ref: '#/components/schemas/ReplaySize'
+              - $ref: '#/components/schemas/ReplayBlocked'
+              - $ref: '#/components/schemas/ReplaySetup'
         fills:
           type: array
           items:
             type: object
             additionalProperties: false
-            required: [side, units, price, atNs, feeUsd]
+            required:
+            - side
+            - units
+            - price
+            - atNs
+            - feeUsd
             properties:
-              side: {enum: [BUY, SELL]}
-              units: {$ref: '#/components/schemas/Amount'}
-              price: {$ref: '#/components/schemas/Amount'}
-              atNs: {type: string, pattern: '^[0-9]+$'}
-              feeUsd: {$ref: '#/components/schemas/Amount'}
-        endingUnits: {$ref: '#/components/schemas/Decimal'}
-        endingCashUsd: {$ref: '#/components/schemas/Decimal'}
+              side:
+                enum:
+                - BUY
+                - SELL
+              units:
+                $ref: '#/components/schemas/Amount'
+              price:
+                $ref: '#/components/schemas/Amount'
+              atNs:
+                type: string
+                pattern: ^[0-9]+$
+              feeUsd:
+                $ref: '#/components/schemas/Amount'
+        endingUnits:
+          $ref: '#/components/schemas/Decimal'
+        endingCashUsd:
+          $ref: '#/components/schemas/Decimal'
         netRealizedUsd:
-          anyOf: [{$ref: '#/components/schemas/Decimal'}, {type: 'null'}]
+          anyOf:
+          - $ref: '#/components/schemas/Decimal'
+          - type: 'null'
     ReplayBalance:
       properties:
         account:
@@ -4269,7 +5332,8 @@ components:
     Decimal:
       type: string
       pattern: ^-?(0|[1-9][0-9]{0,19})(\.[0-9]{1,18})?$
-      description: Exact decimal string; the field name or documentation supplies units.
+      description: Exact decimal string; the field name or documentation supplies
+        units.
     Amount:
       type: string
       pattern: ^(0|[1-9][0-9]{0,19})(\.[0-9]{1,18})?$
@@ -4301,7 +5365,8 @@ components:
       minProperties: 1
       additionalProperties:
         $ref: '#/components/schemas/Fraction'
-      description: Asset-class key to target weight; validate that weights sum exactly to one.
+      description: Asset-class key to target weight; validate that weights sum exactly
+        to one.
     Status:
       type: string
       enum:
@@ -4355,7 +5420,8 @@ components:
     ErrorDetails:
       type: object
       additionalProperties: true
-      description: Redacted, display-safe context. Never include raw vendor exceptions or secrets.
+      description: Redacted, display-safe context. Never include raw vendor exceptions
+        or secrets.
     CommandAccepted:
       type: object
       additionalProperties: false
@@ -4394,20 +5460,34 @@ components:
       - orderId
       - positionId
       properties:
-        decisionStage: {enum: [FORMING, PENDING_EVIDENCE, SUPPORTED, NOT_SUPPORTED, BLOCKED, INVALIDATED]}
-        isCurrent: {type: boolean}
-        measurements: {type: object}
-        agentEvaluation: {$ref: '#/components/schemas/StrategyAgentReceipt'}
-        expiresAt: {type: string, format: date-time}
+        decisionStage:
+          enum:
+          - FORMING
+          - PENDING_EVIDENCE
+          - SUPPORTED
+          - NOT_SUPPORTED
+          - BLOCKED
+          - INVALIDATED
+        isCurrent:
+          type: boolean
+        measurements:
+          type: object
+        agentEvaluation:
+          $ref: '#/components/schemas/StrategyAgentReceipt'
+        expiresAt:
+          type: string
+          format: date-time
         evidence:
           description: Inline measured conditions and source references when available.
           anyOf:
           - $ref: '#/components/schemas/Evidence'
-          - {type: 'null'}
+          - type: 'null'
         signalId:
           $ref: '#/components/schemas/Id'
         instrumentId:
-          anyOf: [{$ref: '#/components/schemas/Id'}, {type: 'null'}]
+          anyOf:
+          - $ref: '#/components/schemas/Id'
+          - type: 'null'
         symbol:
           type: string
         previousStage:
@@ -4494,44 +5574,135 @@ components:
     StrategyResult:
       type: object
       additionalProperties: false
-      description: Read-only handoff. MATCHES and NO_MATCHES describe only the covered data. UNAVAILABLE or PAUSED may retain earlier rows for display. Inspect each row's eligibility independently.
-      required: [source, outcome, session, itemsScanId, itemsSession, evaluated, matched, reasonCodes, message]
+      description: Read-only handoff. MATCHES and NO_MATCHES describe only the covered
+        data. UNAVAILABLE or PAUSED may retain earlier rows for display. Inspect each
+        row's eligibility independently.
+      required:
+      - source
+      - outcome
+      - session
+      - itemsScanId
+      - itemsSession
+      - evaluated
+      - matched
+      - reasonCodes
+      - message
       properties:
         counts:
           type: object
-          required: [scanned,evaluated,unavailable,watchlist,supportedAtRun,currentMatches]
-          additionalProperties: {type: integer, minimum: 0}
-        issuerCoverage: {$ref: '#/components/schemas/IssuerCoverage'}
-        source: {type: string, enum: [SCHEDULED, AD_HOC, LEGACY]}
-        outcome: {type: string, enum: [MATCHES, CANDIDATES, NO_MATCHES, UNAVAILABLE, PAUSED]}
-        session: {type: [string, 'null'], format: date, description: Latest attempted scan session when known.}
-        itemsScanId: {type: [string, 'null'], description: Scan that produced the returned rows.}
-        itemsSession: {type: [string, 'null'], format: date}
-        evaluated: {type: [integer, 'null'], minimum: 0, description: Input events or filings evaluated across the scan. Unknown for failed or legacy runs.}
-        matched: {type: [integer, 'null'], minimum: 0, description: Scan-wide count before pagination; null on failed scan.}
-        reasonCodes: {type: array, items: {type: string}}
-        message: {type: string}
+          required:
+          - scanned
+          - evaluated
+          - unavailable
+          - watchlist
+          - supportedAtRun
+          - currentMatches
+          additionalProperties:
+            type: integer
+            minimum: 0
+        issuerCoverage:
+          $ref: '#/components/schemas/IssuerCoverage'
+        source:
+          type: string
+          enum:
+          - SCHEDULED
+          - AD_HOC
+          - LEGACY
+        outcome:
+          type: string
+          enum:
+          - MATCHES
+          - CANDIDATES
+          - NO_MATCHES
+          - UNAVAILABLE
+          - PAUSED
+        session:
+          type:
+          - string
+          - 'null'
+          format: date
+          description: Latest attempted scan session when known.
+        itemsScanId:
+          type:
+          - string
+          - 'null'
+          description: Scan that produced the returned rows.
+        itemsSession:
+          type:
+          - string
+          - 'null'
+          format: date
+        evaluated:
+          type:
+          - integer
+          - 'null'
+          minimum: 0
+          description: Input events or filings evaluated across the scan. Unknown
+            for failed or legacy runs.
+        matched:
+          type:
+          - integer
+          - 'null'
+          minimum: 0
+          description: Scan-wide count before pagination; null on failed scan.
+        reasonCodes:
+          type: array
+          items:
+            type: string
+        message:
+          type: string
     IssuerCoverage:
-      type: [object, 'null']
-      description: Scope of the SEC filing source for this attempt. Unrecorded evidence is null; a missing checked list never means zero companies were checked. Coverage is limited to this provider.
+      type:
+      - object
+      - 'null'
+      description: Scope of the SEC filing source for this attempt. Unrecorded evidence
+        is null; a missing checked list never means zero companies were checked. Coverage
+        is limited to this provider.
       additionalProperties: false
-      required: [filingDate, provider, universeRevision, batchId, expected, checked]
+      required:
+      - filingDate
+      - provider
+      - universeRevision
+      - batchId
+      - expected
+      - checked
       properties:
-        filingDate: {type: string, format: date}
-        provider: {enum: [NASDAQ_MIRROR, EDGAR, IMPORTED_BATCH]}
-        universeRevision: {type: [string, 'null']}
-        batchId: {type: [string, 'null']}
-        expected: {$ref: '#/components/schemas/CoveredIssuers'}
-        checked: {$ref: '#/components/schemas/CoveredIssuers'}
+        filingDate:
+          type: string
+          format: date
+        provider:
+          enum:
+          - NASDAQ_MIRROR
+          - EDGAR
+          - IMPORTED_BATCH
+        universeRevision:
+          type:
+          - string
+          - 'null'
+        batchId:
+          type:
+          - string
+          - 'null'
+        expected:
+          $ref: '#/components/schemas/CoveredIssuers'
+        checked:
+          $ref: '#/components/schemas/CoveredIssuers'
     CoveredIssuers:
-      type: [array, 'null']
+      type:
+      - array
+      - 'null'
       items:
         type: object
         additionalProperties: false
-        required: [cik, symbol]
+        required:
+        - cik
+        - symbol
         properties:
-          cik: {type: string, pattern: '^[0-9]{10}$'}
-          symbol: {type: string}
+          cik:
+            type: string
+            pattern: ^[0-9]{10}$
+          symbol:
+            type: string
     Condition:
       type: object
       additionalProperties: false
@@ -4655,24 +5826,61 @@ components:
     StrategyReviewTicket:
       type: object
       additionalProperties: false
-      required: [ticketId, revision, accountId, signalId, instrumentId, symbol, strategyVersion, state, units, limitUsd, stopUsd, maxCostUsd, expiresAt, manifestDigest, canonicalManifest, allowedActions]
+      required:
+      - ticketId
+      - revision
+      - accountId
+      - signalId
+      - instrumentId
+      - symbol
+      - strategyVersion
+      - state
+      - units
+      - limitUsd
+      - stopUsd
+      - maxCostUsd
+      - expiresAt
+      - manifestDigest
+      - canonicalManifest
+      - allowedActions
       properties:
-        ticketId: {$ref: '#/components/schemas/Id'}
-        revision: {$ref: '#/components/schemas/Revision'}
-        accountId: {$ref: '#/components/schemas/Id'}
-        signalId: {$ref: '#/components/schemas/Id'}
-        instrumentId: {$ref: '#/components/schemas/Id'}
-        symbol: {type: string}
-        strategyVersion: {$ref: '#/components/schemas/Id'}
-        state: {const: REVIEWABLE}
-        units: {$ref: '#/components/schemas/Amount'}
-        limitUsd: {$ref: '#/components/schemas/Amount'}
-        stopUsd: {$ref: '#/components/schemas/Amount'}
-        maxCostUsd: {$ref: '#/components/schemas/Amount'}
-        expiresAt: {type: string, format: date-time}
-        manifestDigest: {$ref: '#/components/schemas/Digest'}
-        canonicalManifest: {type: string}
-        allowedActions: {type: array, items: {enum: [APPROVE, SKIP]}}
+        ticketId:
+          $ref: '#/components/schemas/Id'
+        revision:
+          $ref: '#/components/schemas/Revision'
+        accountId:
+          $ref: '#/components/schemas/Id'
+        signalId:
+          $ref: '#/components/schemas/Id'
+        instrumentId:
+          $ref: '#/components/schemas/Id'
+        symbol:
+          type: string
+        strategyVersion:
+          $ref: '#/components/schemas/Id'
+        state:
+          const: REVIEWABLE
+        units:
+          $ref: '#/components/schemas/Amount'
+        limitUsd:
+          $ref: '#/components/schemas/Amount'
+        stopUsd:
+          $ref: '#/components/schemas/Amount'
+        maxCostUsd:
+          $ref: '#/components/schemas/Amount'
+        expiresAt:
+          type: string
+          format: date-time
+        manifestDigest:
+          $ref: '#/components/schemas/Digest'
+        canonicalManifest:
+          type: string
+        allowedActions:
+          type: array
+          items:
+            enum:
+            - APPROVE
+            - SKIP
     Ticket:
       type: object
       additionalProperties: false
@@ -4789,13 +5997,24 @@ components:
     PaperReviewSignature:
       type: object
       additionalProperties: false
-      required: [expectedRevision, grantKind, manifestDigest, enrolledKeyId, signatureHex]
+      required:
+      - expectedRevision
+      - grantKind
+      - manifestDigest
+      - enrolledKeyId
+      - signatureHex
       properties:
-        expectedRevision: {$ref: '#/components/schemas/Revision'}
-        grantKind: {const: PAPER_SIGNATURE}
-        manifestDigest: {$ref: '#/components/schemas/Digest'}
-        enrolledKeyId: {$ref: '#/components/schemas/Id'}
-        signatureHex: {type: string, pattern: '^[0-9a-fA-F]{128}$'}
+        expectedRevision:
+          $ref: '#/components/schemas/Revision'
+        grantKind:
+          const: PAPER_SIGNATURE
+        manifestDigest:
+          $ref: '#/components/schemas/Digest'
+        enrolledKeyId:
+          $ref: '#/components/schemas/Id'
+        signatureHex:
+          type: string
+          pattern: ^[0-9a-fA-F]{128}$
     PaperGrant:
       type: object
       additionalProperties: false
@@ -4837,7 +6056,8 @@ components:
     Signature:
       type: string
       pattern: ^[0-9a-fA-F]{128}$
-      description: Ed25519 signature of reviewed canonical terms per approved signing profile.
+      description: Ed25519 signature of reviewed canonical terms per approved signing
+        profile.
     ManualObservation:
       type: object
       additionalProperties: false
@@ -5667,8 +6887,8 @@ components:
           type: string
           contentEncoding: base64
           maxLength: 13981016
-          description: Base64-encoded authorized source, 10 MiB decoded limit. Check content, size and scope before
-            storing. Never log contents.
+          description: Base64-encoded authorized source, 10 MiB decoded limit. Check
+            content, size and scope before storing. Never log contents.
     EvidenceHandle:
       type: object
       additionalProperties: false
@@ -5798,7 +7018,8 @@ components:
         expectedRevision:
           type: integer
           minimum: 0
-          description: Zero creates the first mandate only if none exists; otherwise require the current revision.
+          description: Zero creates the first mandate only if none exists; otherwise
+            require the current revision.
         accountIds:
           type: array
           items:
@@ -6094,7 +7315,9 @@ components:
           $ref: '#/components/schemas/Weights'
         residualPp:
           description: Unknown when a blocked comparison cannot project the after-state.
-          anyOf: [{$ref: '#/components/schemas/Amount'}, {type: 'null'}]
+          anyOf:
+          - $ref: '#/components/schemas/Amount'
+          - type: 'null'
         taxableSalesUsd:
           $ref: '#/components/schemas/Amount'
         estimatedGainUsd:
@@ -6166,7 +7389,8 @@ components:
       - matched
       - reasonCodes
       properties:
-        issuerCoverage: {$ref: '#/components/schemas/IssuerCoverage'}
+        issuerCoverage:
+          $ref: '#/components/schemas/IssuerCoverage'
         scanId:
           $ref: '#/components/schemas/Id'
         strategyVersion:
@@ -6195,82 +7419,201 @@ components:
     IntradayScan:
       type: object
       additionalProperties: false
-      required: [strategyVersion, holdingHorizon, eligibility, feed, observationKind, asOf, universe, universeSnapshot, items]
+      required:
+      - strategyVersion
+      - holdingHorizon
+      - eligibility
+      - feed
+      - observationKind
+      - asOf
+      - universe
+      - universeSnapshot
+      - items
       properties:
-        strategyVersion: {const: STRAT-003-ORB.iex-v2}
+        strategyVersion:
+          const: STRAT-003-ORB.iex-v2
         universeSnapshot:
           type: object
-          required: [id, selection, sourceCount, providerAt, capturedAt, session]
+          required:
+          - id
+          - selection
+          - sourceCount
+          - providerAt
+          - capturedAt
+          - session
           properties:
-            id: {$ref: '#/components/schemas/Digest'}
-            selection: {const: ALPACA_MOST_ACTIVE_VOLUME_TOP_100}
-            sourceCount: {type: integer, minimum: 1, maximum: 100}
-            providerAt: {type: string, format: date-time}
-            capturedAt: {type: string, format: date-time}
-            session: {type: string, format: date}
-        holdingHorizon: {const: DAY}
-        eligibility: {const: RESEARCH_ONLY}
-        feed: {const: iex}
-        observationKind: {enum: [HISTORICAL_REPLAY, ON_DEMAND]}
-        asOf: {type: string, format: date-time}
-        universe: {type: array, items: {type: string}}
+            id:
+              $ref: '#/components/schemas/Digest'
+            selection:
+              const: ALPACA_MOST_ACTIVE_VOLUME_TOP_100
+            sourceCount:
+              type: integer
+              minimum: 1
+              maximum: 100
+            providerAt:
+              type: string
+              format: date-time
+            capturedAt:
+              type: string
+              format: date-time
+            session:
+              type: string
+              format: date
+        holdingHorizon:
+          const: DAY
+        eligibility:
+          const: RESEARCH_ONLY
+        feed:
+          const: iex
+        observationKind:
+          enum:
+          - HISTORICAL_REPLAY
+          - ON_DEMAND
+        asOf:
+          type: string
+          format: date-time
+        universe:
+          type: array
+          items:
+            type: string
         items:
           type: array
           items:
             type: object
             additionalProperties: false
-            required: [symbol, state, reason, evidence, expiresAt, signalId]
+            required:
+            - symbol
+            - state
+            - reason
+            - evidence
+            - expiresAt
+            - signalId
             properties:
-              instrumentId: {type: [string, 'null'], description: Asset identity from the frozen session universe.}
-              symbol: {type: string}
-              state: {enum: [WATCHING, CONFIRMED, INVALIDATED, EXPIRED, UNAVAILABLE]}
-              reason: {type: string}
-              expiresAt: {type: [string, 'null'], format: date-time}
-              signalId: {type: [string, 'null']}
+              instrumentId:
+                type:
+                - string
+                - 'null'
+                description: Asset identity from the frozen session universe.
+              symbol:
+                type: string
+              state:
+                enum:
+                - WATCHING
+                - CONFIRMED
+                - INVALIDATED
+                - EXPIRED
+                - UNAVAILABLE
+              reason:
+                type: string
+              expiresAt:
+                type:
+                - string
+                - 'null'
+                format: date-time
+              signalId:
+                type:
+                - string
+                - 'null'
               evidence:
                 type: object
                 additionalProperties: false
                 properties:
-                  rangeHigh: {type: string}
-                  rangeLow: {type: string}
-                  priorClose: {type: string}
-                  barClose: {type: string}
-                  barStart: {type: string, format: date-time}
-                  iexVolume: {type: string}
-                  baselineMeanVolume: {type: string}
+                  rangeHigh:
+                    type: string
+                  rangeLow:
+                    type: string
+                  priorClose:
+                    type: string
+                  barClose:
+                    type: string
+                  barStart:
+                    type: string
+                    format: date-time
+                  iexVolume:
+                    type: string
+                  baselineMeanVolume:
+                    type: string
                   inputIssues:
                     type: array
-                    description: Each missing input window names the affected regular-session minute starts. BAR_NOT_RETURNED means a successful IEX response omitted the minute.
+                    description: Each missing input window names the affected regular-session
+                      minute starts. BAR_NOT_RETURNED means a successful IEX response
+                      omitted the minute.
                     items:
                       type: object
                       additionalProperties: false
-                      required: [stage, cause, minutes]
+                      required:
+                      - stage
+                      - cause
+                      - minutes
                       properties:
-                        stage: {enum: [OPENING_RANGE, PREVIOUS_MINUTE, BREAKOUT_MINUTE, BASELINE]}
-                        cause: {type: string}
-                        minutes: {type: array, items: {type: string, format: date-time}}
-                  baselineVolumes: {type: array, items: {type: string}}
-                  baselineSessions: {type: array, items: {type: string, format: date}}
-                  bid: {type: string}
-                  ask: {type: string}
-                  quoteAt: {type: string, format: date-time}
+                        stage:
+                          enum:
+                          - OPENING_RANGE
+                          - PREVIOUS_MINUTE
+                          - BREAKOUT_MINUTE
+                          - BASELINE
+                        cause:
+                          type: string
+                        minutes:
+                          type: array
+                          items:
+                            type: string
+                            format: date-time
+                  baselineVolumes:
+                    type: array
+                    items:
+                      type: string
+                  baselineSessions:
+                    type: array
+                    items:
+                      type: string
+                      format: date
+                  bid:
+                    type: string
+                  ask:
+                    type: string
+                  quoteAt:
+                    type: string
+                    format: date-time
     HoldingHorizon:
       type: string
-      enum: [DAY, WEEK, MONTH]
-      description: Same-session day trading, multi-session swing trading, or multi-week position trading respectively.
+      enum:
+      - DAY
+      - WEEK
+      - MONTH
+      description: Same-session day trading, multi-session swing trading, or multi-week
+        position trading respectively.
     HorizonProfile:
       type: object
       additionalProperties: false
-      required: [holdingHorizon, overnight, maxHoldingSessions, scanCadence, universe, signalSource, entryWindow, exitPolicy]
+      required:
+      - holdingHorizon
+      - overnight
+      - maxHoldingSessions
+      - scanCadence
+      - universe
+      - signalSource
+      - entryWindow
+      - exitPolicy
       properties:
-        holdingHorizon: {$ref: '#/components/schemas/HoldingHorizon'}
-        overnight: {type: boolean, description: Whether the strategy design permits holding overnight.}
-        maxHoldingSessions: {type: integer, minimum: 1}
-        scanCadence: {type: string}
-        universe: {type: string}
-        signalSource: {type: string}
-        entryWindow: {type: string}
-        exitPolicy: {type: string}
+        holdingHorizon:
+          $ref: '#/components/schemas/HoldingHorizon'
+        overnight:
+          type: boolean
+          description: Whether the strategy design permits holding overnight.
+        maxHoldingSessions:
+          type: integer
+          minimum: 1
+        scanCadence:
+          type: string
+        universe:
+          type: string
+        signalSource:
+          type: string
+        entryWindow:
+          type: string
+        exitPolicy:
+          type: string
     Strategy:
       type: object
       additionalProperties: false
@@ -6282,8 +7625,12 @@ components:
       - evidenceId
       - profile
       properties:
-        scheduledSelection: {type: boolean, description: Whether this version may be selected for account-scheduled scans; independent of qualification.}
-        profile: {$ref: '#/components/schemas/HorizonProfile'}
+        scheduledSelection:
+          type: boolean
+          description: Whether this version may be selected for account-scheduled
+            scans; independent of qualification.
+        profile:
+          $ref: '#/components/schemas/HorizonProfile'
         strategyId:
           $ref: '#/components/schemas/Id'
         version:
@@ -6413,13 +7760,21 @@ components:
           $ref: '#/components/schemas/Digest'
         dataSources:
           type: array
-          items: {type: string}
+          items:
+            type: string
         sensitivity:
           type: array
-          items: {type: string}
+          items:
+            type: string
         assignedStatus:
           type: string
-          enum: [UNTESTED, INSUFFICIENT_DATA, RESEARCH_ONLY, PAPER_ELIGIBLE, LIVE_REVIEW_REQUIRED, SUSPENDED]
+          enum:
+          - UNTESTED
+          - INSUFFICIENT_DATA
+          - RESEARCH_ONLY
+          - PAPER_ELIGIBLE
+          - LIVE_REVIEW_REQUIRED
+          - SUSPENDED
         reportId:
           $ref: '#/components/schemas/Id'
         strategyVersion:
@@ -6454,26 +7809,67 @@ components:
     ResearchWindow:
       type: object
       additionalProperties: false
-      required: [kind, start, end, events, signals, trades, grossPnlUsd, netPnlUsd, netExpectancyR, confidenceInterval95R]
+      required:
+      - kind
+      - start
+      - end
+      - events
+      - signals
+      - trades
+      - grossPnlUsd
+      - netPnlUsd
+      - netExpectancyR
+      - confidenceInterval95R
       properties:
-        kind: {type: string, enum: [DEVELOPMENT, VALIDATION, HOLDOUT, FORWARD_PAPER]}
-        start: {type: string, format: date}
-        end: {type: string, format: date}
-        events: {type: integer, minimum: 0}
-        signals: {type: integer, minimum: 0}
-        trades: {type: integer, minimum: 0}
-        grossPnlUsd: {anyOf: [{$ref: '#/components/schemas/Decimal'}, {type: 'null'}]}
-        netPnlUsd: {anyOf: [{$ref: '#/components/schemas/Decimal'}, {type: 'null'}]}
-        netExpectancyR: {anyOf: [{$ref: '#/components/schemas/Decimal'}, {type: 'null'}]}
+        kind:
+          type: string
+          enum:
+          - DEVELOPMENT
+          - VALIDATION
+          - HOLDOUT
+          - FORWARD_PAPER
+        start:
+          type: string
+          format: date
+        end:
+          type: string
+          format: date
+        events:
+          type: integer
+          minimum: 0
+        signals:
+          type: integer
+          minimum: 0
+        trades:
+          type: integer
+          minimum: 0
+        grossPnlUsd:
+          anyOf:
+          - $ref: '#/components/schemas/Decimal'
+          - type: 'null'
+        netPnlUsd:
+          anyOf:
+          - $ref: '#/components/schemas/Decimal'
+          - type: 'null'
+        netExpectancyR:
+          anyOf:
+          - $ref: '#/components/schemas/Decimal'
+          - type: 'null'
         confidenceInterval95R:
           anyOf:
           - type: 'null'
           - type: object
-            required: [lower, upper, method]
+            required:
+            - lower
+            - upper
+            - method
             properties:
-              lower: {$ref: '#/components/schemas/Decimal'}
-              upper: {$ref: '#/components/schemas/Decimal'}
-              method: {type: string}
+              lower:
+                $ref: '#/components/schemas/Decimal'
+              upper:
+                $ref: '#/components/schemas/Decimal'
+              method:
+                type: string
     Risk:
       type: object
       additionalProperties: false
@@ -7332,8 +8728,16 @@ components:
       - requestedHorizon
       - discoveryStatus
       properties:
-        requestedHorizon: {anyOf: [{$ref: '#/components/schemas/HoldingHorizon'}, {type: 'null'}]}
-        discoveryStatus: {enum: [AVAILABLE, NO_COMPATIBLE_STRATEGY], description: Catalog compatibility only. Read the individual strategy status for qualification.}
+        requestedHorizon:
+          anyOf:
+          - $ref: '#/components/schemas/HoldingHorizon'
+          - type: 'null'
+        discoveryStatus:
+          enum:
+          - AVAILABLE
+          - NO_COMPATIBLE_STRATEGY
+          description: Catalog compatibility only. Read the individual strategy status
+            for qualification.
         items:
           type: array
           items:
