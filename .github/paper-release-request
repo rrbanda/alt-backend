@@ -1,0 +1,7 @@
+# Touch this file to trigger a qualified Paper image build via paper-release-signer.yml.
+# The workflow builds from Containerfile.paper, runs all tests inside the container,
+# migrates the disposable Postgres, verifies the api role health, then publishes to
+# ghcr.io/rrbanda/alt-backend-paper:<git-sha> with attestation.
+#
+# Release requested: 2026-11-27T03:56:34Z
+# Commit: main (8047e7e) — ci: build Containerfile.paper image in both workflows
