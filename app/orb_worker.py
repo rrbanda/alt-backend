@@ -600,6 +600,25 @@ async def process_breakout_signal(
     if sym in _session_entries:
         return
 
+    # Exclude symbols already held by unrelated (non-ORB) positions in the account.
+    # ORB must not enter a symbol that another strategy owns — it cannot sell those shares.
+    # Until formal ownership separation is implemented, quarantine the symbol if any
+    # broker position exists that is NOT tracked in orb_positions for this session.
+    try:
+        pos_check = await client.get(f"{PAPER_BASE}/v2/positions/{sym}")
+        if pos_check.status_code == 200:
+            async with _sessions() as db:
+                orb_owns = await db.scalar(
+                    text("SELECT count(*) FROM orb_positions WHERE session_id=:sid AND symbol=:sym AND state NOT IN ('CLOSED','CANCELED','REJECTED')"),
+                    {"sid": session_id, "sym": sym}
+                )
+            if not orb_owns:
+                logger.info("signal_rejected symbol=%s reason=UNRELATED_HOLDING_EXISTS — quarantining", sym)
+                await _persist_signal_rejection(session_id, candidate, trigger_price, trigger_time, "UNRELATED_HOLDING_EXISTS")
+                return
+    except Exception as exc:
+        logger.debug("holding_check_failed symbol=%s err=%s — allowing entry", sym, exc)
+
     eligible, reason = alt_orb.is_entry_eligible(
         {"is_bullish": candidate["is_bullish"]}, observed_at, session_close, finalized_at,
     )
@@ -996,6 +1015,7 @@ async def reconcile_position(position_id: str, client: httpx.AsyncClient) -> Non
     cum_sell_proceeds = Decimal("0")
     all_entries_terminal = True
     has_active_stop = False
+    active_stop_broker_id: str | None = None
 
     for cmd in cmd_rows:
         payload = cmd["payload"] if isinstance(cmd["payload"], dict) else json.loads(cmd["payload"] or "{}")
@@ -1044,6 +1064,7 @@ async def reconcile_position(position_id: str, client: httpx.AsyncClient) -> Non
                 cum_sell_proceeds += avg_p * filled
             if not is_terminal and status in ("new", "partially_filled", "accepted", "pending_new"):
                 has_active_stop = True
+                active_stop_broker_id = order.get("id")
 
     remaining_shares = max(0, cum_buy_qty - cum_sell_qty)
     avg_entry = (cum_buy_cost / cum_buy_qty) if cum_buy_qty > 0 else Decimal("0")
@@ -1151,13 +1172,61 @@ async def reconcile_position(position_id: str, client: httpx.AsyncClient) -> Non
             asyncio.create_task(_emergency_close(position_id, sym, remaining_shares, client))
 
     elif remaining_shares > 0 and has_active_stop:
-        # Active stop exists — sync DB actual_quantity in case of additional fills
+        # Active stop exists. Check if its quantity matches remaining_shares.
+        # Cancellation-race scenario: 40 shares filled → stop placed for 40 →
+        # 60 more fill → now 100 owned but stop only covers 40.
+        # Fetch the active stop's current qty from the broker to compare.
         async with _sessions.begin() as db:
             await db.execute(
                 text("UPDATE orb_positions SET actual_quantity=:qty, actual_avg_entry=:entry WHERE id=:pid"),
                 dict(qty=cum_buy_qty, entry=str(avg_entry), pid=position_id),
             )
         _active_positions.get(position_id, {})["actual_quantity"] = cum_buy_qty
+
+        # Verify existing stop covers all remaining shares
+        if active_stop_broker_id:
+            try:
+                sr = await client.get(f"{PAPER_BASE}/v2/orders/{active_stop_broker_id}")
+                if sr.status_code == 200:
+                    stop_data = sr.json()
+                    stop_qty = int(float(stop_data.get("qty", 0) or 0))
+                    stop_filled = int(float(stop_data.get("filled_qty", 0) or 0))
+                    stop_remaining_qty = stop_qty - stop_filled
+                    if stop_remaining_qty < remaining_shares:
+                        # Stop doesn't cover all shares — cancel old, place new
+                        logger.info("stop_qty_mismatch symbol=%s stop_covers=%d owned=%d — reissuing",
+                                    sym, stop_remaining_qty, remaining_shares)
+                        await client.delete(f"{PAPER_BASE}/v2/orders/{active_stop_broker_id}")
+                        # Determine stop price from DB or recompute
+                        async with _sessions() as db:
+                            sp_row = await db.scalar(
+                                text("SELECT actual_stop_price FROM orb_positions WHERE id=:pid"),
+                                {"pid": position_id}
+                            )
+                        actual_stop = Decimal(str(sp_row)) if sp_row else None
+                        if not actual_stop and atr > 0 and avg_entry > 0:
+                            actual_stop = alt_orb.stop_reference_price(avg_entry, atr)
+                        if actual_stop:
+                            new_stop_cid = hashlib.sha256(
+                                f"stop:{position_id}:{remaining_shares}".encode()
+                            ).hexdigest()[:32]
+                            r = await client.post(f"{PAPER_BASE}/v2/orders", json={
+                                "symbol": sym, "qty": str(remaining_shares), "side": "sell",
+                                "type": "stop", "time_in_force": "day",
+                                "stop_price": str(actual_stop),
+                                "client_order_id": new_stop_cid,
+                            })
+                            if r.status_code in (200, 201):
+                                new_stop_bid = r.json().get("id", "")
+                                async with _sessions.begin() as db:
+                                    await db.execute(
+                                        text("UPDATE orb_positions SET stop_order_id=:soid WHERE id=:pid"),
+                                        {"soid": new_stop_bid, "pid": position_id},
+                                    )
+                                logger.info("stop_reissued symbol=%s qty=%d stop=%s",
+                                            sym, remaining_shares, actual_stop)
+            except Exception as exc:
+                logger.warning("stop_coverage_check_failed symbol=%s err=%s", sym, exc)
 
 
 # ---------------------------------------------------------------------------

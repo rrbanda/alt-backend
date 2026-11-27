@@ -150,6 +150,9 @@ class FakeHttpxClient:
         if "/quotes/latest" in url:
             ts = datetime.now(UTC).isoformat().replace("+00:00", "Z")
             return FakeResponse(200, {"quote": {"ap": str(self._quote_ask), "bp": str(self._quote_ask - Decimal("0.05")), "t": ts}})
+        if "/v2/positions/" in url:
+            # per-symbol lookup: return 404 (no unrelated holdings in test)
+            return FakeResponse(404, {"message": "position not found"})
         if "/v2/positions" in url:
             return FakeResponse(200, [])
         if "/v2/calendar" in url:
@@ -910,30 +913,38 @@ async def test_step7_db_ledger_consistency_after_session(db, monkeypatch):
 
 @_SKIP_NO_DB
 @pytest.mark.asyncio
-async def test_lost_ack_symbol_stays_guarded(db, monkeypatch):
-    """When order POST response is lost, symbol stays in _session_entries.
+async def test_lost_ack_recovery_by_client_order_id(db, monkeypatch):
+    """Lost acknowledgment: broker accepts order, response never received.
 
-    The order may have been accepted by the broker even if the HTTP ACK was
-    lost. The symbol must NOT be removed from _session_entries — that would
-    allow a duplicate entry on the next breakout. reconcile_position() recovers
-    the actual state via the deterministic client_order_id.
+    Scenario:
+    1. Broker accepts the entry order (order created on broker side)
+    2. Network drops before client receives the HTTP response
+    3. client raises an exception — position goes to RECOVERING
+    4. Symbol stays guarded (not removed from _session_entries)
+    5. reconcile_position() discovers the accepted order via client_order_id
+    6. Order is filled → position reaches PROTECTED with no duplicate entry
     """
     from app import orb_worker as w
 
     today = date.today()
     candidate = _make_candidate("LOSTACKSYM")
     broker = SimulatedBroker()
-    client = FakeHttpxClient(broker)
 
-    # Make POST raise an exception to simulate lost ACK
-    post_raised = []
-    orig_post = client.post
-    async def raising_post(url, **kw):
-        if "/v2/orders" in url:
-            post_raised.append(True)
-            raise Exception("CONNECTION_RESET_BY_PEER")
-        return await orig_post(url, **kw)
-    client.post = raising_post
+    # Broker accepts order internally but POST raises before response returned
+    _accepted_orders = {}
+    class BrokerAcceptsButDrops(FakeHttpxClient):
+        async def post(self, url, **kw):
+            if "/v2/orders" in url:
+                payload = kw.get("json", {})
+                if payload.get("side") == "buy":
+                    # Entry order: broker records it but response is lost in transit
+                    order = self._broker.accept_order(payload)
+                    _accepted_orders[payload.get("client_order_id", "")] = order
+                    raise Exception("CONNECTION_RESET_BY_PEER: response lost in transit")
+                # Non-buy orders (stops, exits) succeed normally
+            return await super().post(url, **kw)
+
+    client = BrokerAcceptsButDrops(broker)
 
     monkeypatch.setattr("app.config.settings.ALTOGUARDA_PAPER_ACCOUNT_ID", "test-paper-acct")
     monkeypatch.setattr("app.config.settings.INSTALLATION_ID", "local-strategy-shadow")
@@ -966,20 +977,58 @@ async def test_lost_ack_symbol_stays_guarded(db, monkeypatch):
             client=client, session_close=session_close, finalized_at=finalized_at,
         )
 
-        assert post_raised, "POST must have been attempted"
+        # Broker accepted the order (it's in broker.orders)
+        assert _accepted_orders, "Broker must have accepted the order before connection dropped"
 
-        # CRITICAL: symbol must remain guarded after lost ACK
+        # CRITICAL: symbol must remain guarded — order may have landed
         assert "LOSTACKSYM" in w._session_entries, (
-            "Symbol must stay in _session_entries after lost ACK — "
-            "the order may have landed on the broker"
+            "Symbol must stay in _session_entries after lost ACK"
         )
 
-        # Position must be in RECOVERING state (persisted before POST)
-        pos_state = await db.scalar(
-            text("SELECT state FROM orb_positions WHERE session_id=:sid AND symbol='LOSTACKSYM'"),
+        # Position must be in RECOVERING state
+        pos_row = (await db.execute(
+            text("SELECT id, state FROM orb_positions WHERE session_id=:sid AND symbol='LOSTACKSYM'"),
             {"sid": sid}
+        )).mappings().one()
+        assert pos_row["state"] == "RECOVERING", f"Expected RECOVERING, got {pos_row['state']}"
+        position_id = pos_row["id"]
+
+        # Simulate fill of the accepted order on the broker side
+        accepted_order = list(_accepted_orders.values())[0]
+        broker.orders[accepted_order["id"]] = accepted_order
+        # Mark it filled (cumulative 50 shares at entry limit)
+        entry_lim = candidate.get("entry_limit") or Decimal("101.05")
+        broker.fill_order(accepted_order["client_order_id"], qty=50, avg_price=entry_lim)
+
+        # Recovery: reconcile_position discovers the order via client_order_id
+        # and places the protective stop
+        await w.reconcile_position(position_id, client)
+        for _ in range(10):
+            await asyncio.sleep(0.05)
+
+        # Verify: protected with correct quantity, no duplicate entry in DB
+        pos_final = (await db.execute(
+            text("SELECT state, actual_quantity FROM orb_positions WHERE id=:pid"),
+            {"pid": position_id}
+        )).mappings().one()
+        assert pos_final["state"] == "PROTECTED", (
+            f"After lost-ack recovery: expected PROTECTED, got {pos_final['state']}"
         )
-        assert pos_state == "RECOVERING", f"Expected RECOVERING, got {pos_state}"
+        assert pos_final["actual_quantity"] == 50, (
+            f"Actual quantity must reflect actual fills (50), got {pos_final['actual_quantity']}"
+        )
+
+        # No duplicate entry: exactly one entry order submitted (the original)
+        entry_orders = [p for p in broker.posted_payloads if p.get("side") == "buy"]
+        # The POST raised before response — broker.posted_payloads is populated by accept_order
+        # but the actual count should be 1 original attempt
+        assert len(entry_orders) <= 1, (
+            f"Must not submit duplicate entry order after lost-ack recovery, got {len(entry_orders)}"
+        )
+
+        # Stop was placed during reconciliation
+        stop_orders = [p for p in broker.posted_payloads if p.get("side") == "sell" and p.get("type") == "stop"]
+        assert len(stop_orders) >= 1, "Stop must be placed during lost-ack recovery"
 
     finally:
         w._session_entries = old_entries
@@ -1103,11 +1152,14 @@ async def test_cancellation_race_partial_fill_protected(db, monkeypatch):
         await db.commit()
 
         # Simulate the 40-share stop as still active (not yet filled)
-        broker.orders[stop_cmd_id] = {
+        _stop_order = {
             "id": "stop-broker-id", "client_order_id": stop_cmd_id,
             "symbol": "RACETEST", "qty": "40", "side": "sell", "type": "stop",
             "status": "new", "filled_qty": "0",
         }
+        # Index by both client_order_id AND broker_id so GET /orders/{broker_id} works
+        broker.orders[stop_cmd_id] = _stop_order
+        broker.orders["stop-broker-id"] = _stop_order  # broker ID lookup for coverage check
 
         await w.reconcile_position(position_id, client)
 
@@ -1127,6 +1179,26 @@ async def test_cancellation_race_partial_fill_protected(db, monkeypatch):
         assert pos_final["state"] == "PROTECTED", (
             f"After cancellation race: position must be PROTECTED for all 100 shares, "
             f"got {pos_final['state']}"
+        )
+
+        # Verify ACTUAL broker stop coverage — the stop must be for 100 shares,
+        # not just the original 40. Production reconcile must cancel the 40-share
+        # stop and issue a new one for 100.
+        new_stop_orders = [
+            p for p in broker.posted_payloads
+            if p.get("side") == "sell" and p.get("type") == "stop"
+        ]
+        assert len(new_stop_orders) >= 2, (
+            f"Must have submitted ≥2 stop orders: original 40-share stop + new 100-share stop. "
+            f"Got {len(new_stop_orders)}"
+        )
+        last_stop = new_stop_orders[-1]
+        assert last_stop["qty"] == "100", (
+            f"Most recent stop must cover all 100 shares, got qty={last_stop['qty']}"
+        )
+        # Verify the 40-share stop was canceled (DELETE was called)
+        assert "stop-broker-id" in broker.deleted_order_ids, (
+            "Original 40-share stop must be canceled before reissuing for 100 shares"
         )
 
     finally:
