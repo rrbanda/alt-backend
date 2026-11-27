@@ -145,7 +145,11 @@ class SimulatedBroker:
         if order:
             if partial_fill > 0:
                 order["filled_qty"] = str(partial_fill)
-                order["filled_avg_price"] = order.get("limit_price") or "100"
+                # Preserve avg_price already set by simulate_fill; only default if not set.
+                # A prior simulate_fill sets the actual fill price (e.g. 204.05).
+                # simulate_cancel must not overwrite that with the limit_price.
+                if not order.get("filled_avg_price"):
+                    order["filled_avg_price"] = order.get("limit_price") or "100"
             order["status"] = "canceled"
 
     def simulate_stop_trigger(self, client_order_id: str, fill_price: Decimal) -> None:
@@ -185,7 +189,10 @@ class SimulatedBroker:
     def _cancel_order(self, bid: str) -> FakeResponse:
         order = self.broker_orders.get(bid)
         if order and order["status"] not in ("filled", "canceled"):
-            order["status"] = "pending_cancel"
+            # Immediately confirm cancellation — simulated broker processes instantly.
+            # "pending_cancel" in a real broker would not be confirmed by subsequent GETs
+            # until the exchange processes it; in simulation we confirm immediately.
+            order["status"] = "canceled"
             return FakeResponse(200, order)
         return FakeResponse(422, {"message": "already terminal"})
 
@@ -501,42 +508,83 @@ async def test_orb_trading_lifecycle(db, orb_sessions, broker, patch_settings):
     market_exits = [s for s in broker.submissions if s.get("type") == "market" and s.get("side") == "sell"]
     tsla_exit = next((s for s in market_exits if s.get("symbol") == "TSLA"), None)
 
-    # If TSLA is not already CLOSED, there must be a market exit for 20 shares
-    tsla_eod_state = (await db.execute(
-        text("SELECT state, actual_quantity FROM orb_positions WHERE id=:pid"),
-        {"pid": tsla_pos_id},
-    )).mappings().one()
+    # TSLA market exit must be for the actual 20 shares (not planned)
+    assert tsla_exit is not None, "TSLA must have an EOD market exit order submitted"
+    assert int(tsla_exit["qty"]) == TSLA_ACTUAL_FILL, (
+        f"EOD exit qty must be actual {TSLA_ACTUAL_FILL}, not planned {tsla_planned_qty}"
+    )
 
-    if tsla_eod_state["state"] in ("EXITING", "CLOSED"):
-        if tsla_exit:
-            assert int(tsla_exit["qty"]) == TSLA_ACTUAL_FILL, (
-                f"EOD exit qty must be actual {TSLA_ACTUAL_FILL}, not planned {tsla_planned_qty}"
-            )
-    # AAPL is already CLOSED — must NOT receive a second market sell
+    # AAPL is CLOSED — EOD must NOT submit another sell
     aapl_exits = [s for s in market_exits if s.get("symbol") == "AAPL"]
-    assert len(aapl_exits) == 0, "AAPL is CLOSED — EOD must not sell it again"
+    assert len(aapl_exits) == 0, "AAPL is already CLOSED — EOD must not sell it again"
 
-    # ── Step 10: DB ledger consistency ───────────────────────────────────────
+    # Simulate TSLA EOD exit filling at $203.00
+    TSLA_EXIT_PRICE = Decimal("203.00")
+    tsla_exit_cid = tsla_exit.get("client_order_id")
+    if tsla_exit_cid:
+        broker.simulate_fill(tsla_exit_cid, qty=TSLA_ACTUAL_FILL, avg_price=TSLA_EXIT_PRICE)
+
+    # Reconcile TSLA after EOD fill — production code must mark it CLOSED
+    await reconcile_position(tsla_pos_id, broker)
+
+    # ── Step 10: Final DB ledger consistency — both positions must be CLOSED ──
 
     all_positions = (await db.execute(
-        text("SELECT symbol, state FROM orb_positions WHERE session_id=:sid"),
+        text("SELECT symbol, state, realized_pnl_usd FROM orb_positions WHERE session_id=:sid"),
         {"sid": session_id},
     )).mappings().all()
 
-    terminal_states = {"CLOSED", "CANCELED", "REJECTED", "EXITING"}
+    # EXITING is NOT terminal — it means the sell is pending, not confirmed.
+    # Every position must be CLOSED, CANCELED, or REJECTED.
+    terminal_states = {"CLOSED", "CANCELED", "REJECTED"}
     for pos in all_positions:
         assert pos["state"] in terminal_states, (
-            f"{pos['symbol']} still in non-terminal state {pos['state']} after EOD"
+            f"{pos['symbol']} still in non-terminal state '{pos['state']}' after EOD + reconcile. "
+            f"EXITING is not terminal — production reconcile must have produced CLOSED."
         )
 
-    # No PENDING reservations must remain
-    pending_res = (await db.execute(
+    # Both positions must be CLOSED with recorded P&L
+    aapl_row = next(p for p in all_positions if p["symbol"] == "AAPL")
+    tsla_row = next(p for p in all_positions if p["symbol"] == "TSLA")
+
+    assert aapl_row["state"] == "CLOSED", f"AAPL must be CLOSED, got {aapl_row['state']}"
+    assert tsla_row["state"] == "CLOSED", f"TSLA must be CLOSED, got {tsla_row['state']}"
+
+    # Verify realized P&L matches simulated execution prices
+    # AAPL: 62 shares filled at 152.05, stop at 148.00 → gross = (148.00 - 152.05) × 62 = -251.10
+    # TSLA: 20 shares filled at 204.05, exit at 203.00 → gross = (203.00 - 204.05) × 20 = -21.00
+    aapl_pnl = Decimal(str(aapl_row["realized_pnl_usd"]))
+    tsla_pnl = Decimal(str(tsla_row["realized_pnl_usd"]))
+
+    expected_aapl_gross = (Decimal("148.00") - Decimal("152.05")) * aapl_planned_qty
+    expected_tsla_gross = (TSLA_EXIT_PRICE - Decimal("204.05")) * TSLA_ACTUAL_FILL
+
+    assert abs(aapl_pnl - expected_aapl_gross) < Decimal("1.00"), (
+        f"AAPL P&L mismatch: got {aapl_pnl}, expected ≈ {expected_aapl_gross}"
+    )
+    assert abs(tsla_pnl - expected_tsla_gross) < Decimal("1.00"), (
+        f"TSLA P&L mismatch: got {tsla_pnl}, expected ≈ {expected_tsla_gross}"
+    )
+
+    # Zero remaining strategy-owned shares (all buys matched by sells)
+    # Verified by CLOSED state with no open orders
+    no_pending_res = (await db.execute(
         text("SELECT count(*) FROM orb_reservations WHERE session_id=:sid AND state='PENDING'"),
         {"sid": session_id},
     )).scalar_one()
-    assert pending_res == 0, f"{pending_res} PENDING reservation(s) remain after session completion"
+    assert no_pending_res == 0, f"{no_pending_res} PENDING reservation(s) remain — capital not released"
 
-    # Every ENTRY command must reference an existing orb_positions row (FK integrity)
+    # No outstanding strategy sell orders
+    active_stops = broker.find_submissions_for("AAPL", side="sell") + broker.find_submissions_for("TSLA", side="sell")
+    working_sells = [
+        s for s in active_stops
+        if broker.orders.get(s.get("client_order_id"), {}).get("status") in ("new", "accepted", "partially_filled")
+    ]
+    assert len(working_sells) == 0, (
+        f"Outstanding sell orders remain after session: {[s.get('symbol') for s in working_sells]}"
+    )
+
+    # FK integrity: every command references an existing position
     orphan_cmds = (await db.execute(
         text("""SELECT count(*) FROM orb_commands c
                 LEFT JOIN orb_positions p ON p.id=c.position_id
@@ -545,4 +593,4 @@ async def test_orb_trading_lifecycle(db, orb_sessions, broker, patch_settings):
                 ) AND p.id IS NULL"""),
         {"sid": session_id},
     )).scalar_one()
-    assert orphan_cmds == 0, f"{orphan_cmds} orphaned command(s) found"
+    assert orphan_cmds == 0, f"{orphan_cmds} orphaned command(s) — FK integrity violated"
