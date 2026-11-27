@@ -6,6 +6,7 @@ COPY scripts scripts
 COPY migrations migrations
 COPY alembic.ini .
 RUN pip install --no-cache-dir .
+COPY examples examples
 COPY ops/portable /ops
 COPY ops/portable /app/ops/portable
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 ENVIRONMENT=paper TRADING_MODE=PAPER BOT_MODE=DISABLED
