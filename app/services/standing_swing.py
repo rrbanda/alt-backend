@@ -25,7 +25,7 @@ from app.services import free_paper
 from app.services import momentum_morning as morning
 from app.services import ranked_opening as ranked
 from app.services import standing_grant as grant
-from app.services.bracket_certification import STANDING
+from app.services import strategy_catalog as catalog
 from app.services.validation_book import account_sample
 
 MARK = "STANDING_SHARED_SLEEVE_V1"
@@ -63,12 +63,13 @@ async def authority(db, desk, native, now, *, origin=None, entry=True):
     ):
         raise ValueError("RANKED_PILOT_WORKER_SCOPE_CHANGED")
     account = await db.get(Account, desk)
+    _exec = catalog.execution_registry().get(policy.get("version"))
     if (
         not account
         or account.sync_status != "SYNCED"
         or policy["strategyEnabled"] is not True
-        or policy.get("swingProcedure") != STANDING
-        or policy["version"] != ranked.VERSION
+        or not _exec
+        or policy.get("swingProcedure") != _exec["bracket_profile"]
         or policy["scope"] != s
         or policy["desk"] != desk
         or policy["account"] != native
@@ -76,6 +77,8 @@ async def authority(db, desk, native, now, *, origin=None, entry=True):
         and origin != g["id"]
     ):
         raise ValueError("ORIGINATING_SWING_GRANT_REQUIRED")
+    _exec_reg = catalog.execution_registry().get(policy.get("version"), {})
+    proof_required = bool(_exec_reg.get("proof_mechanism"))
     free = policy.get("riskPolicy") == free_paper.VERSION
     ref = None
     if entry and policy.get("legacyCommissioning"):
@@ -83,7 +86,7 @@ async def authority(db, desk, native, now, *, origin=None, entry=True):
     elif entry and policy.get("pilotPolicy") == pilot.POLICY:
         row = await pilot.terminal(db, s, desk, native)
         ref = pilot.receipt(row)
-    elif entry:
+    elif entry and proof_required:
         ref = await grant.require_validation(
             db,
             s,
@@ -92,7 +95,7 @@ async def authority(db, desk, native, now, *, origin=None, entry=True):
             **({"free": True} if free else {}),
             **({"at_open": True} if timing.fields(policy) else {}),
         )
-    if entry and (not isinstance(ref, str) or len(ref) != 64):
+    if entry and proof_required and (not isinstance(ref, str) or len(ref) != 64):
         raise ValueError("MECHANICAL_RECEIPT_REQUIRED")
     return g, ref
 
@@ -106,11 +109,11 @@ async def sources(db, desk, now, free=False):
             StrategyActivation.actor == settings.OWNER_SUBJECT,
             StrategyActivation.mode == "PAPER",
             StrategyActivation.active.is_(True),
-            StrategyActivation.version == ranked.VERSION,
+            StrategyActivation.version.in_(list(catalog.execution_registry())),
         )
     )
     if not a:
-        raise ValueError("ACTIVE_ALT_MOM_REQUIRED")
+        raise ValueError("ACTIVE_REGISTERED_STRATEGY_REQUIRED")
     today = now.astimezone(m.ET).date()
     prior = max(d for d in m.schedule(today - timedelta(days=12), today) if d < today)
     run = await db.scalar(
@@ -127,7 +130,7 @@ async def sources(db, desk, now, free=False):
         or scan.scope != scope
         or scan.mode != "PAPER"
         or scan.session != prior
-        or scan.result.get("strategyVersion") != ranked.VERSION
+        or scan.result.get("strategyVersion") not in catalog.execution_registry()
         or scan.result.get("coverage") not in (("COMPLETE", "PARTIAL") if free else ("COMPLETE",))
         or scan.result.get("status") != "COMPLETE"
         or max(run.observed, scan.created) > now
@@ -153,10 +156,10 @@ async def sources(db, desk, now, free=False):
     return a, run, scan, md
 
 
-def compile_rank(batch, published, md, policy, now, evidence):
+def compile_rank(batch, published, md, policy, now, evidence, *, scan_fn=None):
     from types import SimpleNamespace
 
-    scan = m.scan(batch)
+    scan = (scan_fn or m.scan)(batch)
     local = now.astimezone(m.ET)
     if (
         scan["entrySession"] != str(local.date())
@@ -374,10 +377,11 @@ async def commitments(db, desk, native, mark, now, opening=None):
     ).all()
     previous = []
     held = set()
+    _registered_brackets = frozenset(v["bracket_profile"] for v in catalog.execution_registry().values())
     for x in positions:
         if opening and x.terms.get("standingOpening") == opening:
             continue
-        if x.terms["plan"]["groupMode"] != STANDING:
+        if x.terms["plan"]["groupMode"] not in _registered_brackets:
             if x.state not in {"CLOSED", "ENTRY_SKIPPED"}:
                 raise ValueError("COMPETING_MOMENTUM_POSITION")
             continue
@@ -493,7 +497,9 @@ async def opening(
         ):
             return
         initial_mark, _, _ = await risk_mark(db, desk, native, now, proof)
-        batch = ranked.archive(published.session, complete=not free)
+        batch = catalog.execution_registry()[a.version].get("archive_fn", ranked.archive)(
+            published.session, complete=not free
+        )
         lineage = (a.id, a.revision, run.id, published.id, md.revision, digest(md.desk_terms))
     wanted = {r["instrumentId"]: r for r in published.selections}
     for asset, prior_terms in initial_mark["occupiedTerms"].items():
@@ -502,7 +508,11 @@ async def opening(
         native, list(wanted.values()), now, **({"batch": batch} if free else {})
     )
     terms_at = clock()
-    b = compile_rank(batch, published, md, g["policy"], terms_at, evidence)
+    _exec_reg = catalog.execution_registry()[a.version]
+    _exec_bracket = _exec_reg["bracket_profile"]
+    _scan_fn = _exec_reg.get("scan_fn")
+    _allocate_fn = _exec_reg.get("allocate_fn")
+    b = compile_rank(batch, published, md, g["policy"], terms_at, evidence, scan_fn=_scan_fn)
     qs, quote_skips = [], {}
     if b["ranked"]:
         if quotes is None:
@@ -531,7 +541,7 @@ async def opening(
             proof2 != proof
             or lineage
             != (a.id, a.revision, run.id, published.id, md.revision, digest(md.desk_terms))
-            or b != compile_rank(batch, published, md, g2["policy"], terms_at, evidence)
+            or b != compile_rank(batch, published, md, g2["policy"], terms_at, evidence, scan_fn=_scan_fn)
         ):
             raise ValueError("OPENING_SOURCE_CHANGED")
         if await db.scalar(
@@ -627,17 +637,18 @@ async def opening(
                 for q in qs
                 if not any(q.assetId == r["asset"] and r.get("termsSkip") for r in b["ranked"])
             ]
-        rows = morning.bounded(b, batch, qs, book, now, charge_fees_to_risk=True)
+        rows = morning.bounded(b, batch, qs, book, now, charge_fees_to_risk=True,
+                               scan_fn=_scan_fn, allocate_fn=_allocate_fn)
         if free:
             free_paper.check_batch(book, rows)
-        gid = digest([STANDING, scope, desk, str(local.date()), g["id"]])
+        gid = digest([_exec_bracket, scope, desk, str(local.date()), g["id"]])
         proof_key = (
             "spyTerminalReceipt"
             if g["policy"].get("pilotPolicy") == pilot.POLICY
             else "mechanicalReceipt"
         )
         body = b | dict(
-            profile=STANDING,
+            profile=_exec_bracket,
             standingGrant=g["id"],
             **{proof_key: proof},
             owner=settings.OWNER_SUBJECT,
@@ -670,12 +681,13 @@ async def opening(
         for r in rows:
             if not r["units"]:
                 continue
-            ident = digest([scope, desk, ranked.VERSION, r["signalId"]])
+            ident = digest([scope, desk, a.version, r["signalId"]])
             at = datetime.fromisoformat(b["open"])
             q = next(q for q in qs if q.assetId == r["asset"])
             p = dict(
                 id=ident,
                 scope=scope,
+                version=a.version,
                 account=native,
                 desk=desk,
                 asset=r["asset"],
@@ -730,7 +742,8 @@ async def opening(
                         for asset in mark["occupiedTerms"]
                     ]
                 ).isoformat(),
-                cancelAt=at.replace(hour=10, minute=0).isoformat(),
+                cancelAt=at.replace(hour=_exec_reg.get("cancel_window", (10, 0))[0],
+                                     minute=_exec_reg.get("cancel_window", (10, 0))[1]).isoformat(),
                 cashReserveUsd=str(reserve),
                 otherReservedUsd=str(
                     D(mark["reservedAccountCash"])
@@ -738,7 +751,7 @@ async def opening(
                     - r["units"] * D(r["limit"])
                     - D(r["fee"])
                 ),
-                groupMode=STANDING,
+                groupMode=_exec_bracket,
                 approvedFrom=at.isoformat(),
                 resizeSeconds=None,
                 expires=m.schedule(batch.session, date.fromisoformat(b["session15"]))[
@@ -800,7 +813,7 @@ async def permitted(db, row, kind, now, *, snap=None):
         or g.id != p["authorizationId"]
         or digest(g.body) != p["authorizationDigest"]
         or g.body["profile"] != p["groupMode"]
-        or p["groupMode"] != STANDING
+        or p["groupMode"] not in {v["bracket_profile"] for v in catalog.execution_registry().values()}
         or g.body["standingGrant"] != p["standingGrant"]
         or g.body[proof_key] != p[proof_key]
         or (entry and p[proof_key] != proof)
@@ -825,7 +838,7 @@ async def permitted(db, row, kind, now, *, snap=None):
             )
         ]
         or row.id != p["id"]
-        or row.id != digest([row.scope, row.account_id, ranked.VERSION, p["signal"]])
+        or row.id != digest([row.scope, row.account_id, p.get("version", ranked.VERSION), p["signal"]])
     ):
         return False
     if not entry:
@@ -949,7 +962,9 @@ async def tick(desk, native, *, sessions=async_session_factory, clock=lambda: da
                         Position.scope == settings.gate_scope,
                         Position.account_id == desk,
                         Position.state == "CLOSED",
-                        Position.terms["plan"]["groupMode"].as_string() == STANDING,
+                        Position.terms["plan"]["groupMode"].as_string().in_(
+                            [v["bracket_profile"] for v in catalog.execution_registry().values()]
+                        ),
                         Position.observation["realizedNetUsd"].as_string().is_(None),
                     )
                     .with_for_update(skip_locked=True)
@@ -967,7 +982,7 @@ async def tick(desk, native, *, sessions=async_session_factory, clock=lambda: da
                 and pos.state == "CLOSED"
                 and pos.scope == scope
                 and pos.account_id == desk
-                and pos.terms["plan"]["groupMode"] == STANDING
+                and pos.terms["plan"]["groupMode"] in {v["bracket_profile"] for v in catalog.execution_registry().values()}
                 and (pos.observation or {}).get("realizedNetUsd") is None
             )
         if due:
@@ -982,7 +997,9 @@ async def tick(desk, native, *, sessions=async_session_factory, clock=lambda: da
                     .where(
                         Position.scope == settings.gate_scope,
                         Position.account_id == desk,
-                        Position.terms["plan"]["groupMode"].as_string() == STANDING,
+                        Position.terms["plan"]["groupMode"].as_string().in_(
+                            [v["bracket_profile"] for v in catalog.execution_registry().values()]
+                        ),
                         kind == pilot.VERSION
                         if settings.PAPER_RANKED_PILOT_WORKER
                         else kind.is_(None),

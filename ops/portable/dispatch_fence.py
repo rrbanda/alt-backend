@@ -8,7 +8,7 @@ from sqlalchemy import text
 
 from app.config import settings as s
 from app.research.decisions import digest
-from app.services import pilot_risk_epoch, standing_worker_identity
+from app.services import pilot_risk_epoch, standing_worker_identity, strategy_catalog
 from ops.portable.broker_retirement import tag
 
 
@@ -175,7 +175,7 @@ async def validate(db, pid, *, entry):
         and grant.policy["account"] == n
         and grant.policy["desk"] == b["desk"]
         and grant.policy["mode"] == "PAPER"
-        and grant.policy["version"] == "ALT-MOM-01.1.0.0"
+        and grant.policy.get("version") in strategy_catalog.execution_registry()
     )
     if entry:
         require(
