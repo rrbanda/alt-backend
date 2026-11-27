@@ -11,4 +11,4 @@ jobs:
       packages: write
       attestations: write
       id-token: write
-    uses: rrbanda/alt-backend/.github/workflows/paper-release-signer.yml@df733ddbebab9f43979f9555e5522e6267a27ab9
+    uses: rrbanda/alt-backend/.github/workflows/paper-release-signer.yml@8bbdc36
