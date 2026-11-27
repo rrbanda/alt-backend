@@ -841,13 +841,20 @@ async def process_breakout_signal(
 
     except Exception as exc:
         logger.error("order_submit_failed symbol=%s err=%s", sym, exc)
-        _session_entries.discard(sym)
-        _active_positions.pop(position_id, None)
+        # Keep sym in _session_entries — the order may have been accepted by the broker
+        # even if the HTTP acknowledgment was lost. reconcile_position() will recover it
+        # via the deterministic client_order_id. Removing the guard would allow a
+        # duplicate submission if a new breakout fires before reconciliation completes.
+        # _session_entries intentionally NOT discarded here.
         async with _sessions.begin() as db:
             await db.execute(
                 text("UPDATE orb_positions SET state='RECOVERING' WHERE id=:pid"),
                 {"pid": position_id},
             )
+        # Schedule reconciliation to recover via client_order_id
+        asyncio.create_task(
+            reconcile_position(position_id, client), name=f"lost-ack-recover-{sym}"
+        )
 
 
 async def _cancel_if_unfilled(

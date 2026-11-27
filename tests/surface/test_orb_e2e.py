@@ -902,3 +902,233 @@ async def test_step7_db_ledger_consistency_after_session(db, monkeypatch):
 
     assert open_positions == 0, f"No open positions expected, found {open_positions}"
     assert pending_reservations == 0, f"No pending reservations expected, found {pending_reservations}"
+
+
+# ---------------------------------------------------------------------------
+# Targeted defect tests: lost acknowledgment and cancellation race
+# ---------------------------------------------------------------------------
+
+@_SKIP_NO_DB
+@pytest.mark.asyncio
+async def test_lost_ack_symbol_stays_guarded(db, monkeypatch):
+    """When order POST response is lost, symbol stays in _session_entries.
+
+    The order may have been accepted by the broker even if the HTTP ACK was
+    lost. The symbol must NOT be removed from _session_entries — that would
+    allow a duplicate entry on the next breakout. reconcile_position() recovers
+    the actual state via the deterministic client_order_id.
+    """
+    from app import orb_worker as w
+
+    today = date.today()
+    candidate = _make_candidate("LOSTACKSYM")
+    broker = SimulatedBroker()
+    client = FakeHttpxClient(broker)
+
+    # Make POST raise an exception to simulate lost ACK
+    post_raised = []
+    orig_post = client.post
+    async def raising_post(url, **kw):
+        if "/v2/orders" in url:
+            post_raised.append(True)
+            raise Exception("CONNECTION_RESET_BY_PEER")
+        return await orig_post(url, **kw)
+    client.post = raising_post
+
+    monkeypatch.setattr("app.config.settings.ALTOGUARDA_PAPER_ACCOUNT_ID", "test-paper-acct")
+    monkeypatch.setattr("app.config.settings.INSTALLATION_ID", "local-strategy-shadow")
+
+    async with db.begin_nested():
+        sid = await _insert_session(db, today)
+        await _insert_universe_row(db, sid, "LOSTACKSYM", rank=1)
+        await _insert_opening_range(db, sid, "LOSTACKSYM")
+    await db.commit()
+
+    old_entries = w._session_entries.copy()
+    old_positions = w._active_positions.copy()
+    old_session_id = w._session_id
+    old_resolved_feed = w._resolved_feed
+    try:
+        w._session_entries = set()
+        w._active_positions = {}
+        w._session_id = sid
+        w._resolved_feed = "iex"
+
+        trigger_time = datetime.now(UTC)
+        session_close = datetime.now(UTC) + timedelta(hours=4)
+        finalized_at = trigger_time - timedelta(minutes=10)
+
+        await w.process_breakout_signal(
+            session_id=sid, candidate=candidate,
+            trigger_price=candidate["or_high"] + Decimal("0.01"),
+            trigger_time=trigger_time, observed_at=trigger_time,
+            account={"equity": Decimal("25000"), "cash": Decimal("25000")},
+            client=client, session_close=session_close, finalized_at=finalized_at,
+        )
+
+        assert post_raised, "POST must have been attempted"
+
+        # CRITICAL: symbol must remain guarded after lost ACK
+        assert "LOSTACKSYM" in w._session_entries, (
+            "Symbol must stay in _session_entries after lost ACK — "
+            "the order may have landed on the broker"
+        )
+
+        # Position must be in RECOVERING state (persisted before POST)
+        pos_state = await db.scalar(
+            text("SELECT state FROM orb_positions WHERE session_id=:sid AND symbol='LOSTACKSYM'"),
+            {"sid": sid}
+        )
+        assert pos_state == "RECOVERING", f"Expected RECOVERING, got {pos_state}"
+
+    finally:
+        w._session_entries = old_entries
+        w._active_positions = old_positions
+        w._session_id = old_session_id
+        w._resolved_feed = old_resolved_feed
+
+
+@_SKIP_NO_DB
+@pytest.mark.asyncio
+async def test_cancellation_race_partial_fill_protected(db, monkeypatch):
+    """Cancellation race: 40 shares fill, cancel requested, 60 more fill.
+
+    After cancel confirmation with 40 filled, then another fill event of 60,
+    reconcile_position must protect all 100 shares, not just 40.
+
+    This is the scenario described in mandate §4:
+    - 100 shares requested
+    - 40 shares fill
+    - Cancel requested
+    - 60 more shares fill before cancel confirms
+    - Final: 100 shares protected
+    """
+    from app import orb_worker as w
+
+    today = date.today()
+    broker = SimulatedBroker()
+    client = FakeHttpxClient(broker)
+
+    monkeypatch.setattr("app.config.settings.ALTOGUARDA_PAPER_ACCOUNT_ID", "test-paper-acct")
+    monkeypatch.setattr("app.config.settings.INSTALLATION_ID", "local-strategy-shadow")
+
+    async with db.begin_nested():
+        sid = await _insert_session(db, today)
+    await db.commit()
+
+    position_id = hashlib.sha256(json.dumps(["ORB", sid, "RACETEST"], sort_keys=True).encode()).hexdigest()[:32]
+    broker_oid = "race-test-entry-oid"
+    sig_id = "sig-" + "race" * 15
+
+    # Set up: entry order that fills in two parts (40 + 60)
+    # After cancel request: filled_qty=40 (partial)
+    # After second fill: filled_qty=100
+    _order_stage1 = {
+        "id": broker_oid, "client_order_id": position_id,
+        "symbol": "RACETEST", "qty": "100", "side": "buy", "type": "limit",
+        "status": "partially_filled", "filled_qty": "40", "filled_avg_price": "101.05",
+    }
+    broker.orders[broker_oid] = _order_stage1
+    broker.orders[position_id] = _order_stage1
+
+    async with db.begin_nested():
+        await db.execute(text("""
+            INSERT INTO orb_signals (id, session_id, symbol, signal_type, or_high,
+                trigger_price, trigger_time, observed_at, decision, config_digest)
+            VALUES (:id, :sid, 'RACETEST', 'BREAKOUT_LONG', '101', '101.01',
+                    now(), now(), 'ELIGIBLE', 'racetest')
+        """), {"id": sig_id, "sid": sid})
+        await db.execute(text("""
+            INSERT INTO orb_positions
+                (id, session_id, scope, account_id, symbol, asset_id, state,
+                 signal_id, planned_quantity, planned_entry_price, planned_stop_price,
+                 planned_risk_usd, broker_order_id, strategy_version, config_digest)
+            VALUES (:pid, :sid, 'paper:local-strategy-shadow', 'test-paper-acct',
+                    'RACETEST', 'asset-RACETEST', 'SUBMITTED', :sigid, 100,
+                    '101.05', '100.85', '20.00', :oid, 'ALT-ORB-01.1.0.0', 'racetest')
+        """), {"pid": position_id, "sid": sid, "sigid": sig_id, "oid": broker_oid})
+        await db.execute(text("""
+            INSERT INTO orb_reservations (id, session_id, scope, account_id, symbol,
+                cash_hold_usd, risk_hold_usd, notional_usd, position_id, state)
+            VALUES ('res-RACE', :sid, 'paper:local-strategy-shadow', 'test-paper-acct',
+                    'RACETEST', '10105', '20', '10105', :pid, 'PENDING')
+        """), {"sid": sid, "pid": position_id})
+        await db.execute(text("""
+            INSERT INTO orb_commands (id, position_id, command_type, payload, submitted_at)
+            VALUES (:cid, :pid, 'ENTRY', :payload, now())
+        """), {"cid": position_id, "pid": position_id,
+               "payload": json.dumps({"symbol": "RACETEST", "qty": 100,
+                                      "client_order_id": position_id})})
+    await db.commit()
+
+    old_positions = w._active_positions.copy()
+    try:
+        w._active_positions[position_id] = {
+            "symbol": "RACETEST", "broker_order_id": broker_oid,
+            "state": "SUBMITTED", "planned_quantity": 100,
+            "planned_entry_price": 101.05, "atr14": 2.0,
+        }
+
+        # Stage 1: cancel arrives — broker shows 40 filled, canceled
+        broker.orders[broker_oid]["status"] = "canceled"
+        broker.orders[broker_oid]["filled_qty"] = "40"
+        broker.orders[position_id] = broker.orders[broker_oid]
+
+        await w.reconcile_position(position_id, client)
+
+        # Should be PROTECTED for 40 shares at this point
+        pos_mid = (await db.execute(
+            text("SELECT state, actual_quantity FROM orb_positions WHERE id=:pid"),
+            {"pid": position_id}
+        )).mappings().one()
+        assert pos_mid["state"] == "PROTECTED", f"After 40 fill+cancel: expected PROTECTED, got {pos_mid['state']}"
+        assert pos_mid["actual_quantity"] == 40, f"Must protect 40 actual shares, got {pos_mid['actual_quantity']}"
+
+        # Stage 2: 60 more shares fill (concurrent fill before cancel landed)
+        # Update broker order to show cumulative 100 filled (cancel race scenario)
+        broker.orders[broker_oid]["filled_qty"] = "100"
+        broker.orders[broker_oid]["status"] = "canceled"  # still shows canceled but with 100 total
+        broker.orders[position_id] = broker.orders[broker_oid]
+
+        # Add a STOP command simulating the first reconcile placed a stop for 40
+        stop_cmd_id = hashlib.sha256(f"stop:{position_id}:40".encode()).hexdigest()[:32]
+        async with db.begin_nested():
+            await db.execute(text("""
+                INSERT INTO orb_commands (id, position_id, command_type, payload, submitted_at)
+                VALUES (:cid, :pid, 'STOP', :payload, now()) ON CONFLICT DO NOTHING
+            """), {"cid": stop_cmd_id, "pid": position_id,
+                   "payload": json.dumps({"symbol": "RACETEST", "qty": 40,
+                                          "client_order_id": stop_cmd_id, "status": "new",
+                                          "filled_qty": "0"})})
+        await db.commit()
+
+        # Simulate the 40-share stop as still active (not yet filled)
+        broker.orders[stop_cmd_id] = {
+            "id": "stop-broker-id", "client_order_id": stop_cmd_id,
+            "symbol": "RACETEST", "qty": "40", "side": "sell", "type": "stop",
+            "status": "new", "filled_qty": "0",
+        }
+
+        await w.reconcile_position(position_id, client)
+
+        # After seeing 100 total fills, the system should recognize 60 more are unprotected
+        # and place/update protection for all 100 shares
+        pos_final = (await db.execute(
+            text("SELECT state, actual_quantity FROM orb_positions WHERE id=:pid"),
+            {"pid": position_id}
+        )).mappings().one()
+
+        # 100 shares must be accounted for (actual_quantity updated)
+        assert pos_final["actual_quantity"] == 100, (
+            f"After cancellation race: 100 cumulative shares must be tracked, "
+            f"got {pos_final['actual_quantity']}"
+        )
+        # Position must still be PROTECTED (stop placed/updated)
+        assert pos_final["state"] == "PROTECTED", (
+            f"After cancellation race: position must be PROTECTED for all 100 shares, "
+            f"got {pos_final['state']}"
+        )
+
+    finally:
+        w._active_positions = old_positions
+
