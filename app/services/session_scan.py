@@ -13,6 +13,7 @@ from app.models.strategy import DeskScan
 from app.research.decisions import Frozen, Ref
 
 MOMENTUM = "ALT-MOM-01.1.0.0"
+ORB = "ALT-ORB-01.1.0.0"  # Opening Range Breakout — intraday, multi-stock, env-authorized
 ET = ZoneInfo("America/New_York")
 
 

@@ -122,10 +122,34 @@ class Settings(BaseSettings):
     IBKR_GATEWAY_HOST: str = "localhost"
     IBKR_GATEWAY_PORT_LIVE: int = 5000
 
+    # --- ALT-ORB-01 Paper authorization (§17) — env is the standing authorization source ---
+    # Only deployment administrators can set these; no user API or strategy agent grants itself authority.
+    ALTOGUARDA_PAPER_AUTONOMOUS_APPROVED: bool = False  # true = owner-authorized simulated Paper writes
+    ALTOGUARDA_PAPER_ACCOUNT_ID: str = ""               # verified existing Alpaca Paper account ID
+    ALTOGUARDA_PAPER_STRATEGY: str = ""                 # active strategy version e.g. "ALT-ORB-01"
+    ALTOGUARDA_PAPER_MAX_ALLOCATED_CAPITAL_USD: str = "ACCOUNT_EQUITY"  # ceiling or "ACCOUNT_EQUITY"
+    ALTOGUARDA_PAPER_MARKET_DATA_FEED: Literal["auto", "iex", "sip"] = "auto"
+    ALTOGUARDA_PAPER_SMOKE_TEST_ENABLED: bool = False   # operational smoke test; default false
+    ALTOGUARDA_LIVE_EXECUTION_ENABLED: bool = False     # never true from this release
+    ALTOGUARDA_LIVE_AUTONOMOUS_APPROVED: bool = False   # separate Live authorization (future)
+
     # --- CONFIG.md parameters (exact fractions, do not alter units) ---
     AUTOPILOT_DRIFT_THRESHOLD_PCT: Decimal = Decimal("5.0")  # percentage points, not fraction
 
 
+
+    @field_validator(
+        "ALTOGUARDA_PAPER_AUTONOMOUS_APPROVED",
+        "ALTOGUARDA_PAPER_SMOKE_TEST_ENABLED",
+        "ALTOGUARDA_LIVE_EXECUTION_ENABLED",
+        "ALTOGUARDA_LIVE_AUTONOMOUS_APPROVED",
+        mode="before",
+    )
+    @classmethod
+    def validate_orb_bool(cls, v: object) -> bool:
+        if isinstance(v, str):
+            return v.strip().lower() == "true"  # exact "true" only per §17
+        return bool(v)
 
     @field_validator("PAPER_AUTO_APPROVE", mode="before")
     @classmethod
@@ -149,6 +173,8 @@ class Settings(BaseSettings):
             raise ValueError("PAPER_AUTO_APPROVE must be false in LIVE mode (C10)")
         if self.BOT_MODE == BotMode.LIVE and self.TRADING_MODE != TradingMode.LIVE:
             raise ValueError("BOT_MODE=LIVE requires TRADING_MODE=LIVE")
+        if self.ALTOGUARDA_LIVE_EXECUTION_ENABLED:
+            raise ValueError("ALTOGUARDA_LIVE_EXECUTION_ENABLED must remain false — not authorized in this release")
         return self
 
     @property

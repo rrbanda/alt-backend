@@ -1,0 +1,539 @@
+"""ALT-ORB-01: Opening Range Breakout signal module.
+
+Pure, deterministic, broker-free signal generation.
+All price arithmetic uses Decimal; no float allowed in price paths.
+
+Rule provenance labels:
+  PUBLISHED_RULE  — confirmed in Zarattini/Barbon/Aziz SFI 24-98 and QuantConnect replication.
+  ALT_ADAPTATION  — explicitly selected Altoguarda operational or safety behavior.
+  UNVERIFIED      — requires data or broker verification before treating as validated.
+
+Do NOT import broker, DB, HTTP, or I/O modules here.
+"""
+
+import hashlib
+import json
+from datetime import date, datetime, time, timedelta
+from decimal import ROUND_DOWN, Decimal, localcontext
+from typing import Any, Sequence
+
+import pytz
+
+ID = "ALT-ORB-01"
+VERSION = "1.0.0"  # immutable; create a successor version for changed signal semantics
+
+FEED_IEX = "iex"
+FEED_SIP = "sip"
+
+ET = pytz.timezone("America/New_York")
+
+# Rule manifest labels
+PUBLISHED_RULE = "PUBLISHED_RULE"
+ALT_ADAPTATION = "ALT_ADAPTATION"
+UNVERIFIED = "UNVERIFIED"
+
+RULE_MANIFEST: dict[str, tuple] = {
+    "opening_range_minutes": (5, PUBLISHED_RULE, "09:30-09:35 ET"),
+    "rvol_threshold": (Decimal("1.0"), PUBLISHED_RULE),
+    "candidate_count": (20, PUBLISHED_RULE),
+    "direction": ("long_only", ALT_ADAPTATION, "original paper includes shorts"),
+    "stop_atr_multiple": (Decimal("0.10"), ALT_ADAPTATION),
+    "entry_chase_d_multiple": (Decimal("0.25"), ALT_ADAPTATION),
+    "d_atr_fraction": (Decimal("0.10"), ALT_ADAPTATION),
+    "risk_per_trade_pct": (Decimal("0.0025"), ALT_ADAPTATION, "original paper uses 1%"),
+    "max_portfolio_risk_pct": (Decimal("0.02"), ALT_ADAPTATION),
+    "max_symbol_notional_pct": (Decimal("0.20"), ALT_ADAPTATION),
+    "liquidity_cap_pct": (Decimal("0.01"), ALT_ADAPTATION, "1% of OR 5-min volume"),
+    "entry_cutoff_min_before_close": (30, ALT_ADAPTATION),
+    "eod_liquidation_min_before_close": (15, ALT_ADAPTATION),
+    "universe_price_min": (Decimal("5.00"), PUBLISHED_RULE),
+    "universe_adv_min_shares": (1_000_000, PUBLISHED_RULE),
+    "universe_atr_min": (Decimal("0.50"), PUBLISHED_RULE),
+    "rvol_lookback_sessions": (14, PUBLISHED_RULE),
+    "atr_lookback_sessions": (14, PUBLISHED_RULE),
+    "entry_ttl_seconds": (10, ALT_ADAPTATION),
+    "no_leverage": (True, ALT_ADAPTATION),
+    "no_shorts": (True, ALT_ADAPTATION),
+}
+
+# Opening range window: [OR_START, OR_END)
+_OR_START = time(9, 30, 0)
+_OR_END = time(9, 35, 0)
+_ENTRY_CUTOFF_DELTA = timedelta(minutes=30)
+_EOD_LIQUIDATION_DELTA = timedelta(minutes=15)
+
+
+def config() -> dict:
+    """Return the immutable strategy configuration dict with a canonical sha256 digest.
+
+    The digest covers all strategy parameters so it can be persisted alongside every
+    signal, candidate and trade for auditability. Never mutate a registered config;
+    create a successor VERSION instead.
+    """
+    cfg: dict[str, Any] = {
+        "id": ID,
+        "version": VERSION,
+        "rules": {
+            k: {"value": str(v[0]), "provenance": v[1], "note": v[2] if len(v) > 2 else ""}
+            for k, v in RULE_MANIFEST.items()
+        },
+    }
+    # Digest covers only stable content (exclude the digest itself)
+    serialized = json.dumps(cfg, sort_keys=True, default=str, ensure_ascii=True)
+    digest = hashlib.sha256(serialized.encode()).hexdigest()
+    cfg["digest"] = digest
+    return cfg
+
+
+def tick_round_down(price: Decimal) -> Decimal:
+    """Round price down to the valid broker tick.
+
+    Tick size: $0.01 for price >= $1.00, $0.0001 for price < $1.00
+    (per Alpaca documentation for US equities).
+
+    Raises ValueError for non-positive prices.
+    """
+    if not isinstance(price, Decimal):
+        raise TypeError(f"price must be Decimal, got {type(price)}")
+    if price <= 0:
+        raise ValueError(f"price must be positive, got {price}")
+    tick = Decimal("0.01") if price >= Decimal("1.00") else Decimal("0.0001")
+    return price.quantize(tick, rounding=ROUND_DOWN)
+
+
+def atr14(bars: Sequence) -> Decimal:
+    """Wilder ATR(14) using true-range formula.
+
+    TR = max(high - low, |high - prev_close|, |low - prev_close|)
+    ATR initialised as simple mean of first 14 TRs, then Wilder-smoothed.
+
+    Requires at least 15 bars (to produce 14 TR values).
+    Bars must have .high, .low, .close attributes as Decimal.
+
+    Raises ValueError for insufficient data or invalid OHLC values.
+    """
+    if len(bars) < 15:
+        raise ValueError(f"atr14 requires >= 15 bars, got {len(bars)}")
+
+    with localcontext() as ctx:
+        ctx.prec = 60
+        ranges = []
+        for a, b in zip(bars, bars[1:]):
+            h, l, pc = Decimal(str(b.high)), Decimal(str(b.low)), Decimal(str(a.close))
+            if h < l:
+                raise ValueError(f"bar high {h} < low {l}")
+            if pc <= 0:
+                raise ValueError(f"prior close {pc} must be positive")
+            tr = max(h - l, abs(h - pc), abs(l - pc))
+            ranges.append(tr)
+
+        if len(ranges) < 14:
+            raise ValueError(f"Need >= 14 TR values, got {len(ranges)}")
+
+        value = sum(ranges[:14]) / Decimal("14")
+        for x in ranges[14:]:
+            value = (Decimal("13") * value + x) / Decimal("14")
+
+    return value
+
+
+def opening_range(observations: Sequence) -> dict | None:
+    """Aggregate opening-range observations into an OR snapshot.
+
+    Accepts either:
+    - Bar objects with .open, .high, .low, .close, .volume, .timestamp attributes
+    - Trade objects with .price, .size, .timestamp attributes
+
+    Only includes observations where 09:30:00 <= timestamp.time() < 09:35:00 ET.
+    Returns None if no qualifying observations.
+
+    Returned dict keys: or_open, or_high, or_low, or_close, or_volume, is_bullish
+    All prices are Decimal.
+    """
+    if not observations:
+        return None
+
+    bars = []
+    trades = []
+    for obs in observations:
+        if hasattr(obs, "open"):
+            bars.append(obs)
+        elif hasattr(obs, "price"):
+            trades.append(obs)
+        else:
+            raise ValueError(f"Unknown observation type: {type(obs)}")
+
+    def _in_window(ts: datetime) -> bool:
+        et = ts.astimezone(ET)
+        t = et.time()
+        return _OR_START <= t < _OR_END
+
+    if bars:
+        qualifying = [b for b in bars if _in_window(b.timestamp)]
+        if not qualifying:
+            return None
+        qualifying.sort(key=lambda b: b.timestamp)
+        with localcontext() as ctx:
+            ctx.prec = 60
+            or_open = Decimal(str(qualifying[0].open))
+            or_close = Decimal(str(qualifying[-1].close))
+            or_high = max(Decimal(str(b.high)) for b in qualifying)
+            or_low = min(Decimal(str(b.low)) for b in qualifying)
+            or_volume = sum(int(b.volume) for b in qualifying)
+    else:
+        qualifying = [t for t in trades if _in_window(t.timestamp)]
+        if not qualifying:
+            return None
+        qualifying.sort(key=lambda t: t.timestamp)
+        with localcontext() as ctx:
+            ctx.prec = 60
+            or_open = Decimal(str(qualifying[0].price))
+            or_close = Decimal(str(qualifying[-1].price))
+            or_high = max(Decimal(str(t.price)) for t in qualifying)
+            or_low = min(Decimal(str(t.price)) for t in qualifying)
+            or_volume = sum(int(t.size) for t in qualifying)
+
+    if or_volume <= 0:
+        return None
+
+    return {
+        "or_open": or_open,
+        "or_high": or_high,
+        "or_low": or_low,
+        "or_close": or_close,
+        "or_volume": or_volume,
+        "is_bullish": or_close > or_open,
+    }
+
+
+def rvol(current_vol: int, baseline_vols: Sequence[int | None]) -> Decimal | None:
+    """Calculate Relative Volume: current_OR_vol / mean(prior_14_session_OR_vols).
+
+    Returns None if:
+    - Fewer than 14 baseline observations
+    - Any baseline value is None (missing/unavailable — do not substitute)
+    - Denominator (mean) is zero
+
+    Uses the last 14 entries of baseline_vols.
+    Both numerator and denominator must be from the same feed (IEX or SIP).
+    """
+    if len(baseline_vols) < 14:
+        return None
+    last14 = list(baseline_vols[-14:])
+    if any(v is None for v in last14):
+        return None
+    if any(v < 0 for v in last14):  # type: ignore[operator]
+        raise ValueError("baseline volumes must be non-negative")
+
+    with localcontext() as ctx:
+        ctx.prec = 60
+        mean_vol = sum(Decimal(str(v)) for v in last14) / Decimal("14")
+        if mean_vol == 0:
+            return None
+        return Decimal(str(current_vol)) / mean_vol
+
+
+def rank_candidates(candidates: list[dict]) -> list[dict]:
+    """Filter and rank candidates by RVOL.
+
+    Input: list of dicts with keys 'symbol' (str), 'asset_id' (str), 'rvol' (Decimal | None).
+    Output: top 20 with rvol >= 1.0, sorted by rvol descending then asset_id ascending,
+            each dict extended with 'rvol_rank' (1-indexed).
+
+    Symbols with rvol=None are excluded.
+    """
+    threshold = RULE_MANIFEST["rvol_threshold"][0]  # Decimal("1.0")
+    eligible = [c for c in candidates if c.get("rvol") is not None and c["rvol"] >= threshold]
+    # Stable sort: primary descending RVOL, secondary ascending asset_id for deterministic tie-break
+    eligible.sort(key=lambda c: (-c["rvol"], c["asset_id"]))
+    top20 = eligible[:20]
+    for i, c in enumerate(top20, start=1):
+        c = dict(c)
+        c["rvol_rank"] = i
+        top20[i - 1] = c
+    return top20
+
+
+def entry_limit_price(or_high: Decimal, atr: Decimal) -> Decimal | None:
+    """Calculate the bounded marketable buy limit price.
+
+    D = 0.10 * ATR14  (stop distance unit)
+    MaxEntryPrice = OR_high + 0.25 * D, rounded DOWN to valid tick.
+
+    Returns None if:
+    - Rounded price <= or_high (no tradable price above breakout — ineligible per §11).
+    - atr is zero or negative.
+
+    Raises ValueError for invalid inputs.
+    """
+    if atr <= 0:
+        raise ValueError(f"atr must be positive, got {atr}")
+    if or_high <= 0:
+        raise ValueError(f"or_high must be positive, got {or_high}")
+
+    with localcontext() as ctx:
+        ctx.prec = 60
+        d = Decimal("0.10") * atr
+        raw = or_high + Decimal("0.25") * d
+        rounded = tick_round_down(raw)
+
+    if rounded <= or_high:
+        return None
+    return rounded
+
+
+def stop_reference_price(worst_entry: Decimal, atr: Decimal) -> Decimal:
+    """Calculate the initial static protective stop price.
+
+    StopPrice = worst_entry - 0.10 * ATR14, rounded DOWN to valid tick.
+
+    The stop reference is calculated from the WORST PERMITTED entry price (not the
+    actual fill, which is unknown pre-entry). After fill, recalculate from actual
+    weighted average fill price per §13.
+
+    Raises ValueError for invalid inputs or if stop would be <= 0.
+    """
+    if atr <= 0:
+        raise ValueError(f"atr must be positive, got {atr}")
+    if worst_entry <= 0:
+        raise ValueError(f"worst_entry must be positive, got {worst_entry}")
+
+    with localcontext() as ctx:
+        ctx.prec = 60
+        raw = worst_entry - Decimal("0.10") * atr
+        if raw <= 0:
+            raise ValueError(f"stop price {raw} <= 0 — invalid stop placement")
+        rounded = tick_round_down(raw)
+
+    if rounded <= 0:
+        raise ValueError(f"stop price {rounded} after rounding <= 0")
+    return rounded
+
+
+def is_entry_eligible(
+    or_snapshot: dict,
+    now: datetime,
+    session_close: datetime,
+    finalized_at: datetime,
+) -> tuple[bool, str]:
+    """Check whether a symbol is currently eligible for a new entry.
+
+    Rules:
+    1. Opening range must be bullish (OR close > OR open).
+    2. now must be strictly after finalized_at (opening range finalized).
+    3. now must be strictly before session_close - 30 minutes (entry cutoff).
+
+    Returns (True, "ELIGIBLE") or (False, rejection_code).
+    """
+    if not or_snapshot.get("is_bullish"):
+        return False, "BEARISH_OR_DOJI"
+
+    if now <= finalized_at:
+        return False, "BEFORE_FINALIZATION"
+
+    cutoff = session_close - _ENTRY_CUTOFF_DELTA
+    if now >= cutoff:
+        return False, "ENTRY_WINDOW_CLOSED"
+
+    return True, "ELIGIBLE"
+
+
+def is_breakout(
+    last_price: Decimal,
+    or_high: Decimal,
+    prev_price: Decimal | None,
+) -> bool:
+    """Detect a fresh breakout crossing from at-or-below to above the OR high.
+
+    A breakout is detected when:
+    - last_price > or_high, AND
+    - prev_price is None (first observation, treated as fresh) OR prev_price <= or_high.
+
+    This prevents re-entering on a price that is already above the level
+    without a fresh crossing. The caller must re-arm crossing state after
+    any observation at or below or_high to allow a new breakout.
+
+    Does NOT fire if last_price <= or_high.
+    """
+    if last_price <= or_high:
+        return False
+    if prev_price is None:
+        return True  # first observation above level after finalization is a valid crossing
+    return prev_price <= or_high
+
+
+def signal_id(
+    session: date,
+    symbol: str,
+    trigger_time: datetime,
+    or_high: Decimal,
+    feed: str,
+) -> str:
+    """Generate a deterministic sha256 signal identifier.
+
+    Encodes: strategy ID, version, session date, symbol, trigger timestamp (ISO),
+    or_high (string), feed. Same inputs always produce the same ID.
+    """
+    payload = json.dumps(
+        {
+            "strategy": ID,
+            "version": VERSION,
+            "session": session.isoformat(),
+            "symbol": symbol,
+            "trigger_time": trigger_time.isoformat(),
+            "or_high": str(or_high),
+            "feed": feed,
+        },
+        sort_keys=True,
+    )
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+def eod_liquidation_time(session_close: datetime) -> datetime:
+    """Return the time to begin EOD liquidation (15 min before scheduled close)."""
+    return session_close - _EOD_LIQUIDATION_DELTA
+
+
+def entry_cutoff_time(session_close: datetime) -> datetime:
+    """Return the last time a new entry may be submitted (30 min before close)."""
+    return session_close - _ENTRY_CUTOFF_DELTA
+
+
+if __name__ == "__main__":
+    from types import SimpleNamespace
+    from datetime import timezone
+
+    UTC = timezone.utc
+    failures = []
+
+    def check(label: str, expr: bool) -> None:
+        if not expr:
+            failures.append(label)
+            print(f"  FAIL: {label}")
+        else:
+            print(f"  ok:   {label}")
+
+    print("=== config() ===")
+    cfg = config()
+    check("has digest", "digest" in cfg and len(cfg["digest"]) == 64)
+    check("digest stable", config()["digest"] == cfg["digest"])
+    check("version 1.0.0", cfg["version"] == VERSION)
+
+    print("=== tick_round_down() ===")
+    check("100.123 -> 100.12", tick_round_down(Decimal("100.123")) == Decimal("100.12"))
+    check("0.9999 -> 0.9999 (< $1)", tick_round_down(Decimal("0.9999")) == Decimal("0.9999"))
+    check("0.56789 -> 0.5678", tick_round_down(Decimal("0.56789")) == Decimal("0.5678"))
+    try:
+        tick_round_down(Decimal("-1"))
+        check("negative price raises", False)
+    except ValueError:
+        check("negative price raises", True)
+
+    print("=== atr14() ===")
+    # 15 bars: flat prices → TR = 0 each time
+    flat = [SimpleNamespace(high=Decimal("10"), low=Decimal("10"), close=Decimal("10"))] * 15
+    flat_atr = atr14(flat)
+    check("flat bars ATR == 0", flat_atr == 0)
+    # 15 bars: each with TR = 1 → ATR = 1
+    unit = [SimpleNamespace(high=Decimal("11"), low=Decimal("10"), close=Decimal("10"))] * 15
+    check("unit TR bars ATR == 1", atr14(unit) == Decimal("1"))
+    try:
+        atr14(flat[:14])
+        check("< 15 bars raises", False)
+    except ValueError:
+        check("< 15 bars raises", True)
+
+    print("=== opening_range() ===")
+    # Bar input
+    b1 = SimpleNamespace(open=Decimal("10"), high=Decimal("11"), low=Decimal("9"),
+                         close=Decimal("10.5"), volume=1000,
+                         timestamp=datetime(2024, 1, 2, 14, 30, 0, tzinfo=UTC))  # 09:30 ET
+    b2 = SimpleNamespace(open=Decimal("10.5"), high=Decimal("12"), low=Decimal("10"),
+                         close=Decimal("11"), volume=2000,
+                         timestamp=datetime(2024, 1, 2, 14, 31, 0, tzinfo=UTC))  # 09:31 ET
+    or_snap = opening_range([b1, b2])
+    check("or_open from first bar", or_snap["or_open"] == Decimal("10"))
+    check("or_close from last bar", or_snap["or_close"] == Decimal("11"))
+    check("or_high max", or_snap["or_high"] == Decimal("12"))
+    check("or_volume sum", or_snap["or_volume"] == 3000)
+    check("is_bullish True", or_snap["is_bullish"])
+    # Bar outside window (09:35 ET = 14:35 UTC)
+    b_late = SimpleNamespace(open=Decimal("15"), high=Decimal("16"), low=Decimal("14"),
+                              close=Decimal("15"), volume=500,
+                              timestamp=datetime(2024, 1, 2, 14, 35, 0, tzinfo=UTC))
+    check("bar outside window excluded", opening_range([b_late]) is None)
+
+    print("=== rvol() ===")
+    baseline = [1000] * 14
+    check("rvol 1.5x", rvol(1500, baseline) == Decimal("1.5"))
+    check("rvol exactly 1.0", rvol(1000, baseline) == Decimal("1"))
+    check("< 14 baseline returns None", rvol(1000, [1000] * 13) is None)
+    check("None in baseline returns None", rvol(1000, [None] + [1000] * 13) is None)
+    check("zero mean returns None", rvol(1000, [0] * 14) is None)
+
+    print("=== rank_candidates() ===")
+    cands = [
+        {"symbol": "AAPL", "asset_id": "a1", "rvol": Decimal("3.0")},
+        {"symbol": "TSLA", "asset_id": "a2", "rvol": Decimal("5.0")},
+        {"symbol": "NVDA", "asset_id": "a3", "rvol": Decimal("0.5")},  # below threshold
+        {"symbol": "MSFT", "asset_id": "a4", "rvol": Decimal("5.0")},  # tie with TSLA
+    ]
+    ranked = rank_candidates(cands)
+    check("excludes below threshold", len(ranked) == 3)
+    check("rank 1 by rvol then asset_id", ranked[0]["symbol"] == "TSLA")  # a2 < a4 alphabetically
+    check("rank 2 MSFT", ranked[1]["symbol"] == "MSFT")
+    check("rank 3 AAPL", ranked[2]["symbol"] == "AAPL")
+    check("rvol_rank field set", ranked[0]["rvol_rank"] == 1)
+
+    print("=== entry_limit_price() ===")
+    # or_high=100, atr=10 → D=1.0 → limit = 100 + 0.25 = 100.25
+    lp = entry_limit_price(Decimal("100"), Decimal("10"))
+    check("entry limit 100.25", lp == Decimal("100.25"))
+    # Very small ATR → 0.25*D rounds to same as or_high → None
+    tiny = entry_limit_price(Decimal("100.00"), Decimal("0.001"))
+    check("tiny ATR returns None (ineligible)", tiny is None)
+
+    print("=== stop_reference_price() ===")
+    # entry=100, atr=10 → stop = 100 - 1.00 = 99.00
+    sp = stop_reference_price(Decimal("100"), Decimal("10"))
+    check("stop 99.00", sp == Decimal("99.00"))
+    # entry=5.05, atr=0.50 → stop = 5.05 - 0.05 = 5.00
+    sp2 = stop_reference_price(Decimal("5.05"), Decimal("0.50"))
+    check("stop 5.00", sp2 == Decimal("5.00"))
+
+    print("=== is_entry_eligible() ===")
+    close = datetime(2024, 1, 2, 21, 0, 0, tzinfo=UTC)   # 16:00 ET
+    fin   = datetime(2024, 1, 2, 14, 35, 30, tzinfo=UTC) # 09:35:30 ET
+    now_ok = datetime(2024, 1, 2, 18, 0, 0, tzinfo=UTC)  # 13:00 ET — in window
+    or_bull = {"is_bullish": True}
+    or_bear = {"is_bullish": False}
+    check("bullish in window eligible", is_entry_eligible(or_bull, now_ok, close, fin) == (True, "ELIGIBLE"))
+    check("bearish rejected", is_entry_eligible(or_bear, now_ok, close, fin)[1] == "BEARISH_OR_DOJI")
+    # 15:35 ET = 20:35 UTC → cutoff is 15:30 ET → rejected
+    now_late = datetime(2024, 1, 2, 20, 35, 0, tzinfo=UTC)
+    check("past cutoff rejected", is_entry_eligible(or_bull, now_late, close, fin)[1] == "ENTRY_WINDOW_CLOSED")
+
+    print("=== is_breakout() ===")
+    check("crosses above", is_breakout(Decimal("10.01"), Decimal("10.00"), Decimal("9.99")))
+    check("already above no cross", not is_breakout(Decimal("10.05"), Decimal("10.00"), Decimal("10.01")))
+    check("at or_high not breakout", not is_breakout(Decimal("10.00"), Decimal("10.00"), Decimal("9.90")))
+    check("first observation above is breakout", is_breakout(Decimal("10.01"), Decimal("10.00"), None))
+
+    print("=== signal_id() ===")
+    sid1 = signal_id(date(2024, 1, 2), "AAPL",
+                     datetime(2024, 1, 2, 14, 36, 0, tzinfo=UTC),
+                     Decimal("150.25"), FEED_IEX)
+    sid2 = signal_id(date(2024, 1, 2), "AAPL",
+                     datetime(2024, 1, 2, 14, 36, 0, tzinfo=UTC),
+                     Decimal("150.25"), FEED_IEX)
+    check("signal_id deterministic", sid1 == sid2)
+    sid3 = signal_id(date(2024, 1, 2), "TSLA",
+                     datetime(2024, 1, 2, 14, 36, 0, tzinfo=UTC),
+                     Decimal("150.25"), FEED_IEX)
+    check("different symbol different id", sid1 != sid3)
+
+    if failures:
+        print(f"\n{len(failures)} test(s) FAILED: {failures}")
+        raise SystemExit(1)
+    else:
+        print(f"\nAll tests passed.")

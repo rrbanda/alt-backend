@@ -90,15 +90,24 @@ def test_catalog_registry_does_not_grant_execution_authority():
     """Scan dispatch and execution authority are independently version-locked.
 
     Being in strategy_catalog.registry() authorizes scan dispatch only.
-    The execution chain (ranked_opening.VERSION, standing_grant._STRATEGY_VERSION)
-    is wired to session_scan.MOMENTUM directly, so adding a second strategy to the
-    catalog cannot give it execution authority under ALT-MOM-01's grant.
+    ALT-ORB-01 is registered alongside ALT-MOM-01 for version validation;
+    its presence CANNOT grant it execution authority under ALT-MOM-01's grant
+    because the execution chain is wired to session_scan.MOMENTUM directly.
+    ALT-ORB-01 uses env-based authorization (ALTOGUARDA_PAPER_AUTONOMOUS_APPROVED),
+    not a standing grant — it is NOT in execution_registry().
     """
     reg = strategy_catalog.registry()
-    assert list(reg) == [session_scan.MOMENTUM]
+    # Both strategies must be registered for dispatch validation.
+    assert session_scan.MOMENTUM in reg
+    assert session_scan.ORB in reg
     assert reg[session_scan.MOMENTUM] is session_scan.scan
+    # ALT-MOM-01 execution is locked to its exact version — ORB cannot usurp it.
     assert _EXECUTION_VERSION == session_scan.MOMENTUM
     assert _GRANT_VERSION == session_scan.MOMENTUM
+    assert session_scan.ORB != _EXECUTION_VERSION
+    assert session_scan.ORB != _GRANT_VERSION
+    # ALT-ORB-01 is NOT in execution_registry() — momentum_worker never routes ORB.
+    assert session_scan.ORB not in strategy_catalog.execution_registry()
     hypothetical = "ALT-MOM-02.1.0.0"
     assert hypothetical != _EXECUTION_VERSION
     assert hypothetical != _GRANT_VERSION
