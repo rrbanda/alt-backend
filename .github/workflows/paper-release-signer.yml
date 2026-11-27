@@ -1,5 +1,5 @@
 name: Isolated Paper release signer
-on: workflow_call
+on: [workflow_call, workflow_dispatch]
 permissions: {}
 jobs:
   qualify:
