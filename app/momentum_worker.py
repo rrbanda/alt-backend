@@ -78,9 +78,10 @@ async def cycle(
                 await reconcile_closed(ledger, closed)
             return
         p = decode(row.terms["plan"])
-        standing = p["groupMode"] in {
+        _registered_brackets = frozenset(
             v["bracket_profile"] for v in catalog.execution_registry().values()
-        }
+        )
+        standing = p["groupMode"] in _registered_brackets
         if standing:
             from app.services import standing_swing
 
@@ -128,8 +129,10 @@ async def cycle(
             book = await transport.sample(p, claims, now)
             if (
                 standing
-                or p["groupMode"] == cert.EXECUTION
-                or (transport is broker and p["groupMode"] in cert.BRACKETS)
+                or (
+                    transport is broker
+                    and p["groupMode"] in (cert.BRACKETS | _registered_brackets)
+                )
             ):
                 if (
                     gen != updates.generation
@@ -300,7 +303,7 @@ async def cycle(
                 return
             if not cmd:
                 return
-            if p["groupMode"] == cert.EXECUTION and gate != "OPEN":
+            if p["groupMode"] in cert.BRACKETS - _registered_brackets and gate != "OPEN":
                 return
             if (not standing and cmd["kind"] == "ENTRY" and gate != "OPEN") or not await allowed(
                 db, current, cmd["kind"], claim_book
@@ -376,7 +379,7 @@ async def cycle(
                     await history(db, ident) != seen | {cmd["id"]: durable}
                     or not await allowed(db, current, cmd["kind"], final_book)
                     or (not standing and cmd["kind"] == "ENTRY" and gate != "OPEN")
-                    or (p["groupMode"] == cert.EXECUTION and gate != "OPEN")
+                    or (p["groupMode"] in cert.BRACKETS - _registered_brackets and gate != "OPEN")
                 ):
                     raise ValueError("MOM_PREWRITE_AUTHORITY_CHANGED")
             # Reject a cutoff crossed while the DB authorization check ran.
