@@ -62,9 +62,7 @@ def archive(day, *, complete=False):
 
 
 def canonical(b):
-    # Use the opening body's own profile as the signing namespace so each
-    # registered strategy produces distinct canonical bytes.
-    return rfc8785.dumps([b.get("profile", PROFILE), b])
+    return rfc8785.dumps([PROFILE, b])
 
 
 
