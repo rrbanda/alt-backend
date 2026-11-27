@@ -126,6 +126,9 @@ services:
       ALTOGUARDA_PAPER_SMOKE_TEST_ENABLED: "false"
       ALTOGUARDA_LIVE_EXECUTION_ENABLED: "false"
       ALTOGUARDA_LIVE_AUTONOMOUS_APPROVED: "false"
+    networks:
+      - default       # PostgreSQL access (internal)
+      - paper-egress  # Alpaca HTTPS + WebSocket outbound
     secrets:
       - broker_key
       - broker_secret
@@ -137,10 +140,24 @@ services:
       timeout: 10s
       retries: 3
 networks:
-  default: {internal: true}
+  # Internal: PostgreSQL-only communication (db ↔ migrate, api, orb-worker)
+  default:
+    internal: true
+  # Egress: outbound-only for Alpaca HTTPS and WebSocket (orb-worker only)
+  # This network is NOT attached to db — postgres stays fully isolated.
+  paper-egress:
+    external: true
+    name: ${PAPER_EGRESS_NETWORK:?external egress network name required (e.g. alpaca-egress)}
 volumes:
+  # Reuse the existing authoritative PostgreSQL data volume.
+  # DATA_VOLUME must reference the existing named volume (inspect with:
+  #   podman volume ls | grep data
+  # to find the correct name, e.g. altoguarda-paper_data).
+  # Never create a fresh volume against an already-commissioned database.
   data:
-  pg-socket:
+    external: true
+    name: ${DATA_VOLUME:?existing authoritative PostgreSQL data volume name required}
+  pg-socket: {}
 secrets:
   db_admin:    {file: "${SECRET_DIR:?private secrets directory required}/db_admin"}
   read_db:     {file: "${SECRET_DIR}/read_db"}

@@ -1200,28 +1200,35 @@ async def handle_fill(fill_event: dict, client: httpx.AsyncClient) -> None:
     asyncio.create_task(reconcile_position(position_id, client), name=f"reconcile-{position_id[:8]}")
 
 
-async def _handle_order_terminal(broker_order_id: str, event: str) -> None:
-    """Mark an entry order as canceled/rejected based on trade-update event."""
+async def _handle_order_terminal(broker_order_id: str, event: str, client: httpx.AsyncClient | None = None) -> None:
+    """Route a terminal order event through reconcile_position().
+
+    Does NOT make direct state transitions — a 'canceled' event may still have
+    partial fills that require protection. reconcile_position() fetches the
+    authoritative cumulative state from the broker before deciding action.
+    """
+    # Find the position this order belongs to
+    position_id = None
     for pid, pos in list(_active_positions.items()):
-        if pos.get("broker_order_id") == broker_order_id and pos.get("state") == "SUBMITTED":
-            pos["state"] = "CANCELED" if event in ("canceled", "expired") else "REJECTED"
-            try:
-                async with _sessions.begin() as db:
-                    await db.execute(
-                        text("""UPDATE orb_positions SET state=:s, closed_at=now()
-                                WHERE id=:pid"""),
-                        {"s": pos["state"].upper(), "pid": pid},
-                    )
-                    await db.execute(
-                        text("""UPDATE orb_reservations
-                                SET state='RELEASED', released_at=now()
-                                WHERE position_id=:pid"""),
-                        {"pid": pid},
-                    )
-            except Exception as exc:
-                logger.error("terminal_state_persist_error pid=%s err=%s", pid, exc)
-            logger.info("order_terminal broker_id=%s event=%s", broker_order_id[:8], event)
+        if pos.get("broker_order_id") == broker_order_id or pos.get("stop_order_id") == broker_order_id:
+            position_id = pid
             break
+
+    if not position_id:
+        try:
+            async with _sessions() as db:
+                position_id = await db.scalar(
+                    text("SELECT id FROM orb_positions WHERE broker_order_id=:oid OR stop_order_id=:oid LIMIT 1"),
+                    {"oid": broker_order_id},
+                )
+        except Exception:
+            pass
+
+    if position_id and client:
+        asyncio.create_task(reconcile_position(position_id, client), name=f"terminal-reconcile-{position_id[:8]}")
+    else:
+        logger.debug("order_terminal_unrouted broker_id=%s event=%s",
+                     broker_order_id[:8] if broker_order_id else "?", event)
 
 
 async def _emergency_close(
@@ -1230,16 +1237,48 @@ async def _emergency_close(
     qty:         int,
     client:      httpx.AsyncClient,
 ) -> None:
-    """Emergency market close when stop submission fails."""
+    """Emergency market close when stop submission fails.
+
+    Persists a deterministic EXIT command BEFORE posting to broker.
+    Uses client_order_id to recover ambiguous submissions without duplicates.
+    Routes through reconcile_position() after submission to verify closure.
+    """
+    exit_cmd_id = hashlib.sha256(f"emergency:{position_id}:{qty}".encode()).hexdigest()[:32]
+
     for attempt in range(3):
         await asyncio.sleep(2 ** attempt)
         try:
+            # Persist intent before every broker POST
+            async with _sessions.begin() as db:
+                await db.execute(
+                    text("""INSERT INTO orb_commands (id, position_id, command_type, payload, submitted_at)
+                         VALUES (:id, :pid, 'EMERGENCY_EXIT', :payload, now())
+                         ON CONFLICT (id) DO NOTHING"""),
+                    dict(id=exit_cmd_id, pid=position_id,
+                         payload=json.dumps({"symbol": sym, "qty": qty, "type": "market",
+                                             "client_order_id": exit_cmd_id})),
+                )
+                await db.execute(
+                    text("UPDATE orb_positions SET state='RECOVERING' WHERE id=:pid AND state NOT IN ('EXITING','CLOSED')"),
+                    {"pid": position_id},
+                )
             r = await client.post(f"{PAPER_BASE}/v2/orders", json={
                 "symbol": sym, "qty": str(qty), "side": "sell",
                 "type": "market", "time_in_force": "day",
+                "client_order_id": exit_cmd_id,
             })
-            r.raise_for_status()
+            if r.status_code == 422:
+                # Already submitted — verify via client_order_id
+                vr = await client.get(f"{PAPER_BASE}/v2/orders:by_client_order_id",
+                                      params={"client_order_id": exit_cmd_id})
+                if vr.status_code != 200:
+                    logger.error("emergency_close_422_unverified symbol=%s", sym)
+                    continue
+            else:
+                r.raise_for_status()
             logger.warning("emergency_close_submitted symbol=%s attempt=%d", sym, attempt)
+            # Route through reconcile to verify actual closure
+            asyncio.create_task(reconcile_position(position_id, client), name=f"emergency-reconcile-{position_id[:8]}")
             return
         except Exception as exc:
             logger.error("emergency_close_failed symbol=%s attempt=%d err=%s", sym, attempt, exc)
@@ -1276,7 +1315,7 @@ async def _listen_trade_updates(client: httpx.AsyncClient) -> None:
                     "event": event,
                 }, client)
             elif event in ("canceled", "expired", "rejected"):
-                await _handle_order_terminal(str(data.order.id), event)
+                await _handle_order_terminal(str(data.order.id), event, client)
         except Exception as exc:
             logger.error("trade_update_handler_error event=%s err=%s",
                          getattr(data, "event", "?"), exc)
@@ -1310,7 +1349,7 @@ async def _poll_orders_fallback(client: httpx.AsyncClient) -> None:
                                     "event": "fill" if status == "filled" else "partial_fill",
                                 }, client)
                             elif status in ("canceled", "expired", "rejected"):
-                                await _handle_order_terminal(oid, status)
+                                await _handle_order_terminal(oid, status, client)
         except asyncio.CancelledError:
             return
         except Exception as exc:
@@ -1410,14 +1449,30 @@ async def eod_liquidation(session_id: str, client: httpx.AsyncClient) -> None:
                 logger.warning("eod_skip symbol=%s reason=UNKNOWN_ACTUAL_QUANTITY state=%s", sym, state)
                 continue
 
-            # Cancel existing stop first to avoid conflicting sells
+            # Cancel existing stop — verify terminal before proceeding.
+            # 300ms sleep is NOT sufficient confirmation. Poll until confirmed.
             stop_oid = p.get("stop_order_id")
             if stop_oid:
                 try:
                     await client.delete(f"{PAPER_BASE}/v2/orders/{stop_oid}")
-                    await asyncio.sleep(0.3)
-                except Exception:
-                    pass
+                    # Poll until stop is terminal (up to 5 attempts × 1s)
+                    for _ in range(5):
+                        await asyncio.sleep(1)
+                        sr = await client.get(f"{PAPER_BASE}/v2/orders/{stop_oid}")
+                        if sr.status_code == 200:
+                            st = sr.json().get("status", "")
+                            if st in ("canceled", "expired", "rejected", "filled"):
+                                # Stop filled before cancel landed — reconcile
+                                if st == "filled":
+                                    asyncio.create_task(reconcile_position(position_id, client))
+                                    qty = 0  # stop fill closed the position
+                                break
+                except Exception as exc:
+                    logger.warning("eod_stop_cancel_failed symbol=%s err=%s", sym, exc)
+
+            if not qty or qty <= 0:
+                # Stop filled the position — skip market exit
+                continue
 
             # Submit market exit (idempotent via client_order_id)
             exit_id = hashlib.sha256(f"exit:{position_id}".encode()).hexdigest()[:32]
@@ -1494,7 +1549,7 @@ async def _reconcile_broker_state(client: httpx.AsyncClient, session_id: str) ->
                     "price": avg_price,
                 }, client)
             elif status in ("canceled", "expired", "rejected"):
-                await _handle_order_terminal(bid, status)
+                await _handle_order_terminal(bid, status, client)
         except Exception as exc:
             logger.warning("reconcile_failed symbol=%s err=%s", p["symbol"], exc)
 

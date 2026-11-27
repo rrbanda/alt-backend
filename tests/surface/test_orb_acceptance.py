@@ -336,7 +336,7 @@ async def test_orb_trading_lifecycle(db, orb_sessions, broker, patch_settings):
     await process_breakout_signal(
         session_id,
         aapl_cand,
-        trigger_price=Decimal("152.10"),
+        trigger_price=Decimal("152.05"),
         trigger_time=NOW,
         observed_at=NOW,
         account={"equity": Decimal("25000"), "cash": Decimal("25000")},
@@ -384,7 +384,7 @@ async def test_orb_trading_lifecycle(db, orb_sessions, broker, patch_settings):
     # ── Step 6: Complete fill → reconcile → protection ──────────────────────
 
     aapl_entry_cid = aapl_entries[0]["client_order_id"]
-    broker.simulate_fill(aapl_entry_cid, qty=aapl_planned_qty, avg_price=Decimal("152.10"))
+    broker.simulate_fill(aapl_entry_cid, qty=aapl_planned_qty, avg_price=Decimal("152.05"))
 
     await reconcile_position(aapl_pos_id, broker)
 
@@ -416,7 +416,7 @@ async def test_orb_trading_lifecycle(db, orb_sessions, broker, patch_settings):
     await process_breakout_signal(
         session_id,
         tsla_cand,
-        trigger_price=Decimal("204.10"),
+        trigger_price=Decimal("204.05"),
         trigger_time=NOW,
         observed_at=NOW,
         account={"equity": Decimal("25000"), "cash": Decimal("20000")},
@@ -440,7 +440,7 @@ async def test_orb_trading_lifecycle(db, orb_sessions, broker, patch_settings):
 
     # Partial fill of 20 shares then cancel (simulates cancel race where 20 filled)
     TSLA_ACTUAL_FILL = 20
-    broker.simulate_fill(tsla_entry_cid, qty=TSLA_ACTUAL_FILL, avg_price=Decimal("204.10"))
+    broker.simulate_fill(tsla_entry_cid, qty=TSLA_ACTUAL_FILL, avg_price=Decimal("204.05"))
     broker.simulate_cancel(tsla_entry_cid, partial_fill=TSLA_ACTUAL_FILL)
 
     # Reconcile must protect actual 20 shares, NOT planned_quantity

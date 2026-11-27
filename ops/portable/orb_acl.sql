@@ -13,11 +13,13 @@ GRANT SELECT, INSERT, UPDATE ON
     public.orb_commands
     TO alt_paper_executor;
 
--- Sequences for identity columns
+-- Sequences for identity columns (bigint GENERATED ALWAYS AS IDENTITY).
+-- Only orb_universe and orb_volume_baseline have identity columns.
+-- orb_reservations, orb_positions, orb_signals, orb_commands, orb_sessions,
+-- orb_opening_ranges all use TEXT (sha256 hex) as primary key — no sequences.
 GRANT USAGE ON SEQUENCE
     public.orb_universe_id_seq,
-    public.orb_volume_baseline_id_seq,
-    public.orb_reservations_id_seq
+    public.orb_volume_baseline_id_seq
     TO alt_paper_executor;
 
 -- Read-only access for the API and scanner roles (observability only)
