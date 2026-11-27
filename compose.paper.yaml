@@ -55,21 +55,21 @@ services:
     entrypoint: ["sh", "-ec"]
     command:
       - |
-        export DATABASE_URL="postgresql+asyncpg://postgres:$(cat /run/secrets/db_admin)@db/observer"
+        export POSTGRES_USER=postgres POSTGRES_HOST=db POSTGRES_DB=observer
+        export POSTGRES_PASSWORD="$$(cat /run/secrets/db_admin)"
         alembic upgrade head
-        python -c "
-import os,asyncio
-from sqlalchemy.ext.asyncio import create_async_engine
-from sqlalchemy import text
-async def verify():
-    e=create_async_engine(os.environ['DATABASE_URL'])
-    async with e.connect() as c:
-        ver=(await c.execute(text('select version_num from alembic_version'))).scalar()
-        bnd=int((await c.execute(text('select count(*) from risk_capture.bound'))).scalar())
-    assert ver=='0065_validation_once',f'migration={ver}'
-    assert bnd==1,f'bound={bnd}'
-asyncio.run(verify())
-"
+        python - <<'PY'
+        import asyncio
+        from app.database import engine
+        from sqlalchemy import text
+        async def verify():
+            async with engine.connect() as c:
+                ver=(await c.execute(text('select version_num from alembic_version'))).scalar_one()
+                bnd=(await c.execute(text('select count(*) from risk_capture.bound'))).scalar_one()
+            if ver != '0065_validation_once' or bnd != 1:
+                raise SystemExit('SCHEMA_OR_RISK_BINDING_CHANGED')
+        asyncio.run(verify())
+        PY
     restart: "no"
     read_only: true
     tmpfs: [/tmp]

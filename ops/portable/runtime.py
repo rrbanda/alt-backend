@@ -327,7 +327,7 @@ async def issue_startup_grant():
                 await grant_svc.enable(
                     db, user, body, ref,
                     snap=snap, now=now,
-                    admin=True, admin_uid=os.getuid(),
+                    admin_uid=os.getuid(),
                 )
         finally:
             await control_engine.dispose()
