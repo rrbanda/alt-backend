@@ -306,7 +306,9 @@ def simulate_session_entries(
             rejection_reasons["NO_BREAKOUT"] += 1
             continue
 
-        # Conservative fill: next bar's open (or entry_limit if lower — mandate §11)
+        # Fill model: next bar's open vs entry limit.
+        # A buy limit at entry_limit is marketable ONLY when ask <= entry_limit.
+        # Modelled conservatively via next 1-min bar's open and low.
         next_idx = breakout_bar_idx + 1
         if next_idx >= len(intraday):
             rejection_reasons["NO_NEXT_BAR"] += 1
@@ -318,9 +320,23 @@ def simulate_session_entries(
             rejection_reasons["ENTRY_WINDOW_EXPIRED"] += 1
             continue
 
-        fill_price = min(Decimal(str(next_bar["o"])), entry_limit)
+        next_open = Decimal(str(next_bar["o"]))
+        next_low  = Decimal(str(next_bar["l"]))
+
+        if next_open <= entry_limit:
+            # Bar opened at or below limit — immediate fill at open
+            fill_price = next_open
+        elif next_low <= entry_limit:
+            # Bar opened above limit but intrabar low reached it — conservative fill at limit
+            # (the order was not immediately marketable but could have filled during the bar)
+            fill_price = entry_limit
+        else:
+            # Bar never touched entry_limit from above — limit order UNFILLED
+            rejection_reasons["LIMIT_NEVER_MARKETABLE"] += 1
+            continue
+
         if fill_price <= or_high:
-            # Next bar opened below OR high — no valid fill above breakout
+            # fill would be at or below breakout level — invalid
             rejection_reasons["FILL_BELOW_BREAKOUT"] += 1
             continue
 
@@ -414,9 +430,17 @@ def simulate_exits(
                     exit_reason = "OPEN_AT_CLOSE"
                 break
 
-            # Stop hit: bar low pierced stop
+            # Stop hit: bar low pierced stop price.
+            # If bar opened below stop (gap down), fill occurs at bar open (gap slippage).
+            # Otherwise fill occurs at stop price (stop-market fill during bar).
             if Decimal(str(bar["l"])) <= pos.stop_price:
-                exit_price = pos.stop_price  # conservative: stopped at stop, not lower
+                bar_open = Decimal(str(bar["o"]))
+                if bar_open < pos.stop_price:
+                    # Gap-down: opened below stop — adverse fill at bar open
+                    exit_price = bar_open
+                else:
+                    # Intrabar stop hit — fill at stop price
+                    exit_price = pos.stop_price
                 exit_time = bar_time
                 exit_reason = "STOP"
                 break
@@ -583,7 +607,11 @@ async def replay_period(
             ))
             continue
 
-        # Simulate entries
+        # Simulate entries then exits in two passes.
+        # LIMITATION (BAR_MODELED): within-session stops do not free capital for
+        # later same-session entries. Capital released by an exit during the session
+        # is counted starting the NEXT session. A unified chronological event loop
+        # would be required for intra-session capital reuse — planned improvement.
         new_positions, rejection_reasons, binding_constraints = simulate_session_entries(
             candidates=ranked,
             all_bars=intraday_bars,
