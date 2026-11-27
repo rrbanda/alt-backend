@@ -41,6 +41,33 @@ jobs:
       - run: docker compose up -d --wait --wait-timeout 60 api
       - name: Verify published API port
         run: curl --connect-timeout 2 --max-time 5 -fsS http://127.0.0.1:18119/api/v1/health | jq -e '.status == "UP"'
+      - name: Build Paper multi-role image (Containerfile.paper)
+        # Containerfile.paper bakes in ops/portable/runtime.py as the entrypoint
+        # and supports 7 service roles: api, scanner, observer, executor, etc.
+        # This build uses a SHA256-pinned python:3.12-slim base.
+        run: docker build -f Containerfile.paper -t paper-ci-verify .
+
+      - name: Verify Paper api role starts (uses compose Postgres on 127.0.0.1:5432)
+        # Containerfile.paper sets ENTRYPOINT ["python","-IB","/ops/runtime.py"].
+        # Passing "api" as CMD starts the FastAPI service on port 8000.
+        # Uses --network host so the container can reach the compose Postgres.
+        run: |
+          docker run -d --network host --name paper-api-ci \
+            -e ENVIRONMENT=paper -e TRADING_MODE=PAPER -e BOT_MODE=DISABLED \
+            -e INSTALLATION_ID=ci-verify -e OWNER_SUBJECT=ci-owner \
+            -e POSTGRES_HOST=127.0.0.1 \
+            -e POSTGRES_USER=alt \
+            -e "POSTGRES_PASSWORD=$POSTGRES_PASSWORD" \
+            -e POSTGRES_DB=alt_backend \
+            paper-ci-verify api
+          sleep 8
+          curl --connect-timeout 2 --max-time 10 -fsS \
+            http://127.0.0.1:8000/api/v1/health | jq -e '.status == "UP"'
+
+      - name: Stop Paper api verification container
+        if: always()
+        run: docker stop paper-api-ci 2>/dev/null || true
+
       - name: Capture startup diagnostics before teardown
         if: failure()
         run: |
