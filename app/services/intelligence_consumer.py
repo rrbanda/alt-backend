@@ -135,11 +135,18 @@ class IntelligenceConsumer:
         if not self.enabled:
             return None
 
-        cache_ttl = int(getattr(settings, "ALT_AGI_CACHE_MAX_SECONDS", 300) or 300)
+        full_ttl = int(getattr(settings, "ALT_AGI_CACHE_MAX_SECONDS", 300) or 300)
         cache_key = f"ranking:{candidate_snapshot_id}"
         if cache_key in _cache:
             cached_at, cached_val = _cache[cache_key]
-            if (_now_utc() - cached_at).total_seconds() < cache_ttl:
+            # If the cached record is from the deterministic pipeline, use a short TTL (90s)
+            # so Hermes can supersede it with a richer record within the first few minutes.
+            # Once a non-deterministic (Hermes) record is cached, use the full TTL —
+            # the gate decision is locked for the session.
+            cached_model = (cached_val.get("typed_output") or {}).get("model_id", "")
+            is_deterministic = cached_model == "deterministic" or not cached_model
+            effective_ttl = 90 if is_deterministic else full_ttl
+            if (_now_utc() - cached_at).total_seconds() < effective_ttl:
                 return cached_val
 
         try:
@@ -160,6 +167,10 @@ class IntelligenceConsumer:
             logger.debug("Intelligence unavailable: %s", exc)
             return None
 
+        # Collect all operational matching records; prefer non-deterministic (Hermes) over deterministic.
+        # alt-agi may have both: deterministic (fast, floor) and Hermes (slower, richer).
+        # Hermes records supersede the floor — we want the richest available record.
+        deterministic_fallback = None
         for item in result.get("items", []):
             if not _is_operational(item):
                 continue
@@ -169,9 +180,24 @@ class IntelligenceConsumer:
                     typed_out = json.loads(typed_out)
                 except Exception:
                     typed_out = {}
-            if isinstance(typed_out, dict) and typed_out.get("candidate_snapshot_id") == candidate_snapshot_id:
+            if not isinstance(typed_out, dict):
+                continue
+            if typed_out.get("candidate_snapshot_id") != candidate_snapshot_id:
+                continue
+            model_id = typed_out.get("model_id", "")
+            if model_id == "deterministic" or not model_id:
+                # Keep as fallback; continue scanning for a Hermes record
+                if deterministic_fallback is None:
+                    deterministic_fallback = item
+            else:
+                # Non-deterministic (Hermes or other LLM) — prefer this
                 _cache[cache_key] = (_now_utc(), item)
                 return item
+
+        # No Hermes record found — use deterministic floor if available
+        if deterministic_fallback is not None:
+            _cache[cache_key] = (_now_utc(), deterministic_fallback)
+            return deterministic_fallback
 
         _cache[cache_key] = (_now_utc(), None)
         return None
