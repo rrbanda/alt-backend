@@ -152,17 +152,30 @@ async def list_snapshots(
     db: AsyncSession = Depends(_db_session),
 ) -> dict:
     """List available snapshots (lightweight). Retrieve full payload via /snapshots/{id}."""
-    rows_q = await db.execute(
-        text("""
-            SELECT id, session, strategy_version, config_digest, feed, scope,
-                   frozen_at, universe_count, candidate_count
-            FROM orb_sessions
-            WHERE (:session_date IS NULL OR session::text = :session_date)
-            ORDER BY session DESC, created_at DESC
-            LIMIT :limit OFFSET :offset
-        """),
-        {"session_date": session_date, "limit": limit, "offset": offset},
-    )
+    # asyncpg cannot infer type for NULL parameters; build query conditionally
+    if session_date:
+        rows_q = await db.execute(
+            text("""
+                SELECT id, session, strategy_version, config_digest, feed, scope,
+                       frozen_at, universe_count, candidate_count
+                FROM orb_sessions
+                WHERE session::text = :session_date
+                ORDER BY session DESC, created_at DESC
+                LIMIT :limit OFFSET :offset
+            """),
+            {"session_date": session_date, "limit": limit, "offset": offset},
+        )
+    else:
+        rows_q = await db.execute(
+            text("""
+                SELECT id, session, strategy_version, config_digest, feed, scope,
+                       frozen_at, universe_count, candidate_count
+                FROM orb_sessions
+                ORDER BY session DESC, created_at DESC
+                LIMIT :limit OFFSET :offset
+            """),
+            {"limit": limit, "offset": offset},
+        )
     sessions = rows_q.fetchall()
     items = []
     for row in sessions:
