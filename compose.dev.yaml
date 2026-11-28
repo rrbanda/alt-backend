@@ -1,0 +1,49 @@
+# Local development stack — includes a fresh PostgreSQL instance
+# DO NOT use in production — this is for development and CI testing only
+#
+# Usage:
+#   podman-compose -f compose.dev.yaml up -d
+#   podman-compose -f compose.dev.yaml exec postgres psql -U orbtest -d orb_test
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:15432:5432"
+    environment:
+      POSTGRES_DB: orb_test
+      POSTGRES_USER: orbtest
+      POSTGRES_PASSWORD: orbtest-only
+    volumes:
+      - postgres-dev-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U orbtest"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  alt-backend-reader:
+    image: ghcr.io/rrbanda/alt-backend-reader:latest
+    build:
+      context: .
+      dockerfile: Dockerfile.reader
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:18851:8000"
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_DB: orb_test
+      POSTGRES_USER: orbtest
+      POSTGRES_PASSWORD: orbtest-only
+      ENVIRONMENT: test
+      INSTALLATION_ID: dev-local
+      AGENT_API_KEY: dev-key-local
+      BOT_MODE: DISABLED
+      PAPER_SERVICE_KEY_DIR: /tmp
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  postgres-dev-data:
