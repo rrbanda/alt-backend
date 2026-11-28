@@ -170,13 +170,23 @@ Three files, each with a single clear purpose:
 | `ALTOGUARDA_PAPER_AUTONOMOUS_APPROVED` | Must be exactly `true` to enable order submission |
 | `ALTOGUARDA_PAPER_ACCOUNT_ID` | Verified Alpaca Paper account UUID |
 
-### Optional
+### Optional — trading
 
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `ALTOGUARDA_PAPER_MARKET_DATA_FEED` | `iex` | Market data feed (`iex` or `auto`). SIP requires live-enabled account. |
 | `ALTOGUARDA_PAPER_MAX_ALLOCATED_CAPITAL_USD` | `ACCOUNT_EQUITY` | Capital ceiling for position sizing |
 | `API_PORT` | `18849` | Host port for the API service |
+
+### Optional — intelligence integration (alt-agi)
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `ALT_AGI_API_URL` | `""` (disabled) | Base URL of the alt-agi intelligence service |
+| `ALT_AGI_API_TOKEN` | `""` | Bearer token shared with alt-agi |
+| `ALT_AGI_CONSUMER_MODE` | `disabled` | `disabled`, `shadow`, or `active_paper` |
+| `ALT_AGI_REQUEST_TIMEOUT_SECONDS` | `5.0` | Timeout for intelligence API calls |
+| `ALT_AGI_CACHE_MAX_SECONDS` | `300` | Intelligence cache TTL |
 
 ### Secrets (files in `$SECRET_DIR`)
 
@@ -230,9 +240,53 @@ git push
 
 ---
 
-## Intelligence export API
+## Intelligence integration with alt-agi
 
-The `alt-backend-reader` image provides a read-only FastAPI service consumed by the alt-agi intelligence engine. It exposes ORB session data, candidate rankings, signal decisions, and position attribution through authenticated endpoints.
+The backend supports three operating modes for integrating intelligence signals from the alt-agi system into live order sizing. This is configured via environment variables — no code changes required.
+
+### How it works
+
+```
+alt-agi intelligence engine
+        │  Produces: candidate ranking adjustments and quantity recommendations
+        │
+        └──► alt-backend-reader (read-only API)
+                │  Publishes: frozen candidate snapshots, ORB session data
+                │
+                └──► orb_worker (pre-fetches and caches at session start)
+                        │
+                        │  At breakout signal time:
+                        │  verifies cached record matches committed candidate snapshot
+                        │  evaluates adjustment within baseline allocation envelope
+                        ▼
+                        Order submission
+```
+
+**Key guarantee:** intelligence can only reduce position size, never increase it. The adjusted quantity must satisfy `0 < adjusted ≤ baseline` where baseline is the mathematical portfolio allocation. This means intelligence cannot increase risk beyond what the standard sizing rules permit.
+
+**Cache design:** intelligence is fetched once at session start and cached for 5 minutes. No HTTP call occurs during breakout signal evaluation — this prevents any latency or connectivity issue from affecting trade execution. If the cache is stale or mismatched, the baseline order is submitted unmodified.
+
+### Modes
+
+| Mode | Behavior |
+|------|---------|
+| `disabled` | No intelligence fetched. Baseline mathematical quantity always used. |
+| `shadow` | Intelligence fetched and evaluated. Counterfactual logged to `orb_decision_attribution`. Actual order uses baseline. |
+| `active_paper` | Intelligence-adjusted quantity submitted as the actual order (Paper only). Baseline preserved alongside for attribution and research comparison. |
+
+### Configuration
+
+Add to the `orb-worker` environment in `compose.paper.yaml`:
+
+```yaml
+ALT_AGI_API_URL: http://alt-agi:8090        # alt-agi service address
+ALT_AGI_API_TOKEN: ${ALT_AGI_API_TOKEN}      # shared bearer token
+ALT_AGI_CONSUMER_MODE: shadow               # start with shadow to verify before active_paper
+```
+
+### Intelligence export API
+
+The `alt-backend-reader` image provides the read-only FastAPI service that alt-agi consumes. It exposes ORB session snapshots, frozen candidate rankings with content digests, signal decisions, and attribution data through authenticated endpoints.
 
 ```bash
 # Start alongside the trading stack
@@ -242,6 +296,16 @@ podman-compose -f compose.reader.yaml up -d
 ```
 
 The reader connects to the same PostgreSQL database as the trading stack using the `alt_paper_reader` role (read-only). It has no access to broker credentials or order submission.
+
+### Attribution
+
+Every signal evaluation — whether intelligence was applied or not — is recorded in `orb_decision_attribution` (migration `0067_intelligence_attribution`) with:
+- Baseline quantity computed by the mathematical allocation
+- Shadow quantity recommended by intelligence
+- Actual quantity submitted to the broker
+- Intelligence record IDs applied
+- Policy ID and version
+- Consumption result code (`ACTIVE_PAPER`, `SHADOW`, `FALLBACK`, `DISABLED`)
 
 ---
 
