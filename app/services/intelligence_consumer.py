@@ -1,16 +1,14 @@
 """Asynchronous intelligence consumer for the alt-agi intelligence service.
 
-Operates in SHADOW mode only: evaluates how intelligence would affect strategy
-decisions without changing actual order quantity, trade eligibility, stop
-placement, entry timing or portfolio risk.
-
-The strategy's authoritative execution path is NEVER modified by this module.
-Shadow evaluation is logged for attribution and research purposes only.
-
 Modes:
-  disabled: No intelligence retrieval or evaluation.
-  shadow:   Retrieve and evaluate intelligence; log counterfactual; never apply.
-  (active mode is NOT implemented in this stage.)
+  disabled:      No intelligence retrieval or evaluation. Baseline order always submitted.
+  shadow:        Retrieve and evaluate intelligence; log counterfactual; actual order = baseline.
+  active_paper:  Intelligence-adjusted quantity submitted as actual order (Paper only).
+                 Baseline quantity is preserved alongside for attribution and research.
+                 Active Paper is Paper brokerage only. Live execution is never authorized.
+
+In all modes, the execution path reads only the already-validated local cache.
+No HTTP call or Hermes invocation occurs during breakout signal evaluation.
 """
 from __future__ import annotations
 
@@ -27,7 +25,9 @@ from app.config import settings
 
 logger = logging.getLogger(__name__)
 
-CONSUMER_VERSION = "shadow-v1"
+CONSUMER_VERSION = "rank-aware-v1"
+ACTIVE_PAPER_POLICY_ID = "rank-aware-allocation-research-v0"
+ACTIVE_PAPER_POLICY_VERSION = "0.1.0-experimental"
 POLICY_ID = "rank-aware-allocation-research-v0"
 
 _cache: dict[str, tuple[datetime, Any]] = {}
@@ -61,16 +61,21 @@ def _is_operational(record: dict) -> bool:
 class IntelligenceConsumer:
     """Shadow-mode intelligence consumer. Never modifies actual trading decisions."""
 
+    _ALLOWED_MODES = ("disabled", "shadow", "active_paper")
+
     def __init__(
         self,
         base_url: str,
         api_token: str,
         strategy_id: str = "ALT-ORB-01",
         installation_id: str = "",
-        mode: str = "shadow",
+        mode: str = "disabled",
     ) -> None:
-        if mode not in ("disabled", "shadow"):
-            raise ValueError(f"Unsupported mode: {mode!r}. Only 'disabled' and 'shadow' are allowed.")
+        if mode not in self._ALLOWED_MODES:
+            raise ValueError(
+                f"Unsupported mode: {mode!r}. Allowed: {self._ALLOWED_MODES}. "
+                "Note: 'active' is not a valid mode — use 'active_paper' for Paper-only intelligence execution."
+            )
         self._base = base_url.rstrip("/")
         self._token = api_token
         self._strategy_id = strategy_id
@@ -80,6 +85,11 @@ class IntelligenceConsumer:
     @property
     def enabled(self) -> bool:
         return self._mode != "disabled"
+
+    @property
+    def active_paper(self) -> bool:
+        """True when intelligence-adjusted quantities are submitted as actual orders (Paper only)."""
+        return self._mode == "active_paper"
 
     def _headers(self) -> dict[str, str]:
         h = {"Content-Type": "application/json"}
@@ -166,15 +176,20 @@ class IntelligenceConsumer:
           - bottom 50%: reduced risk budget (multiplier 0.5)
         This is an EXPERIMENTAL hypothesis, NOT a validated production policy.
         """
-        if not self.enabled or ranking_record is None:
+        # Reject non-operational records (expired, synthetic, incomplete)
+        if not self.enabled or ranking_record is None or not _is_operational(ranking_record):
             return {
                 "consumption_result": "FALLBACK",
-                "reason_code": "INTELLIGENCE_UNAVAILABLE",
+                "reason_code": (
+                    "INTELLIGENCE_UNAVAILABLE" if ranking_record is None
+                    else "INTELLIGENCE_NOT_OPERATIONAL"
+                ),
                 "baseline_decision": baseline_decision,
                 "shadow_decision": baseline_decision,
                 "intelligence_id": None,
-                "policy_id": POLICY_ID,
-                "policy_version": CONSUMER_VERSION,
+                "intelligence_ids_applied": [],
+                "policy_id": ACTIVE_PAPER_POLICY_ID,
+                "policy_version": ACTIVE_PAPER_POLICY_VERSION,
                 "evaluated_at": _now_utc().isoformat(),
                 "session_date": session_date,
                 "note": "No applicable intelligence — baseline preserved unchanged",
@@ -242,27 +257,44 @@ class IntelligenceConsumer:
                     logger.debug("Counterfactual allocation error (non-fatal): %s", exc)
                     shadow_qty = baseline_qty
 
+            is_active = self.active_paper
             shadow_allocations[symbol] = {
                 "baseline_qty": baseline_qty,
                 "shadow_qty": int(shadow_qty),
                 "research_multiplier": float(multiplier),
                 "contextual_rank": cr,
-                "note": f"SHADOW_ONLY rank={cr}/{n} multiplier={float(multiplier):.1f}x — actual order is baseline_qty={baseline_qty}",
+                # In active_paper mode shadow_qty IS the actual order qty
+                "note": (
+                    f"ACTIVE_PAPER rank={cr}/{n} multiplier={float(multiplier):.1f}x — actual order = shadow_qty={int(shadow_qty)}"
+                    if is_active else
+                    f"SHADOW_ONLY rank={cr}/{n} multiplier={float(multiplier):.1f}x — actual order is baseline_qty={baseline_qty}"
+                ),
             }
 
+        consumption = "ACTIVE_PAPER" if self.active_paper else "SHADOW_ONLY"
+        reason = "ACTIVE_PAPER_MODE" if self.active_paper else "SHADOW_MODE_ACTIVE"
+        # In active_paper mode, record which intelligence IDs were actually applied
+        intel_id = ranking_record.get("intelligence_id")
+        applied_ids = [intel_id] if (intel_id and self.active_paper) else []
+
         return {
-            "consumption_result": "SHADOW_ONLY",
-            "reason_code": "SHADOW_MODE_ACTIVE",
+            "consumption_result": consumption,
+            "reason_code": reason,
             "baseline_decision": baseline_decision,
             "shadow_decision": {
                 "allocations": shadow_allocations,
-                "note": "RESEARCH_ONLY — no actual order modified. shadow_qty is hypothetical only.",
+                "note": (
+                    "ACTIVE_PAPER — shadow_qty is the actual submitted quantity."
+                    if self.active_paper else
+                    "RESEARCH_ONLY — no actual order modified. shadow_qty is hypothetical only."
+                ),
             },
-            "intelligence_id": ranking_record.get("intelligence_id"),
+            "intelligence_id": intel_id,
+            "intelligence_ids_applied": applied_ids,
             "candidate_snapshot_id": candidate_snapshot_id,
             "ranking_completeness": typed_out.get("completeness") if isinstance(typed_out, dict) else None,
-            "policy_id": POLICY_ID,
-            "policy_version": CONSUMER_VERSION,
+            "policy_id": ACTIVE_PAPER_POLICY_ID,
+            "policy_version": ACTIVE_PAPER_POLICY_VERSION,
             "evaluated_at": _now_utc().isoformat(),
             "session_date": session_date,
         }
@@ -352,6 +384,10 @@ def build_consumer_from_settings() -> IntelligenceConsumer:
     mode = getattr(settings, "ALT_AGI_CONSUMER_MODE", "disabled") or "disabled"
     installation_id = getattr(settings, "INSTALLATION_ID", "") or ""
 
+    if mode not in IntelligenceConsumer._ALLOWED_MODES:
+        logger.warning("Invalid ALT_AGI_CONSUMER_MODE=%r — defaulting to disabled", mode)
+        mode = "disabled"
+
     if not base_url or mode == "disabled":
         logger.info("Intelligence consumer: disabled (ALT_AGI_API_URL not configured or mode=disabled)")
         return IntelligenceConsumer(
@@ -361,7 +397,14 @@ def build_consumer_from_settings() -> IntelligenceConsumer:
             installation_id=installation_id,
         )
 
-    logger.info("Intelligence consumer: mode=%s url=%s", mode, base_url)
+    if mode == "active_paper":
+        logger.info(
+            "Intelligence consumer: ACTIVE_PAPER mode enabled url=%s policy=%s/%s",
+            base_url, ACTIVE_PAPER_POLICY_ID, ACTIVE_PAPER_POLICY_VERSION,
+        )
+    else:
+        logger.info("Intelligence consumer: mode=%s url=%s", mode, base_url)
+
     return IntelligenceConsumer(
         base_url=base_url,
         api_token=api_token,

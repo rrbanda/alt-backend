@@ -136,7 +136,7 @@ class Settings(BaseSettings):
     # --- alt-agi intelligence consumer configuration ---
     ALT_AGI_API_URL: str = ""             # e.g. http://alt-agi:8090; empty = disabled
     ALT_AGI_API_TOKEN: str = ""           # bearer token for alt-agi API
-    ALT_AGI_CONSUMER_MODE: str = "disabled"  # "disabled" or "shadow" only in this phase
+    ALT_AGI_CONSUMER_MODE: str = "disabled"  # "disabled", "shadow", or "active_paper"
     ALT_AGI_REQUEST_TIMEOUT_SECONDS: float = 5.0
     ALT_AGI_CACHE_MAX_SECONDS: int = 300
 

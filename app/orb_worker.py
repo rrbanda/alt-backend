@@ -644,7 +644,7 @@ async def _persist_attribution_safe(
                         [shadow_result.get("intelligence_id")]
                         if shadow_result.get("intelligence_id") else []
                     ),
-                    "intel_applied": [],  # empty in shadow mode — not applied to actual execution
+                    "intel_applied": shadow_result.get("intelligence_ids_applied", []) or [],
                     "receipt_time": None,
                     "policy_id": shadow_result.get("policy_id", "BASELINE"),
                     "policy_version": shadow_result.get("policy_version", ""),
@@ -819,7 +819,7 @@ async def process_breakout_signal(
             )
             return
 
-        planned_risk = (entry_limit - stop_ref) * alloc.quantity
+        planned_risk = (entry_limit - stop_ref) * alloc.quantity  # based on baseline; updated below if active_paper
 
         # ── Shadow evaluation (non-blocking — reads module-level cache) ──────
         # Runs AFTER baseline allocation is determined, BEFORE any broker submission.
@@ -874,6 +874,38 @@ async def process_breakout_signal(
             _shadow_result = None
             _shadow_qty = None
 
+        # ── Determine actual order quantity ───────────────────────────────────
+        # In active_paper mode: use intelligence-adjusted quantity if valid.
+        # In disabled/shadow/fallback: always use baseline.
+        # Constraint: adjusted_qty must be > 0 and <= baseline (never increases risk).
+        _baseline_qty = alloc.quantity  # always preserved for attribution
+        _actual_qty = _baseline_qty     # default: baseline
+        _intel_applied_ids: list[str] = []
+
+        if (
+            _intel_consumer
+            and _intel_consumer.active_paper
+            and _shadow_qty is not None
+            and isinstance(_shadow_qty, int)
+            and 0 < _shadow_qty <= _baseline_qty  # never exceeds baseline risk
+            and (_shadow_result or {}).get("consumption_result") == "ACTIVE_PAPER"
+        ):
+            _actual_qty = _shadow_qty
+            _intel_applied_ids = (_shadow_result or {}).get("intelligence_ids_applied", [])
+            logger.info(
+                "active_paper_applied sym=%s baseline_qty=%d actual_qty=%d intel=%s",
+                sym, _baseline_qty, _actual_qty,
+                _intel_applied_ids[:1],
+            )
+        elif _intel_consumer and _intel_consumer.active_paper and _shadow_qty is None:
+            logger.info(
+                "active_paper_fallback sym=%s — no valid intelligence, baseline_qty=%d submitted",
+                sym, _baseline_qty,
+            )
+
+        # Recalculate planned_risk using actual quantity (may differ from baseline in active_paper)
+        planned_risk = (entry_limit - stop_ref) * _actual_qty
+
         # F3: insert in FK dependency order  ───────────────────────────────
         # 1. orb_signals  (no FK dependencies)
         sig_id = alt_orb.signal_id(
@@ -896,7 +928,7 @@ async def process_breakout_signal(
                 or_high=str(candidate["or_high"]),
                 trigger_price=str(trigger_price),
                 trigger_time=trigger_time,
-                qty=alloc.quantity,
+                qty=_actual_qty,  # actual_qty (may equal baseline or be intelligence-adjusted)
                 digest=alt_orb.config()["digest"],
             ),
         )
@@ -917,7 +949,7 @@ async def process_breakout_signal(
                 acct=settings.ALTOGUARDA_PAPER_ACCOUNT_ID,
                 symbol=sym, asset_id=candidate["asset_id"],
                 signal_id=sig_id,
-                qty=alloc.quantity, entry=str(entry_limit), stop=str(stop_ref),
+                qty=_actual_qty, entry=str(entry_limit), stop=str(stop_ref),
                 risk=str(planned_risk),
                 version=f"{alt_orb.ID}.{alt_orb.VERSION}",
                 digest=alt_orb.config()["digest"],
@@ -938,9 +970,9 @@ async def process_breakout_signal(
                 id=hashlib.sha256(f"res:{position_id}".encode()).hexdigest(),
                 sid=session_id, scope=settings.gate_scope,
                 acct=settings.ALTOGUARDA_PAPER_ACCOUNT_ID, symbol=sym,
-                cash=str(entry_limit * alloc.quantity),
+                cash=str(entry_limit * _actual_qty),
                 risk=str(planned_risk),
-                notional=str(entry_limit * alloc.quantity),
+                notional=str(entry_limit * _actual_qty),
                 pid=position_id,
             ),
         )
@@ -955,7 +987,7 @@ async def process_breakout_signal(
             dict(
                 id=position_id, pid=position_id,
                 payload=json.dumps({
-                    "symbol": sym, "qty": alloc.quantity,
+                    "symbol": sym, "qty": _actual_qty,
                     "limit_price": str(entry_limit), "side": "buy",
                     "type": "limit", "time_in_force": "day",
                     "client_order_id": position_id,
@@ -977,10 +1009,11 @@ async def process_breakout_signal(
             shadow_result=_shadow_result or {
                 "consumption_result": "DISABLED",
                 "reason_code": "CONSUMER_DISABLED_OR_UNCONFIGURED",
+                "intelligence_ids_applied": [],
             },
-            baseline_quantity=alloc.quantity,
+            baseline_quantity=_baseline_qty,
             shadow_quantity=_shadow_qty,
-            actual_quantity=alloc.quantity,  # actual order = baseline; shadow never changes this
+            actual_quantity=_actual_qty,  # = _baseline_qty in disabled/shadow; may differ in active_paper
             candidate_snapshot_id=_cand_snap_id,
             candidate_content_digest=_cand_digest,
         ),
@@ -993,7 +1026,7 @@ async def process_breakout_signal(
         "symbol":               sym,
         "asset_id":             candidate["asset_id"],
         "state":                "SUBMITTED",
-        "planned_quantity":     alloc.quantity,
+        "planned_quantity":     _actual_qty,
         "planned_entry_price":  float(entry_limit),
         "planned_stop_price":   float(stop_ref),
         "planned_risk_usd":     float(planned_risk),
@@ -1005,7 +1038,7 @@ async def process_breakout_signal(
     try:
         order_payload = {
             "symbol":           sym,
-            "qty":              str(alloc.quantity),
+            "qty":              str(_actual_qty),
             "side":             "buy",
             "type":             "limit",
             "time_in_force":    "day",

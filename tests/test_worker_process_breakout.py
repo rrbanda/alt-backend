@@ -344,3 +344,217 @@ async def test_attribution_readable_by_reader_role(engine):
         assert record.consumption_result == "SHADOW_ONLY"
         assert record.shadow_quantity < record.baseline_quantity, "Shadow < baseline"
         assert record.actual_quantity == record.baseline_quantity, "Actual == baseline"
+
+
+# ── Active Paper mode acceptance tests ───────────────────────────────────────
+
+def test_active_paper_mode_allowed():
+    """active_paper mode is a valid mode (no ValueError)."""
+    consumer = IntelligenceConsumer("http://localhost", "", mode="active_paper")
+    assert consumer.enabled
+    assert consumer.active_paper
+
+
+def test_active_mode_string_raises():
+    """'active' is not a valid mode — must use 'active_paper'."""
+    with pytest.raises(ValueError, match="active_paper"):
+        IntelligenceConsumer("http://localhost", "", mode="active")
+
+
+def test_case_1_disabled_produces_baseline_qty():
+    """Case 1: disabled mode — shadow_qty is None, actual_qty = baseline."""
+    consumer = IntelligenceConsumer("http://localhost", "", mode="disabled")
+    result = consumer.shadow_evaluate(
+        baseline_decision={"allocations": {"AAPL": 103}},
+        candidate_snapshot_id="snap-001",
+        ranking_record=None,
+        session_date="2026-11-30",
+        config_digest="test",
+    )
+    assert result["consumption_result"] == "FALLBACK"
+    assert result["baseline_decision"]["allocations"]["AAPL"] == 103
+    # In disabled mode, actual order = baseline; shadow_qty is irrelevant
+    assert result["intelligence_ids_applied"] == [] or "intelligence_ids_applied" not in result
+
+
+def test_case_2_shadow_records_hypothetical_not_actual():
+    """Case 2: shadow mode — shadow_qty differs from baseline, actual = baseline."""
+    consumer = IntelligenceConsumer("http://localhost", "", mode="shadow")
+    assert not consumer.active_paper
+    ranking = {
+        "intelligence_id": "intel-shadow",
+        "status": "COMPLETE",
+        "context": {"source_type": "PAPER_ACTUAL"},
+        "valid_until": "2099-01-01T00:00:00+00:00",
+        "typed_output": {
+            "rankings": [
+                {"symbol": "AAPL", "contextual_rank": 1},
+                {"symbol": "NVDA", "contextual_rank": 2},
+            ],
+            "completeness": "COMPLETE",
+        },
+    }
+    result = consumer.shadow_evaluate(
+        baseline_decision={"allocations": {"NVDA": 103}},
+        candidate_snapshot_id="snap-001",
+        ranking_record=ranking,
+        session_date="2026-11-30",
+        config_digest="test",
+        allocation_inputs={
+            "NVDA": {
+                "equity": str(EQUITY), "cash_free": str(CASH_FREE),
+                "open_risk_usd": "0", "symbol_used_usd": "0", "gross_used_usd": "0",
+                "worst_entry_price": str(ENTRY_PRICE), "stop_price": str(STOP_PRICE),
+                "or_volume": 300000, "capital_ceiling": "ACCOUNT_EQUITY",
+                "ranking_record": ranking,
+            }
+        },
+    )
+    assert result["consumption_result"] == "SHADOW_ONLY"
+    nvda = result["shadow_decision"]["allocations"]["NVDA"]
+    assert nvda["baseline_qty"] == 103  # baseline preserved for attribution
+    assert nvda["shadow_qty"] < 103     # hypothetical differs
+    # In shadow mode, intelligence_ids_applied is empty (not actually applied)
+    assert result.get("intelligence_ids_applied", []) == []
+
+
+def test_case_3_active_paper_submits_adjusted_qty():
+    """Case 3: active_paper mode — actual order qty = shadow_qty (smaller for bottom-half)."""
+    consumer = IntelligenceConsumer("http://localhost", "", mode="active_paper")
+    assert consumer.active_paper
+    ranking = {
+        "intelligence_id": "intel-active",
+        "status": "COMPLETE",
+        "context": {"source_type": "PAPER_ACTUAL"},
+        "valid_until": "2099-01-01T00:00:00+00:00",
+        "typed_output": {
+            "rankings": [
+                {"symbol": "AAPL", "contextual_rank": 1},
+                {"symbol": "NVDA", "contextual_rank": 2},  # bottom-half → 0.5x
+            ],
+            "completeness": "COMPLETE",
+        },
+    }
+    result = consumer.shadow_evaluate(
+        baseline_decision={"allocations": {"NVDA": 103}},
+        candidate_snapshot_id="snap-001",
+        ranking_record=ranking,
+        session_date="2026-11-30",
+        config_digest="test",
+        allocation_inputs={
+            "NVDA": {
+                "equity": str(EQUITY), "cash_free": str(CASH_FREE),
+                "open_risk_usd": "0", "symbol_used_usd": "0", "gross_used_usd": "0",
+                "worst_entry_price": str(ENTRY_PRICE), "stop_price": str(STOP_PRICE),
+                "or_volume": 300000, "capital_ceiling": "ACCOUNT_EQUITY",
+                "ranking_record": ranking,
+            }
+        },
+    )
+    assert result["consumption_result"] == "ACTIVE_PAPER"
+    nvda = result["shadow_decision"]["allocations"]["NVDA"]
+    assert nvda["baseline_qty"] == 103
+    assert nvda["shadow_qty"] < 103   # intelligence-adjusted, smaller
+    assert nvda["shadow_qty"] > 0
+    # In active_paper mode, intelligence IS applied to the actual order
+    assert result.get("intelligence_ids_applied") == ["intel-active"]
+
+
+def test_case_4_invalid_intel_active_paper_fallback():
+    """Case 4: expired intelligence in active_paper mode → FALLBACK, no crash."""
+    consumer = IntelligenceConsumer("http://localhost", "", mode="active_paper")
+    expired = {
+        "intelligence_id": "intel-expired",
+        "status": "COMPLETE",
+        "context": {"source_type": "PAPER_ACTUAL"},
+        "valid_until": "2020-01-01T00:00:00+00:00",  # expired
+    }
+    result = consumer.shadow_evaluate(
+        baseline_decision={"allocations": {"AAPL": 103}},
+        candidate_snapshot_id="snap-001",
+        ranking_record=expired,
+        session_date="2026-11-30",
+        config_digest="test",
+    )
+    # Expired intel → not operational → FALLBACK
+    assert result["consumption_result"] == "FALLBACK"
+    assert result["baseline_decision"]["allocations"]["AAPL"] == 103
+    assert result.get("intelligence_ids_applied", []) == []
+
+
+def test_case_5_attribution_records_applied_vs_considered():
+    """Case 5: active_paper attribution records applied IDs; shadow records empty applied."""
+    consumer_active = IntelligenceConsumer("http://localhost", "", mode="active_paper")
+    consumer_shadow = IntelligenceConsumer("http://localhost", "", mode="shadow")
+
+    ranking = {
+        "intelligence_id": "intel-attr-test",
+        "status": "COMPLETE",
+        "context": {"source_type": "PAPER_ACTUAL"},
+        "valid_until": "2099-01-01T00:00:00+00:00",
+        "typed_output": {
+            "rankings": [{"symbol": "AAPL", "contextual_rank": 2}],
+            "completeness": "COMPLETE",
+        },
+    }
+    result_active = consumer_active.shadow_evaluate(
+        {"allocations": {"AAPL": 103}}, "snap-001", ranking, "2026-11-30", "test",
+    )
+    result_shadow = consumer_shadow.shadow_evaluate(
+        {"allocations": {"AAPL": 103}}, "snap-001", ranking, "2026-11-30", "test",
+    )
+
+    # Active: intelligence IS applied
+    assert result_active.get("intelligence_ids_applied") == ["intel-attr-test"]
+    # Shadow: considered but NOT applied
+    assert result_shadow.get("intelligence_ids_applied", []) == []
+
+
+def test_case_6_constraints_enforced_in_active_paper():
+    """Case 6: active_paper shadow_qty must never exceed baseline (no risk increase)."""
+    consumer = IntelligenceConsumer("http://localhost", "", mode="active_paper")
+    ranking = {
+        "intelligence_id": "intel-top",
+        "status": "COMPLETE",
+        "context": {"source_type": "PAPER_ACTUAL"},
+        "valid_until": "2099-01-01T00:00:00+00:00",
+        "typed_output": {
+            "rankings": [
+                {"symbol": "AAPL", "contextual_rank": 1},  # top-half → multiplier 1.0
+            ],
+            "completeness": "COMPLETE",
+        },
+    }
+    result = consumer.shadow_evaluate(
+        baseline_decision={"allocations": {"AAPL": 103}},
+        candidate_snapshot_id="snap-001",
+        ranking_record=ranking,
+        session_date="2026-11-30",
+        config_digest="test",
+        allocation_inputs={
+            "AAPL": {
+                "equity": str(EQUITY), "cash_free": str(CASH_FREE),
+                "open_risk_usd": "0", "symbol_used_usd": "0", "gross_used_usd": "0",
+                "worst_entry_price": str(ENTRY_PRICE), "stop_price": str(STOP_PRICE),
+                "or_volume": 300000, "capital_ceiling": "ACCOUNT_EQUITY",
+                "ranking_record": ranking,
+            }
+        },
+    )
+    aapl = result["shadow_decision"]["allocations"]["AAPL"]
+    # Top-half: multiplier=1.0 → shadow_qty == baseline_qty (no reduction, no increase)
+    assert aapl["shadow_qty"] <= aapl["baseline_qty"], "Shadow qty must never exceed baseline"
+    assert aapl["research_multiplier"] == 1.0
+
+
+def test_case_7_live_execution_disabled():
+    """Case 7/8: active_paper mode does NOT authorize live execution."""
+    # This is enforced at the PAPER_BASE/broker level, not the consumer.
+    # The consumer only produces quantities; it cannot change which broker endpoint is called.
+    # Verify that the mode string is 'active_paper' not 'active_live'
+    consumer = IntelligenceConsumer("http://localhost", "", mode="active_paper")
+    assert consumer._mode == "active_paper"
+    assert "live" not in consumer._mode
+    # Live execution mode does not exist in _ALLOWED_MODES
+    assert "active_live" not in IntelligenceConsumer._ALLOWED_MODES
+    assert "live" not in IntelligenceConsumer._ALLOWED_MODES
