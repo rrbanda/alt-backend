@@ -32,6 +32,7 @@ from app.routers import (
     health,
     home,
     household,
+    intelligence_export,
     market,
     ops,
     orders,
@@ -100,6 +101,9 @@ def create_app() -> FastAPI:
         ops.router,
     ]:
         app.include_router(router, prefix=_V1)
+
+    # Read-only intelligence export (no prefix — router defines its own full path)
+    app.include_router(intelligence_export.router)
 
     return app
 
