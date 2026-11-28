@@ -242,37 +242,41 @@ git push
 
 ## Intelligence integration with alt-agi
 
-The backend supports three operating modes for integrating intelligence signals from the alt-agi system into live order sizing. This is configured via environment variables — no code changes required.
+The backend integrates with the alt-agi intelligence engine as a **candidate gate** — intelligence determines which symbols from the ORB top-20 list are eligible for breakout monitoring. It does not modify position sizing, entry timing, stop levels, or any other strategy mechanics.
 
 ### How it works
 
 ```
 alt-agi intelligence engine
-        │  Produces: candidate ranking adjustments and quantity recommendations
+        │  Consumes: frozen candidate snapshot (top-20 by RVOL) via reader API
+        │  Produces: re-ranked candidate list by intelligence conviction
         │
         └──► alt-backend-reader (read-only API)
-                │  Publishes: frozen candidate snapshots, ORB session data
+                │  Publishes: session snapshots, candidates with OR data and content digests
                 │
-                └──► orb_worker (pre-fetches and caches at session start)
+                └──► orb_worker fetches at candidate freeze time (09:35:30 ET)
                         │
-                        │  At breakout signal time:
-                        │  verifies cached record matches committed candidate snapshot
-                        │  evaluates adjustment within baseline allocation envelope
+                        │  Applies intelligence gate BEFORE entry window opens:
+                        │  approved symbols → armed for breakout detection
+                        │  doubtful symbols → excluded from watchlist (active_paper only)
+                        │
+                        │  For armed symbols: ALT-ORB-01 runs fully deterministically
+                        │  Full baseline quantity, unchanged stops, unchanged exit rules
                         ▼
-                        Order submission
+                        Order submission (strategy mechanics unchanged)
 ```
 
-**Key guarantee:** intelligence can only reduce position size, never increase it. The adjusted quantity must satisfy `0 < adjusted ≤ baseline` where baseline is the mathematical portfolio allocation. This means intelligence cannot increase risk beyond what the standard sizing rules permit.
+**Key design principle:** Intelligence answers "should this symbol be on today's watchlist?" — not "how much should we trade it?" For symbols that pass the intelligence gate, the strategy runs with its full mathematical integrity: 0.25% risk/trade, ATR-based stops, full portfolio heat calculations. Intelligence failure defaults to all 20 candidates proceeding (fail-open).
 
-**Cache design:** intelligence is fetched once at session start and cached for 5 minutes. No HTTP call occurs during breakout signal evaluation — this prevents any latency or connectivity issue from affecting trade execution. If the cache is stale or mismatched, the baseline order is submitted unmodified.
+**What intelligence adds:** ORB identifies stocks with elevated opening RVOL — it cannot distinguish whether that volume is driven by a genuine catalyst (earnings surprise, sector news, unusual options flow) or noise (gap fill, low-quality pre-market activity). alt-agi's agentic capabilities answer this question using context that RVOL cannot see.
 
 ### Modes
 
 | Mode | Behavior |
 |------|---------|
-| `disabled` | No intelligence fetched. Baseline mathematical quantity always used. |
-| `shadow` | Intelligence fetched and evaluated. Counterfactual logged to `orb_decision_attribution`. Actual order uses baseline. |
-| `active_paper` | Intelligence-adjusted quantity submitted as the actual order (Paper only). Baseline preserved alongside for attribution and research comparison. |
+| `disabled` | No intelligence fetched. All 20 RVOL-ranked candidates proceed. |
+| `shadow` | Intelligence fetched and tiers recorded. All 20 candidates watched. No trade is affected. Attribution shows which tier each signal came from, enabling offline measurement of whether the gate would have improved results. |
+| `active_paper` | Intelligence gate active. Doubtful-tier candidates excluded from breakout watchlist. For approved candidates, strategy runs identically to `disabled` mode — full size, same math. |
 
 ### Configuration
 
@@ -281,31 +285,34 @@ Add to the `orb-worker` environment in `compose.paper.yaml`:
 ```yaml
 ALT_AGI_API_URL: http://alt-agi:8090        # alt-agi service address
 ALT_AGI_API_TOKEN: ${ALT_AGI_API_TOKEN}      # shared bearer token
-ALT_AGI_CONSUMER_MODE: shadow               # start with shadow to verify before active_paper
+ALT_AGI_CONSUMER_MODE: shadow               # start with shadow; use active_paper after validation
+ALT_AGI_GATE_THRESHOLD: 0.5                 # fraction of ranked candidates to approve (top half)
 ```
+
+`ALT_AGI_GATE_THRESHOLD: 0.5` means the top 50% by intelligence rank are approved. Set to `0.0` to approve all (equivalent to disabled). Set to `0.3` to approve only the top 30%.
 
 ### Intelligence export API
 
 The `alt-backend-reader` image provides the read-only FastAPI service that alt-agi consumes. It exposes ORB session snapshots, frozen candidate rankings with content digests, signal decisions, and attribution data through authenticated endpoints.
 
 ```bash
-# Start alongside the trading stack
 cp .env.reader.example .env.reader
 # Edit .env.reader with POSTGRES_*, AGENT_API_KEY, ALTOGUARDA_PAPER_ACCOUNT_ID
 podman-compose -f compose.reader.yaml up -d
 ```
 
-The reader connects to the same PostgreSQL database as the trading stack using the `alt_paper_reader` role (read-only). It has no access to broker credentials or order submission.
+The reader connects to the same PostgreSQL database using the `alt_paper_reader` role (read-only). It has no access to broker credentials or order submission.
 
 ### Attribution
 
-Every signal evaluation — whether intelligence was applied or not — is recorded in `orb_decision_attribution` (migration `0067_intelligence_attribution`) with:
-- Baseline quantity computed by the mathematical allocation
-- Shadow quantity recommended by intelligence
-- Actual quantity submitted to the broker
-- Intelligence record IDs applied
-- Policy ID and version
-- Consumption result code (`ACTIVE_PAPER`, `SHADOW`, `FALLBACK`, `DISABLED`)
+Every breakout signal is recorded in `orb_decision_attribution` (migration `0068_intelligence_gate`) with:
+- `intelligence_tier`: approved / doubtful / unranked — which tier the symbol was assigned at freeze time
+- `watchlist_included`: whether the symbol was armed for breakout detection
+- `baseline_quantity`: what the mathematical allocation computed
+- `actual_quantity`: what was submitted (equals baseline for all armed symbols)
+- `consumption_result`: GATE_APPROVED / GATE_EXCLUDED / SHADOW / DISABLED / FALLBACK
+
+In `shadow` mode, both approved and doubtful signals are recorded, enabling measurement of: "did intelligence-doubtful signals underperform intelligence-approved signals?" This evidence drives the threshold decision before enabling `active_paper` mode.
 
 ---
 
