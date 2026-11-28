@@ -617,7 +617,13 @@ async def process_breakout_signal(
                 await _persist_signal_rejection(session_id, candidate, trigger_price, trigger_time, "UNRELATED_HOLDING_EXISTS")
                 return
     except Exception as exc:
-        logger.debug("holding_check_failed symbol=%s err=%s — allowing entry", sym, exc)
+        # Fail safe: if the holdings check fails, quarantine the symbol.
+        # Allowing entry when ownership cannot be verified risks selling shares
+        # that ORB did not buy. Log at WARNING so operational failures are visible.
+        logger.warning("holding_check_failed symbol=%s err=%s — quarantining (fail safe)", sym, exc)
+        await _persist_signal_rejection(session_id, candidate, trigger_price, trigger_time,
+                                        "HOLDING_CHECK_UNAVAILABLE")
+        return
 
     eligible, reason = alt_orb.is_entry_eligible(
         {"is_bullish": candidate["is_bullish"]}, observed_at, session_close, finalized_at,
@@ -1193,11 +1199,39 @@ async def reconcile_position(position_id: str, client: httpx.AsyncClient) -> Non
                     stop_filled = int(float(stop_data.get("filled_qty", 0) or 0))
                     stop_remaining_qty = stop_qty - stop_filled
                     if stop_remaining_qty < remaining_shares:
-                        # Stop doesn't cover all shares — cancel old, place new
+                        # Stop doesn't cover all shares (cancellation race).
+                        # 1. Request cancellation of old stop.
                         logger.info("stop_qty_mismatch symbol=%s stop_covers=%d owned=%d — reissuing",
                                     sym, stop_remaining_qty, remaining_shares)
                         await client.delete(f"{PAPER_BASE}/v2/orders/{active_stop_broker_id}")
-                        # Determine stop price from DB or recompute
+
+                        # 2. Confirm cancellation is terminal before submitting replacement.
+                        cancel_confirmed = False
+                        for _ in range(5):
+                            await asyncio.sleep(1)
+                            cr = await client.get(f"{PAPER_BASE}/v2/orders/{active_stop_broker_id}")
+                            if cr.status_code == 200:
+                                cs = cr.json().get("status", "")
+                                if cs in ("canceled", "expired", "rejected", "filled"):
+                                    cancel_confirmed = True
+                                    # If the old stop partially filled, account for it
+                                    old_stop_filled = int(float(cr.json().get("filled_qty", 0) or 0))
+                                    if old_stop_filled > 0:
+                                        cum_sell_qty += old_stop_filled
+                                        remaining_shares = max(0, cum_buy_qty - cum_sell_qty)
+                                    break
+                            else:
+                                cancel_confirmed = True  # 404 = already gone
+                                break
+
+                        if not cancel_confirmed:
+                            logger.warning("stop_cancel_unconfirmed symbol=%s — skipping reissue", sym)
+                            return  # bail out; reconcile_position will retry on next periodic tick
+
+                        if remaining_shares <= 0:
+                            return  # old stop filled the position — nothing left to protect
+
+                        # 3. Determine stop price.
                         async with _sessions() as db:
                             sp_row = await db.scalar(
                                 text("SELECT actual_stop_price FROM orb_positions WHERE id=:pid"),
@@ -1210,6 +1244,21 @@ async def reconcile_position(position_id: str, client: httpx.AsyncClient) -> Non
                             new_stop_cid = hashlib.sha256(
                                 f"stop:{position_id}:{remaining_shares}".encode()
                             ).hexdigest()[:32]
+
+                            # 4. Persist replacement command BEFORE broker POST.
+                            async with _sessions.begin() as db:
+                                await db.execute(
+                                    text("""INSERT INTO orb_commands
+                                            (id, position_id, command_type, payload, submitted_at)
+                                            VALUES (:id, :pid, 'STOP', :payload, now())
+                                            ON CONFLICT (id) DO UPDATE SET terminal_state=NULL"""),
+                                    dict(id=new_stop_cid, pid=position_id,
+                                         payload=json.dumps({"symbol": sym, "qty": remaining_shares,
+                                                             "stop_price": str(actual_stop),
+                                                             "client_order_id": new_stop_cid})),
+                                )
+
+                            # 5. Submit replacement.
                             r = await client.post(f"{PAPER_BASE}/v2/orders", json={
                                 "symbol": sym, "qty": str(remaining_shares), "side": "sell",
                                 "type": "stop", "time_in_force": "day",
@@ -1223,8 +1272,8 @@ async def reconcile_position(position_id: str, client: httpx.AsyncClient) -> Non
                                         text("UPDATE orb_positions SET stop_order_id=:soid WHERE id=:pid"),
                                         {"soid": new_stop_bid, "pid": position_id},
                                     )
-                                logger.info("stop_reissued symbol=%s qty=%d stop=%s",
-                                            sym, remaining_shares, actual_stop)
+                                logger.info("stop_reissued symbol=%s qty=%d stop=%s broker_id=%s",
+                                            sym, remaining_shares, actual_stop, new_stop_bid[:8] if new_stop_bid else "?")
             except Exception as exc:
                 logger.warning("stop_coverage_check_failed symbol=%s err=%s", sym, exc)
 

@@ -1204,3 +1204,165 @@ async def test_cancellation_race_partial_fill_protected(db, monkeypatch):
     finally:
         w._active_positions = old_positions
 
+
+
+@_SKIP_NO_DB
+@pytest.mark.asyncio
+async def test_unrelated_holding_rejects_signal(db, monkeypatch):
+    """Symbol with an unrelated non-ORB broker position is quarantined.
+
+    When /v2/positions/{symbol} returns 200 (position exists) and there is
+    no matching ORB position in orb_positions for this session, the signal
+    must be rejected with UNRELATED_HOLDING_EXISTS — not entered.
+    """
+    from app import orb_worker as w
+
+    today = date.today()
+    candidate = _make_candidate("AMZN")  # simulating the existing AMZN holding
+    broker = SimulatedBroker()
+
+    # Simulate an existing AMZN position in the broker account
+    class BrokerWithAMZN(FakeHttpxClient):
+        async def get(self, url: str, **kwargs):
+            if "/v2/positions/AMZN" in url:
+                # Return 200 — position exists (unrelated holding)
+                return FakeResponse(200, {
+                    "symbol": "AMZN", "qty": "74", "side": "long",
+                    "cost_basis": "19852.72", "market_value": "20100.00",
+                })
+            return await super().get(url, **kwargs)
+
+    client = BrokerWithAMZN(broker)
+
+    monkeypatch.setattr("app.config.settings.ALTOGUARDA_PAPER_ACCOUNT_ID", "test-paper-acct")
+    monkeypatch.setattr("app.config.settings.INSTALLATION_ID", "local-strategy-shadow")
+
+    async with db.begin_nested():
+        sid = await _insert_session(db, today)
+        await _insert_universe_row(db, sid, "AMZN", rank=1)
+        await _insert_opening_range(db, sid, "AMZN")
+    await db.commit()
+
+    old_entries = w._session_entries.copy()
+    old_positions = w._active_positions.copy()
+    old_session_id = w._session_id
+    old_resolved_feed = w._resolved_feed
+    try:
+        w._session_entries = set()
+        w._active_positions = {}
+        w._session_id = sid
+        w._resolved_feed = "iex"
+
+        trigger_time = datetime.now(UTC)
+        session_close = datetime.now(UTC) + timedelta(hours=4)
+        finalized_at = trigger_time - timedelta(minutes=10)
+
+        await w.process_breakout_signal(
+            session_id=sid, candidate=candidate,
+            trigger_price=candidate["or_high"] + Decimal("0.01"),
+            trigger_time=trigger_time, observed_at=trigger_time,
+            account={"equity": Decimal("25000"), "cash": Decimal("25000")},
+            client=client, session_close=session_close, finalized_at=finalized_at,
+        )
+
+        # No entry order should have been submitted
+        assert len(broker.posted_payloads) == 0, (
+            "No entry order must be submitted for a symbol with unrelated holdings"
+        )
+
+        # Signal must be rejected with UNRELATED_HOLDING_EXISTS
+        sig = (await db.execute(
+            text("SELECT decision FROM orb_signals WHERE session_id=:sid AND symbol='AMZN'"),
+            {"sid": sid}
+        )).scalar_one_or_none()
+        assert sig == "UNRELATED_HOLDING_EXISTS", (
+            f"Signal must be rejected with UNRELATED_HOLDING_EXISTS, got {sig}"
+        )
+
+        # No position row for AMZN
+        pos_count = await db.scalar(
+            text("SELECT count(*) FROM orb_positions WHERE session_id=:sid AND symbol='AMZN'"),
+            {"sid": sid}
+        )
+        assert pos_count == 0, "No orb_positions row should exist for a quarantined symbol"
+
+    finally:
+        w._session_entries = old_entries
+        w._active_positions = old_positions
+        w._session_id = old_session_id
+        w._resolved_feed = old_resolved_feed
+
+
+@_SKIP_NO_DB
+@pytest.mark.asyncio
+async def test_holding_check_failure_quarantines_symbol(db, monkeypatch):
+    """When the holdings check raises an exception, the symbol is quarantined (fail safe).
+
+    Previously the code allowed entry on exception. Now it must reject with
+    HOLDING_CHECK_UNAVAILABLE to prevent selling shares ORB did not buy.
+    """
+    from app import orb_worker as w
+
+    today = date.today()
+    candidate = _make_candidate("ERRORSYM")
+    broker = SimulatedBroker()
+
+    class BrokerWithError(FakeHttpxClient):
+        async def get(self, url: str, **kwargs):
+            if "/v2/positions/ERRORSYM" in url:
+                raise Exception("SIMULATED_NETWORK_ERROR: cannot reach broker positions endpoint")
+            return await super().get(url, **kwargs)
+
+    client = BrokerWithError(broker)
+
+    monkeypatch.setattr("app.config.settings.ALTOGUARDA_PAPER_ACCOUNT_ID", "test-paper-acct")
+    monkeypatch.setattr("app.config.settings.INSTALLATION_ID", "local-strategy-shadow")
+
+    async with db.begin_nested():
+        sid = await _insert_session(db, today)
+        await _insert_universe_row(db, sid, "ERRORSYM", rank=1)
+        await _insert_opening_range(db, sid, "ERRORSYM")
+    await db.commit()
+
+    old_entries = w._session_entries.copy()
+    old_positions = w._active_positions.copy()
+    old_session_id = w._session_id
+    old_resolved_feed = w._resolved_feed
+    try:
+        w._session_entries = set()
+        w._active_positions = {}
+        w._session_id = sid
+        w._resolved_feed = "iex"
+
+        trigger_time = datetime.now(UTC)
+        session_close = datetime.now(UTC) + timedelta(hours=4)
+        finalized_at = trigger_time - timedelta(minutes=10)
+
+        await w.process_breakout_signal(
+            session_id=sid, candidate=candidate,
+            trigger_price=candidate["or_high"] + Decimal("0.01"),
+            trigger_time=trigger_time, observed_at=trigger_time,
+            account={"equity": Decimal("25000"), "cash": Decimal("25000")},
+            client=client, session_close=session_close, finalized_at=finalized_at,
+        )
+
+        # Fail safe: no entry submitted when holdings check errors
+        assert len(broker.posted_payloads) == 0, (
+            "No entry order must be submitted when holdings check fails (fail safe)"
+        )
+
+        # Signal must be rejected with HOLDING_CHECK_UNAVAILABLE
+        sig = (await db.execute(
+            text("SELECT decision FROM orb_signals WHERE session_id=:sid AND symbol='ERRORSYM'"),
+            {"sid": sid}
+        )).scalar_one_or_none()
+        assert sig == "HOLDING_CHECK_UNAVAILABLE", (
+            f"Signal must be rejected with HOLDING_CHECK_UNAVAILABLE on error, got {sig}"
+        )
+
+    finally:
+        w._session_entries = old_entries
+        w._active_positions = old_positions
+        w._session_id = old_session_id
+        w._resolved_feed = old_resolved_feed
+
