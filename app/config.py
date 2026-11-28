@@ -139,6 +139,7 @@ class Settings(BaseSettings):
     ALT_AGI_CONSUMER_MODE: str = "disabled"  # "disabled", "shadow", or "active_paper"
     ALT_AGI_REQUEST_TIMEOUT_SECONDS: float = 5.0
     ALT_AGI_CACHE_MAX_SECONDS: int = 300
+    ALT_AGI_GATE_THRESHOLD: float = 0.5  # top fraction approved; 0.0 = all pass (effectively disabled)
 
     # --- CONFIG.md parameters (exact fractions, do not alter units) ---
     AUTOPILOT_DRIFT_THRESHOLD_PCT: Decimal = Decimal("5.0")  # percentage points, not fraction

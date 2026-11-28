@@ -42,7 +42,7 @@ from app.research import alt_orb
 from app.research import orb_portfolio
 from app.services import strategy_catalog as catalog
 from app.services.intelligence_consumer import (
-    IntelligenceConsumer, build_consumer_from_settings, record_attribution,
+    IntelligenceConsumer, build_consumer_from_settings,
 )
 from app.services.orb_snapshot import candidate_snap_id, candidate_content_digest
 
@@ -65,9 +65,8 @@ _resolved_feed: str              = "iex"   # F6: resolved at session start
 
 # Intelligence consumer state (reset each session, never blocks execution path)
 _intel_consumer: "IntelligenceConsumer | None" = None
-_intel_cache: "dict | None"      = None   # validated CandidateRanking or None
-_intel_cache_snap_id: "str | None" = None # snapshot ID cache was built for
-_intel_refresh_task: "asyncio.Task | None" = None  # background refresh
+_intel_tier: dict[str, str]        = {}   # symbol → "approved" | "doubtful" | "unranked"
+_intel_fetch_time: "datetime | None" = None  # when tiers were fetched at freeze
 _cand_snap_id: "str | None"      = None   # canonical candidate snapshot ID (from committed frozen_at)
 _cand_digest: "str | None"       = None   # canonical candidate content digest
 
@@ -596,19 +595,24 @@ async def _persist_attribution_safe(
     signal_id: "str | None",
     account_id: str,
     symbol: str,
-    shadow_result: dict,
+    intelligence_tier: str,
+    consumption_result: str,
     baseline_quantity: int,
-    shadow_quantity: "int | None",
     actual_quantity: int,
     candidate_snapshot_id: "str | None",
     candidate_content_digest: "str | None",
 ) -> None:
     """Persist decision attribution in a SEPARATE transaction.
 
+    Records which intelligence tier (approved/doubtful/unranked) this symbol was
+    classified as at freeze time, and what consumption result was recorded.
+    shadow_quantity is always None — intelligence gates candidates, not quantities.
+
     Failure here MUST NOT abort or interrupt the trading transaction.
     Uses its own DB session so a rollback cannot affect orb_positions/commands.
     """
     import uuid as _uuid
+    from app.services.intelligence_consumer import POLICY_ID, POLICY_VERSION
     try:
         async with _sessions() as _attr_db:
             await _attr_db.execute(
@@ -640,19 +644,16 @@ async def _persist_attribution_safe(
                     "symbol": symbol,
                     "cand_snap_id": candidate_snapshot_id,
                     "cand_digest": candidate_content_digest,
-                    "intel_considered": (
-                        [shadow_result.get("intelligence_id")]
-                        if shadow_result.get("intelligence_id") else []
-                    ),
-                    "intel_applied": shadow_result.get("intelligence_ids_applied", []) or [],
-                    "receipt_time": None,
-                    "policy_id": shadow_result.get("policy_id", "BASELINE"),
-                    "policy_version": shadow_result.get("policy_version", ""),
+                    "intel_considered": [],
+                    "intel_applied": [],
+                    "receipt_time": _intel_fetch_time.isoformat() if _intel_fetch_time else None,
+                    "policy_id": POLICY_ID,
+                    "policy_version": POLICY_VERSION,
                     "baseline_qty": baseline_quantity,
-                    "shadow_qty": shadow_quantity,
+                    "shadow_qty": None,  # gate is binary — no graded sizing
                     "actual_qty": actual_quantity,
-                    "consumption_result": shadow_result.get("consumption_result", "FALLBACK"),
-                    "reason_code": shadow_result.get("reason_code"),
+                    "consumption_result": consumption_result,
+                    "reason_code": intelligence_tier,  # tier name as the reason code
                 },
             )
             await _attr_db.commit()
@@ -819,92 +820,23 @@ async def process_breakout_signal(
             )
             return
 
-        planned_risk = (entry_limit - stop_ref) * alloc.quantity  # based on baseline; updated below if active_paper
+        planned_risk = (entry_limit - stop_ref) * alloc.quantity
 
-        # ── Shadow evaluation (non-blocking — reads module-level cache) ──────
-        # Runs AFTER baseline allocation is determined, BEFORE any broker submission.
-        # _intel_cache is populated by the background refresh task — no HTTP call here.
-        # Wrapped in exception boundary: intelligence failures MUST NOT abort trading.
-        _shadow_result: "dict | None" = None
-        _shadow_qty: "int | None" = None
-        try:
-            if _intel_consumer and _intel_consumer.enabled:
-                _cached_intel = _intel_cache
-                _cached_snap  = _intel_cache_snap_id
-                # Revalidate: cache must match the exact committed candidate snapshot
-                if _cached_intel is None or _cached_snap != _cand_snap_id:
-                    _cached_intel = None  # cache miss or stale — baseline fallback
-                _shadow_result = _intel_consumer.shadow_evaluate(
-                    baseline_decision={"allocations": {sym: alloc.quantity}},
-                    candidate_snapshot_id=_cand_snap_id or "",
-                    ranking_record=_cached_intel,
-                    session_date=str(finalized_at.date() if finalized_at else ""),
-                    config_digest=alt_orb.config()["digest"],
-                    allocation_inputs={
-                        sym: {
-                            # Pass Decimal strings, not floats — precision required
-                            "equity": str(equity),
-                            "cash_free": str(cash_free),
-                            "open_risk_usd": str(open_risk),
-                            "symbol_used_usd": str(sym_used),
-                            "gross_used_usd": str(gross_used),
-                            "worst_entry_price": str(entry_limit),
-                            "stop_price": str(stop_ref),
-                            "or_volume": candidate["or_volume"],
-                            "capital_ceiling": settings.ALTOGUARDA_PAPER_MAX_ALLOCATED_CAPITAL_USD,
-                            "ranking_record": _cached_intel,
-                        }
-                    },
-                )
-                if _shadow_result:
-                    _sd = _shadow_result.get("shadow_decision", {})
-                    _allocs = _sd.get("allocations", {}) if isinstance(_sd, dict) else {}
-                    if sym in _allocs:
-                        _shadow_qty = _allocs[sym].get("shadow_qty")
-                logger.info(
-                    "shadow_eval sym=%s consumption=%s baseline_qty=%d shadow_qty=%s",
-                    sym,
-                    (_shadow_result or {}).get("consumption_result", "DISABLED"),
-                    alloc.quantity,
-                    _shadow_qty,
-                )
-        except Exception as _intel_exc:
-            # Intelligence failure must not abort the baseline order
-            logger.warning("shadow_eval_error sym=%s error=%s — baseline order unaffected", sym, _intel_exc)
-            _shadow_result = None
-            _shadow_qty = None
-
-        # ── Determine actual order quantity ───────────────────────────────────
-        # In active_paper mode: use intelligence-adjusted quantity if valid.
-        # In disabled/shadow/fallback: always use baseline.
-        # Constraint: adjusted_qty must be > 0 and <= baseline (never increases risk).
-        _baseline_qty = alloc.quantity  # always preserved for attribution
-        _actual_qty = _baseline_qty     # default: baseline
-        _intel_applied_ids: list[str] = []
-
-        if (
-            _intel_consumer
-            and _intel_consumer.active_paper
-            and _shadow_qty is not None
-            and isinstance(_shadow_qty, int)
-            and 0 < _shadow_qty <= _baseline_qty  # never exceeds baseline risk
-            and (_shadow_result or {}).get("consumption_result") == "ACTIVE_PAPER"
-        ):
-            _actual_qty = _shadow_qty
-            _intel_applied_ids = (_shadow_result or {}).get("intelligence_ids_applied", [])
+        # ── Intelligence tier (determined at freeze time, not here) ───────────
+        # Intelligence gating already happened in _on_breakout before this function
+        # was called. If we are here, the symbol passed the gate (approved or unranked).
+        # Record the tier for attribution — no quantity modification.
+        _intel_tier_for_sym = _intel_tier.get(sym, "unranked")
+        if _intel_consumer and _intel_consumer.enabled:
             logger.info(
-                "active_paper_applied sym=%s baseline_qty=%d actual_qty=%d intel=%s",
-                sym, _baseline_qty, _actual_qty,
-                _intel_applied_ids[:1],
-            )
-        elif _intel_consumer and _intel_consumer.active_paper and _shadow_qty is None:
-            logger.info(
-                "active_paper_fallback sym=%s — no valid intelligence, baseline_qty=%d submitted",
-                sym, _baseline_qty,
+                "intel_tier sym=%s tier=%s mode=%s — baseline_qty=%d (unchanged)",
+                sym, _intel_tier_for_sym,
+                getattr(settings, "ALT_AGI_CONSUMER_MODE", "disabled"),
+                alloc.quantity,
             )
 
-        # Recalculate planned_risk using actual quantity (may differ from baseline in active_paper)
-        planned_risk = (entry_limit - stop_ref) * _actual_qty
+        _baseline_qty = alloc.quantity
+        _actual_qty   = alloc.quantity  # intelligence never modifies position size
 
         # F3: insert in FK dependency order  ───────────────────────────────
         # 1. orb_signals  (no FK dependencies)
@@ -999,6 +931,13 @@ async def process_breakout_signal(
     # ── Attribution persistence (after trading transaction commits) ────────────
     # Fires AFTER the advisory-lock context exits and the trading TX commits.
     # Uses a separate DB session — failure cannot affect already-committed trading records.
+    # Records which intelligence tier this symbol was in at freeze time.
+    _mode = getattr(settings, "ALT_AGI_CONSUMER_MODE", "disabled")
+    if _intel_consumer and _intel_consumer.enabled:
+        _consumption = f"GATE_{_intel_tier_for_sym.upper()}"   # e.g. GATE_APPROVED, GATE_UNRANKED
+    else:
+        _consumption = "DISABLED"
+
     asyncio.create_task(
         _persist_attribution_safe(
             session_id=session_id,
@@ -1006,14 +945,10 @@ async def process_breakout_signal(
             account_id=str(account.get("account_id",
                            getattr(settings, "ALTOGUARDA_PAPER_ACCOUNT_ID", ""))),
             symbol=sym,
-            shadow_result=_shadow_result or {
-                "consumption_result": "DISABLED",
-                "reason_code": "CONSUMER_DISABLED_OR_UNCONFIGURED",
-                "intelligence_ids_applied": [],
-            },
+            intelligence_tier=_intel_tier_for_sym,
+            consumption_result=_consumption,
             baseline_quantity=_baseline_qty,
-            shadow_quantity=_shadow_qty,
-            actual_quantity=_actual_qty,  # = _baseline_qty in disabled/shadow; may differ in active_paper
+            actual_quantity=_actual_qty,
             candidate_snapshot_id=_cand_snap_id,
             candidate_content_digest=_cand_digest,
         ),
@@ -1909,40 +1844,55 @@ def _et(d: date, t: time) -> datetime:
     return datetime.combine(d, t, tzinfo=ET).astimezone(UTC)
 
 
-async def _intel_refresh_loop(snap_id: str, session_dt: str) -> None:
-    """Background intelligence cache refresh. Never raises into caller — non-blocking."""
-    global _intel_cache, _intel_cache_snap_id
-    consumer = _intel_consumer
-    if consumer is None or not consumer.enabled:
-        return
-    interval = int(getattr(settings, "ALT_AGI_CACHE_MAX_SECONDS", 300) or 300)
+async def _fetch_intel_tiers_at_freeze(candidates: list[dict], cand_snap_id: str) -> dict[str, str]:
+    """Fetch intelligence ranking at candidate freeze time and return tier map.
+
+    This is the ONLY point where intelligence is fetched per session.
+    Intelligence answers "which candidates should be on today's watchlist?"
+    before any breakouts occur — not "how much to trade?" after they fire.
+
+    Fail-open: returns {} (all 'unranked') on any error so all candidates proceed.
+    Timing: called immediately after orb_sessions.frozen_at is committed (~09:35:30 ET).
+    """
+    global _intel_tier, _intel_fetch_time
+
+    if not _intel_consumer or not _intel_consumer.enabled:
+        return {}
+
+    if not cand_snap_id:
+        logger.debug("intel_tier_fetch: no snap_id — skipping (all candidates unranked)")
+        return {}
+
     try:
-        while True:
-            try:
-                record = await consumer.fetch_candidate_ranking(
-                    snap_id,
-                    strategy_id="ALT-ORB-01",
-                    session_date=session_dt,
-                )
-                if record is not None:
-                    _intel_cache = record
-                    _intel_cache_snap_id = snap_id
-                    logger.info("intel_cache_refreshed snap=%s intel=%s",
-                                snap_id[:12], record.get("intelligence_id", "?")[:12])
-                else:
-                    logger.debug("intel_cache: no applicable intelligence for %s", snap_id[:12])
-            except Exception as exc:
-                logger.debug("intel_cache_refresh_error (non-fatal): %s", exc)
-            await asyncio.sleep(interval)
-    except asyncio.CancelledError:
-        logger.debug("intel_refresh_loop cancelled")
+        ranking = await _intel_consumer.fetch_candidate_ranking(
+            candidate_snapshot_id=cand_snap_id,
+            strategy_id=f"{alt_orb.ID}.{alt_orb.VERSION}",
+        )
+        threshold = float(getattr(settings, "ALT_AGI_GATE_THRESHOLD", 0.5) or 0.5)
+        tiers = _intel_consumer.get_candidate_tiers(candidates, ranking, threshold=threshold)
+        _intel_tier = tiers
+        _intel_fetch_time = datetime.now(UTC)
+
+        approved = sum(1 for t in tiers.values() if t == "approved")
+        doubtful  = sum(1 for t in tiers.values() if t == "doubtful")
+        unranked  = sum(1 for t in tiers.values() if t == "unranked")
+        logger.info(
+            "intel_tiers_fetched snap=%s approved=%d doubtful=%d unranked=%d mode=%s threshold=%.2f",
+            cand_snap_id[:12], approved, doubtful, unranked,
+            getattr(settings, "ALT_AGI_CONSUMER_MODE", "disabled"), threshold,
+        )
+        return tiers
+    except Exception as exc:
+        logger.warning("intel_tier_fetch_failed err=%s — all candidates proceed (fail-open)", exc)
+        _intel_tier = {}
+        return {}
 
 
 async def run_session(session_date: date) -> None:  # noqa: C901 (complexity OK for orchestrator)
     """Run one full trading session for ALT-ORB-01."""
     global _session_entries, _active_positions, _or_data, _candidates
     global _session_id, _new_entries_open, _resolved_feed
-    global _intel_consumer, _intel_cache, _intel_cache_snap_id, _intel_refresh_task
+    global _intel_consumer, _intel_tier, _intel_fetch_time
     global _cand_snap_id, _cand_digest
 
     if not _authorized():
@@ -1960,12 +1910,11 @@ async def run_session(session_date: date) -> None:  # noqa: C901 (complexity OK 
     _session_id       = None
     _new_entries_open = True
     # Reset intelligence consumer state
-    _intel_consumer     = build_consumer_from_settings()
-    _intel_cache        = None
-    _intel_cache_snap_id = None
-    _intel_refresh_task = None
-    _cand_snap_id       = None
-    _cand_digest        = None
+    _intel_consumer    = build_consumer_from_settings()
+    _intel_tier        = {}
+    _intel_fetch_time  = None
+    _cand_snap_id      = None
+    _cand_digest       = None
 
     logger.info("orb_session_start date=%s feed=%s intel_mode=%s",
                 session_date, _resolved_feed,
@@ -2046,6 +1995,23 @@ async def run_session(session_date: date) -> None:  # noqa: C901 (complexity OK 
             logger.info("session_restored candidates=%d active_positions=%d session_entries=%d",
                         len(_candidates), len(_active_positions), len(_session_entries))
 
+            # Recompute snap_id from the restored session's committed frozen_at
+            if _candidates and existing_sid:
+                async with _sessions() as _snap_db:
+                    _frozen_at_committed = await _snap_db.scalar(
+                        text("SELECT frozen_at FROM orb_sessions WHERE id=:sid"),
+                        {"sid": existing_sid},
+                    )
+                if _frozen_at_committed:
+                    _cand_snap_id = candidate_snap_id(
+                        existing_sid, _frozen_at_committed, alt_orb.config()["digest"]
+                    )
+                    _cand_digest = candidate_content_digest(
+                        _candidates, existing_sid, alt_orb.config()["digest"]
+                    )
+                    # Re-fetch intelligence tiers using the restored snapshot
+                    await _fetch_intel_tiers_at_freeze(_candidates, _cand_snap_id)
+
             # F6-restart: define _on_breakout at session scope (available in both branches)
             finalized_at = datetime.now(UTC)
 
@@ -2055,6 +2021,11 @@ async def run_session(session_date: date) -> None:  # noqa: C901 (complexity OK 
                 cand = next((c for c in _candidates if c["symbol"] == event.symbol), None)
                 if not cand:
                     return
+                if _intel_consumer and _intel_consumer.gate_active:
+                    tier = _intel_tier.get(event.symbol, "unranked")
+                    if tier == "doubtful":
+                        logger.info("intel_gate_blocked sym=%s tier=doubtful — skipping (restart)", event.symbol)
+                        return
                 account_now = await _get_account(client)
                 await process_breakout_signal(
                     _session_id, cand,
@@ -2136,6 +2107,13 @@ async def run_session(session_date: date) -> None:  # noqa: C901 (complexity OK 
                 cand = next((c for c in _candidates if c["symbol"] == event.symbol), None)
                 if not cand:
                     return
+                # Intelligence gate: in active_paper mode, skip doubtful candidates entirely.
+                # In shadow/disabled, all candidates proceed (tier is recorded for research).
+                if _intel_consumer and _intel_consumer.gate_active:
+                    tier = _intel_tier.get(event.symbol, "unranked")
+                    if tier == "doubtful":
+                        logger.info("intel_gate_blocked sym=%s tier=doubtful — skipping", event.symbol)
+                        return
                 account_now = await _get_account(client)
                 await process_breakout_signal(
                     _session_id, cand,
@@ -2230,17 +2208,15 @@ async def run_session(session_date: date) -> None:  # noqa: C901 (complexity OK 
 
             # Build canonical candidate snapshot identity from committed DB data
             if _candidates and _session_id:
-                _frozen_at_row = await db.execute(
-                    text("SELECT frozen_at FROM orb_sessions WHERE id=:sid"),
-                    {"sid": _session_id},
-                )
-                _frozen_at_committed = (_frozen_at_row.fetchone() or [None])[0]
+                async with _sessions() as _snap_db:
+                    _frozen_at_committed = await _snap_db.scalar(
+                        text("SELECT frozen_at FROM orb_sessions WHERE id=:sid"),
+                        {"sid": _session_id},
+                    )
                 if _frozen_at_committed is None:
-                    # Cannot compute canonical identity without committed frozen_at.
-                    # Intelligence refresh will not start — baseline strategy operates normally.
                     logger.warning("canonical_snap_id: orb_sessions.frozen_at is null — intel disabled")
                     _cand_snap_id = None
-                    _cand_digest = None
+                    _cand_digest  = None
                 else:
                     _cand_snap_id = candidate_snap_id(
                         _session_id, _frozen_at_committed, alt_orb.config()["digest"]
@@ -2250,15 +2226,10 @@ async def run_session(session_date: date) -> None:  # noqa: C901 (complexity OK 
                     )
                     logger.info("canonical_snap_id=%s digest=%s", _cand_snap_id[:12], _cand_digest[:12])
 
-            # Start background intelligence refresh if enabled (non-blocking)
-            if _intel_consumer and _intel_consumer.enabled and _candidates and _session_id and _cand_snap_id:
-                if _intel_refresh_task:
-                    _intel_refresh_task.cancel()
-                _intel_refresh_task = asyncio.create_task(
-                    _intel_refresh_loop(_cand_snap_id, str(session_date)),
-                    name="orb-intel-refresh",
-                )
-                logger.info("intel_refresh_started snap_id=%s", _cand_snap_id[:12])
+            # Fetch intelligence tiers at freeze time — the ONLY place intelligence is fetched.
+            # Intelligence gates WHICH candidates are watched, not how much to trade.
+            # Fail-open: if unavailable, all candidates get tier='unranked' and proceed.
+            _tiers = await _fetch_intel_tiers_at_freeze(_candidates, _cand_snap_id or "")
 
         # Start trade-update listener and periodic REST reconciliation alongside stream
         trade_task = asyncio.create_task(

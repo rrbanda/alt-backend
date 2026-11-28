@@ -36,7 +36,7 @@ def test_operational_accepts_valid():
     })
 
 
-# ── IntelligenceConsumer.shadow_evaluate ──────────────────────────────────────
+# ── IntelligenceConsumer.get_candidate_tiers ──────────────────────────────────
 
 def _consumer(mode="shadow"):
     return IntelligenceConsumer(
@@ -47,26 +47,9 @@ def _consumer(mode="shadow"):
     )
 
 
-def test_shadow_evaluate_no_intelligence_returns_fallback():
-    consumer = _consumer("shadow")
-    baseline = {"allocations": {"AAPL": 100, "NVDA": 50}}
-    result = consumer.shadow_evaluate(
-        baseline_decision=baseline,
-        candidate_snapshot_id="snap-001",
-        ranking_record=None,
-        session_date="2026-01-01",
-        config_digest="test-digest",
-    )
-    assert result["consumption_result"] == "FALLBACK"
-    assert result["baseline_decision"] == baseline
-    assert result["shadow_decision"] == baseline
-
-
-def test_shadow_evaluate_does_not_modify_baseline_qty():
-    """Shadow evaluation MUST NOT change the actual quantities in baseline_decision."""
-    consumer = _consumer("shadow")
-    baseline = {"allocations": {"AAPL": 100, "NVDA": 50}}
-    ranking = {
+def _ranking(*symbols_and_ranks):
+    """Build a valid ranking record. symbols_and_ranks: list of (symbol, rank) tuples."""
+    return {
         "intelligence_id": "intel-001",
         "status": "COMPLETE",
         "context": {"source_type": "PAPER_ACTUAL"},
@@ -75,41 +58,41 @@ def test_shadow_evaluate_does_not_modify_baseline_qty():
             "candidate_snapshot_id": "snap-001",
             "completeness": "COMPLETE",
             "rankings": [
-                {"symbol": "AAPL", "contextual_rank": 1, "baseline_rank": 1},
-                {"symbol": "NVDA", "contextual_rank": 2, "baseline_rank": 2},
+                {"symbol": s, "contextual_rank": r}
+                for s, r in symbols_and_ranks
             ],
         },
     }
-    result = consumer.shadow_evaluate(
-        baseline_decision=baseline,
-        candidate_snapshot_id="snap-001",
-        ranking_record=ranking,
-        session_date="2026-01-01",
-        config_digest="test-digest",
+
+
+def test_get_tiers_no_intelligence_all_unranked():
+    """No ranking → all candidates are 'unranked' (fail-open)."""
+    consumer = _consumer("shadow")
+    tiers = consumer.get_candidate_tiers(
+        [{"symbol": "AAPL"}, {"symbol": "NVDA"}], ranking_record=None
     )
-    assert result["consumption_result"] == "SHADOW_ONLY"
-    # Actual quantities MUST remain unchanged
-    for symbol, alloc in result["shadow_decision"]["allocations"].items():
-        assert alloc["shadow_qty"] == alloc["baseline_qty"], (
-            f"Shadow must not change actual qty for {symbol}: "
-            f"baseline={alloc['baseline_qty']} shadow_qty={alloc['shadow_qty']}"
-        )
-    # Original baseline_decision dict is unchanged
-    assert baseline == {"allocations": {"AAPL": 100, "NVDA": 50}}
+    assert tiers == {"AAPL": "unranked", "NVDA": "unranked"}
 
 
-def test_disabled_consumer_shadow_evaluate_returns_fallback():
+def test_get_tiers_valid_ranking_classifies():
+    """Valid ranking classifies top-half approved, bottom-half doubtful."""
+    consumer = _consumer("shadow")
+    ranking = _ranking(("AAPL", 1), ("NVDA", 2))
+    tiers = consumer.get_candidate_tiers(
+        [{"symbol": "AAPL"}, {"symbol": "NVDA"}], ranking, threshold=0.5
+    )
+    assert tiers["AAPL"] == "approved"
+    assert tiers["NVDA"] == "doubtful"
+
+
+def test_get_tiers_disabled_always_unranked():
+    """Disabled mode → all 'unranked' regardless of ranking content."""
     consumer = _consumer("disabled")
-    baseline = {"allocations": {"AAPL": 100}}
-    result = consumer.shadow_evaluate(
-        baseline_decision=baseline,
-        candidate_snapshot_id="snap-001",
-        ranking_record=None,
-        session_date="2026-01-01",
-        config_digest="test-digest",
+    ranking = _ranking(("AAPL", 1), ("NVDA", 2))
+    tiers = consumer.get_candidate_tiers(
+        [{"symbol": "AAPL"}, {"symbol": "NVDA"}], ranking
     )
-    assert result["consumption_result"] == "FALLBACK"
-    assert result["baseline_decision"] == baseline
+    assert all(t == "unranked" for t in tiers.values())
 
 
 def test_active_mode_rejected():
@@ -122,16 +105,22 @@ def test_active_mode_rejected():
 
 
 def test_shadow_baseline_equivalence():
-    """Disabled and shadow both return identical actual trading decisions."""
-    baseline = {"allocations": {"AAPL": 100, "NVDA": 50, "TSLA": 25}}
+    """Disabled and shadow both classify candidates — but gate is only active in active_paper."""
     disabled = _consumer("disabled")
     shadow = _consumer("shadow")
+    active = _consumer("active_paper")
+    ranking = _ranking(("AAPL", 1), ("NVDA", 2), ("TSLA", 3))
+    candidates = [{"symbol": "AAPL"}, {"symbol": "NVDA"}, {"symbol": "TSLA"}]
 
-    r_disabled = disabled.shadow_evaluate(baseline, "snap-x", None, "2026-01-01", "digest")
-    r_shadow = shadow.shadow_evaluate(baseline, "snap-x", None, "2026-01-01", "digest")
+    tiers_disabled = disabled.get_candidate_tiers(candidates, ranking)
+    tiers_shadow   = shadow.get_candidate_tiers(candidates, ranking)
+    tiers_active   = active.get_candidate_tiers(candidates, ranking)
 
-    # Both should produce identical actual baseline decisions
-    assert r_disabled["baseline_decision"] == baseline
-    assert r_shadow["baseline_decision"] == baseline
-    # Neither modifies the original
-    assert baseline == {"allocations": {"AAPL": 100, "NVDA": 50, "TSLA": 25}}
+    # Disabled: all unranked (not evaluated)
+    assert all(t == "unranked" for t in tiers_disabled.values())
+    # Shadow: classified but gate_active=False → all candidates still proceed
+    assert not shadow.gate_active
+    # Active: classified and gate_active=True → doubtful candidates excluded
+    assert active.gate_active
+    # Tier classifications are identical for shadow and active_paper
+    assert tiers_shadow == tiers_active

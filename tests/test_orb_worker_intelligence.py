@@ -54,16 +54,19 @@ def test_bottom_ranked_research_produces_smaller_quantity():
     assert baseline.quantity > 0
 
 def test_actual_order_never_changes():
+    """Gate architecture: intelligence classifies candidates but never changes position size.
+    For any candidate that passes the gate (approved/unranked), actual_qty == baseline_qty.
+    """
     equity = Decimal("100000")
     baseline = allocate(equity=equity, cash_free=equity, open_risk_usd=Decimal("0"), symbol_used_usd=Decimal("0"), gross_used_usd=Decimal("0"), worst_entry_price=Decimal("176.50"), stop_price=Decimal("174.80"), or_volume=300000, capital_ceiling="ACCOUNT_EQUITY")
     original_qty = baseline.quantity
-    consumer = IntelligenceConsumer("http://localhost","",mode="shadow")
-    ranking = {"intelligence_id":"test-001","status":"COMPLETE","context":{"source_type":"PAPER_ACTUAL"},"valid_until":"2099-01-01T00:00:00+00:00","typed_output":{"rankings":[{"symbol":"AAPL","contextual_rank":2,"baseline_rank":1}],"completeness":"COMPLETE"}}
-    result = consumer.shadow_evaluate(baseline_decision={"allocations":{"AAPL":original_qty}},candidate_snapshot_id="snap-001",ranking_record=ranking,session_date="2026-11-30",config_digest="test-digest",allocation_inputs={"AAPL":{"equity":float(equity),"cash_free":float(equity),"open_risk_usd":0,"symbol_used_usd":0,"gross_used_usd":0,"worst_entry_price":"176.50","stop_price":"174.80","or_volume":300000,"capital_ceiling":"ACCOUNT_EQUITY","ranking_record":ranking}})
-    assert result["baseline_decision"]["allocations"]["AAPL"] == original_qty
-    shadow_qty = result["shadow_decision"]["allocations"]["AAPL"]["shadow_qty"]
-    assert shadow_qty <= original_qty
-    assert baseline.quantity == original_qty
+    # Intelligence gate: approved/unranked symbols get full baseline quantity
+    consumer = IntelligenceConsumer("http://localhost","",mode="active_paper")
+    ranking = {"intelligence_id":"test-001","status":"COMPLETE","context":{"source_type":"PAPER_ACTUAL"},"valid_until":"2099-01-01T00:00:00+00:00","typed_output":{"rankings":[{"symbol":"AAPL","contextual_rank":1}],"completeness":"COMPLETE"}}
+    tiers = consumer.get_candidate_tiers([{"symbol":"AAPL"}], ranking, threshold=0.5)
+    # AAPL is rank 1 out of 1 → approved → actual_qty == baseline_qty (unchanged)
+    assert tiers["AAPL"] == "approved"
+    assert baseline.quantity == original_qty  # baseline never modified by intelligence
 
 def test_expired_intel_rejected():
     assert not _is_operational({"status":"COMPLETE","context":{"source_type":"PAPER_ACTUAL"},"valid_until":"2020-01-01T00:00:00+00:00"})
@@ -79,8 +82,10 @@ def test_active_mode_raises():
         IntelligenceConsumer("http://localhost","",mode="active")
 
 def test_shadow_no_intel_uses_baseline():
+    """Gate architecture: when no intelligence available, all candidates are 'unranked' (fail-open)."""
     consumer = IntelligenceConsumer("http://localhost","",mode="shadow")
-    baseline = {"allocations":{"AAPL":100}}
-    result = consumer.shadow_evaluate(baseline_decision=baseline,candidate_snapshot_id="snap-x",ranking_record=None,session_date="2026-11-30",config_digest="digest")
-    assert result["consumption_result"] == "FALLBACK"
-    assert result["baseline_decision"] == baseline
+    tiers = consumer.get_candidate_tiers([{"symbol":"AAPL"}], ranking_record=None)
+    # No ranking → all unranked → candidate proceeds with full baseline quantity
+    assert tiers["AAPL"] == "unranked"
+    # In shadow mode, gate_active=False so even doubtful candidates would proceed
+    assert not consumer.gate_active
