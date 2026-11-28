@@ -1,39 +1,41 @@
-# Portable Paper runtime for a commissioned desk. Requires the DB to have
-# been initialized with ops/portable/init-db.sql and the risk epoch / observer
-# schema provisioned (ops/portable/observer.sql) before first start.
+# ALT-ORB-01 autonomous Paper trading — single production compose file.
+#
+# Three services run continuously:
+#   db          — authoritative PostgreSQL
+#   api         — read-only REST + intelligence export (optional but recommended)
+#   orb-worker  — ALT-ORB-01 intraday trading executor
+#
+# One service runs once at startup and exits:
+#   setup-db    — alembic upgrade head + DB role creation + grants (combined)
+#
+# Usage:
+#   podman-compose -f compose.paper.yaml up -d
+#
+# Required environment variables (set in .env or shell):
+#   PAPER_IMAGE      ghcr.io/rrbanda/alt-backend-paper@sha256:<digest>
+#   SECRET_DIR       /path/to/secrets  (db_admin, executor_db, read_db,
+#                                       broker_key, broker_secret, broker_number)
+#   PAPER_EGRESS_NETWORK  external network with internet access (e.g. alpaca-egress)
+#   ALTOGUARDA_PAPER_AUTONOMOUS_APPROVED  true
+#   ALTOGUARDA_PAPER_ACCOUNT_ID  <verified Alpaca Paper account UUID>
+#
+# For fresh deployment: DATA_VOLUME_EXTERNAL=false (default, creates new volume)
+# For existing DB:      DATA_VOLUME_EXTERNAL=true  DATA_VOLUME=<volume-name>
+#
+# See ops/DEPLOYMENT.md for the complete setup sequence.
+
 name: altoguarda-paper
-x-env: &env
-  ENVIRONMENT: paper
-  TRADING_MODE: PAPER
-  BOT_MODE: DISABLED
-  INSTALLATION_ID: local-strategy-shadow
-  OWNER_SUBJECT: local-shadow-owner
-  POSTGRES_HOST: db
-  POSTGRES_DB: observer
-  ALPACA_BASE_URL: https://paper-api.alpaca.markets
-  # ALT-MOM-01 specific vars — required only in mom01 profile (executor/startup-grant)
-  ALT_MOM_SCAN_ARCHIVE: /archive
-  MOMENTUM_VALIDATION_ACCOUNT_ID: ${PAPER_ACCOUNT_ID:-}
-  RISK_EPOCH_REF: ${RISK_EPOCH_REF:-}
-  MANDATE_REF: ${MANDATE_REF:-}
-  PAPER_EXECUTOR_IMAGE: ${EXECUTOR_CONFIG_DIGEST:-}
-x-service: &service
-  image: ${PAPER_IMAGE:?inspected portable OCI image required}
+
+x-paper: &paper
+  image: ${PAPER_IMAGE:?set PAPER_IMAGE to ghcr.io/rrbanda/alt-backend-paper@sha256:<digest>}
   pull_policy: never
-  entrypoint: ["python","-IB","/ops/runtime.py"]
-  restart: unless-stopped
   read_only: true
   tmpfs: [/tmp]
   cap_drop: [ALL]
   security_opt: ["no-new-privileges:true"]
-  depends_on:
-    migrate: {condition: service_completed_successfully}
-x-health: &health
-  test: ["CMD","python","-c","import os,time; assert 0 <= time.time()-os.stat('/tmp/runtime-health').st_mtime < 50"]
-  interval: 15s
-  timeout: 5s
-  retries: 3
+
 services:
+
   db:
     image: postgres:16-alpine
     restart: unless-stopped
@@ -43,56 +45,33 @@ services:
       POSTGRES_PASSWORD_FILE: /run/secrets/db_admin
       POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256 --auth-local=scram-sha-256
     secrets: [db_admin]
-    volumes: [data:/var/lib/postgresql/data, pg-socket:/var/run/postgresql]
+    volumes:
+      - data:/var/lib/postgresql/data
+      - pg-socket:/var/run/postgresql
     healthcheck:
-      test: ["CMD","pg_isready","-U","postgres","-d","observer"]
+      test: ["CMD", "pg_isready", "-U", "postgres", "-d", "observer"]
       interval: 5s
       retries: 10
-  migrate:
-    # Runs alembic upgrade head (paper image has migrations/ and alembic.ini)
-    # then verifies the final DB state before any service starts.
-    image: ${PAPER_IMAGE:?inspected portable OCI image required}
-    pull_policy: never
-    entrypoint: ["sh", "-ec"]
-    command:
-      - |
-        export POSTGRES_USER=postgres POSTGRES_HOST=db POSTGRES_DB=observer
-        export POSTGRES_PASSWORD="$$(cat /run/secrets/db_admin)"
-        alembic upgrade head
-        python - <<'PY'
-        import asyncio
-        from app.database import engine
-        from sqlalchemy import text
-        async def verify():
-            async with engine.connect() as c:
-                ver=(await c.execute(text('select version_num from alembic_version'))).scalar_one()
-            if ver != '0067_intelligence_attribution':
-                raise SystemExit(f'MIGRATION_INCOMPLETE expected=0067_intelligence_attribution got={ver}')
-        asyncio.run(verify())
-        PY
+
+  setup-db:
+    <<: *paper
+    # Single startup service: runs alembic migrations AND creates DB roles.
+    # Replaces the previous separate migrate + init-db services.
+    entrypoint: ["python", "-IB", "/ops/setup_db.py"]
+    command: []
     restart: "no"
-    read_only: true
-    tmpfs: [/tmp]
-    cap_drop: [ALL]
-    security_opt: ["no-new-privileges:true"]
-    depends_on: {db: {condition: service_healthy}}
-    secrets: [db_admin]
-  startup-grant:
-    # ALT-MOM-01 only — issues the pilot grant and sets trading approval.
-    # Only starts with: podman-compose --profile mom01 up
-    # For ALT-ORB-01, omit this service; env-based authorization is used instead.
-    profiles: [mom01]
-    image: ${PAPER_IMAGE:?inspected portable OCI image required}
-    pull_policy: never
-    entrypoint: ["python","-IB","/ops/runtime.py"]
-    command: [startup-grant]
-    restart: "no"
-    read_only: true
-    tmpfs: [/tmp]
-    cap_drop: [ALL]
-    security_opt: ["no-new-privileges:true"]
+    environment:
+      POSTGRES_HOST: db
+      POSTGRES_DB: observer
     depends_on:
-      migrate: {condition: service_completed_successfully}
+      db: {condition: service_healthy}
+    secrets: [db_admin, executor_db, read_db]
+
+  api:
+    <<: *paper
+    entrypoint: ["python", "-IB", "/ops/runtime.py"]
+    command: [api]
+    restart: unless-stopped
     environment:
       ENVIRONMENT: paper
       TRADING_MODE: PAPER
@@ -101,111 +80,26 @@ services:
       OWNER_SUBJECT: local-shadow-owner
       POSTGRES_HOST: db
       POSTGRES_DB: observer
-      POSTGRES_USER: alt_paper_executor
-      ALT_MOM_SCAN_ARCHIVE: /archive
-      MOMENTUM_VALIDATION_ACCOUNT_ID: ${PAPER_ACCOUNT_ID:?ALT-MOM-01 commissioned account required for mom01 profile}
-      RISK_EPOCH_REF: ${RISK_EPOCH_REF:?ALT-MOM-01 risk epoch required for mom01 profile}
-      MANDATE_REF: ${MANDATE_REF:?ALT-MOM-01 owner grant required for mom01 profile}
-      PAPER_EXECUTOR_IMAGE: ${EXECUTOR_CONFIG_DIGEST:?ALT-MOM-01 image digest required for mom01 profile}
+      POSTGRES_USER: alt_paper_reader
       ALPACA_BASE_URL: https://paper-api.alpaca.markets
-      MOMENTUM_STANDING_PAPER: "true"
-      GRANT_AUTO_ISSUE: ${GRANT_AUTO_ISSUE:-false}
-      GRANT_TRADING_ENABLED: ${GRANT_TRADING_ENABLED:-false}
-      GRANT_FREE_PAPER: ${GRANT_FREE_PAPER:-false}
-      PAPER_CLI_UNTIL_DISABLED: ${PAPER_CLI_UNTIL_DISABLED:-false}
-      PAPER_CLI_OWNER_VERIFIER: ${PAPER_CLI_OWNER_VERIFIER:-}
-    secrets:
-      - broker_key
-      - broker_secret
-      - broker_number
-      - {source: executor_db, target: db_login}
-      - desk_assertion
-      - control_db
-  api:
-    <<: *service
-    command: [api]
-    environment: {<<: *env, POSTGRES_USER: alt_paper_reader, API_HOST: 0.0.0.0, PORTABLE_PAPER_READ_PROJECTIONS: "1", PAPER_SERVICE_KEY_DIR: /readers}
-    volumes: [archive:/archive:ro, api-reads:/reads/api:ro, reader-scopes:/readers:ro]
-    secrets: [{source: read_db, target: db_login}]
-    healthcheck:
-      test: ["CMD","python","-c","import json,urllib.request; assert json.load(urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=2))=={'status':'UP'}"]
-      interval: 15s
-  capture:
-    <<: *service
-    command: [capture]
-    environment: *env
-    volumes: [archive:/archive, feed-reads:/reads/feed:ro]
-  executor:
-    # ALT-MOM-01 only — trading worker + broker boundary.
-    # Only starts with: podman-compose --profile mom01 up
-    profiles: [mom01]
-    image: ${PAPER_IMAGE:?inspected portable OCI image required}
-    pull_policy: never
-    entrypoint: ["python","-IB","/ops/runtime.py"]
-    command: [executor]
-    restart: unless-stopped
-    read_only: true
-    tmpfs: [/tmp]
-    cap_drop: [ALL]
-    security_opt: ["no-new-privileges:true"]
+      API_HOST: 0.0.0.0
+      PORTABLE_PAPER_READ_PROJECTIONS: "1"
+      AGENT_API_KEY: ${AGENT_API_KEY:-}
     depends_on:
-      migrate: {condition: service_completed_successfully}
-      # startup-grant is in mom01 profile too — compose resolves this correctly within profile
-      startup-grant: {condition: service_completed_successfully}
-    environment:
-      ENVIRONMENT: paper
-      TRADING_MODE: PAPER
-      BOT_MODE: PAPER
-      INSTALLATION_ID: local-strategy-shadow
-      OWNER_SUBJECT: local-shadow-owner
-      POSTGRES_HOST: db
-      POSTGRES_DB: observer
-      POSTGRES_USER: alt_paper_executor
-      ALT_MOM_SCAN_ARCHIVE: /archive
-      MOMENTUM_VALIDATION_ACCOUNT_ID: ${PAPER_ACCOUNT_ID:?ALT-MOM-01 commissioned account required for mom01 profile}
-      RISK_EPOCH_REF: ${RISK_EPOCH_REF:?ALT-MOM-01 risk epoch required for mom01 profile}
-      MANDATE_REF: ${MANDATE_REF:?ALT-MOM-01 owner grant required for mom01 profile}
-      PAPER_EXECUTOR_IMAGE: ${EXECUTOR_CONFIG_DIGEST:?ALT-MOM-01 image digest required for mom01 profile}
-      ALPACA_BASE_URL: https://paper-api.alpaca.markets
-      MOMENTUM_STANDING_PAPER: "true"
-      MOMENTUM_VALIDATION_WORKER: "true"
-      PAPER_RANKED_PILOT_WORKER: "true"
-      LEDGER_NAME: observer
-      LEDGER_SYSTEM_ID: ${LEDGER_SYSTEM_ID:-}
-      LEDGER_DB_OID: ${LEDGER_DB_OID:-}
-      PAPER_INCIDENT_DIR: /incidents
-      MOMENTUM_SWING_REFERENCE_STORE: /reference
-      PAPER_CLI_UNTIL_DISABLED: ${PAPER_CLI_UNTIL_DISABLED:-false}
-      PAPER_LATCH_AUTO_RECOVER: ${PAPER_LATCH_AUTO_RECOVER:-false}
-      PAPER_AUTO_ACK_ALERTS: ${PAPER_AUTO_ACK_ALERTS:-false}
-    volumes:
-      - feed-reads:/reads/feed
-      - book-reads:/reads/book
-      - api-reads:/reads/api
-      - wake:/wake
-      - archive:/archive:ro
-      - incidents:/incidents
-      - reference:/reference:ro
-    secrets:
-      - broker_key
-      - broker_secret
-      - broker_number
-      - {source: executor_db, target: db_login}
+      setup-db: {condition: service_completed_successfully}
+    secrets: [{source: read_db, target: db_login}]
+    ports: ["127.0.0.1:${API_PORT:-18849}:8000"]
+    healthcheck:
+      test: ["CMD", "python", "-c",
+             "import json,urllib.request; assert json.load(urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=2))=={'status':'UP'}"]
+      interval: 15s
+      start_period: 20s
+
   orb-worker:
-    # ALT-ORB-01 intraday opening range breakout executor.
-    # Authorization: ALTOGUARDA_PAPER_AUTONOMOUS_APPROVED=true (env-based, no grant required).
-    # Manages its own orb_positions table; never touches momentum_run_positions.
-    image: ${PAPER_IMAGE:?inspected portable OCI image required}
-    pull_policy: never
-    entrypoint: ["python","-IB","/ops/runtime.py"]
+    <<: *paper
+    entrypoint: ["python", "-IB", "/ops/runtime.py"]
     command: [orb-worker]
     restart: unless-stopped
-    read_only: true
-    tmpfs: [/tmp]
-    cap_drop: [ALL]
-    security_opt: ["no-new-privileges:true"]
-    depends_on:
-      migrate: {condition: service_completed_successfully}
     environment:
       ENVIRONMENT: paper
       TRADING_MODE: PAPER
@@ -217,65 +111,47 @@ services:
       POSTGRES_USER: alt_paper_executor
       ALPACA_BASE_URL: https://paper-api.alpaca.markets
       ALTOGUARDA_PAPER_AUTONOMOUS_APPROVED: ${ALTOGUARDA_PAPER_AUTONOMOUS_APPROVED:-false}
-      ALTOGUARDA_PAPER_ACCOUNT_ID: ${ALTOGUARDA_PAPER_ACCOUNT_ID:?verified Alpaca Paper account ID}
+      ALTOGUARDA_PAPER_ACCOUNT_ID: ${ALTOGUARDA_PAPER_ACCOUNT_ID:?set ALTOGUARDA_PAPER_ACCOUNT_ID}
       ALTOGUARDA_PAPER_STRATEGY: ALT-ORB-01
       ALTOGUARDA_PAPER_MAX_ALLOCATED_CAPITAL_USD: ${ALTOGUARDA_PAPER_MAX_ALLOCATED_CAPITAL_USD:-ACCOUNT_EQUITY}
-      ALTOGUARDA_PAPER_MARKET_DATA_FEED: ${ALTOGUARDA_PAPER_MARKET_DATA_FEED:-auto}
+      ALTOGUARDA_PAPER_MARKET_DATA_FEED: ${ALTOGUARDA_PAPER_MARKET_DATA_FEED:-iex}
       ALTOGUARDA_PAPER_SMOKE_TEST_ENABLED: "false"
       ALTOGUARDA_LIVE_EXECUTION_ENABLED: "false"
       ALTOGUARDA_LIVE_AUTONOMOUS_APPROVED: "false"
+    depends_on:
+      setup-db: {condition: service_completed_successfully}
+    networks:
+      - default
+      - paper-egress
     secrets:
       - broker_key
       - broker_secret
       - broker_number
       - {source: executor_db, target: db_login}
     healthcheck:
-      test: ["CMD","python","-c","import os,time; assert 0 <= time.time()-os.stat('/tmp/runtime-health').st_mtime < 120"]
+      test: ["CMD", "python", "-c",
+             "import os,time; assert 0 <= time.time()-os.stat('/tmp/runtime-health').st_mtime < 120"]
       interval: 30s
       timeout: 10s
       retries: 3
-  scanner:
-    <<: *service
-    command: [scanner]
-    environment: {<<: *env, POSTGRES_USER: alt_paper_scanner}
-    secrets: [{source: scanner_db, target: db_login}]
-    volumes: [archive:/archive:ro]
-    healthcheck: *health
-  observer:
-    <<: *service
-    command: [observer]
-    environment: {<<: *env, POSTGRES_USER: alt_paper_minute_observer}
-    volumes: [pg-socket:/var/run/postgresql:ro, book-reads:/reads/book:ro]
-    secrets: [{source: observer_db, target: db_login}]
-    healthcheck: *health
-  supervisor:
-    <<: *service
-    command: [wake-supervisor]
-    environment: *env
-    network_mode: none
-    volumes: [wake:/wake:ro]
-    healthcheck: *health
+
 networks:
-  default: {internal: true}
+  default:
+    internal: true
+  paper-egress:
+    external: true
+    name: ${PAPER_EGRESS_NETWORK:?create with: podman network create alpaca-egress}
+
 volumes:
   data:
-  pg-socket:
-  archive:
-  reference:
-  incidents:
-  feed-reads:
-  book-reads:
-  api-reads:
-  reader-scopes:
-  wake:
+    external: ${DATA_VOLUME_EXTERNAL:-false}
+    name: ${DATA_VOLUME:-altoguarda-paper-data}
+  pg-socket: {}
+
 secrets:
-  db_admin: {file: "${SECRET_DIR:?private secrets directory required}/db_admin"}
-  read_db: {file: "${SECRET_DIR}/read_db"}
-  scanner_db: {file: "${SECRET_DIR}/scanner_db"}
-  observer_db: {file: "${SECRET_DIR}/observer_db"}
-  executor_db: {file: "${SECRET_DIR}/executor_db"}
-  broker_key: {file: "${SECRET_DIR}/broker_key"}
+  db_admin:      {file: "${SECRET_DIR:?set SECRET_DIR}/db_admin"}
+  read_db:       {file: "${SECRET_DIR}/read_db"}
+  executor_db:   {file: "${SECRET_DIR}/executor_db"}
+  broker_key:    {file: "${SECRET_DIR}/broker_key"}
   broker_secret: {file: "${SECRET_DIR}/broker_secret"}
   broker_number: {file: "${SECRET_DIR}/broker_number"}
-  desk_assertion: {file: "${SECRET_DIR}/desk_assertion"}
-  control_db: {file: "${SECRET_DIR}/control_db"}

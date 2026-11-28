@@ -131,6 +131,19 @@ podman-compose -f compose.reader.yaml up -d
 
 ---
 
+## Compose files — Three canonical files
+
+| File | Use |
+|------|-----|
+| `compose.paper.yaml` | **Production** — db + setup-db (exits) + api + orb-worker |
+| `compose.dev.yaml` | Local development — fresh postgres, no secrets needed |
+| `compose.reader.yaml` | Intelligence reader sidecar — connects to same db as trading |
+
+The `archive/` directory preserves the old compose variants for reference.
+They are not used in deployment.
+
+---
+
 ## GitHub Actions — What each workflow does
 
 | Workflow | Trigger | Produces |
