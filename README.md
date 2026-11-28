@@ -48,6 +48,24 @@ Adapted from: Zarattini, Barbon and Aziz, *A Profitable Day Trading Strategy for
 
 ## System components
 
+**Code architecture — strategy separated from execution:**
+
+```
+app/research/alt_orb.py         pure signal functions (ATR, RVOL, breakout)
+app/research/orb_portfolio.py   pure sizing math (6 constraints)
+app/execution/intents.py        BuyIntent, StopIntent, ExitIntent (broker-agnostic)
+app/execution/base.py           Executor protocol (interface)
+app/execution/alpaca.py         AlpacaExecutor — ALL Alpaca HTTP calls, only here
+app/execution/simulated.py      SimulatedExecutor — deterministic, for testing
+app/orb_worker.py               session orchestrator — uses Executor, zero Alpaca knowledge
+```
+
+`orb_worker.py` generates order intents and manages DB state. `AlpacaExecutor` handles all
+broker communication. Swap `AlpacaExecutor` for `SimulatedExecutor` to test the full session
+against historical data without touching Alpaca.
+
+**Container architecture — one image, multiple roles:**
+
 ```
 ┌─────────────────────────────────────────────────────────────────┐
 │                   alt-backend-paper image                       │
