@@ -1,0 +1,93 @@
+"""Executor protocol — broker-agnostic order execution interface.
+
+The strategy produces OrderIntents; the Executor processes them against a broker.
+Swap AlpacaExecutor for SimulatedExecutor for testing without changing strategy code.
+"""
+from __future__ import annotations
+from datetime import date, datetime
+from typing import Optional, Callable, Awaitable
+
+from app.execution.intents import (
+    BuyIntent, StopIntent, ExitIntent,
+    SubmittedOrder, OrderState, AccountState, SessionSchedule,
+)
+
+
+class Executor:
+    """Base class / duck-type contract for all executors.
+
+    Both AlpacaExecutor and SimulatedExecutor implement this interface.
+    orb_worker.py depends only on this contract — never on httpx directly.
+    """
+
+    # ── Account ────────────────────────────────────────────────────────────
+    async def get_account(self) -> AccountState:
+        raise NotImplementedError
+
+    # ── Calendar ───────────────────────────────────────────────────────────
+    async def get_session_schedule(self, session_date: date) -> Optional[SessionSchedule]:
+        """Return SessionSchedule for session_date, or None if market closed."""
+        raise NotImplementedError
+
+    async def get_next_market_open(self, after: datetime) -> datetime:
+        """Return next market open datetime (UTC) after `after`."""
+        raise NotImplementedError
+
+    # ── Orders ─────────────────────────────────────────────────────────────
+    async def submit_entry(self, intent: BuyIntent) -> SubmittedOrder:
+        raise NotImplementedError
+
+    async def submit_stop(self, intent: StopIntent) -> SubmittedOrder:
+        raise NotImplementedError
+
+    async def submit_exit(self, intent: ExitIntent) -> SubmittedOrder:
+        raise NotImplementedError
+
+    async def cancel_order(self, broker_order_id: str) -> bool:
+        """Request cancellation. Returns True if request was accepted (not confirmed)."""
+        raise NotImplementedError
+
+    # ── State queries ───────────────────────────────────────────────────────
+    async def get_order_state(self, client_order_id: str) -> Optional[OrderState]:
+        """Fetch current order state by client_order_id. Returns None if not found."""
+        raise NotImplementedError
+
+    async def get_order_state_by_broker_id(self, broker_order_id: str) -> Optional[OrderState]:
+        """Fetch current order state by broker order ID."""
+        raise NotImplementedError
+
+    async def get_symbol_holding(self, symbol: str) -> Optional[int]:
+        """Return broker position qty for symbol, or None if no position.
+        Raises RuntimeError on HTTP errors (not 404)."""
+        raise NotImplementedError
+
+    async def get_all_positions(self) -> list[dict]:
+        """Return all open broker positions as raw dicts."""
+        raise NotImplementedError
+
+    async def get_all_orders(self, status: str = "all", limit: int = 100) -> list[dict]:
+        """Return orders as raw dicts (for polling fallback)."""
+        raise NotImplementedError
+
+    # ── Event subscriptions ─────────────────────────────────────────────────
+    async def subscribe_trade_updates(
+        self,
+        on_fill: Callable[[dict], Awaitable[None]],
+        on_terminal: Callable[[str, str, "Executor"], Awaitable[None]],
+    ) -> None:
+        """Subscribe to broker trade-update stream.
+        on_fill(event_dict): called on fill/partial_fill events
+        on_terminal(broker_order_id, event_type, executor): called on canceled/rejected/expired
+        """
+        raise NotImplementedError
+
+    async def stop_subscriptions(self) -> None:
+        """Cancel all active subscriptions gracefully."""
+        raise NotImplementedError
+
+    # ── Lifecycle ───────────────────────────────────────────────────────────
+    async def __aenter__(self) -> "Executor":
+        return self
+
+    async def __aexit__(self, *args) -> None:
+        await self.stop_subscriptions()

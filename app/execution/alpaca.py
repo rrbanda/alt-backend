@@ -1,0 +1,336 @@
+"""AlpacaExecutor — production Alpaca Paper broker implementation.
+
+All Alpaca HTTP calls live in this class only.
+orb_worker.py has zero direct httpx calls after this refactor.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+from datetime import UTC, date, datetime, time, timedelta
+from decimal import Decimal
+from typing import Callable, Awaitable, Optional
+
+import httpx
+
+from app.config import settings
+from app.execution.base import Executor
+from app.execution.intents import (
+    BuyIntent, StopIntent, ExitIntent,
+    SubmittedOrder, OrderState, AccountState, SessionSchedule,
+)
+
+PAPER_BASE = "https://paper-api.alpaca.markets"
+DATA_BASE  = "https://data.alpaca.markets"
+ET_ZONE    = __import__("zoneinfo").ZoneInfo("America/New_York")
+logger     = logging.getLogger(__name__)
+
+
+class AlpacaExecutor(Executor):
+    """Implements Executor using Alpaca Paper REST + WebSocket APIs."""
+
+    def __init__(self) -> None:
+        self._client = httpx.AsyncClient(
+            headers={
+                "APCA-API-KEY-ID":     settings.ALPACA_KEY_ID,
+                "APCA-API-SECRET-KEY": settings.ALPACA_SECRET_KEY,
+            },
+            timeout=httpx.Timeout(connect=5.0, read=15.0, write=5.0, pool=5.0),
+        )
+
+    async def __aenter__(self) -> "AlpacaExecutor":
+        return self
+
+    async def __aexit__(self, *args) -> None:
+        await self._client.aclose()
+
+    # ── Account ────────────────────────────────────────────────────────────
+
+    async def get_account(self) -> AccountState:
+        r = await self._client.get(f"{PAPER_BASE}/v2/account")
+        r.raise_for_status()
+        d = r.json()
+        return AccountState(
+            id=d.get("id", ""),
+            account_number=d.get("account_number", ""),
+            equity=Decimal(str(d["equity"])),
+            cash=Decimal(str(d["cash"])),
+            buying_power=Decimal(str(d.get("buying_power", d["cash"]))),
+        )
+
+    # ── Calendar ───────────────────────────────────────────────────────────
+
+    async def get_session_schedule(self, session_date: date) -> Optional[SessionSchedule]:
+        r = await self._client.get(
+            f"{PAPER_BASE}/v2/calendar",
+            params={"start": session_date.isoformat(), "end": session_date.isoformat()},
+        )
+        r.raise_for_status()
+        calendars = r.json()
+        if not calendars:
+            return None
+        cal = calendars[0]
+        oh, om = map(int, cal["open"].split(":"))
+        ch, cm = map(int, cal["close"].split(":"))
+        open_dt  = datetime.combine(session_date, time(oh, om), ET_ZONE).astimezone(UTC)
+        close_dt = datetime.combine(session_date, time(ch, cm), ET_ZONE).astimezone(UTC)
+        return SessionSchedule(session_date=session_date, open_utc=open_dt, close_utc=close_dt)
+
+    async def get_next_market_open(self, after: datetime) -> datetime:
+        today = after.astimezone(ET_ZONE).date()
+        end   = today + timedelta(days=10)
+        r = await self._client.get(
+            f"{PAPER_BASE}/v2/calendar",
+            params={"start": today.isoformat(), "end": end.isoformat()},
+        )
+        r.raise_for_status()
+        for cal in r.json():
+            d      = date.fromisoformat(cal["date"])
+            oh, om = map(int, cal["open"].split(":"))
+            dt     = datetime.combine(d, time(oh, om), ET_ZONE).astimezone(UTC)
+            if dt > after:
+                return dt
+        return datetime.combine(end, time(9, 30), ET_ZONE).astimezone(UTC)
+
+    # ── Orders ─────────────────────────────────────────────────────────────
+
+    async def submit_entry(self, intent: BuyIntent) -> SubmittedOrder:
+        r = await self._client.post(f"{PAPER_BASE}/v2/orders", json={
+            "symbol":           intent.symbol,
+            "qty":              str(intent.quantity),
+            "side":             "buy",
+            "type":             "limit",
+            "time_in_force":    "day",
+            "limit_price":      str(intent.limit_price),
+            "client_order_id":  intent.client_order_id,
+        })
+        r.raise_for_status()
+        d = r.json()
+        return SubmittedOrder(
+            broker_order_id=d.get("id", ""),
+            client_order_id=d.get("client_order_id", intent.client_order_id),
+            status=d.get("status", "new"),
+        )
+
+    async def submit_stop(self, intent: StopIntent) -> SubmittedOrder:
+        r = await self._client.post(f"{PAPER_BASE}/v2/orders", json={
+            "symbol":           intent.symbol,
+            "qty":              str(intent.quantity),
+            "side":             "sell",
+            "type":             "stop",
+            "time_in_force":    "day",
+            "stop_price":       str(intent.stop_price),
+            "client_order_id":  intent.client_order_id,
+        })
+        if r.status_code == 422:
+            # Idempotent: order may already exist — verify before treating as failure
+            vr = await self._client.get(
+                f"{PAPER_BASE}/v2/orders:by_client_order_id",
+                params={"client_order_id": intent.client_order_id},
+            )
+            if vr.status_code == 200:
+                d = vr.json()
+                return SubmittedOrder(
+                    broker_order_id=d.get("id", ""),
+                    client_order_id=intent.client_order_id,
+                    status=d.get("status", "new"),
+                )
+        r.raise_for_status()
+        d = r.json()
+        return SubmittedOrder(
+            broker_order_id=d.get("id", ""),
+            client_order_id=intent.client_order_id,
+            status=d.get("status", "new"),
+        )
+
+    async def submit_exit(self, intent: ExitIntent) -> SubmittedOrder:
+        r = await self._client.post(f"{PAPER_BASE}/v2/orders", json={
+            "symbol":           intent.symbol,
+            "qty":              str(intent.quantity),
+            "side":             "sell",
+            "type":             "market",
+            "time_in_force":    "day",
+            "client_order_id":  intent.client_order_id,
+        })
+        if r.status_code == 422:
+            vr = await self._client.get(
+                f"{PAPER_BASE}/v2/orders:by_client_order_id",
+                params={"client_order_id": intent.client_order_id},
+            )
+            if vr.status_code == 200:
+                d = vr.json()
+                return SubmittedOrder(
+                    broker_order_id=d.get("id", ""),
+                    client_order_id=intent.client_order_id,
+                    status=d.get("status", "new"),
+                )
+        r.raise_for_status()
+        d = r.json()
+        return SubmittedOrder(
+            broker_order_id=d.get("id", ""),
+            client_order_id=intent.client_order_id,
+            status=d.get("status", "new"),
+        )
+
+    async def cancel_order(self, broker_order_id: str) -> bool:
+        r = await self._client.delete(f"{PAPER_BASE}/v2/orders/{broker_order_id}")
+        return r.status_code in (200, 204)
+
+    # ── State queries ───────────────────────────────────────────────────────
+
+    async def get_order_state(self, client_order_id: str) -> Optional[OrderState]:
+        r = await self._client.get(
+            f"{PAPER_BASE}/v2/orders:by_client_order_id",
+            params={"client_order_id": client_order_id},
+        )
+        if r.status_code == 404:
+            return None
+        if r.status_code != 200:
+            return None
+        return self._order_state_from_dict(r.json(), client_order_id=client_order_id)
+
+    async def get_order_state_by_broker_id(self, broker_order_id: str) -> Optional[OrderState]:
+        r = await self._client.get(f"{PAPER_BASE}/v2/orders/{broker_order_id}")
+        if r.status_code == 404:
+            return None
+        if r.status_code != 200:
+            return None
+        d = r.json()
+        return self._order_state_from_dict(d, client_order_id=d.get("client_order_id", ""))
+
+    @staticmethod
+    def _order_state_from_dict(d: dict, client_order_id: str = "") -> OrderState:
+        avg_str = d.get("filled_avg_price")
+        return OrderState(
+            broker_order_id=d.get("id", ""),
+            client_order_id=client_order_id or d.get("client_order_id", ""),
+            status=d.get("status", ""),
+            filled_qty=int(float(d.get("filled_qty", 0) or 0)),
+            avg_price=Decimal(str(avg_str)) if avg_str and float(avg_str) > 0 else None,
+            planned_qty=int(float(d.get("qty", 0) or 0)),
+        )
+
+    async def get_symbol_holding(self, symbol: str) -> Optional[int]:
+        r = await self._client.get(f"{PAPER_BASE}/v2/positions/{symbol}")
+        if r.status_code == 404:
+            return None
+        if r.status_code != 200:
+            raise RuntimeError(f"positions/{symbol} returned HTTP {r.status_code}")
+        return int(float(r.json().get("qty", 0) or 0))
+
+    async def get_all_positions(self) -> list[dict]:
+        r = await self._client.get(f"{PAPER_BASE}/v2/positions")
+        r.raise_for_status()
+        return r.json()
+
+    async def get_all_orders(self, status: str = "all", limit: int = 100) -> list[dict]:
+        r = await self._client.get(
+            f"{PAPER_BASE}/v2/orders",
+            params={"status": status, "limit": limit},
+        )
+        if r.status_code != 200:
+            return []
+        return r.json()
+
+    # ── Market data (bars) — still on AlpacaExecutor for universe building ──
+
+    async def get_bars(
+        self,
+        symbols:   list[str],
+        start:     str,
+        end:       str,
+        timeframe: str = "1Day",
+        feed:      str = "iex",
+        limit:     int = 50,
+    ) -> dict[str, list[dict]]:
+        """Fetch historical bars from Alpaca data API."""
+        from typing import Any
+        params: dict[str, Any] = {
+            "symbols":   ",".join(symbols),
+            "timeframe": timeframe,
+            "start":     start,
+            "end":       end,
+            "feed":      feed,
+            "limit":     limit,
+            "sort":      "asc",
+        }
+        result: dict[str, list[dict]] = {s: [] for s in symbols}
+        next_token: str | None = None
+        while True:
+            if next_token:
+                params["page_token"] = next_token
+            r = await self._client.get(f"{DATA_BASE}/v2/stocks/bars", params=params)
+            if r.status_code == 429:
+                await asyncio.sleep(1)
+                continue
+            r.raise_for_status()
+            body = r.json()
+            for sym, bars in body.get("bars", {}).items():
+                result.setdefault(sym, []).extend(bars)
+            next_token = body.get("next_page_token")
+            if not next_token:
+                break
+        return result
+
+    async def get_assets(self, **params) -> list[dict]:
+        r = await self._client.get(f"{PAPER_BASE}/v2/assets", params=params)
+        r.raise_for_status()
+        return r.json()
+
+    async def get_latest_quote(self, symbol: str, feed: str = "iex") -> dict:
+        r = await self._client.get(
+            f"{DATA_BASE}/v2/stocks/{symbol}/quotes/latest",
+            params={"feed": feed},
+        )
+        r.raise_for_status()
+        return r.json().get("quote", {})
+
+    # ── Event subscriptions ─────────────────────────────────────────────────
+
+    async def subscribe_trade_updates(
+        self,
+        on_fill: Callable[[dict], Awaitable[None]],
+        on_terminal: Callable[[str, str, "AlpacaExecutor"], Awaitable[None]],
+    ) -> None:
+        """Long-running coroutine: connects to Alpaca trade-update WebSocket and blocks.
+
+        Callers wrap this in asyncio.create_task() so they can cancel it cleanly.
+        Falls back to polling if alpaca-py is unavailable.
+        """
+        executor = self
+        try:
+            from alpaca.trading.stream import TradingStream
+        except ImportError:
+            logger.warning("alpaca-py not installed — no trade-update WebSocket stream")
+            return
+
+        ts = TradingStream(settings.ALPACA_KEY_ID, settings.ALPACA_SECRET_KEY, paper=True)
+
+        async def _handler(data) -> None:
+            try:
+                event = getattr(data, "event", None)
+                if event in ("fill", "partial_fill"):
+                    order = data.order
+                    qty   = getattr(data, "qty", None) or getattr(order, "filled_qty", 0)
+                    price = getattr(data, "price", None) or getattr(order, "filled_avg_price", "0")
+                    await on_fill({
+                        "order": {"id": str(order.id)},
+                        "qty":   str(qty),
+                        "price": str(price),
+                        "event": event,
+                    })
+                elif event in ("canceled", "expired", "rejected"):
+                    await on_terminal(str(data.order.id), event, executor)
+            except Exception as exc:
+                logger.error("trade_update_handler_error event=%s err=%s",
+                             getattr(data, "event", "?"), exc)
+
+        ts.subscribe_trade_updates(_handler)
+        logger.info("trade_updates_stream_starting")
+        try:
+            await ts._run_forever()
+        except asyncio.CancelledError:
+            logger.info("trade_updates_stream_stopped")
+
+    async def stop_subscriptions(self) -> None:
+        pass  # Subscription task is managed by the caller (create_task / cancel)

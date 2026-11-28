@@ -32,12 +32,13 @@ from decimal import Decimal, ROUND_DOWN, localcontext
 from typing import Any
 from zoneinfo import ZoneInfo
 
-import httpx
 from sqlalchemy import text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from app.config import settings
 from app.database import async_session_factory as _sessions
+from app.execution.base import Executor
+from app.execution.intents import BuyIntent, StopIntent, ExitIntent, AccountState
 from app.research import alt_orb
 from app.research import orb_portfolio
 from app.services import strategy_catalog as catalog
@@ -46,11 +47,16 @@ from app.services.intelligence_consumer import (
 )
 from app.services.orb_snapshot import candidate_snap_id, candidate_content_digest
 
+import contextlib
+
 ET = ZoneInfo("America/New_York")
 logger = logging.getLogger(__name__)
 
-PAPER_BASE = "https://paper-api.alpaca.markets"
-DATA_BASE  = "https://data.alpaca.markets"
+
+@contextlib.asynccontextmanager
+async def _nullctx(obj):
+    """No-op async context manager — lets us write 'async with _nullctx(x)' when x is injected."""
+    yield obj
 
 # ---------------------------------------------------------------------------
 # Per-session mutable state  (reset at start of each session)
@@ -69,6 +75,7 @@ _intel_tier: dict[str, str]        = {}   # symbol → "approved" | "doubtful" |
 _intel_fetch_time: "datetime | None" = None  # when tiers were fetched at freeze
 _cand_snap_id: "str | None"      = None   # canonical candidate snapshot ID (from committed frozen_at)
 _cand_digest: "str | None"       = None   # canonical candidate content digest
+_intel_refresh_task: "asyncio.Task | None" = None  # placeholder for future periodic refresh
 
 
 # ---------------------------------------------------------------------------
@@ -108,121 +115,12 @@ def _authorized() -> bool:
 
 
 # ---------------------------------------------------------------------------
-# HTTP client helpers
-# ---------------------------------------------------------------------------
-
-def _alpaca_client() -> httpx.AsyncClient:
-    return httpx.AsyncClient(
-        headers={
-            "APCA-API-KEY-ID":     settings.ALPACA_KEY_ID,
-            "APCA-API-SECRET-KEY": settings.ALPACA_SECRET_KEY,
-        },
-        timeout=httpx.Timeout(connect=5.0, read=15.0, write=5.0, pool=5.0),
-    )
-
-
-async def _get_account(client: httpx.AsyncClient) -> dict:
-    r = await client.get(f"{PAPER_BASE}/v2/account")
-    r.raise_for_status()
-    d = r.json()
-    return {
-        "equity":         Decimal(str(d["equity"])),
-        "cash":           Decimal(str(d["cash"])),
-        "buying_power":   Decimal(str(d["buying_power"])),
-        "account_number": d.get("account_number", ""),
-        "id":             d.get("id", ""),
-    }
-
-
-async def _get_bars(
-    client:    httpx.AsyncClient,
-    symbols:   list[str],
-    start:     str,
-    end:       str,
-    timeframe: str  = "1Day",
-    feed:      str  = "iex",
-    limit:     int  = 50,
-) -> dict[str, list[dict]]:
-    params: dict[str, Any] = {
-        "symbols":   ",".join(symbols),
-        "timeframe": timeframe,
-        "start":     start,
-        "end":       end,
-        "feed":      feed,
-        "limit":     limit,
-        "sort":      "asc",
-    }
-    result: dict[str, list[dict]] = {s: [] for s in symbols}
-    next_token: str | None = None
-    while True:
-        if next_token:
-            params["page_token"] = next_token
-        r = await client.get(f"{DATA_BASE}/v2/stocks/bars", params=params)
-        if r.status_code == 429:
-            await asyncio.sleep(1)
-            continue
-        r.raise_for_status()
-        body = r.json()
-        for sym, bars in body.get("bars", {}).items():
-            result.setdefault(sym, []).extend(bars)
-        next_token = body.get("next_page_token")
-        if not next_token:
-            break
-    return result
-
-
-# ---------------------------------------------------------------------------
-# F5: Exchange calendar
-# ---------------------------------------------------------------------------
-
-async def _get_session_schedule(
-    session_date: date,
-    client:       httpx.AsyncClient,
-) -> tuple[datetime, datetime] | None:
-    """Return (market_open_utc, market_close_utc) or None if market is closed that day."""
-    r = await client.get(
-        f"{PAPER_BASE}/v2/calendar",
-        params={"start": session_date.isoformat(), "end": session_date.isoformat()},
-    )
-    r.raise_for_status()
-    calendars = r.json()
-    if not calendars:
-        logger.info("calendar_no_session date=%s", session_date)
-        return None
-    cal = calendars[0]
-    # cal["open"] = "09:30", cal["close"] = "16:00"
-    oh, om = map(int, cal["open"].split(":"))
-    ch, cm = map(int, cal["close"].split(":"))
-    open_dt  = _et(session_date, time(oh, om))
-    close_dt = _et(session_date, time(ch, cm))
-    return open_dt, close_dt
-
-
-async def _next_market_open(client: httpx.AsyncClient) -> datetime:
-    """Return the next market open datetime (UTC), looking ahead up to 10 days."""
-    today = datetime.now(ET).date()
-    end   = today + timedelta(days=10)
-    r = await client.get(
-        f"{PAPER_BASE}/v2/calendar",
-        params={"start": today.isoformat(), "end": end.isoformat()},
-    )
-    r.raise_for_status()
-    for cal in r.json():
-        d       = date.fromisoformat(cal["date"])
-        oh, om  = map(int, cal["open"].split(":"))
-        open_dt = _et(d, time(oh, om))
-        if open_dt > datetime.now(UTC):
-            return open_dt
-    return _et(end, time(9, 30))
-
-
-# ---------------------------------------------------------------------------
 # Universe construction  (F7: no 500-asset cap)
 # ---------------------------------------------------------------------------
 
 async def build_universe(
     session_date: date,
-    client:       httpx.AsyncClient,
+    executor:     Executor,
     feed:         str = "iex",
 ) -> list[dict]:
     """Build premarket universe: top-30 US common stocks by ADV.
@@ -231,12 +129,7 @@ async def build_universe(
     Returns top-30 by dollar ADV (IEX WebSocket limit for paper).
     ETFs, warrants, preferreds excluded via asset_class filter.
     """
-    r = await client.get(
-        f"{PAPER_BASE}/v2/assets",
-        params={"status": "active", "asset_class": "us_equity"},
-    )
-    r.raise_for_status()
-    assets = r.json()
+    assets = await executor.get_assets(status="active", asset_class="us_equity")
 
     # Alpaca's us_equity class includes ETFs — there is no reliable type-field filter.
     # We exclude OTC and require tradable=true; ETF exclusion is UNVERIFIED per rule manifest.
@@ -264,8 +157,8 @@ async def build_universe(
     for i in range(0, len(syms), batch_size):
         batch = syms[i: i + batch_size]
         try:
-            bars = await _get_bars(
-                client, batch, start_dt, end_dt,
+            bars = await executor.get_bars(
+                batch, start_dt, end_dt,
                 timeframe="1Day", feed=feed, limit=1000,
             )
             bar_data.update(bars)
@@ -334,7 +227,7 @@ async def build_universe(
 async def fetch_or_baseline(
     symbols:      list[str],
     session_date: date,
-    client:       httpx.AsyncClient,
+    executor:     Executor,
     feed:         str = "iex",
 ) -> dict[str, list[int]]:
     """Fetch 14 prior sessions of 09:30–09:35 opening volume per symbol."""
@@ -346,8 +239,8 @@ async def fetch_or_baseline(
     for i in range(0, len(symbols), batch_size):
         batch = symbols[i: i + batch_size]
         try:
-            bars = await _get_bars(
-                client, batch,
+            bars = await executor.get_bars(
+                batch,
                 f"{start_dt}T09:30:00-05:00",
                 f"{end_dt}T09:35:00-05:00",
                 timeframe="1Min",
@@ -671,8 +564,8 @@ async def process_breakout_signal(
     trigger_price: Decimal,
     trigger_time:  datetime,
     observed_at:   datetime,
-    account:       dict,
-    client:        httpx.AsyncClient,
+    account:       AccountState,
+    executor:      Executor,
     session_close: datetime,
     finalized_at:  datetime,
 ) -> None:
@@ -692,8 +585,8 @@ async def process_breakout_signal(
     # Until formal ownership separation is implemented, quarantine the symbol if any
     # broker position exists that is NOT tracked in orb_positions for this session.
     try:
-        pos_check = await client.get(f"{PAPER_BASE}/v2/positions/{sym}")
-        if pos_check.status_code == 200:
+        holding_qty = await executor.get_symbol_holding(sym)
+        if holding_qty is not None:
             # Position exists — check if ORB owns it in this session
             async with _sessions() as db:
                 orb_owns = await db.scalar(
@@ -704,19 +597,14 @@ async def process_breakout_signal(
                 logger.info("signal_rejected symbol=%s reason=UNRELATED_HOLDING_EXISTS — quarantining", sym)
                 await _persist_signal_rejection(session_id, candidate, trigger_price, trigger_time, "UNRELATED_HOLDING_EXISTS")
                 return
-        elif pos_check.status_code == 404:
-            pass  # No position for this symbol — allow entry
-        else:
-            # HTTP error (429, 500, etc.) — cannot verify ownership.
-            # Fail safe: quarantine the symbol rather than risk selling shares
-            # ORB did not buy. 429/500 do not raise exceptions so must be caught here.
-            logger.warning("holding_check_http_error symbol=%s status=%d — quarantining (fail safe)",
-                           sym, pos_check.status_code)
-            await _persist_signal_rejection(session_id, candidate, trigger_price, trigger_time,
-                                            "HOLDING_CHECK_UNAVAILABLE")
-            return
+        # holding_qty is None → no position for this symbol — allow entry
+    except RuntimeError as exc:
+        # get_symbol_holding raises RuntimeError on HTTP errors (not 404)
+        logger.warning("holding_check_failed symbol=%s err=%s — quarantining (fail safe)", sym, exc)
+        await _persist_signal_rejection(session_id, candidate, trigger_price, trigger_time,
+                                        "HOLDING_CHECK_UNAVAILABLE")
+        return
     except Exception as exc:
-        # Network-level failure — same fail-safe policy
         logger.warning("holding_check_failed symbol=%s err=%s — quarantining (fail safe)", sym, exc)
         await _persist_signal_rejection(session_id, candidate, trigger_price, trigger_time,
                                         "HOLDING_CHECK_UNAVAILABLE")
@@ -745,12 +633,7 @@ async def process_breakout_signal(
 
     # Fetch a current executable quote — require ask <= entry_limit and age <= 10s
     try:
-        qr = await client.get(
-            f"{DATA_BASE}/v2/stocks/{sym}/quotes/latest",
-            params={"feed": _resolved_feed},
-        )
-        qr.raise_for_status()
-        qt  = qr.json().get("quote", {})
+        qt  = await executor.get_latest_quote(sym, _resolved_feed)
         ask = Decimal(str(qt.get("ap", 0) or 0))
         if ask <= 0 or ask > entry_limit:
             reason = "ASK_EXCEEDS_LIMIT"
@@ -797,8 +680,8 @@ async def process_breakout_signal(
 
         with localcontext() as ctx:
             ctx.prec = 60
-            equity    = account["equity"]
-            cash_free = account["cash"]
+            equity    = account.equity
+            cash_free = account.cash
             alloc = orb_portfolio.allocate(
                 equity=equity,
                 cash_free=cash_free,
@@ -942,8 +825,7 @@ async def process_breakout_signal(
         _persist_attribution_safe(
             session_id=session_id,
             signal_id=sig_id,
-            account_id=str(account.get("account_id",
-                           getattr(settings, "ALTOGUARDA_PAPER_ACCOUNT_ID", ""))),
+            account_id=account.id or getattr(settings, "ALTOGUARDA_PAPER_ACCOUNT_ID", ""),
             symbol=sym,
             intelligence_tier=_intel_tier_for_sym,
             consumption_result=_consumption,
@@ -969,21 +851,17 @@ async def process_breakout_signal(
         "broker_order_id":      None,
     }
 
-    # POST limit order to Alpaca
+    # Submit limit order via executor
     try:
-        order_payload = {
-            "symbol":           sym,
-            "qty":              str(_actual_qty),
-            "side":             "buy",
-            "type":             "limit",
-            "time_in_force":    "day",
-            "limit_price":      str(entry_limit),
-            "client_order_id":  position_id,
-        }
-        r = await client.post(f"{PAPER_BASE}/v2/orders", json=order_payload)
-        r.raise_for_status()
-        order_data     = r.json()
-        broker_order_id = order_data.get("id", "")
+        result = await executor.submit_entry(
+            BuyIntent(
+                symbol=sym,
+                quantity=_actual_qty,
+                limit_price=entry_limit,
+                client_order_id=position_id,
+            )
+        )
+        broker_order_id = result.broker_order_id
 
         async with _sessions.begin() as db:
             await db.execute(
@@ -1000,7 +878,7 @@ async def process_breakout_signal(
                     broker_order_id[:8] if broker_order_id else "?")
 
         asyncio.create_task(
-            _cancel_if_unfilled(position_id, broker_order_id, sym, client),
+            _cancel_if_unfilled(position_id, broker_order_id, sym, executor),
             name=f"cancel-{sym}",
         )
 
@@ -1018,7 +896,7 @@ async def process_breakout_signal(
             )
         # Schedule reconciliation to recover via client_order_id
         asyncio.create_task(
-            reconcile_position(position_id, client), name=f"lost-ack-recover-{sym}"
+            reconcile_position(position_id, executor), name=f"lost-ack-recover-{sym}"
         )
 
 
@@ -1026,12 +904,11 @@ async def _cancel_if_unfilled(
     position_id:     str,
     broker_order_id: str,
     sym:             str,
-    client:          httpx.AsyncClient,
+    executor:        Executor,
 ) -> None:
     """Cancel an unfilled entry order after 10 seconds.
 
-    A 200/204 HTTP response to DELETE is a cancellation REQUEST, not confirmation.
-    After requesting cancellation, poll the order state via REST GET until terminal.
+    A cancel request is not confirmation. Poll the order state until terminal.
     If a partial fill occurred before cancellation, protect the actual filled shares.
     """
     await asyncio.sleep(10)
@@ -1041,43 +918,41 @@ async def _cancel_if_unfilled(
 
     # Request cancellation
     try:
-        r = await client.delete(f"{PAPER_BASE}/v2/orders/{broker_order_id}")
-        # 422 = already terminal; either way proceed to confirm state below
+        await executor.cancel_order(broker_order_id)
     except Exception as exc:
         logger.warning("cancel_request_failed symbol=%s err=%s", sym, exc)
         return
 
-    # Wait for broker processing then confirm terminal state via REST GET
+    # Wait for broker processing then confirm terminal state
     await asyncio.sleep(1)
     for attempt in range(5):
         try:
-            gr = await client.get(f"{PAPER_BASE}/v2/orders/{broker_order_id}")
-            gr.raise_for_status()
-            order        = gr.json()
-            status       = order.get("status", "")
-            filled_qty_i = int(float(order.get("filled_qty", 0) or 0))
+            os = await executor.get_order_state_by_broker_id(broker_order_id)
+            if not os:
+                await asyncio.sleep(2 ** attempt)
+                continue
+            status       = os.status
+            filled_qty_i = os.filled_qty
+            avg_p        = os.avg_price
 
             if status in ("filled", "partially_filled"):
                 # Filled before cancel landed — handle as fill
-                avg_str = order.get("filled_avg_price") or "0"
-                if filled_qty_i > 0 and float(avg_str) > 0:
+                if filled_qty_i > 0 and avg_p:
                     await handle_fill({
                         "order": {"id": broker_order_id},
                         "qty":   str(filled_qty_i),
-                        "price": avg_str,
-                    }, client)
+                        "price": str(avg_p),
+                    }, executor)
                 return
 
             if status in ("canceled", "expired", "rejected"):
-                if filled_qty_i > 0:
+                if filled_qty_i > 0 and avg_p:
                     # Partial fill occurred before cancel — protect actual shares
-                    avg_str = order.get("filled_avg_price") or "0"
-                    if float(avg_str) > 0:
-                        await handle_fill({
-                            "order": {"id": broker_order_id},
-                            "qty":   str(filled_qty_i),
-                            "price": avg_str,
-                        }, client)
+                    await handle_fill({
+                        "order": {"id": broker_order_id},
+                        "qty":   str(filled_qty_i),
+                        "price": str(avg_p),
+                    }, executor)
                 else:
                     # Fully canceled with no fill — release reservation
                     async with _sessions.begin() as db:
@@ -1113,7 +988,7 @@ async def _cancel_if_unfilled(
 # Unified position reconciliation — single source of truth for all order types
 # ---------------------------------------------------------------------------
 
-async def reconcile_position(position_id: str, client: httpx.AsyncClient) -> None:
+async def reconcile_position(position_id: str, executor: Executor) -> None:
     """Single authoritative reconciliation for all order types (ENTRY/STOP/EXIT/EMERGENCY_EXIT).
 
     Fetches all orb_commands for the position, queries the broker for each by
@@ -1168,33 +1043,27 @@ async def reconcile_position(position_id: str, client: httpx.AsyncClient) -> Non
         client_oid = cmd["id"]  # command ID == client_order_id by construction
 
         try:
-            r = await client.get(
-                f"{PAPER_BASE}/v2/orders:by_client_order_id",
-                params={"client_order_id": client_oid},
-            )
-            if r.status_code == 404:
+            os = await executor.get_order_state(client_oid)
+            if os is None:
                 # Try direct broker ID lookup for ENTRY
                 broker_oid = (payload.get("broker_order_id")
                               or (pos_row["broker_order_id"] if cmd["command_type"] == "ENTRY" else None)
                               or (pos_row["stop_order_id"] if cmd["command_type"] != "ENTRY" else None))
                 if broker_oid:
-                    r2 = await client.get(f"{PAPER_BASE}/v2/orders/{broker_oid}")
-                    r = r2 if r2.status_code == 200 else r
-            if r.status_code != 200:
+                    os = await executor.get_order_state_by_broker_id(broker_oid)
+            if os is None:
                 if cmd["command_type"] == "ENTRY":
                     all_entries_terminal = False
                 continue
-            order = r.json()
         except Exception as exc:
             logger.debug("reconcile_fetch_failed cmd=%s err=%s", client_oid[:8], exc)
             if cmd["command_type"] == "ENTRY":
                 all_entries_terminal = False
             continue
 
-        status = order.get("status", "")
-        filled = int(float(order.get("filled_qty", 0) or 0))
-        avg_p_str = order.get("filled_avg_price") or "0"
-        avg_p = Decimal(str(avg_p_str)) if float(avg_p_str) > 0 else Decimal("0")
+        status = os.status
+        filled = os.filled_qty
+        avg_p  = os.avg_price or Decimal("0")
         is_terminal = status in ("filled", "canceled", "expired", "rejected")
 
         ctype = cmd["command_type"]
@@ -1210,7 +1079,7 @@ async def reconcile_position(position_id: str, client: httpx.AsyncClient) -> Non
                 cum_sell_proceeds += avg_p * filled
             if not is_terminal and status in ("new", "partially_filled", "accepted", "pending_new"):
                 has_active_stop = True
-                active_stop_broker_id = order.get("id")
+                active_stop_broker_id = os.broker_order_id
 
     remaining_shares = max(0, cum_buy_qty - cum_sell_qty)
     avg_entry = (cum_buy_cost / cum_buy_qty) if cum_buy_qty > 0 else Decimal("0")
@@ -1254,33 +1123,24 @@ async def reconcile_position(position_id: str, client: httpx.AsyncClient) -> Non
 
         if not actual_stop_price or actual_stop_price <= 0:
             logger.error("cannot_protect symbol=%s no_valid_stop_price", sym)
-            asyncio.create_task(_emergency_close(position_id, sym, remaining_shares, client))
+            asyncio.create_task(_emergency_close(position_id, sym, remaining_shares, executor))
             return
 
         stop_cmd_id = hashlib.sha256(f"stop:{position_id}:{remaining_shares}".encode()).hexdigest()[:32]
         try:
-            r = await client.post(f"{PAPER_BASE}/v2/orders", json={
-                "symbol": sym, "qty": str(remaining_shares), "side": "sell",
-                "type": "stop", "time_in_force": "day",
-                "stop_price": str(actual_stop_price),
-                "client_order_id": stop_cmd_id,
-            })
-            if r.status_code not in (200, 201):
-                # Verify by client_order_id — do not treat 422 as success without checking
-                vr = await client.get(
-                    f"{PAPER_BASE}/v2/orders:by_client_order_id",
-                    params={"client_order_id": stop_cmd_id},
+            stop_result = await executor.submit_stop(
+                StopIntent(
+                    symbol=sym,
+                    quantity=remaining_shares,
+                    stop_price=actual_stop_price,
+                    client_order_id=stop_cmd_id,
                 )
-                if vr.status_code == 200:
-                    r = vr
-                else:
-                    logger.error("stop_submit_failed symbol=%s http=%d", sym, r.status_code)
-                    asyncio.create_task(_emergency_close(position_id, sym, remaining_shares, client))
-                    return
-
-            stop_order = r.json()
-            # Persist real broker order ID — never substitute client_order_id
-            broker_stop_id = stop_order.get("id", "")
+            )
+            broker_stop_id = stop_result.broker_order_id
+            if not broker_stop_id:
+                logger.error("stop_submit_failed symbol=%s — no broker_order_id", sym)
+                asyncio.create_task(_emergency_close(position_id, sym, remaining_shares, executor))
+                return
 
             async with _sessions.begin() as db:
                 await db.execute(
@@ -1315,7 +1175,7 @@ async def reconcile_position(position_id: str, client: httpx.AsyncClient) -> Non
 
         except Exception as exc:
             logger.error("protection_failed symbol=%s err=%s", sym, exc)
-            asyncio.create_task(_emergency_close(position_id, sym, remaining_shares, client))
+            asyncio.create_task(_emergency_close(position_id, sym, remaining_shares, executor))
 
     elif remaining_shares > 0 and has_active_stop:
         # Active stop exists. Check if its quantity matches remaining_shares.
@@ -1332,44 +1192,29 @@ async def reconcile_position(position_id: str, client: httpx.AsyncClient) -> Non
         # Verify existing stop covers all remaining shares
         if active_stop_broker_id:
             try:
-                sr = await client.get(f"{PAPER_BASE}/v2/orders/{active_stop_broker_id}")
-                if sr.status_code == 200:
-                    stop_data = sr.json()
-                    stop_qty = int(float(stop_data.get("qty", 0) or 0))
-                    stop_filled = int(float(stop_data.get("filled_qty", 0) or 0))
-                    stop_remaining_qty = stop_qty - stop_filled
+                stop_os = await executor.get_order_state_by_broker_id(active_stop_broker_id)
+                if stop_os:
+                    stop_remaining_qty = stop_os.planned_qty - stop_os.filled_qty
                     if stop_remaining_qty < remaining_shares:
                         # Stop doesn't cover all shares (cancellation race).
                         # 1. Request cancellation of old stop.
                         logger.info("stop_qty_mismatch symbol=%s stop_covers=%d owned=%d — reissuing",
                                     sym, stop_remaining_qty, remaining_shares)
-                        await client.delete(f"{PAPER_BASE}/v2/orders/{active_stop_broker_id}")
+                        await executor.cancel_order(active_stop_broker_id)
 
                         # 2. Confirm cancellation is terminal before submitting replacement.
                         cancel_confirmed = False
                         for _ in range(5):
                             await asyncio.sleep(1)
-                            cr = await client.get(f"{PAPER_BASE}/v2/orders/{active_stop_broker_id}")
-                            if cr.status_code == 200:
-                                cs = cr.json().get("status", "")
-                                if cs in ("canceled", "expired", "rejected", "filled"):
-                                    cancel_confirmed = True
-                                    # Note: stop fills were already counted in cum_sell_qty
-                                    # during the main command loop above. Do NOT add them
-                                    # again here — that would double-count. remaining_shares
-                                    # is already correct from cum_buy_qty - cum_sell_qty.
-                                    break
-                                # else: still pending — retry
-                            elif cr.status_code == 404:
-                                # Order no longer exists — treat as confirmed gone
+                            cs_os = await executor.get_order_state_by_broker_id(active_stop_broker_id)
+                            if cs_os is None:
                                 cancel_confirmed = True
                                 break
-                            else:
-                                # 429, 500, or other HTTP error — cannot confirm terminal
-                                # state from this response. Retry; don't treat as confirmed.
-                                logger.debug("stop_cancel_poll_error symbol=%s http=%d — retrying",
-                                             sym, cr.status_code)
-                                # intentionally no break — loop continues
+                            if cs_os.status in ("canceled", "expired", "rejected", "filled"):
+                                cancel_confirmed = True
+                                # Note: stop fills already counted in cum_sell_qty above.
+                                break
+                            # else: still pending — retry
 
                         if not cancel_confirmed:
                             logger.warning("stop_cancel_unconfirmed symbol=%s — skipping reissue", sym)
@@ -1405,15 +1250,15 @@ async def reconcile_position(position_id: str, client: httpx.AsyncClient) -> Non
                                                              "client_order_id": new_stop_cid})),
                                 )
 
-                            # 5. Submit replacement.
-                            r = await client.post(f"{PAPER_BASE}/v2/orders", json={
-                                "symbol": sym, "qty": str(remaining_shares), "side": "sell",
-                                "type": "stop", "time_in_force": "day",
-                                "stop_price": str(actual_stop),
-                                "client_order_id": new_stop_cid,
-                            })
-                            if r.status_code in (200, 201):
-                                new_stop_bid = r.json().get("id", "")
+                            # 5. Submit replacement via executor.
+                            new_stop_result = await executor.submit_stop(
+                                StopIntent(
+                                    symbol=sym, quantity=remaining_shares,
+                                    stop_price=actual_stop, client_order_id=new_stop_cid,
+                                )
+                            )
+                            new_stop_bid = new_stop_result.broker_order_id
+                            if new_stop_bid:
                                 async with _sessions.begin() as db:
                                     await db.execute(
                                         text("UPDATE orb_positions SET stop_order_id=:soid WHERE id=:pid"),
@@ -1429,7 +1274,7 @@ async def reconcile_position(position_id: str, client: httpx.AsyncClient) -> Non
 # F4: Fill / terminal event handling
 # ---------------------------------------------------------------------------
 
-async def handle_fill(fill_event: dict, client: httpx.AsyncClient) -> None:
+async def handle_fill(fill_event: dict, executor: Executor) -> None:
     """Route a broker fill/partial_fill event to reconcile_position().
 
     Does NOT short-circuit for PROTECTED state — a PROTECTED position can receive
@@ -1466,13 +1311,13 @@ async def handle_fill(fill_event: dict, client: httpx.AsyncClient) -> None:
                      broker_order_id[:8] if broker_order_id else "?")
         for pid in list(_active_positions.keys()):
             if _active_positions.get(pid, {}).get("state") not in ("CLOSED", "CANCELED", "REJECTED"):
-                asyncio.create_task(reconcile_position(pid, client), name=f"reconcile-{pid[:8]}")
+                asyncio.create_task(reconcile_position(pid, executor), name=f"reconcile-{pid[:8]}")
         return
 
-    asyncio.create_task(reconcile_position(position_id, client), name=f"reconcile-{position_id[:8]}")
+    asyncio.create_task(reconcile_position(position_id, executor), name=f"reconcile-{position_id[:8]}")
 
 
-async def _handle_order_terminal(broker_order_id: str, event: str, client: httpx.AsyncClient | None = None) -> None:
+async def _handle_order_terminal(broker_order_id: str, event: str, executor: "Executor | None" = None) -> None:
     """Route a terminal order event through reconcile_position().
 
     Does NOT make direct state transitions — a 'canceled' event may still have
@@ -1496,8 +1341,8 @@ async def _handle_order_terminal(broker_order_id: str, event: str, client: httpx
         except Exception:
             pass
 
-    if position_id and client:
-        asyncio.create_task(reconcile_position(position_id, client), name=f"terminal-reconcile-{position_id[:8]}")
+    if position_id and executor:
+        asyncio.create_task(reconcile_position(position_id, executor), name=f"terminal-reconcile-{position_id[:8]}")
     else:
         logger.debug("order_terminal_unrouted broker_id=%s event=%s",
                      broker_order_id[:8] if broker_order_id else "?", event)
@@ -1507,7 +1352,7 @@ async def _emergency_close(
     position_id: str,
     sym:         str,
     qty:         int,
-    client:      httpx.AsyncClient,
+    executor:    Executor,
 ) -> None:
     """Emergency market close when stop submission fails.
 
@@ -1534,23 +1379,10 @@ async def _emergency_close(
                     text("UPDATE orb_positions SET state='RECOVERING' WHERE id=:pid AND state NOT IN ('EXITING','CLOSED')"),
                     {"pid": position_id},
                 )
-            r = await client.post(f"{PAPER_BASE}/v2/orders", json={
-                "symbol": sym, "qty": str(qty), "side": "sell",
-                "type": "market", "time_in_force": "day",
-                "client_order_id": exit_cmd_id,
-            })
-            if r.status_code == 422:
-                # Already submitted — verify via client_order_id
-                vr = await client.get(f"{PAPER_BASE}/v2/orders:by_client_order_id",
-                                      params={"client_order_id": exit_cmd_id})
-                if vr.status_code != 200:
-                    logger.error("emergency_close_422_unverified symbol=%s", sym)
-                    continue
-            else:
-                r.raise_for_status()
+            await executor.submit_exit(ExitIntent(symbol=sym, quantity=qty, client_order_id=exit_cmd_id))
             logger.warning("emergency_close_submitted symbol=%s attempt=%d", sym, attempt)
             # Route through reconcile to verify actual closure
-            asyncio.create_task(reconcile_position(position_id, client), name=f"emergency-reconcile-{position_id[:8]}")
+            asyncio.create_task(reconcile_position(position_id, executor), name=f"emergency-reconcile-{position_id[:8]}")
             return
         except Exception as exc:
             logger.error("emergency_close_failed symbol=%s attempt=%d err=%s", sym, attempt, exc)
@@ -1560,68 +1392,42 @@ async def _emergency_close(
 # F4: Trade-update stream listener
 # ---------------------------------------------------------------------------
 
-async def _listen_trade_updates(client: httpx.AsyncClient) -> None:
-    """Subscribe to Alpaca trade_updates and dispatch fills to handle_fill().
+async def _listen_trade_updates(executor: Executor) -> None:
+    """Subscribe to broker trade_updates and dispatch fills to handle_fill().
     F4: connects the existing handle_fill() to the running session.
+    Wraps executor.subscribe_trade_updates as a create_task-compatible coroutine.
     """
+    async def on_fill(fill_event: dict) -> None:
+        await handle_fill(fill_event, executor)
+
+    async def on_terminal(broker_order_id: str, event: str, _exec: Executor) -> None:
+        await _handle_order_terminal(broker_order_id, event, executor)
+
     try:
-        from alpaca.trading.stream import TradingStream
-    except ImportError:
-        logger.warning("alpaca-py not installed — no trade-update stream; using REST polling")
-        await _poll_orders_fallback(client)
-        return
-
-    ts = TradingStream(settings.ALPACA_KEY_ID, settings.ALPACA_SECRET_KEY, paper=True)
-
-    async def _handler(data) -> None:
-        try:
-            event = getattr(data, "event", None)
-            if event in ("fill", "partial_fill"):
-                order  = data.order
-                qty    = getattr(data, "qty",   None) or getattr(order, "filled_qty",      0)
-                price  = getattr(data, "price", None) or getattr(order, "filled_avg_price", "0")
-                await handle_fill({
-                    "order": {"id": str(order.id)},
-                    "qty":   str(qty),
-                    "price": str(price),
-                    "event": event,
-                }, client)
-            elif event in ("canceled", "expired", "rejected"):
-                await _handle_order_terminal(str(data.order.id), event, client)
-        except Exception as exc:
-            logger.error("trade_update_handler_error event=%s err=%s",
-                         getattr(data, "event", "?"), exc)
-
-    ts.subscribe_trade_updates(_handler)
-    logger.info("trade_updates_stream_starting")
-    try:
-        await ts._run_forever()
+        await executor.subscribe_trade_updates(on_fill, on_terminal)
     except asyncio.CancelledError:
         logger.info("trade_updates_stream_stopped")
 
 
-async def _poll_orders_fallback(client: httpx.AsyncClient) -> None:
-    """REST polling fallback when alpaca-py is unavailable."""
+async def _poll_orders_fallback(executor: Executor) -> None:
+    """REST polling fallback when WebSocket trade updates are unavailable."""
     while True:
         try:
-            r = await client.get(f"{PAPER_BASE}/v2/orders", params={"status": "all", "limit": 100})
-            if r.status_code == 200:
-                for order in r.json():
-                    oid    = order.get("id", "")
-                    status = order.get("status", "")
-                    coid   = order.get("client_order_id", "")
-                    # Find matching active position
-                    for pid, pos in list(_active_positions.items()):
-                        if pos.get("broker_order_id") == oid and pos.get("state") == "SUBMITTED":
-                            if status in ("filled", "partially_filled"):
-                                await handle_fill({
-                                    "order": {"id": oid},
-                                    "qty":   str(order.get("filled_qty", 0)),
-                                    "price": str(order.get("filled_avg_price", "0")),
-                                    "event": "fill" if status == "filled" else "partial_fill",
-                                }, client)
-                            elif status in ("canceled", "expired", "rejected"):
-                                await _handle_order_terminal(oid, status, client)
+            orders = await executor.get_all_orders(status="all", limit=100)
+            for order in orders:
+                oid    = order.get("id", "")
+                status = order.get("status", "")
+                for pid, pos in list(_active_positions.items()):
+                    if pos.get("broker_order_id") == oid and pos.get("state") == "SUBMITTED":
+                        if status in ("filled", "partially_filled"):
+                            await handle_fill({
+                                "order": {"id": oid},
+                                "qty":   str(order.get("filled_qty", 0)),
+                                "price": str(order.get("filled_avg_price", "0")),
+                                "event": "fill" if status == "filled" else "partial_fill",
+                            }, executor)
+                        elif status in ("canceled", "expired", "rejected"):
+                            await _handle_order_terminal(oid, status, executor)
         except asyncio.CancelledError:
             return
         except Exception as exc:
@@ -1629,7 +1435,7 @@ async def _poll_orders_fallback(client: httpx.AsyncClient) -> None:
         await asyncio.sleep(5)
 
 
-async def _periodic_reconciliation(client: httpx.AsyncClient) -> None:
+async def _periodic_reconciliation(executor: Executor) -> None:
     """REST reconciliation every 30 s for all active positions.
 
     Runs alongside the WebSocket trade-update stream throughout the session.
@@ -1645,7 +1451,7 @@ async def _periodic_reconciliation(client: httpx.AsyncClient) -> None:
             ]
             for pid in active_pids:
                 try:
-                    await reconcile_position(pid, client)
+                    await reconcile_position(pid, executor)
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
@@ -1660,7 +1466,7 @@ async def _periodic_reconciliation(client: httpx.AsyncClient) -> None:
 # EOD liquidation  (F5: uses actual session close from calendar)
 # ---------------------------------------------------------------------------
 
-async def eod_liquidation(session_id: str, client: httpx.AsyncClient) -> None:
+async def eod_liquidation(session_id: str, executor: Executor) -> None:
     """Cancel outstanding entries; market-close all strategy-owned positions.
 
     Always queries the DB for position state — never relies on process-local
@@ -1691,8 +1497,8 @@ async def eod_liquidation(session_id: str, client: httpx.AsyncClient) -> None:
             bid = p.get("broker_order_id")
             if bid:
                 try:
-                    r = await client.delete(f"{PAPER_BASE}/v2/orders/{bid}")
-                    logger.info("eod_cancel_entry symbol=%s status=%d", sym, r.status_code)
+                    await executor.cancel_order(bid)
+                    logger.info("eod_cancel_entry symbol=%s", sym)
                 except Exception as exc:
                     logger.warning("eod_cancel_failed symbol=%s err=%s", sym, exc)
 
@@ -1704,17 +1510,17 @@ async def eod_liquidation(session_id: str, client: httpx.AsyncClient) -> None:
                 broker_id = p.get("broker_order_id")
                 if broker_id:
                     try:
-                        r = await client.get(f"{PAPER_BASE}/v2/orders/{broker_id}")
-                        order = r.json()
-                        qty = int(float(order.get("filled_qty", 0) or 0))
+                        os = await executor.get_order_state_by_broker_id(broker_id)
+                        if os:
+                            qty = os.filled_qty
                     except Exception:
                         pass
             if not qty or qty <= 0:
                 # Last resort: query actual broker position (only ORB-owned symbols)
                 try:
-                    pr = await client.get(f"{PAPER_BASE}/v2/positions/{sym}")
-                    if pr.status_code == 200:
-                        qty = int(float(pr.json().get("qty", 0) or 0))
+                    held = await executor.get_symbol_holding(sym)
+                    if held is not None:
+                        qty = held
                 except Exception:
                     pass
             if not qty or qty <= 0:
@@ -1722,23 +1528,20 @@ async def eod_liquidation(session_id: str, client: httpx.AsyncClient) -> None:
                 continue
 
             # Cancel existing stop — verify terminal before proceeding.
-            # 300ms sleep is NOT sufficient confirmation. Poll until confirmed.
             stop_oid = p.get("stop_order_id")
             if stop_oid:
                 try:
-                    await client.delete(f"{PAPER_BASE}/v2/orders/{stop_oid}")
+                    await executor.cancel_order(stop_oid)
                     # Poll until stop is terminal (up to 5 attempts × 1s)
                     for _ in range(5):
                         await asyncio.sleep(1)
-                        sr = await client.get(f"{PAPER_BASE}/v2/orders/{stop_oid}")
-                        if sr.status_code == 200:
-                            st = sr.json().get("status", "")
-                            if st in ("canceled", "expired", "rejected", "filled"):
+                        st_os = await executor.get_order_state_by_broker_id(stop_oid)
+                        if st_os is None or st_os.status in ("canceled", "expired", "rejected", "filled"):
+                            if st_os and st_os.status == "filled":
                                 # Stop filled before cancel landed — reconcile
-                                if st == "filled":
-                                    asyncio.create_task(reconcile_position(position_id, client))
-                                    qty = 0  # stop fill closed the position
-                                break
+                                asyncio.create_task(reconcile_position(position_id, executor))
+                                qty = 0
+                            break
                 except Exception as exc:
                     logger.warning("eod_stop_cancel_failed symbol=%s err=%s", sym, exc)
 
@@ -1762,15 +1565,7 @@ async def eod_liquidation(session_id: str, client: httpx.AsyncClient) -> None:
                         text("UPDATE orb_positions SET state='EXITING' WHERE id=:pid AND state NOT IN ('EXITING','CLOSED')"),
                         {"pid": position_id},
                     )
-                r = await client.post(f"{PAPER_BASE}/v2/orders", json={
-                    "symbol": sym, "qty": str(qty), "side": "sell",
-                    "type": "market", "time_in_force": "day",
-                    "client_order_id": exit_id,
-                })
-                if r.status_code == 422:
-                    logger.info("eod_exit_already_submitted symbol=%s", sym)
-                else:
-                    r.raise_for_status()
+                await executor.submit_exit(ExitIntent(symbol=sym, quantity=qty, client_order_id=exit_id))
                 if position_id in _active_positions:
                     _active_positions[position_id]["state"] = "EXITING"
                 logger.info("eod_exit_submitted symbol=%s qty=%d", sym, qty)
@@ -1784,11 +1579,11 @@ async def eod_liquidation(session_id: str, client: httpx.AsyncClient) -> None:
 # Broker reconciliation (called on restart to sync DB with live broker state)
 # ---------------------------------------------------------------------------
 
-async def _reconcile_broker_state(client: httpx.AsyncClient, session_id: str) -> None:
+async def _reconcile_broker_state(executor: Executor, session_id: str) -> None:
     """On container restart, reconcile each active position against the broker.
 
-    For every orb_position not yet closed/canceled/rejected, fetch the entry order
-    from Alpaca.  If it filled (fully or partially), trigger handle_fill() to ensure
+    For every orb_position not yet closed/canceled/rejected, fetch the entry order.
+    If it filled (fully or partially), trigger handle_fill() to ensure
     the stop-market is submitted.  This guarantees protection is not lost across restarts.
     """
     async with _sessions() as db:
@@ -1805,23 +1600,17 @@ async def _reconcile_broker_state(client: httpx.AsyncClient, session_id: str) ->
         if not bid:
             continue
         try:
-            r = await client.get(f"{PAPER_BASE}/v2/orders/{bid}")
-            if r.status_code == 404:
+            os = await executor.get_order_state_by_broker_id(bid)
+            if os is None:
                 continue
-            r.raise_for_status()
-            order      = r.json()
-            status     = order.get("status", "")
-            filled_qty = int(float(order.get("filled_qty", 0) or 0))
-            avg_price  = order.get("filled_avg_price") or "0"
-
-            if status in ("filled", "partially_filled") and filled_qty > 0 and float(avg_price) > 0:
+            if os.status in ("filled", "partially_filled") and os.filled_qty > 0 and os.avg_price:
                 await handle_fill({
                     "order": {"id": bid},
-                    "qty":   str(filled_qty),
-                    "price": avg_price,
-                }, client)
-            elif status in ("canceled", "expired", "rejected"):
-                await _handle_order_terminal(bid, status, client)
+                    "qty":   str(os.filled_qty),
+                    "price": str(os.avg_price),
+                }, executor)
+            elif os.status in ("canceled", "expired", "rejected"):
+                await _handle_order_terminal(bid, os.status, executor)
         except Exception as exc:
             logger.warning("reconcile_failed symbol=%s err=%s", p["symbol"], exc)
 
@@ -1888,8 +1677,16 @@ async def _fetch_intel_tiers_at_freeze(candidates: list[dict], cand_snap_id: str
         return {}
 
 
-async def run_session(session_date: date) -> None:  # noqa: C901 (complexity OK for orchestrator)
-    """Run one full trading session for ALT-ORB-01."""
+async def run_session(  # noqa: C901 (complexity OK for orchestrator)
+    session_date: date,
+    executor: "Executor | None" = None,
+) -> None:
+    """Run one full trading session for ALT-ORB-01.
+
+    executor: inject an Executor for testing (SimulatedExecutor).
+              Defaults to AlpacaExecutor() when None.
+    """
+    from app.execution.alpaca import AlpacaExecutor
     global _session_entries, _active_positions, _or_data, _candidates
     global _session_id, _new_entries_open, _resolved_feed
     global _intel_consumer, _intel_tier, _intel_fetch_time
@@ -1916,22 +1713,28 @@ async def run_session(session_date: date) -> None:  # noqa: C901 (complexity OK 
     _cand_snap_id      = None
     _cand_digest       = None
 
-    logger.info("orb_session_start date=%s feed=%s intel_mode=%s",
-                session_date, _resolved_feed,
-                _intel_consumer._mode if _intel_consumer else "disabled")
+    _created_executor = executor is None
+    if _created_executor:
+        executor = AlpacaExecutor()
 
-    async with _alpaca_client() as client:
+    logger.info("orb_session_start date=%s feed=%s intel_mode=%s executor=%s",
+                session_date, _resolved_feed,
+                _intel_consumer._mode if _intel_consumer else "disabled",
+                type(executor).__name__)
+
+    async with executor if _created_executor else _nullctx(executor):
         # F5: use exchange calendar — skip if market closed (holiday/weekend)
-        schedule = await _get_session_schedule(session_date, client)
+        schedule = await executor.get_session_schedule(session_date)
         if schedule is None:
             logger.info("market_closed date=%s — skipping session", session_date)
             return
-        market_open, session_close = schedule
+        market_open  = schedule.open_utc
+        session_close = schedule.close_utc
 
         # Verify account identity
-        account = await _get_account(client)
+        account = await executor.get_account()
         expected = settings.ALTOGUARDA_PAPER_ACCOUNT_ID
-        if account.get("id") != expected and account.get("account_number") != expected:
+        if account.id != expected and account.account_number != expected:
             logger.error("ACCOUNT_IDENTITY_MISMATCH expected=%s got=%s",
                          expected[:8], str(account.get("id", ""))[:8])
             return
@@ -2026,14 +1829,14 @@ async def run_session(session_date: date) -> None:  # noqa: C901 (complexity OK 
                     if tier == "doubtful":
                         logger.info("intel_gate_blocked sym=%s tier=doubtful — skipping (restart)", event.symbol)
                         return
-                account_now = await _get_account(client)
+                account_now = await executor.get_account()
                 await process_breakout_signal(
                     _session_id, cand,
                     trigger_price=event.trigger_price,
                     trigger_time=event.trigger_time,
                     observed_at=event.observed_at,
                     account=account_now,
-                    client=client,
+                    executor=executor,
                     session_close=session_close,
                     finalized_at=finalized_at,
                 )
@@ -2070,16 +1873,16 @@ async def run_session(session_date: date) -> None:  # noqa: C901 (complexity OK 
                     logger.warning("restart_stream_failed err=%s — no live breakout detection", exc)
 
             # Reconcile broker state before resuming (ensures stops are placed)
-            await _reconcile_broker_state(client, existing_sid)
+            await _reconcile_broker_state(executor, existing_sid)
         else:
             # PRE-MARKET: build universe, fetch OR baseline
-            universe = await build_universe(session_date, client, feed=_resolved_feed)
+            universe = await build_universe(session_date, executor, feed=_resolved_feed)
             if not universe:
                 logger.warning("EMPTY_UNIVERSE session=%s", session_date)
                 return
 
             symbols = [u["symbol"] for u in universe]
-            baseline = await fetch_or_baseline(symbols, session_date, client, feed=_resolved_feed)
+            baseline = await fetch_or_baseline(symbols, session_date, executor, feed=_resolved_feed)
             symbols_with_baseline = [s for s in symbols if s in baseline]
             logger.info("universe=%d symbols_with_baseline=%d", len(symbols), len(symbols_with_baseline))
 
@@ -2114,14 +1917,14 @@ async def run_session(session_date: date) -> None:  # noqa: C901 (complexity OK 
                     if tier == "doubtful":
                         logger.info("intel_gate_blocked sym=%s tier=doubtful — skipping", event.symbol)
                         return
-                account_now = await _get_account(client)
+                account_now = await executor.get_account()
                 await process_breakout_signal(
                     _session_id, cand,
                     trigger_price=event.trigger_price,
                     trigger_time=event.trigger_time,
                     observed_at=event.observed_at,
                     account=account_now,
-                    client=client,
+                    executor=executor,
                     session_close=session_close,
                     finalized_at=finalized_at,
                 )
@@ -2233,10 +2036,10 @@ async def run_session(session_date: date) -> None:  # noqa: C901 (complexity OK 
 
         # Start trade-update listener and periodic REST reconciliation alongside stream
         trade_task = asyncio.create_task(
-            _listen_trade_updates(client), name="orb-trade-updates",
+            _listen_trade_updates(executor), name="orb-trade-updates",
         )
         recon_task = asyncio.create_task(
-            _periodic_reconciliation(client), name="orb-periodic-recon",
+            _periodic_reconciliation(executor), name="orb-periodic-recon",
         )
 
         entry_cutoff  = session_close - timedelta(minutes=30)
@@ -2249,23 +2052,23 @@ async def run_session(session_date: date) -> None:  # noqa: C901 (complexity OK 
 
         # EOD liquidation
         await _wait_until(eod_liq_start)
-        await eod_liquidation(_session_id, client)
+        await eod_liquidation(_session_id, executor)
 
         # Wait for session close + 5 min reconciliation
         await _wait_until(session_close + timedelta(minutes=5))
 
         # Final reconcile
         try:
-            r = await client.get(f"{PAPER_BASE}/v2/positions")
-            r.raise_for_status()
             strategy_syms = {
                 pos["symbol"] for pos in _active_positions.values()
                 if pos.get("state") not in ("CLOSED", "CANCELED", "REJECTED")
             }
-            for p in r.json():
-                if p.get("symbol") in strategy_syms:
-                    logger.error("RESIDUAL_POSITION_AFTER_CLOSE symbol=%s qty=%s",
-                                 p["symbol"], p.get("qty"))
+            if strategy_syms:
+                all_positions = await executor.get_all_positions()
+                for p in all_positions:
+                    if p.get("symbol") in strategy_syms:
+                        logger.error("RESIDUAL_POSITION_AFTER_CLOSE symbol=%s qty=%s",
+                                     p["symbol"], p.get("qty"))
         except Exception as exc:
             logger.warning("post_session_reconcile_error err=%s", exc)
 
@@ -2299,6 +2102,7 @@ async def run_session(session_date: date) -> None:  # noqa: C901 (complexity OK 
 
 async def main() -> None:
     """Main loop — runs every trading day, driven by Alpaca exchange calendar."""
+    from app.execution.alpaca import AlpacaExecutor
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
@@ -2312,14 +2116,16 @@ async def main() -> None:
                 alt_orb.ID, alt_orb.VERSION,
                 settings.ALTOGUARDA_PAPER_MARKET_DATA_FEED)
 
-    async with _alpaca_client() as probe:
+    # Separate lightweight executor for calendar/scheduling only.
+    # run_session() creates its own executor per session.
+    async with AlpacaExecutor() as probe:
         while True:
             now_et = datetime.now(ET)
             today  = now_et.date()
 
             # F5: use Alpaca calendar instead of hardcoded weekday check
             try:
-                schedule = await _get_session_schedule(today, probe)
+                schedule = await probe.get_session_schedule(today)
             except Exception as exc:
                 logger.warning("calendar_fetch_error err=%s — retrying in 60s", exc)
                 await asyncio.sleep(60)
@@ -2328,7 +2134,7 @@ async def main() -> None:
             if schedule is None:
                 # Market closed today; wait until next open
                 try:
-                    next_open = await _next_market_open(probe)
+                    next_open = await probe.get_next_market_open(datetime.now(UTC))
                 except Exception:
                     next_open = _et(today + timedelta(days=1), time(8, 0))
                 wait_secs = max((next_open - datetime.now(UTC)).total_seconds() - 3600, 60)
@@ -2336,12 +2142,13 @@ async def main() -> None:
                 await asyncio.sleep(wait_secs)
                 continue
 
-            market_open, market_close = schedule
+            market_open  = schedule.open_utc
+            market_close = schedule.close_utc
 
             # If past close (+ 10 min buffer), skip to next day
             if datetime.now(UTC) >= market_close + timedelta(minutes=10):
                 try:
-                    next_open = await _next_market_open(probe)
+                    next_open = await probe.get_next_market_open(datetime.now(UTC))
                 except Exception:
                     next_open = _et(today + timedelta(days=1), time(8, 0))
                 wait_secs = max((next_open - datetime.now(UTC)).total_seconds() - 3600, 60)
@@ -2364,7 +2171,7 @@ async def main() -> None:
 
             # After session complete, sleep until next day's pre-market
             try:
-                next_open = await _next_market_open(probe)
+                next_open = await probe.get_next_market_open(datetime.now(UTC))
                 wait_secs = max((next_open - datetime.now(UTC)).total_seconds() - 3600, 60)
             except Exception:
                 wait_secs = 3600
