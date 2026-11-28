@@ -90,6 +90,9 @@ jobs:
   attest:
     needs: qualify
     runs-on: ubuntu-24.04
+    # Attestation requires a public repo or GitHub org plan.
+    # Skip gracefully on private user-owned repos — image is already published.
+    if: ${{ !github.event.repository.private }}
     permissions:
       contents: read
       id-token: write
