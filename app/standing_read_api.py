@@ -1,8 +1,11 @@
-"""Minimal local listener. No command routers, worker startup or desk credentials."""
+"""Minimal local listener — read-only service with intelligence export.
 
+No command routers, worker startup or desk credentials.
+"""
 from fastapi import FastAPI
 
-from app.routers import paper_backend
+from app.routers import paper_backend, intelligence_export
 
-app = FastAPI(title="ALT-MOM-01 Paper reads", version="0.27.0")
+app = FastAPI(title="ALT Paper reads + Intelligence Export", version="0.28.0")
 app.include_router(paper_backend.router, prefix="/api/v1")
+app.include_router(intelligence_export.router)

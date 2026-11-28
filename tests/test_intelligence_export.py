@@ -6,7 +6,7 @@ def test_snap_id_deterministic():
     a = _snap_id("SESSION", "session-123", "2026-01-15")
     b = _snap_id("SESSION", "session-123", "2026-01-15")
     assert a == b
-    assert len(a) == 32
+    assert len(a) == 64  # full SHA-256 hex (corrected from truncated 32-char version)
 
 
 def test_snap_id_different_inputs():

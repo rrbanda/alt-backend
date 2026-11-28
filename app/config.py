@@ -133,6 +133,13 @@ class Settings(BaseSettings):
     ALTOGUARDA_LIVE_EXECUTION_ENABLED: bool = False     # never true from this release
     ALTOGUARDA_LIVE_AUTONOMOUS_APPROVED: bool = False   # separate Live authorization (future)
 
+    # --- alt-agi intelligence consumer configuration ---
+    ALT_AGI_API_URL: str = ""             # e.g. http://alt-agi:8090; empty = disabled
+    ALT_AGI_API_TOKEN: str = ""           # bearer token for alt-agi API
+    ALT_AGI_CONSUMER_MODE: str = "disabled"  # "disabled" or "shadow" only in this phase
+    ALT_AGI_REQUEST_TIMEOUT_SECONDS: float = 5.0
+    ALT_AGI_CACHE_MAX_SECONDS: int = 300
+
     # --- CONFIG.md parameters (exact fractions, do not alter units) ---
     AUTOPILOT_DRIFT_THRESHOLD_PCT: Decimal = Decimal("5.0")  # percentage points, not fraction
 
