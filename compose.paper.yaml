@@ -140,12 +140,15 @@ networks:
     internal: true
   paper-egress:
     external: true
-    name: ${PAPER_EGRESS_NETWORK:?create with: podman network create alpaca-egress}
+    name: ${PAPER_EGRESS_NETWORK:?set PAPER_EGRESS_NETWORK — run podman network create alpaca-egress first}
 
 volumes:
+  # Podman/Docker manages this volume automatically.
+  # For an existing commissioned DB, manually mount the existing volume
+  # by using: podman volume create --driver local altoguarda-paper-data
+  # and then podman-compose will reuse it.
   data:
-    external: ${DATA_VOLUME_EXTERNAL:-false}
-    name: ${DATA_VOLUME:-altoguarda-paper-data}
+    name: altoguarda-paper-data
   pg-socket: {}
 
 secrets:

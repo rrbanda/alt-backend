@@ -36,85 +36,76 @@ def _read_secret(name: str) -> str:
 async def _setup_roles(engine, roles: list[tuple[str, str]]) -> None:
     """Create or update application roles, then apply grants.
 
-    Uses PostgreSQL quote_literal() so passwords are safely quoted
-    even if they contain special characters. No string formatting of
-    password values in Python code.
+    Uses SELECT quote_literal() to get a properly single-quoted password
+    string that can be safely embedded in DDL statements. PostgreSQL DDL
+    does not support parameterized placeholders ($1 etc.) so we use
+    quote_literal() as the escaping mechanism instead.
     """
     async with engine.begin() as conn:
         for role, password in roles:
-            # quote_literal() returns the value properly escaped for SQL
-            quoted = (await conn.execute(
+            # quote_literal() returns the value already wrapped in single quotes,
+            # e.g. quote_literal("abc") → 'abc'   quote_literal("it's") → 'it''s'
+            # We embed this directly in DDL so the password is correctly quoted.
+            quoted_pw = (await conn.execute(
                 text("SELECT quote_literal(:pw)"), {"pw": password}
             )).scalar_one()
 
-            await conn.execute(text(f"""
-                DO $$ BEGIN
-                    IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname='{role}') THEN
-                        EXECUTE 'CREATE ROLE {role} LOGIN NOINHERIT '
-                            || 'NOSUPERUSER NOCREATEDB NOCREATEROLE '
-                            || 'NOREPLICATION NOBYPASSRLS PASSWORD '
-                            || {quoted};
-                        RAISE NOTICE 'Created role: {role}';
-                    ELSE
-                        EXECUTE 'ALTER ROLE {role} PASSWORD ' || {quoted};
-                        RAISE NOTICE 'Updated password: {role}';
-                    END IF;
-                END $$
-            """))
+            exists = (await conn.execute(
+                text("SELECT EXISTS(SELECT 1 FROM pg_roles WHERE rolname=:r)"),
+                {"r": role}
+            )).scalar_one()
 
-        # Grants — idempotent
-        await conn.execute(text("""
-            GRANT USAGE ON SCHEMA public
-                TO alt_paper_executor, alt_paper_reader, alt_paper_control;
+            if not exists:
+                await conn.execute(text(
+                    f"CREATE ROLE {role} LOGIN NOINHERIT "
+                    f"NOSUPERUSER NOCREATEDB NOCREATEROLE "
+                    f"NOREPLICATION NOBYPASSRLS PASSWORD {quoted_pw}"
+                ))
+                log.info("Created role: %s", role)
+            else:
+                await conn.execute(text(
+                    f"ALTER ROLE {role} PASSWORD {quoted_pw}"
+                ))
+                log.info("Updated password: %s", role)
 
-            -- Reader: read-only on all public tables
-            GRANT SELECT ON ALL TABLES IN SCHEMA public TO alt_paper_reader;
-
-            -- Executor: full access to ORB tables
-            GRANT SELECT, INSERT, UPDATE ON
-                public.orb_sessions,
-                public.orb_universe,
-                public.orb_volume_baseline,
-                public.orb_opening_ranges,
-                public.orb_signals,
-                public.orb_positions,
-                public.orb_reservations,
-                public.orb_commands
-                TO alt_paper_executor;
-
-            GRANT USAGE ON SEQUENCE
-                public.orb_universe_id_seq,
-                public.orb_volume_baseline_id_seq
-                TO alt_paper_executor;
-
-            -- Intelligence attribution table (migration 0067)
-            GRANT SELECT, INSERT, UPDATE ON public.orb_decision_attribution
-                TO alt_paper_executor;
-            GRANT SELECT ON public.orb_decision_attribution TO alt_paper_reader;
-        """))
+        # Grants — asyncpg requires one statement per execute() call
+        grants = [
+            "GRANT USAGE ON SCHEMA public TO alt_paper_executor, alt_paper_reader, alt_paper_control",
+            "GRANT SELECT ON ALL TABLES IN SCHEMA public TO alt_paper_reader",
+            "GRANT SELECT, INSERT, UPDATE ON public.orb_sessions, public.orb_universe, public.orb_volume_baseline, public.orb_opening_ranges, public.orb_signals, public.orb_positions, public.orb_reservations, public.orb_commands TO alt_paper_executor",
+            "GRANT USAGE ON SEQUENCE public.orb_universe_id_seq, public.orb_volume_baseline_id_seq TO alt_paper_executor",
+            "GRANT SELECT, INSERT, UPDATE ON public.orb_decision_attribution TO alt_paper_executor",
+            "GRANT SELECT ON public.orb_decision_attribution TO alt_paper_reader",
+        ]
+        for grant in grants:
+            await conn.execute(text(grant))
 
     log.info("DB roles and grants applied")
 
 
 async def main() -> None:
-    # 1. Run alembic migrations
+    # 1. Run alembic migrations — pass DATABASE_URL explicitly so alembic
+    #    can connect as the postgres superuser, not the app role.
+    db_admin = _read_secret("db_admin")
+    db_host = os.environ.get("POSTGRES_HOST", "db")
+    db_name = os.environ.get("POSTGRES_DB", "observer")
+    db_url = f"postgresql+asyncpg://postgres:{db_admin}@{db_host}/{db_name}"
+
     log.info("Running alembic upgrade head …")
+    env = {**os.environ, "DATABASE_URL": db_url}
     result = subprocess.run(
         ["alembic", "upgrade", "head"],
         capture_output=False,
+        env=env,
     )
     if result.returncode != 0:
         raise SystemExit(f"MIGRATION_FAILED exit_code={result.returncode}")
     log.info("Migrations complete")
 
-    # 2. Read credentials
-    db_admin = _read_secret("db_admin")
+    # 2. Read credentials (db_admin already read above for alembic URL)
     executor_pass = _read_secret("executor_db")
     reader_pass = _read_secret("read_db")
-
-    db_host = os.environ.get("POSTGRES_HOST", "db")
-    db_name = os.environ.get("POSTGRES_DB", "observer")
-    url = f"postgresql+asyncpg://postgres:{db_admin}@{db_host}/{db_name}"
+    url = db_url  # reuse the same URL built above
 
     engine = create_async_engine(url, pool_size=1, pool_pre_ping=True)
     try:
