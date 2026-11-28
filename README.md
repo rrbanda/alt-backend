@@ -133,7 +133,7 @@ podman-compose -f compose.paper.yaml up -d
 ```
 
 **What happens automatically on startup:**
-- `setup-db` runs alembic migrations through `0067_intelligence_attribution`
+- `setup-db` runs alembic migrations through `0068_intelligence_gate`
 - `setup-db` creates all application DB roles and applies table grants
 - `setup-db` exits cleanly
 - `api` and `orb-worker` start, connecting to the now-ready database

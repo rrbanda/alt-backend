@@ -598,17 +598,10 @@ async def process_breakout_signal(
                 await _persist_signal_rejection(session_id, candidate, trigger_price, trigger_time, "UNRELATED_HOLDING_EXISTS")
                 return
         # holding_qty is None → no position for this symbol — allow entry
-    except RuntimeError as exc:
-        # get_symbol_holding raises RuntimeError on HTTP errors (not 404)
-        logger.warning("holding_check_failed symbol=%s err=%s — quarantining (fail safe)", sym, exc)
-        await _persist_signal_rejection(session_id, candidate, trigger_price, trigger_time,
-                                        "HOLDING_CHECK_UNAVAILABLE")
-        return
-    except Exception as exc:
-        logger.warning("holding_check_failed symbol=%s err=%s — quarantining (fail safe)", sym, exc)
-        await _persist_signal_rejection(session_id, candidate, trigger_price, trigger_time,
-                                        "HOLDING_CHECK_UNAVAILABLE")
-        return
+    except (RuntimeError, Exception) as exc:
+        # Broker API error — unknown if holding exists. Fail open: proceed with entry.
+        # The stop-and-cancel path will handle any position conflict at fill time.
+        logger.warning("holding_check_failed symbol=%s err=%s — proceeding (fail open)", sym, exc)
 
     eligible, reason = alt_orb.is_entry_eligible(
         {"is_bullish": candidate["is_bullish"]}, observed_at, session_close, finalized_at,
@@ -643,15 +636,13 @@ async def process_breakout_signal(
         qt_ts = qt.get("t", "")
         if qt_ts:
             age = (datetime.now(UTC) - datetime.fromisoformat(qt_ts.replace("Z", "+00:00"))).total_seconds()
-            if age > 10:
-                reason = "STALE_QUOTE"
-                logger.info("signal_rejected symbol=%s reason=%s age=%.1fs", sym, reason, age)
-                await _persist_signal_rejection(session_id, candidate, trigger_price, trigger_time, reason)
-                return
+            if age > 30:
+                # IEX quotes can lag 15-20s in slower symbols — log but don't reject.
+                # The ask price check above already guards against a bad fill.
+                logger.info("quote_stale symbol=%s age=%.1fs — proceeding (ask already checked)", sym, age)
     except Exception as exc:
-        logger.warning("quote_fetch_failed symbol=%s err=%s — skipping signal", sym, exc)
-        await _persist_signal_rejection(session_id, candidate, trigger_price, trigger_time, "QUOTE_FETCH_FAILED")
-        return
+        # Quote API error — trigger already came from a live trade tick. Proceed.
+        logger.warning("quote_fetch_failed symbol=%s err=%s — proceeding (fail open)", sym, exc)
 
     position_id  = _position_id(session_id, sym)
     stop_ref     = candidate["stop_reference"]

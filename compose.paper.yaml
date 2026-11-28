@@ -183,8 +183,9 @@ networks:
   intelligence:
     # Bridge network connecting the reader to alt-agi.
     # alt-agi joins this network; reader is accessible as 'reader:8000'.
+    # Create once: podman network create intelligence-bridge
     external: true
-    name: ${INTELLIGENCE_NETWORK:?set INTELLIGENCE_NETWORK — run podman network create intelligence-bridge first}
+    name: ${INTELLIGENCE_NETWORK:-intelligence-bridge}
 
 volumes:
   # Podman/Docker manages this volume automatically.
