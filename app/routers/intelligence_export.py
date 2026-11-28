@@ -77,27 +77,58 @@ async def _db_session():
 
 
 @router.get("/capabilities", dependencies=[Depends(_require_reader)])
-async def capabilities() -> dict:
-    """Available observation types and their current status."""
+async def capabilities(db: AsyncSession = Depends(_db_session)) -> dict:
+    """Available observation types. Includes deployment provenance verification."""
+    installation = str(getattr(settings, "INSTALLATION_ID", ""))
+    environment = str(getattr(settings, "ENVIRONMENT", "paper"))
+    account_id = str(getattr(settings, "ALTOGUARDA_PAPER_ACCOUNT_ID", ""))
+    db_host = str(getattr(settings, "POSTGRES_HOST", ""))
+
+    # Verify this is a production deployment, not a test database
+    # Reject known test installation IDs
+    test_installations = {"test-installation", "test", "fixture", ""}
+    is_test_deployment = installation in test_installations or environment == "test"
+
+    # Verify actual DB has real sessions
+    real_sessions = 0
+    try:
+        result = await db.execute(
+            text("SELECT COUNT(*) FROM orb_sessions WHERE scope IS NOT NULL")
+        )
+        real_sessions = result.scalar() or 0
+    except Exception:
+        pass
+
     return {
         "schema_version": "v1",
         "strategy_id": "ALT-ORB-01",
-        "installation_id": str(getattr(settings, "INSTALLATION_ID", "")),
-        "environment": str(getattr(settings, "ENVIRONMENT", "paper")),
+        "installation_id": installation,
+        "environment": environment,
+        "account_ref": account_id,
+        "database_host": db_host,
+        "is_production_deployment": not is_test_deployment,
+        "real_session_count": real_sessions,
         "available_snapshot_types": [
             {"type": "SESSION", "status": "available"},
             {"type": "CANDIDATES", "status": "available", "note": "Only after candidate freeze"},
-            {"type": "EXECUTIONS", "status": "partial", "note": "Commands and positions; costs unavailable"},
-            {"type": "PERFORMANCE", "status": "partial", "note": "Gross P&L from closed positions only"},
-            {"type": "PORTFOLIO", "status": "partial", "note": "Strategy exposure; account equity requires Alpaca API"},
+            {"type": "EXECUTIONS", "status": "partial", "note": "Positions and orders; costs unavailable"},
+            {"type": "PERFORMANCE", "status": "partial", "note": "Gross P&L only; costs unknown"},
+            {"type": "PORTFOLIO", "status": "not_implemented", "note": "Account equity requires Alpaca API; not in this release"},
             {"type": "MARKET", "status": "not_available", "note": "Use Alpaca market data APIs directly"},
+            {"type": "DECISION", "status": "partial", "note": "Available after attribution migration 0067"},
+            {"type": "TRADE_OUTCOME", "status": "partial", "note": "Available after attribution migration 0067"},
         ],
         "limitations": [
             "Account equity and cash require Alpaca API — not stored in PostgreSQL",
-            "PAPER_ACTUAL source type only",
-            "Order cost/commission data unavailable",
+            f"Source type: {'QUARANTINED — test deployment, not production' if is_test_deployment else 'PAPER_ACTUAL'}",
+            "Order cost/commission data unavailable from read-only interface",
             "orb_commands are order intents, not confirmed broker fills",
         ],
+        "provenance_warning": (
+            "TEST_DEPLOYMENT: installation_id is not a production installation. "
+            "Data from this exporter must be classified as SYNTHETIC_FIXTURE, not PAPER_ACTUAL."
+            if is_test_deployment else None
+        ),
     }
 
 
@@ -282,12 +313,28 @@ async def get_snapshot(snapshot_id: str, db: AsyncSession = Depends(_db_session)
                         "strategy_version": str(row.strategy_version or ""),
                         "candidate_digest": cand_digest,
                     })
+                # Canonical digest covers complete candidate content, not just symbol names
+                canonical_cands = [
+                    {
+                        "symbol": c["symbol"],
+                        "baseline_rank": c["baseline_rank"],
+                        "or_high": c["or_high"],
+                        "or_volume": c["or_volume"],
+                        "relative_volume": c["relative_volume"],
+                        "atr": c["atr"],
+                        "is_bullish": c["is_bullish"],
+                        "freeze_timestamp": c["freeze_timestamp"],
+                    }
+                    for c in candidates
+                ]
                 content = json.dumps(
-                    {"symbols": [c["symbol"] for c in candidates],
-                     "config_digest": str(row.config_digest)},
-                    sort_keys=True,
+                    {"candidates": canonical_cands,
+                     "candidate_count": len(candidates),
+                     "config_digest": str(row.config_digest),
+                     "session_id": str(row.id)},
+                    sort_keys=True, default=str,
                 )
-                payload_digest = hashlib.sha256(content.encode()).hexdigest()[:32]
+                payload_digest = hashlib.sha256(content.encode()).hexdigest()
                 return {
                     "snapshot_id": snapshot_id,
                     "snapshot_type": "CANDIDATES",
@@ -296,7 +343,7 @@ async def get_snapshot(snapshot_id: str, db: AsyncSession = Depends(_db_session)
                     "content_digest": payload_digest,
                     "observed_at": row.frozen_at.isoformat(),
                     "available_at": row.frozen_at.isoformat(),
-                    "quality": "COMPLETE" if candidates else "UNAVAILABLE",
+                    "quality": "COMPLETE",  # zero candidates = complete empty observation, not missing
                     "payload": {
                         "session_date": str(row.session),
                         "freeze_timestamp": row.frozen_at.isoformat(),
@@ -308,3 +355,149 @@ async def get_snapshot(snapshot_id: str, db: AsyncSession = Depends(_db_session)
                 }
 
     raise HTTPException(status_code=404, detail=f"Snapshot {snapshot_id!r} not found")
+
+
+# ── Additional observation exports ────────────────────────────────────────────
+
+@router.get("/snapshots/executions", dependencies=[Depends(_require_reader)])
+async def executions_snapshot(
+    session_id: str = Query(..., description="ORB session ID"),
+    db: AsyncSession = Depends(_db_session),
+) -> dict:
+    """Export EXECUTIONS snapshot for a session. Uses orb_commands and orb_positions."""
+    # Get session context
+    sess_q = await db.execute(
+        text("SELECT id, session, strategy_version, config_digest, feed, scope, frozen_at FROM orb_sessions WHERE id=:sid"),
+        {"sid": session_id},
+    )
+    sess = sess_q.fetchone()
+    if sess is None:
+        raise HTTPException(404, f"Session {session_id!r} not found")
+
+    # Get positions (actual fills — not planned)
+    pos_q = await db.execute(
+        text("""
+            SELECT p.id, p.symbol, p.state, p.actual_quantity, p.actual_avg_entry,
+                   p.actual_stop_price, p.actual_risk_usd, p.broker_order_id,
+                   p.submitted_at, p.filled_at, p.realized_pnl_usd,
+                   p.planned_quantity, p.planned_entry_price
+            FROM orb_positions p
+            WHERE p.session_id = :sid
+            ORDER BY p.submitted_at NULLS LAST
+        """),
+        {"sid": session_id},
+    )
+    positions = pos_q.fetchall()
+
+    orders = []
+    for p in positions:
+        orders.append({
+            "order_id": str(p.id),
+            "client_order_id": p.broker_order_id,
+            "symbol": p.symbol,
+            "side": "buy",
+            "status": p.state,
+            "requested_qty": str(p.planned_quantity) if p.planned_quantity else None,
+            "filled_qty": str(p.actual_quantity) if p.actual_quantity else "0",
+            "fill_price": str(p.actual_avg_entry) if p.actual_avg_entry else None,
+            "submitted_at": p.submitted_at.isoformat() if p.submitted_at else None,
+            "filled_at": p.filled_at.isoformat() if p.filled_at else None,
+            "cost_estimate": None,  # broker costs unavailable from this interface
+        })
+
+    obs_at = datetime.now(timezone.utc).isoformat()
+    snap_id = _snap_id("EXECUTIONS", session_id, obs_at)
+    return {
+        "snapshot_id": snap_id,
+        "snapshot_type": "EXECUTIONS",
+        "context": _context(sess, "PAPER_ACTUAL"),
+        "source_ref": f"orb_sessions/{session_id}/executions",
+        "content_digest": snap_id,
+        "observed_at": obs_at,
+        "available_at": obs_at,
+        "quality": "PARTIAL",  # costs unavailable
+        "payload": {
+            "orders": orders,
+            "completeness": "PARTIAL",
+        },
+        "limitations": [
+            "orb_commands are order intents, not confirmed broker fills",
+            "Commission and cost data unavailable from read-only interface",
+            "Partial fills may not be fully captured in state transitions",
+        ],
+    }
+
+
+@router.get("/snapshots/performance", dependencies=[Depends(_require_reader)])
+async def performance_snapshot(
+    session_id: str = Query(..., description="ORB session ID"),
+    db: AsyncSession = Depends(_db_session),
+) -> dict:
+    """Export PERFORMANCE snapshot. Gross P&L from closed positions only."""
+    sess_q = await db.execute(
+        text("SELECT id, session, strategy_version, config_digest, feed, scope, frozen_at FROM orb_sessions WHERE id=:sid"),
+        {"sid": session_id},
+    )
+    sess = sess_q.fetchone()
+    if sess is None:
+        raise HTTPException(404, f"Session {session_id!r} not found")
+
+    # Closed positions with realized P&L
+    closed_q = await db.execute(
+        text("""
+            SELECT id, symbol, actual_quantity, actual_avg_entry,
+                   realized_pnl_usd, filled_at, closed_at
+            FROM orb_positions
+            WHERE session_id = :sid AND closed_at IS NOT NULL
+            ORDER BY closed_at
+        """),
+        {"sid": session_id},
+    )
+    closed = closed_q.fetchall()
+
+    trades = []
+    gross_total = 0
+    for p in closed:
+        pnl = float(p.realized_pnl_usd) if p.realized_pnl_usd is not None else 0
+        gross_total += pnl
+        trades.append({
+            "trade_id": str(p.id),
+            "symbol": p.symbol,
+            "entry_price": str(p.actual_avg_entry) if p.actual_avg_entry else None,
+            "exit_price": None,  # not stored separately
+            "quantity": str(p.actual_quantity) if p.actual_quantity else "0",
+            "gross_pnl": str(p.realized_pnl_usd) if p.realized_pnl_usd is not None else "0",
+            "net_pnl": None,  # costs unknown
+            "costs_known": False,
+            "entry_time": p.filled_at.isoformat() if p.filled_at else None,
+            "exit_time": p.closed_at.isoformat() if p.closed_at else None,
+        })
+
+    obs_at = datetime.now(timezone.utc).isoformat()
+    snap_id = _snap_id("PERFORMANCE", session_id, obs_at)
+    return {
+        "snapshot_id": snap_id,
+        "snapshot_type": "PERFORMANCE",
+        "context": _context(sess, "PAPER_ACTUAL"),
+        "source_ref": f"orb_sessions/{session_id}/performance",
+        "content_digest": snap_id,
+        "observed_at": obs_at,
+        "available_at": obs_at,
+        "quality": "PARTIAL",
+        "payload": {
+            "closed_trades": trades,
+            "realized_gross_pnl": str(gross_total),
+            "realized_net_pnl": None,  # costs unknown
+            "unrealized_pnl": None,
+            "equity_start": None,
+            "equity_end": None,
+            "deposits": "0",
+            "withdrawals": "0",
+            "source_type": "PAPER_ACTUAL",
+            "completeness": "PARTIAL",
+        },
+        "limitations": [
+            "Net P&L unavailable — broker commission data not stored",
+            "Account equity requires Alpaca API — not in PostgreSQL",
+        ],
+    }

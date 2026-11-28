@@ -18,6 +18,7 @@ import hashlib
 import json
 import logging
 from datetime import datetime, timezone
+from decimal import Decimal
 from typing import Any
 
 import httpx
@@ -42,17 +43,18 @@ def _is_operational(record: dict) -> bool:
     if record.get("status") != "COMPLETE":
         return False
     ctx = record.get("context", {})
-    if ctx.get("source_type") == "SYNTHETIC_FIXTURE":
+    if ctx.get("source_type") in ("SYNTHETIC_FIXTURE", "QUARANTINED_FIXTURE"):
         return False
-    # Expiry check
+    # Expiry check — missing expiry is NOT treated as valid
     valid_until = record.get("valid_until")
-    if valid_until:
-        try:
-            vu = datetime.fromisoformat(str(valid_until).replace("Z", "+00:00"))
-            if vu < _now_utc():
-                return False
-        except (ValueError, TypeError):
+    if not valid_until:
+        return False
+    try:
+        vu = datetime.fromisoformat(str(valid_until).replace("Z", "+00:00"))
+        if vu < _now_utc():
             return False
+    except (ValueError, TypeError):
+        return False
     return True
 
 
@@ -87,7 +89,8 @@ class IntelligenceConsumer:
 
     async def _get(self, path: str, params: dict | None = None) -> Any:
         url = f"{self._base}{path}"
-        async with httpx.AsyncClient(timeout=5.0, follow_redirects=False) as client:
+        timeout = float(getattr(settings, "ALT_AGI_REQUEST_TIMEOUT_SECONDS", 5.0) or 5.0)
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
             resp = await client.get(url, headers=self._headers(), params=params or {})
             resp.raise_for_status()
             return resp.json()
@@ -101,15 +104,15 @@ class IntelligenceConsumer:
         """Retrieve applicable CandidateRanking for the given snapshot.
 
         Returns the ranking record dict or None if unavailable or expired.
-        Results are cached for CACHE_TTL_SECONDS to avoid repeated calls.
         """
         if not self.enabled:
             return None
 
+        cache_ttl = int(getattr(settings, "ALT_AGI_CACHE_MAX_SECONDS", 300) or 300)
         cache_key = f"ranking:{candidate_snapshot_id}"
         if cache_key in _cache:
             cached_at, cached_val = _cache[cache_key]
-            if (_now_utc() - cached_at).total_seconds() < _CACHE_TTL_SECONDS:
+            if (_now_utc() - cached_at).total_seconds() < cache_ttl:
                 return cached_val
 
         try:
@@ -129,10 +132,17 @@ class IntelligenceConsumer:
             if not _is_operational(item):
                 continue
             typed_out = item.get("typed_output", {})
+            if isinstance(typed_out, str):
+                try:
+                    typed_out = json.loads(typed_out)
+                except Exception:
+                    typed_out = {}
             if isinstance(typed_out, dict) and typed_out.get("candidate_snapshot_id") == candidate_snapshot_id:
                 _cache[cache_key] = (_now_utc(), item)
                 return item
 
+        # Do not cache negative results indefinitely — only for a short interval
+        # so we retry soon if intelligence becomes available
         _cache[cache_key] = (_now_utc(), None)
         return None
 
@@ -143,11 +153,18 @@ class IntelligenceConsumer:
         ranking_record: dict | None,
         session_date: str,
         config_digest: str,
+        allocation_inputs: dict | None = None,
     ) -> dict:
-        """Evaluate what an intelligence-aware decision WOULD be (shadow only).
+        """Evaluate shadow decision using actual orb_portfolio allocation math.
 
-        Returns attribution dict. Never modifies baseline_decision.
-        The actual trading decision remains the baseline_decision regardless.
+        The actual baseline_decision is NEVER modified.
+        The shadow decision uses the same allocation math but with a research
+        multiplier applied to risk_pct based on contextual rank.
+
+        research_policy: 'rank-aware-allocation-research-v0'
+          - top 50% of candidates: full risk budget (multiplier 1.0)
+          - bottom 50%: reduced risk budget (multiplier 0.5)
+        This is an EXPERIMENTAL hypothesis, NOT a validated production policy.
         """
         if not self.enabled or ranking_record is None:
             return {
@@ -164,32 +181,69 @@ class IntelligenceConsumer:
             }
 
         typed_out = ranking_record.get("typed_output", {})
+        if isinstance(typed_out, str):
+            try:
+                typed_out = json.loads(typed_out)
+            except Exception:
+                typed_out = {}
+
         rankings = typed_out.get("rankings", []) if isinstance(typed_out, dict) else []
         ranking_map = {r["symbol"]: r["contextual_rank"] for r in rankings}
-        n = len(rankings)
+        n = max(len(rankings), 1)
 
-        # Compute what the shadow decision would look like (counterfactual only)
         shadow_allocations = {}
         for symbol, baseline_qty in baseline_decision.get("allocations", {}).items():
             cr = ranking_map.get(symbol)
             if cr is None:
                 shadow_allocations[symbol] = {
                     "baseline_qty": baseline_qty,
-                    "shadow_qty": baseline_qty,  # unchanged — no rank info
-                    "note": "RANK_UNKNOWN",
+                    "shadow_qty": baseline_qty,
+                    "research_multiplier": 1.0,
+                    "note": "RANK_UNKNOWN — baseline preserved",
                 }
-            else:
-                midpoint = max(n // 2, 1)
-                # Research hypothesis: lower half gets reduced research budget
-                # This is SHADOW ONLY — not applied to actual orders
-                multiplier = 1.0 if cr <= midpoint else 0.5
-                shadow_allocations[symbol] = {
-                    "baseline_qty": baseline_qty,
-                    "shadow_qty": baseline_qty,  # ACTUAL qty UNCHANGED
-                    "research_multiplier": multiplier,
-                    "contextual_rank": cr,
-                    "note": f"SHADOW_ONLY — actual order unchanged",
-                }
+                continue
+
+            midpoint = max(n // 2, 1)
+            multiplier = Decimal("1.0") if cr <= midpoint else Decimal("0.5")
+
+            # Compute genuine hypothetical quantity using orb_portfolio math
+            shadow_qty = baseline_qty
+            if allocation_inputs and baseline_qty > 0:
+                try:
+                    from app.research.orb_portfolio import allocate, COST_RESERVE_PER_SHARE
+                    from decimal import Decimal as _D
+
+                    inputs = allocation_inputs.get(symbol, {})
+                    if inputs:
+                        equity = _D(str(inputs["equity"]))
+                        worst_entry = _D(str(inputs.get("worst_entry_price", inputs.get("entry_price", "0"))))
+                        stop_price_v = _D(str(inputs["stop_price"]))
+                        # Scale cash_free by research multiplier (proxy for risk budget)
+                        base_cash_free = _D(str(inputs.get("cash_free", str(equity * _D("0.0025") / (worst_entry - stop_price_v + COST_RESERVE_PER_SHARE) * worst_entry))))
+                        shadow_cash_free = base_cash_free * multiplier
+
+                        result = allocate(
+                            equity=equity,
+                            cash_free=shadow_cash_free,
+                            open_risk_usd=_D(str(inputs.get("open_risk_usd", "0"))),
+                            symbol_used_usd=_D(str(inputs.get("symbol_used_usd", "0"))),
+                            gross_used_usd=_D(str(inputs.get("gross_used_usd", "0"))),
+                            worst_entry_price=worst_entry,
+                            stop_price=stop_price_v,
+                            or_volume=int(inputs.get("or_volume", 100000)),
+                        )
+                        shadow_qty = result.quantity
+                except Exception as exc:
+                    logger.debug("Counterfactual allocation error (non-fatal): %s", exc)
+                    shadow_qty = baseline_qty
+
+            shadow_allocations[symbol] = {
+                "baseline_qty": baseline_qty,
+                "shadow_qty": int(shadow_qty),
+                "research_multiplier": float(multiplier),
+                "contextual_rank": cr,
+                "note": f"SHADOW_ONLY rank={cr}/{n} multiplier={float(multiplier):.1f}x — actual order is baseline_qty={baseline_qty}",
+            }
 
         return {
             "consumption_result": "SHADOW_ONLY",
@@ -197,7 +251,7 @@ class IntelligenceConsumer:
             "baseline_decision": baseline_decision,
             "shadow_decision": {
                 "allocations": shadow_allocations,
-                "note": "RESEARCH_ONLY — no actual order modification",
+                "note": "RESEARCH_ONLY — no actual order modified. shadow_qty is hypothetical only.",
             },
             "intelligence_id": ranking_record.get("intelligence_id"),
             "candidate_snapshot_id": candidate_snapshot_id,
@@ -209,11 +263,85 @@ class IntelligenceConsumer:
         }
 
 
-def build_consumer_from_settings() -> IntelligenceConsumer:
-    """Construct an IntelligenceConsumer from application settings.
+async def record_attribution(
+    db_session,
+    *,
+    session_id: str,
+    signal_id: str | None,
+    account_id: str,
+    symbol: str,
+    shadow_result: dict,
+    actual_quantity: int | None,
+    candidate_snapshot_id: str | None = None,
+    candidate_content_digest: str | None = None,
+) -> bool:
+    """Persist decision attribution to PostgreSQL. Never raises into caller."""
+    import uuid
+    from sqlalchemy import text
 
-    Returns a disabled consumer if ALT_AGI settings are not configured.
-    """
+    try:
+        attr_id = str(uuid.uuid4())
+        intel_ids = []
+        if shadow_result.get("intelligence_id"):
+            intel_ids = [shadow_result["intelligence_id"]]
+
+        shadow_allocs = shadow_result.get("shadow_decision", {})
+        if shadow_allocs == shadow_result.get("baseline_decision"):
+            shadow_qty = None
+        else:
+            sym_alloc = shadow_allocs.get("allocations", {}).get(symbol, {})
+            shadow_qty = sym_alloc.get("shadow_qty") if isinstance(sym_alloc, dict) else None
+
+        baseline_qty = shadow_result.get("baseline_decision", {}).get("allocations", {}).get(symbol)
+
+        await db_session.execute(
+            text("""
+                INSERT INTO orb_decision_attribution (
+                    id, session_id, signal_id, account_id, symbol,
+                    candidate_snapshot_id, candidate_content_digest,
+                    intelligence_ids_considered, intelligence_ids_applied,
+                    intelligence_receipt_time, decision_timestamp,
+                    policy_id, policy_version,
+                    baseline_quantity, shadow_quantity, actual_quantity,
+                    consumption_result, reason_code
+                ) VALUES (
+                    :id, :session_id, :signal_id, :account_id, :symbol,
+                    :cand_snap_id, :cand_digest,
+                    :intel_considered, :intel_applied,
+                    :receipt_time, now(),
+                    :policy_id, :policy_version,
+                    :baseline_qty, :shadow_qty, :actual_qty,
+                    :consumption_result, :reason_code
+                )
+            """),
+            {
+                "id": attr_id,
+                "session_id": session_id,
+                "signal_id": signal_id,
+                "account_id": account_id,
+                "symbol": symbol,
+                "cand_snap_id": candidate_snapshot_id,
+                "cand_digest": candidate_content_digest,
+                "intel_considered": intel_ids,
+                "intel_applied": [],
+                "receipt_time": None,
+                "policy_id": shadow_result.get("policy_id", "BASELINE"),
+                "policy_version": shadow_result.get("policy_version", ""),
+                "baseline_qty": baseline_qty,
+                "shadow_qty": shadow_qty,
+                "actual_qty": actual_quantity,
+                "consumption_result": shadow_result.get("consumption_result", "FALLBACK"),
+                "reason_code": shadow_result.get("reason_code"),
+            },
+        )
+        return True
+    except Exception as exc:
+        logger.warning("Attribution recording failed (non-fatal): %s", exc)
+        return False
+
+
+def build_consumer_from_settings() -> IntelligenceConsumer:
+    """Construct an IntelligenceConsumer from application settings."""
     base_url = getattr(settings, "ALT_AGI_API_URL", "") or ""
     api_token = getattr(settings, "ALT_AGI_API_TOKEN", "") or ""
     mode = getattr(settings, "ALT_AGI_CONSUMER_MODE", "disabled") or "disabled"

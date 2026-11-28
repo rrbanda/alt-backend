@@ -41,6 +41,9 @@ from app.database import async_session_factory as _sessions
 from app.research import alt_orb
 from app.research import orb_portfolio
 from app.services import strategy_catalog as catalog
+from app.services.intelligence_consumer import (
+    IntelligenceConsumer, build_consumer_from_settings, record_attribution,
+)
 
 ET = ZoneInfo("America/New_York")
 logger = logging.getLogger(__name__)
@@ -58,6 +61,12 @@ _candidates: list[dict]          = []      # top-20 frozen list
 _session_id: str | None          = None
 _new_entries_open: bool          = True
 _resolved_feed: str              = "iex"   # F6: resolved at session start
+
+# Intelligence consumer state (reset each session, never blocks execution path)
+_intel_consumer: "IntelligenceConsumer | None" = None
+_intel_cache: "dict | None"      = None   # validated CandidateRanking or None
+_intel_cache_snap_id: "str | None" = None # snapshot ID cache was built for
+_intel_refresh_task: "asyncio.Task | None" = None  # background refresh
 
 
 # ---------------------------------------------------------------------------
@@ -1714,10 +1723,40 @@ def _et(d: date, t: time) -> datetime:
     return datetime.combine(d, t, tzinfo=ET).astimezone(UTC)
 
 
+async def _intel_refresh_loop(snap_id: str, session_dt: str) -> None:
+    """Background intelligence cache refresh. Never raises into caller — non-blocking."""
+    global _intel_cache, _intel_cache_snap_id
+    consumer = _intel_consumer
+    if consumer is None or not consumer.enabled:
+        return
+    interval = int(getattr(settings, "ALT_AGI_CACHE_MAX_SECONDS", 300) or 300)
+    try:
+        while True:
+            try:
+                record = await consumer.fetch_candidate_ranking(
+                    snap_id,
+                    strategy_id="ALT-ORB-01",
+                    session_date=session_dt,
+                )
+                if record is not None:
+                    _intel_cache = record
+                    _intel_cache_snap_id = snap_id
+                    logger.info("intel_cache_refreshed snap=%s intel=%s",
+                                snap_id[:12], record.get("intelligence_id", "?")[:12])
+                else:
+                    logger.debug("intel_cache: no applicable intelligence for %s", snap_id[:12])
+            except Exception as exc:
+                logger.debug("intel_cache_refresh_error (non-fatal): %s", exc)
+            await asyncio.sleep(interval)
+    except asyncio.CancelledError:
+        logger.debug("intel_refresh_loop cancelled")
+
+
 async def run_session(session_date: date) -> None:  # noqa: C901 (complexity OK for orchestrator)
     """Run one full trading session for ALT-ORB-01."""
     global _session_entries, _active_positions, _or_data, _candidates
     global _session_id, _new_entries_open, _resolved_feed
+    global _intel_consumer, _intel_cache, _intel_cache_snap_id, _intel_refresh_task
 
     if not _authorized():
         logger.error("ORB_SESSION_NOT_AUTHORIZED")
@@ -1733,8 +1772,15 @@ async def run_session(session_date: date) -> None:  # noqa: C901 (complexity OK 
     _candidates       = []
     _session_id       = None
     _new_entries_open = True
+    # Reset intelligence consumer state
+    _intel_consumer     = build_consumer_from_settings()
+    _intel_cache        = None
+    _intel_cache_snap_id = None
+    _intel_refresh_task = None
 
-    logger.info("orb_session_start date=%s feed=%s", session_date, _resolved_feed)
+    logger.info("orb_session_start date=%s feed=%s intel_mode=%s",
+                session_date, _resolved_feed,
+                _intel_consumer._mode if _intel_consumer else "disabled")
 
     async with _alpaca_client() as client:
         # F5: use exchange calendar — skip if market closed (holiday/weekend)
@@ -1993,6 +2039,23 @@ async def run_session(session_date: date) -> None:  # noqa: C901 (complexity OK 
 
             logger.info("candidates_finalized count=%d", len(_candidates))
 
+            # Start background intelligence refresh if enabled (non-blocking)
+            if _intel_consumer and _intel_consumer.enabled and _candidates and _session_id:
+                # Use the backend-exported CANDIDATES snapshot ID format
+                # (approximation: the exact ID is computed by the backend exporter)
+                _cand_snap_key = hashlib.sha256(
+                    json.dumps(["CANDIDATES", _session_id,
+                                datetime.now(UTC).isoformat()[:19],
+                                alt_orb.config()["digest"]], separators=(",", ":")).encode()
+                ).hexdigest()
+                if _intel_refresh_task:
+                    _intel_refresh_task.cancel()
+                _intel_refresh_task = asyncio.create_task(
+                    _intel_refresh_loop(_cand_snap_key, str(session_date)),
+                    name="orb-intel-refresh",
+                )
+                logger.info("intel_refresh_started snap_key=%s", _cand_snap_key[:12])
+
         # Start trade-update listener and periodic REST reconciliation alongside stream
         trade_task = asyncio.create_task(
             _listen_trade_updates(client), name="orb-trade-updates",
@@ -2042,6 +2105,13 @@ async def run_session(session_date: date) -> None:  # noqa: C901 (complexity OK 
             stream_task.cancel()
             try:
                 await stream_task
+            except asyncio.CancelledError:
+                pass
+        # Cancel intelligence refresh
+        if _intel_refresh_task and not _intel_refresh_task.done():
+            _intel_refresh_task.cancel()
+            try:
+                await _intel_refresh_task
             except asyncio.CancelledError:
                 pass
 
