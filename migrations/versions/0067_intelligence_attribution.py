@@ -43,11 +43,20 @@ def upgrade() -> None:
     op.create_index("idx_decision_attr_session", "orb_decision_attribution", ["session_id"])
     op.create_index("idx_decision_attr_signal", "orb_decision_attribution", ["signal_id"])
 
-    # Grant read access to the reader role (non-fatal if role does not exist in test DBs)
-    try:
-        op.execute("GRANT SELECT ON orb_decision_attribution TO alt_paper_reader")
-    except Exception:
-        pass
+    # Grant INSERT to executor role (orb_worker persists attribution)
+    op.execute(
+        "DO $$ BEGIN "
+        "IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname='alt_paper_executor') THEN "
+        "GRANT INSERT ON orb_decision_attribution TO alt_paper_executor; "
+        "END IF; END $$"
+    )
+    # Grant SELECT to reader role (intelligence-export and analytics)
+    op.execute(
+        "DO $$ BEGIN "
+        "IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname='alt_paper_reader') THEN "
+        "GRANT SELECT ON orb_decision_attribution TO alt_paper_reader; "
+        "END IF; END $$"
+    )
 
 
 def downgrade() -> None:

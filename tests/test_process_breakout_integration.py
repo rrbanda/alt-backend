@@ -304,9 +304,7 @@ async def test_disabled_submits_baseline_103(clean_db, engine):
         worst_entry_price=ENTRY_LIMIT, stop_price=STOP_REF,
         or_volume=CANDIDATE["or_volume"], capital_ceiling="ACCOUNT_EQUITY",
     )
-    assert actual_qty == baseline.quantity, (
-        f"Disabled: broker got {actual_qty}, expected baseline {baseline.quantity}"
-    )
+    assert actual_qty == baseline.quantity, f"Disabled: broker got {actual_qty}, expected baseline {baseline.quantity}"
 
 
 @pytest.mark.asyncio
@@ -343,18 +341,18 @@ async def test_shadow_submits_baseline_records_hypothetical(clean_db, engine):
         )
         row = attr.fetchone()
 
-    if row:
-        assert row.baseline_quantity == baseline.quantity
-        assert row.actual_quantity == baseline.quantity, "Shadow: actual must equal baseline"
-        assert row.shadow_quantity is not None
-        assert row.shadow_quantity < baseline.quantity, "Shadow: hypothetical must be smaller"
-        assert row.intelligence_ids_applied == [], "Shadow: nothing applied to actual"
-        assert row.consumption_result == "SHADOW_ONLY"
+    assert row is not None, "Attribution record must be persisted"
+    assert row.baseline_quantity == baseline.quantity
+    assert row.actual_quantity == baseline.quantity, "Shadow: actual must equal baseline"
+    assert row.shadow_quantity is not None
+    assert row.shadow_quantity < baseline.quantity, "Shadow: hypothetical must be smaller"
+    assert row.intelligence_ids_applied == [], "Shadow: nothing applied to actual"
+    assert row.consumption_result == "SHADOW_ONLY"
 
 
 @pytest.mark.asyncio
-async def test_active_paper_submits_51_shares(clean_db, engine):
-    """ACTIVE_PAPER mode: broker gets intelligence-adjusted qty (smaller than baseline)."""
+async def test_active_paper_submits_adjusted_shares(clean_db, engine):
+    """ACTIVE_PAPER mode: broker gets intelligence-adjusted qty — smaller than baseline due to rank-based multiplier."""
     ranking = _valid_ranking("intel-active-001", "AAPL", 2, 2)  # bottom-half → 0.5x multiplier
 
     broker_req, client = await _run_signal("active_paper", ranking_record=ranking)
@@ -394,12 +392,12 @@ async def test_active_paper_submits_51_shares(clean_db, engine):
         )
         row = attr.fetchone()
 
-    if row:
-        assert row.baseline_quantity == baseline.quantity, "Attribution must record baseline"
-        assert row.actual_quantity == shadow.quantity, "Attribution must record actual (shadow) qty"
-        assert row.actual_quantity < row.baseline_quantity
-        assert row.consumption_result == "ACTIVE_PAPER"
-        assert "intel-active-001" in (row.intelligence_ids_applied or []), "Applied intel must be recorded"
+    assert row is not None, "Attribution record must be persisted for active_paper"
+    assert row.baseline_quantity == baseline.quantity, "Attribution must record baseline"
+    assert row.actual_quantity == shadow.quantity, "Attribution must record actual (intelligence-adjusted) qty"
+    assert row.actual_quantity < row.baseline_quantity, "Active Paper actual must be less than baseline"
+    assert row.consumption_result == "ACTIVE_PAPER"
+    assert "intel-active-001" in (row.intelligence_ids_applied or []), "Applied intel must be recorded"
 
 
 @pytest.mark.asyncio
@@ -456,10 +454,13 @@ async def test_position_planned_qty_matches_broker_submission(clean_db, engine):
         )
         row = pos.fetchone()
 
-    if row:
-        assert row.planned_quantity == actual_broker_qty, (
-            f"Position planned_qty={row.planned_quantity} must match broker qty={actual_broker_qty}"
-        )
+    assert row is not None, "Position record must be persisted"
+    assert row.planned_quantity == actual_broker_qty, (
+        f"Position planned_qty={row.planned_quantity} must match broker qty={actual_broker_qty}"
+    )
+    # Verify planned_risk_usd is consistent with planned_quantity
+    assert row.planned_risk_usd is not None
+    assert float(row.planned_risk_usd) > 0
 
 
 @pytest.mark.asyncio
