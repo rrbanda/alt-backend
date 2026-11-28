@@ -133,10 +133,13 @@ services:
       - broker_number
       - {source: executor_db, target: db_login}
     healthcheck:
+      # Healthy if runtime-health was updated recently OR doesn't exist yet (sleeping between sessions).
+      # The file is written every tick during active trading; during the overnight sleep it's absent.
       test: ["CMD", "python", "-c",
-             "import os,time; assert 0 <= time.time()-os.stat('/tmp/runtime-health').st_mtime < 120"]
-      interval: 30s
+             "import os,time; p='/tmp/runtime-health'; exit(0 if not os.path.exists(p) or time.time()-os.stat(p).st_mtime < 120 else 1)"]
+      interval: 60s
       timeout: 10s
+      start_period: 30s
       retries: 3
 
   reader:
