@@ -12,24 +12,40 @@ def configure(role):
     if os.getenv("ENVIRONMENT") != "paper" or os.getenv("TRADING_MODE") != "PAPER":
         raise ValueError("PAPER_ONLY")
     # Compose file secrets, not CLI or container-inspect credential values.
-    for key, file in (
-        ("POSTGRES_PASSWORD", "db_login"),
-        ("ALPACA_KEY_ID", "broker_key"),
-        ("ALPACA_SECRET_KEY", "broker_secret"),
-        ("ALPACA_EXPECTED_ACCOUNT_NUMBER", "broker_number"),
+    # Each entry is (env_var, [candidate_secret_filenames...]).
+    # Tries each filename in order; first found wins.
+    # Short names are for file-based SECRET_DIR deployments.
+    # Long names (alpharadar-basic-observe-*) are for registered-secret deployments.
+    for key, candidates in (
+        ("POSTGRES_PASSWORD", ["db_login", "db_admin",
+                               "alpharadar-basic-observe-postgres-password"]),
+        ("ALPACA_KEY_ID",     ["broker_key",
+                               "alpharadar-basic-observe-alpaca-key-id"]),
+        ("ALPACA_SECRET_KEY", ["broker_secret",
+                               "alpharadar-basic-observe-alpaca-secret-key"]),
+        ("ALPACA_EXPECTED_ACCOUNT_NUMBER", ["broker_number",
+                               "alpharadar-basic-observe-alpaca-expected-account-number"]),
     ):
-        p = Path("/run/secrets") / file
+        # Security check: broker creds must only be in allowed roles
+        is_alpaca = key.startswith("ALPACA_")
+        already_set = bool(os.getenv(key))
+        any_file = any((Path("/run/secrets") / f).is_file() for f in candidates)
         if (
-            key.startswith("ALPACA_")
+            is_alpaca
             and role not in ("broker-boundary", "executor", "startup-grant", "orb-worker")
-            and (p.exists() or os.getenv(key))
+            and (any_file or already_set)
         ):
             raise ValueError("BROKER_SECRET_OUTSIDE_BOUNDARY")
-        if p.is_file():
-            v = p.read_text().strip()
-            if not v:
-                raise ValueError("EMPTY_SECRET")
-            os.environ[key] = v
+        # Find the first available secret file
+        if not already_set:
+            for fname in candidates:
+                p = Path("/run/secrets") / fname
+                if p.is_file():
+                    v = p.read_text().strip()
+                    if not v:
+                        raise ValueError(f"EMPTY_SECRET: {fname}")
+                    os.environ[key] = v
+                    break
     if role == "observer":
         # asyncpg Unix socket. The #36 append function rejects TCP.
         from sqlalchemy.engine import URL

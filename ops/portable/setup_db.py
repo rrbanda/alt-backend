@@ -19,17 +19,20 @@ logging.basicConfig(level=logging.INFO, format="%(message)s")
 log = logging.getLogger(__name__)
 
 
-def _read_secret(name: str) -> str:
-    p = Path(f"/run/secrets/{name}")
-    if p.is_file():
-        v = p.read_text().strip()
-        if not v:
-            raise SystemExit(f"SECRET_EMPTY: /run/secrets/{name}")
-        return v
-    env_key = name.upper().replace("-", "_")
+def _read_secret(*candidates: str) -> str:
+    """Try each candidate secret file name in order; return first found."""
+    for name in candidates:
+        p = Path(f"/run/secrets/{name}")
+        if p.is_file():
+            v = p.read_text().strip()
+            if not v:
+                raise SystemExit(f"SECRET_EMPTY: /run/secrets/{name}")
+            return v
+    # Last fallback: env var derived from first candidate name
+    env_key = candidates[0].upper().replace("-", "_")
     v = os.environ.get(env_key, "")
     if not v:
-        raise SystemExit(f"SECRET_MISSING: neither /run/secrets/{name} nor {env_key}")
+        raise SystemExit(f"SECRET_MISSING: tried {candidates} and {env_key}")
     return v
 
 
@@ -86,7 +89,11 @@ async def _setup_roles(engine, roles: list[tuple[str, str]]) -> None:
 async def main() -> None:
     # 1. Run alembic migrations — pass DATABASE_URL explicitly so alembic
     #    can connect as the postgres superuser, not the app role.
-    db_admin = _read_secret("db_admin")
+    # Try registered secret name first, then short file name
+    db_admin = _read_secret(
+        "alpharadar-basic-observe-postgres-password",  # registered secret
+        "db_admin",                                     # file-based fallback
+    )
     db_host = os.environ.get("POSTGRES_HOST", "db")
     db_name = os.environ.get("POSTGRES_DB", "observer")
     db_url = f"postgresql+asyncpg://postgres:{db_admin}@{db_host}/{db_name}"
@@ -103,8 +110,8 @@ async def main() -> None:
     log.info("Migrations complete")
 
     # 2. Read credentials (db_admin already read above for alembic URL)
-    executor_pass = _read_secret("executor_db")
-    reader_pass = _read_secret("read_db")
+    executor_pass = _read_secret("alt-paper-executor-db", "executor_db")
+    reader_pass   = _read_secret("alt-paper-reader-db",   "read_db")
     url = db_url  # reuse the same URL built above
 
     engine = create_async_engine(url, pool_size=1, pool_pre_ping=True)

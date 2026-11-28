@@ -13,14 +13,12 @@
 #
 # Required environment variables (set in .env or shell):
 #   PAPER_IMAGE      ghcr.io/rrbanda/alt-backend-paper@sha256:<digest>
-#   SECRET_DIR       /path/to/secrets  (db_admin, executor_db, read_db,
-#                                       broker_key, broker_secret, broker_number)
 #   PAPER_EGRESS_NETWORK  external network with internet access (e.g. alpaca-egress)
 #   ALTOGUARDA_PAPER_AUTONOMOUS_APPROVED  true
 #   ALTOGUARDA_PAPER_ACCOUNT_ID  <verified Alpaca Paper account UUID>
 #
-# For fresh deployment: DATA_VOLUME_EXTERNAL=false (default, creates new volume)
-# For existing DB:      DATA_VOLUME_EXTERNAL=true  DATA_VOLUME=<volume-name>
+# All secrets come from registered podman secrets (podman secret ls).
+# No SECRET_DIR required — secrets are already registered.
 #
 # See ops/DEPLOYMENT.md for the complete setup sequence.
 
@@ -152,6 +150,8 @@ volumes:
   pg-socket: {}
 
 secrets:
+  # File-based secrets — populate $SECRET_DIR from registered secrets once using:
+  #   ops/scripts/export_secrets.sh $SECRET_DIR
   db_admin:      {file: "${SECRET_DIR:?set SECRET_DIR}/db_admin"}
   read_db:       {file: "${SECRET_DIR}/read_db"}
   executor_db:   {file: "${SECRET_DIR}/executor_db"}
