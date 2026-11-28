@@ -15,6 +15,7 @@ import json
 import logging
 import secrets
 from datetime import datetime, timezone
+from decimal import Decimal
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
@@ -455,17 +456,27 @@ async def performance_snapshot(
     closed = closed_q.fetchall()
 
     trades = []
-    gross_total = 0
+    gross_total = Decimal("0")
     for p in closed:
-        pnl = float(p.realized_pnl_usd) if p.realized_pnl_usd is not None else 0
+        pnl = Decimal(str(p.realized_pnl_usd)) if p.realized_pnl_usd is not None else Decimal("0")
         gross_total += pnl
+        entry = Decimal(str(p.actual_avg_entry)) if p.actual_avg_entry else None
+        qty = int(p.actual_quantity) if p.actual_quantity else 0
+
+        # Derive exit price from: pnl = (exit - entry) * qty → exit = entry + pnl/qty
+        # This is an exact derivation from stored gross P&L — no approximation.
+        # alt-agi uses exit_price to compute return series for Sortino/Calmar analytics.
+        exit_price = None
+        if entry and qty > 0:
+            exit_price = str((entry + pnl / Decimal(qty)).quantize(Decimal("0.0001")))
+
         trades.append({
             "trade_id": str(p.id),
             "symbol": p.symbol,
-            "entry_price": str(p.actual_avg_entry) if p.actual_avg_entry else None,
-            "exit_price": None,  # not stored separately
-            "quantity": str(p.actual_quantity) if p.actual_quantity else "0",
-            "gross_pnl": str(p.realized_pnl_usd) if p.realized_pnl_usd is not None else "0",
+            "entry_price": str(entry) if entry else None,
+            "exit_price": exit_price,  # derived: entry + realized_pnl / qty
+            "quantity": str(qty),
+            "gross_pnl": str(pnl),
             "net_pnl": None,  # costs unknown
             "costs_known": False,
             "entry_time": p.filled_at.isoformat() if p.filled_at else None,
@@ -530,22 +541,44 @@ async def decision_attribution_snapshot(
     if sess is None:
         raise HTTPException(404, f"Session {session_id!r} not found")
 
-    attr_q = await db.execute(
-        text("""
-            SELECT d.id, d.signal_id, d.symbol, d.candidate_snapshot_id,
-                   d.intelligence_ids_considered, d.intelligence_receipt_time,
-                   d.decision_timestamp, d.policy_id, d.policy_version,
-                   d.baseline_quantity, d.shadow_quantity, d.actual_quantity,
-                   d.consumption_result, d.reason_code
-            FROM orb_decision_attribution d
-            WHERE d.session_id = :sid
-            ORDER BY d.decision_timestamp
-        """),
-        {"sid": session_id},
-    )
+    # Include 0068 columns (intelligence_tier, watchlist_included) with graceful fallback
+    # if the migration hasn't been applied yet on this deployment.
+    try:
+        attr_q = await db.execute(
+            text("""
+                SELECT d.id, d.signal_id, d.symbol, d.candidate_snapshot_id,
+                       d.intelligence_ids_considered, d.intelligence_receipt_time,
+                       d.decision_timestamp, d.policy_id, d.policy_version,
+                       d.baseline_quantity, d.shadow_quantity, d.actual_quantity,
+                       d.consumption_result, d.reason_code,
+                       d.intelligence_tier, d.watchlist_included
+                FROM orb_decision_attribution d
+                WHERE d.session_id = :sid
+                ORDER BY d.decision_timestamp
+            """),
+            {"sid": session_id},
+        )
+        has_gate_columns = True
+    except Exception:
+        # Pre-0068 schema: intelligence_tier and watchlist_included don't exist yet
+        attr_q = await db.execute(
+            text("""
+                SELECT d.id, d.signal_id, d.symbol, d.candidate_snapshot_id,
+                       d.intelligence_ids_considered, d.intelligence_receipt_time,
+                       d.decision_timestamp, d.policy_id, d.policy_version,
+                       d.baseline_quantity, d.shadow_quantity, d.actual_quantity,
+                       d.consumption_result, d.reason_code
+                FROM orb_decision_attribution d
+                WHERE d.session_id = :sid
+                ORDER BY d.decision_timestamp
+            """),
+            {"sid": session_id},
+        )
+        has_gate_columns = False
+
     decisions = []
     for a in attr_q.fetchall():
-        decisions.append({
+        d = {
             "decision_id": str(a.id),
             "signal_id": a.signal_id,
             "symbol": a.symbol,
@@ -556,11 +589,15 @@ async def decision_attribution_snapshot(
             "policy_id": a.policy_id,
             "policy_version": a.policy_version,
             "baseline_quantity": a.baseline_quantity,
-            "shadow_quantity": a.shadow_quantity,
+            "shadow_quantity": a.shadow_quantity,  # deprecated; None for 0068+ records
             "actual_quantity": a.actual_quantity,
             "consumption_result": a.consumption_result,
             "reason_code": a.reason_code,
-        })
+            # 0068 intelligence gate columns (None if schema predates migration)
+            "intelligence_tier": getattr(a, "intelligence_tier", None) if has_gate_columns else None,
+            "watchlist_included": getattr(a, "watchlist_included", None) if has_gate_columns else None,
+        }
+        decisions.append(d)
 
     obs_at = datetime.now(timezone.utc).isoformat()
     snap_id = _snap_id("DECISION", session_id, obs_at)
