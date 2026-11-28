@@ -219,15 +219,15 @@ class IntelligenceConsumer:
                         worst_entry = _D(str(inputs.get("worst_entry_price", inputs.get("entry_price", "0"))))
                         stop_price_v = _D(str(inputs["stop_price"]))
                         cash_free = _D(str(inputs.get("cash_free", str(equity))))
-                        # Scale equity by research multiplier to adjust per-trade risk budget.
-                        # q_trade = floor(eff_eq * RISK_PER_TRADE / rshare), so scaling equity
-                        # proportionally scales the risk budget while preserving cash/liquidity
-                        # constraints at their actual values. multiplier=1.0 reproduces baseline.
-                        research_equity = equity * multiplier
-
+                        # Correct research allocation: pass risk_budget_multiplier to allocate().
+                        # This scales ONLY q_trade (per-trade risk constraint):
+                        #   q_trade_research = floor(eff_eq * RISK_PER_TRADE * multiplier / rshare)
+                        # All other constraints (cash, liquidity, symbol, gross, portfolio)
+                        # use actual values. multiplier=1.0 exactly reproduces baseline.
+                        # Actual equity, capital ceiling and portfolio limits are UNCHANGED.
                         result = allocate(
-                            equity=research_equity,
-                            cash_free=cash_free,  # actual cash — not scaled
+                            equity=equity,           # actual equity — NEVER scaled
+                            cash_free=cash_free,     # actual cash — NEVER scaled
                             open_risk_usd=_D(str(inputs.get("open_risk_usd", "0"))),
                             symbol_used_usd=_D(str(inputs.get("symbol_used_usd", "0"))),
                             gross_used_usd=_D(str(inputs.get("gross_used_usd", "0"))),
@@ -235,6 +235,7 @@ class IntelligenceConsumer:
                             stop_price=stop_price_v,
                             or_volume=int(inputs.get("or_volume", 100000)),
                             capital_ceiling=str(inputs.get("capital_ceiling", "ACCOUNT_EQUITY")),
+                            risk_budget_multiplier=multiplier,  # only q_trade is affected
                         )
                         shadow_qty = result.quantity
                 except Exception as exc:

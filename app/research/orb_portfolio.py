@@ -151,27 +151,34 @@ def allocate(
     or_volume: int,
     capital_ceiling: str | Decimal | None = "ACCOUNT_EQUITY",
     broker_max: int | None = None,
+    risk_budget_multiplier: Decimal = Decimal("1"),
 ) -> AllocationResult:
     """Compute all constraints and return the binding minimum.
 
     Parameters follow mandate §12 naming:
-      equity           — reconciled broker equity (before ceiling)
-      cash_free        — unleveraged available cash minus pending reservations
-      open_risk_usd    — sum of risk_hold_usd from active ORB reservations
-      symbol_used_usd  — existing notional for this symbol (positions + orders)
-      gross_used_usd   — total gross notional of all strategy positions + orders + reservations
-      worst_entry_price — MaxEntryPrice from signal (OR high + 0.25×D)
-      stop_price       — planned initial stop reference (worst_entry - 0.10×ATR14)
-      or_volume        — opening-range 5-minute share volume
-      capital_ceiling  — USD ceiling string, Decimal, or "ACCOUNT_EQUITY"
-      broker_max       — broker-verified max order size (None = no additional cap)
+      equity                — reconciled broker equity (before ceiling)
+      cash_free             — unleveraged available cash minus pending reservations
+      open_risk_usd         — sum of risk_hold_usd from active ORB reservations
+      symbol_used_usd       — existing notional for this symbol (positions + orders)
+      gross_used_usd        — total gross notional of all strategy positions + orders + reservations
+      worst_entry_price     — MaxEntryPrice from signal (OR high + 0.25×D)
+      stop_price            — planned initial stop reference (worst_entry - 0.10×ATR14)
+      or_volume             — opening-range 5-minute share volume
+      capital_ceiling       — USD ceiling string, Decimal, or "ACCOUNT_EQUITY"
+      broker_max            — broker-verified max order size (None = no additional cap)
+      risk_budget_multiplier — scales ONLY the per-trade risk budget (q_trade constraint).
+                              All other constraints (cash, liquidity, symbol, gross, portfolio)
+                              use actual values. Default 1.0 exactly reproduces baseline.
+                              EXPERIMENTAL — not a validated production parameter.
     """
     with localcontext() as ctx:
         ctx.prec = 60
         eff_eq = effective_equity(Decimal(equity), capital_ceiling)
         rshare = risk_per_share(Decimal(worst_entry_price), Decimal(stop_price))
 
-        qt = q_trade(eff_eq, rshare)
+        # Apply multiplier only to per-trade budget; all other constraints are unchanged
+        _mult = Decimal(risk_budget_multiplier)
+        qt = int((RISK_PER_TRADE * _mult * eff_eq / rshare).to_integral_value(rounding=ROUND_DOWN)) if _mult > 0 else 0
         qp = q_portfolio(eff_eq, Decimal(open_risk_usd), rshare)
         qc = q_cash(Decimal(cash_free), Decimal(worst_entry_price))
         qs = q_symbol(eff_eq, Decimal(symbol_used_usd), Decimal(worst_entry_price))
