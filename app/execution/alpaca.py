@@ -1,7 +1,11 @@
-"""AlpacaExecutor — production Alpaca Paper broker implementation.
+"""AlpacaExecutor — Alpaca broker implementation (Paper and Live).
 
 All Alpaca HTTP calls live in this class only.
 orb_worker.py has zero direct httpx calls after this refactor.
+
+For Paper:  AlpacaExecutor()  — uses paper-api.alpaca.markets (default)
+For Live:   AlpacaExecutor(base_url="https://api.alpaca.markets")
+            Only valid when ALTOGUARDA_LIVE_EXECUTION_ENABLED=true (never from this release).
 """
 from __future__ import annotations
 
@@ -21,15 +25,21 @@ from app.execution.intents import (
 )
 
 PAPER_BASE = "https://paper-api.alpaca.markets"
+LIVE_BASE  = "https://api.alpaca.markets"
 DATA_BASE  = "https://data.alpaca.markets"
 ET_ZONE    = __import__("zoneinfo").ZoneInfo("America/New_York")
 logger     = logging.getLogger(__name__)
 
 
 class AlpacaExecutor(Executor):
-    """Implements Executor using Alpaca Paper REST + WebSocket APIs."""
+    """Implements Executor for Alpaca REST + WebSocket APIs.
 
-    def __init__(self) -> None:
+    base_url defaults to Paper. Pass LIVE_BASE for live trading (separately authorized).
+    The strategy code (orb_worker.py) is identical for both — only the executor changes.
+    """
+
+    def __init__(self, base_url: str = PAPER_BASE) -> None:
+        self._base = base_url.rstrip("/")
         self._client = httpx.AsyncClient(
             headers={
                 "APCA-API-KEY-ID":     settings.ALPACA_KEY_ID,
@@ -47,7 +57,7 @@ class AlpacaExecutor(Executor):
     # ── Account ────────────────────────────────────────────────────────────
 
     async def get_account(self) -> AccountState:
-        r = await self._client.get(f"{PAPER_BASE}/v2/account")
+        r = await self._client.get(f"{self._base}/v2/account")
         r.raise_for_status()
         d = r.json()
         return AccountState(
@@ -62,7 +72,7 @@ class AlpacaExecutor(Executor):
 
     async def get_session_schedule(self, session_date: date) -> Optional[SessionSchedule]:
         r = await self._client.get(
-            f"{PAPER_BASE}/v2/calendar",
+            f"{self._base}/v2/calendar",
             params={"start": session_date.isoformat(), "end": session_date.isoformat()},
         )
         r.raise_for_status()
@@ -80,7 +90,7 @@ class AlpacaExecutor(Executor):
         today = after.astimezone(ET_ZONE).date()
         end   = today + timedelta(days=10)
         r = await self._client.get(
-            f"{PAPER_BASE}/v2/calendar",
+            f"{self._base}/v2/calendar",
             params={"start": today.isoformat(), "end": end.isoformat()},
         )
         r.raise_for_status()
@@ -95,7 +105,7 @@ class AlpacaExecutor(Executor):
     # ── Orders ─────────────────────────────────────────────────────────────
 
     async def submit_entry(self, intent: BuyIntent) -> SubmittedOrder:
-        r = await self._client.post(f"{PAPER_BASE}/v2/orders", json={
+        r = await self._client.post(f"{self._base}/v2/orders", json={
             "symbol":           intent.symbol,
             "qty":              str(intent.quantity),
             "side":             "buy",
@@ -113,7 +123,7 @@ class AlpacaExecutor(Executor):
         )
 
     async def submit_stop(self, intent: StopIntent) -> SubmittedOrder:
-        r = await self._client.post(f"{PAPER_BASE}/v2/orders", json={
+        r = await self._client.post(f"{self._base}/v2/orders", json={
             "symbol":           intent.symbol,
             "qty":              str(intent.quantity),
             "side":             "sell",
@@ -125,7 +135,7 @@ class AlpacaExecutor(Executor):
         if r.status_code == 422:
             # Idempotent: order may already exist — verify before treating as failure
             vr = await self._client.get(
-                f"{PAPER_BASE}/v2/orders:by_client_order_id",
+                f"{self._base}/v2/orders:by_client_order_id",
                 params={"client_order_id": intent.client_order_id},
             )
             if vr.status_code == 200:
@@ -144,7 +154,7 @@ class AlpacaExecutor(Executor):
         )
 
     async def submit_exit(self, intent: ExitIntent) -> SubmittedOrder:
-        r = await self._client.post(f"{PAPER_BASE}/v2/orders", json={
+        r = await self._client.post(f"{self._base}/v2/orders", json={
             "symbol":           intent.symbol,
             "qty":              str(intent.quantity),
             "side":             "sell",
@@ -154,7 +164,7 @@ class AlpacaExecutor(Executor):
         })
         if r.status_code == 422:
             vr = await self._client.get(
-                f"{PAPER_BASE}/v2/orders:by_client_order_id",
+                f"{self._base}/v2/orders:by_client_order_id",
                 params={"client_order_id": intent.client_order_id},
             )
             if vr.status_code == 200:
@@ -173,14 +183,14 @@ class AlpacaExecutor(Executor):
         )
 
     async def cancel_order(self, broker_order_id: str) -> bool:
-        r = await self._client.delete(f"{PAPER_BASE}/v2/orders/{broker_order_id}")
+        r = await self._client.delete(f"{self._base}/v2/orders/{broker_order_id}")
         return r.status_code in (200, 204)
 
     # ── State queries ───────────────────────────────────────────────────────
 
     async def get_order_state(self, client_order_id: str) -> Optional[OrderState]:
         r = await self._client.get(
-            f"{PAPER_BASE}/v2/orders:by_client_order_id",
+            f"{self._base}/v2/orders:by_client_order_id",
             params={"client_order_id": client_order_id},
         )
         if r.status_code == 404:
@@ -190,7 +200,7 @@ class AlpacaExecutor(Executor):
         return self._order_state_from_dict(r.json(), client_order_id=client_order_id)
 
     async def get_order_state_by_broker_id(self, broker_order_id: str) -> Optional[OrderState]:
-        r = await self._client.get(f"{PAPER_BASE}/v2/orders/{broker_order_id}")
+        r = await self._client.get(f"{self._base}/v2/orders/{broker_order_id}")
         if r.status_code == 404:
             return None
         if r.status_code != 200:
@@ -211,7 +221,7 @@ class AlpacaExecutor(Executor):
         )
 
     async def get_symbol_holding(self, symbol: str) -> Optional[int]:
-        r = await self._client.get(f"{PAPER_BASE}/v2/positions/{symbol}")
+        r = await self._client.get(f"{self._base}/v2/positions/{symbol}")
         if r.status_code == 404:
             return None
         if r.status_code != 200:
@@ -219,13 +229,13 @@ class AlpacaExecutor(Executor):
         return int(float(r.json().get("qty", 0) or 0))
 
     async def get_all_positions(self) -> list[dict]:
-        r = await self._client.get(f"{PAPER_BASE}/v2/positions")
+        r = await self._client.get(f"{self._base}/v2/positions")
         r.raise_for_status()
         return r.json()
 
     async def get_all_orders(self, status: str = "all", limit: int = 100) -> list[dict]:
         r = await self._client.get(
-            f"{PAPER_BASE}/v2/orders",
+            f"{self._base}/v2/orders",
             params={"status": status, "limit": limit},
         )
         if r.status_code != 200:
@@ -273,7 +283,7 @@ class AlpacaExecutor(Executor):
         return result
 
     async def get_assets(self, **params) -> list[dict]:
-        r = await self._client.get(f"{PAPER_BASE}/v2/assets", params=params)
+        r = await self._client.get(f"{self._base}/v2/assets", params=params)
         r.raise_for_status()
         return r.json()
 

@@ -17,6 +17,7 @@ import httpx
 
 ET = ZoneInfo("America/New_York")
 IEX_WS_URL = "wss://stream.data.alpaca.markets/v2/iex"
+SIP_WS_URL = "wss://stream.data.alpaca.markets/v2/sip"   # requires Algo Trader Plus + live account
 DATA_REST = "https://data.alpaca.markets"
 _OR_START = time(9, 30, 0)
 _OR_END = time(9, 35, 0)  # exclusive
@@ -90,10 +91,13 @@ class ORBStream:
         api_secret: str,
         on_breakout: Callable[[BreakoutEvent], Awaitable[None]],
         on_range_update: Callable[[str, "OROpeningRange"], Awaitable[None]] | None = None,
+        ws_url: str = IEX_WS_URL,  # pass SIP_WS_URL for live trading with Algo Trader Plus
+        symbol_cap: int = 30,       # IEX: 30, SIP: unlimited
     ) -> None:
-        if len(symbols) > 30:
-            raise ValueError(f"IEX_SYMBOL_CAP_EXCEEDED: {len(symbols)} > 30")
+        if len(symbols) > symbol_cap:
+            raise ValueError(f"SYMBOL_CAP_EXCEEDED: {len(symbols)} > {symbol_cap}")
         self._symbols: list[str] = list(symbols)
+        self._ws_url = ws_url
         self._api_key = api_key
         self._api_secret = api_secret
         self._on_breakout = on_breakout
@@ -146,7 +150,7 @@ class ORBStream:
         except ImportError as e:
             raise ImportError("websockets library required: pip install websockets") from e
 
-        async with websockets.connect(IEX_WS_URL, ping_interval=20, ping_timeout=10) as ws:
+        async with websockets.connect(self._ws_url, ping_interval=20, ping_timeout=10) as ws:
             self._ws = ws
 
             # Authenticate
