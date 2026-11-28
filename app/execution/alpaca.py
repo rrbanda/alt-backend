@@ -314,7 +314,9 @@ class AlpacaExecutor(Executor):
             logger.warning("alpaca-py not installed — no trade-update WebSocket stream")
             return
 
-        ts = TradingStream(settings.ALPACA_KEY_ID, settings.ALPACA_SECRET_KEY, paper=True)
+        # paper=True when using paper-api.alpaca.markets; paper=False for live.
+        is_paper = "paper-api" in self._base
+        ts = TradingStream(settings.ALPACA_KEY_ID, settings.ALPACA_SECRET_KEY, paper=is_paper)
 
         async def _handler(data) -> None:
             try:

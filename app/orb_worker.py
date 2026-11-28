@@ -1736,7 +1736,7 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
         expected = settings.ALTOGUARDA_PAPER_ACCOUNT_ID
         if account.id != expected and account.account_number != expected:
             logger.error("ACCOUNT_IDENTITY_MISMATCH expected=%s got=%s",
-                         expected[:8], str(account.get("id", ""))[:8])
+                         expected[:8], str(account.id)[:8])
             return
 
         # F9: Restart recovery — check for existing frozen session in DB
@@ -2079,7 +2079,7 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
                 await t
             except asyncio.CancelledError:
                 pass
-        if "stream_task" in dir() and not stream_task.done():
+        if stream_task is not None and not stream_task.done():
             stream_task.cancel()
             try:
                 await stream_task
