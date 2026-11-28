@@ -607,6 +607,7 @@ async def process_breakout_signal(
     try:
         pos_check = await client.get(f"{PAPER_BASE}/v2/positions/{sym}")
         if pos_check.status_code == 200:
+            # Position exists — check if ORB owns it in this session
             async with _sessions() as db:
                 orb_owns = await db.scalar(
                     text("SELECT count(*) FROM orb_positions WHERE session_id=:sid AND symbol=:sym AND state NOT IN ('CLOSED','CANCELED','REJECTED')"),
@@ -616,10 +617,19 @@ async def process_breakout_signal(
                 logger.info("signal_rejected symbol=%s reason=UNRELATED_HOLDING_EXISTS — quarantining", sym)
                 await _persist_signal_rejection(session_id, candidate, trigger_price, trigger_time, "UNRELATED_HOLDING_EXISTS")
                 return
+        elif pos_check.status_code == 404:
+            pass  # No position for this symbol — allow entry
+        else:
+            # HTTP error (429, 500, etc.) — cannot verify ownership.
+            # Fail safe: quarantine the symbol rather than risk selling shares
+            # ORB did not buy. 429/500 do not raise exceptions so must be caught here.
+            logger.warning("holding_check_http_error symbol=%s status=%d — quarantining (fail safe)",
+                           sym, pos_check.status_code)
+            await _persist_signal_rejection(session_id, candidate, trigger_price, trigger_time,
+                                            "HOLDING_CHECK_UNAVAILABLE")
+            return
     except Exception as exc:
-        # Fail safe: if the holdings check fails, quarantine the symbol.
-        # Allowing entry when ownership cannot be verified risks selling shares
-        # that ORB did not buy. Log at WARNING so operational failures are visible.
+        # Network-level failure — same fail-safe policy
         logger.warning("holding_check_failed symbol=%s err=%s — quarantining (fail safe)", sym, exc)
         await _persist_signal_rejection(session_id, candidate, trigger_price, trigger_time,
                                         "HOLDING_CHECK_UNAVAILABLE")
@@ -1214,15 +1224,22 @@ async def reconcile_position(position_id: str, client: httpx.AsyncClient) -> Non
                                 cs = cr.json().get("status", "")
                                 if cs in ("canceled", "expired", "rejected", "filled"):
                                     cancel_confirmed = True
-                                    # If the old stop partially filled, account for it
-                                    old_stop_filled = int(float(cr.json().get("filled_qty", 0) or 0))
-                                    if old_stop_filled > 0:
-                                        cum_sell_qty += old_stop_filled
-                                        remaining_shares = max(0, cum_buy_qty - cum_sell_qty)
+                                    # Note: stop fills were already counted in cum_sell_qty
+                                    # during the main command loop above. Do NOT add them
+                                    # again here — that would double-count. remaining_shares
+                                    # is already correct from cum_buy_qty - cum_sell_qty.
                                     break
-                            else:
-                                cancel_confirmed = True  # 404 = already gone
+                                # else: still pending — retry
+                            elif cr.status_code == 404:
+                                # Order no longer exists — treat as confirmed gone
+                                cancel_confirmed = True
                                 break
+                            else:
+                                # 429, 500, or other HTTP error — cannot confirm terminal
+                                # state from this response. Retry; don't treat as confirmed.
+                                logger.debug("stop_cancel_poll_error symbol=%s http=%d — retrying",
+                                             sym, cr.status_code)
+                                # intentionally no break — loop continues
 
                         if not cancel_confirmed:
                             logger.warning("stop_cancel_unconfirmed symbol=%s — skipping reissue", sym)

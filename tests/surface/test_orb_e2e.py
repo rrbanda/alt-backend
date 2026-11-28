@@ -1366,3 +1366,78 @@ async def test_holding_check_failure_quarantines_symbol(db, monkeypatch):
         w._session_id = old_session_id
         w._resolved_feed = old_resolved_feed
 
+
+
+@_SKIP_NO_DB
+@pytest.mark.asyncio
+async def test_holding_check_http_error_quarantines_symbol(db, monkeypatch):
+    """HTTP errors (429, 500) on holdings check quarantine the symbol (fail safe).
+
+    httpx does not raise an exception for non-2xx responses unless raise_for_status()
+    is called. The code must explicitly check the status code and treat 4xx/5xx
+    errors as ownership uncertainty — quarantine, not allow.
+    """
+    from app import orb_worker as w
+
+    today = date.today()
+    candidate = _make_candidate("HTTPERRSYM")
+    broker = SimulatedBroker()
+
+    class BrokerWithHttpError(FakeHttpxClient):
+        async def get(self, url: str, **kwargs):
+            if "/v2/positions/HTTPERRSYM" in url:
+                # Return 500 — broker temporarily unavailable
+                # This does NOT raise an exception; must be caught by status check
+                return FakeResponse(500, {"message": "Internal Server Error"})
+            return await super().get(url, **kwargs)
+
+    client = BrokerWithHttpError(broker)
+
+    monkeypatch.setattr("app.config.settings.ALTOGUARDA_PAPER_ACCOUNT_ID", "test-paper-acct")
+    monkeypatch.setattr("app.config.settings.INSTALLATION_ID", "local-strategy-shadow")
+
+    async with db.begin_nested():
+        sid = await _insert_session(db, today)
+        await _insert_universe_row(db, sid, "HTTPERRSYM", rank=1)
+        await _insert_opening_range(db, sid, "HTTPERRSYM")
+    await db.commit()
+
+    old_entries = w._session_entries.copy()
+    old_positions = w._active_positions.copy()
+    old_session_id = w._session_id
+    old_resolved_feed = w._resolved_feed
+    try:
+        w._session_entries = set()
+        w._active_positions = {}
+        w._session_id = sid
+        w._resolved_feed = "iex"
+
+        await w.process_breakout_signal(
+            session_id=sid, candidate=candidate,
+            trigger_price=candidate["or_high"] + Decimal("0.01"),
+            trigger_time=datetime.now(UTC),
+            observed_at=datetime.now(UTC),
+            account={"equity": Decimal("25000"), "cash": Decimal("25000")},
+            client=client,
+            session_close=datetime.now(UTC) + timedelta(hours=4),
+            finalized_at=datetime.now(UTC) - timedelta(minutes=10),
+        )
+
+        # Must not submit entry when HTTP error prevents ownership verification
+        assert len(broker.posted_payloads) == 0, (
+            "No entry when holdings check returns HTTP 500 (fail safe)"
+        )
+
+        sig = (await db.execute(
+            text("SELECT decision FROM orb_signals WHERE session_id=:sid AND symbol='HTTPERRSYM'"),
+            {"sid": sid}
+        )).scalar_one_or_none()
+        assert sig == "HOLDING_CHECK_UNAVAILABLE", (
+            f"HTTP 500 must produce HOLDING_CHECK_UNAVAILABLE, got {sig}"
+        )
+    finally:
+        w._session_entries = old_entries
+        w._active_positions = old_positions
+        w._session_id = old_session_id
+        w._resolved_feed = old_resolved_feed
+
