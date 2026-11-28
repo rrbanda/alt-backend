@@ -8,7 +8,11 @@ import json
 
 import pytest
 
-TEST_DB = "postgresql+asyncpg://orbtest:orbtest-only@127.0.0.1:15432/orb_test"
+import os
+TEST_DB = os.environ.get(
+    "TEST_DATABASE_URL",
+    "postgresql+asyncpg://orbtest:orbtest-only@127.0.0.1:15432/orb_test",
+)
 SESSION_ID = "test-session-01"
 
 

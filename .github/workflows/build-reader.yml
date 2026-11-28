@@ -21,8 +21,6 @@ jobs:
           POSTGRES_DB: orb_test
           POSTGRES_USER: orbtest
           POSTGRES_PASSWORD: orbtest-only
-        ports:
-          - 15432:5432
         options: >-
           --health-cmd pg_isready
           --health-interval 10s
@@ -50,7 +48,8 @@ jobs:
             tests/test_process_breakout_integration.py \
             -v -q --tb=short
         env:
-          # Service postgres listens on port 5432 inside GH Actions runner
+          # GH Actions service containers are reachable at localhost on the mapped port
+          # No ports: mapping means postgres is on its default 5432 inside the container network
           TEST_DATABASE_URL: postgresql+asyncpg://orbtest:orbtest-only@localhost:5432/orb_test
           ENVIRONMENT: test
           INSTALLATION_ID: ci-test
