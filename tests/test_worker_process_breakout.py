@@ -37,7 +37,11 @@ from app.services.orb_snapshot import candidate_snap_id, candidate_content_diges
 from app.services.intelligence_consumer import IntelligenceConsumer, _is_operational
 
 # Test PostgreSQL (orb-test-pg) — has the full ORB schema from migration 0066 + 0067
-TEST_DB = "postgresql+asyncpg://orbtest:orbtest-only@127.0.0.1:15432/orb_test"
+import os
+TEST_DB = os.environ.get(
+    "TEST_DATABASE_URL",
+    "postgresql+asyncpg://orbtest:orbtest-only@127.0.0.1:15432/orb_test"
+)
 SESSION_ID = "test-session-01"
 CONFIG_DIGEST = "test-config-digest-abc123"
 FROZEN_AT = datetime(2026, 11, 28, 14, 35, 0, tzinfo=timezone.utc)

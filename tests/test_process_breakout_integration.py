@@ -28,7 +28,11 @@ from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
 
 # ── Test DB and constants ─────────────────────────────────────────────────────
 
-TEST_DB = "postgresql+asyncpg://orbtest:orbtest-only@127.0.0.1:15432/orb_test"
+import os
+TEST_DB = os.environ.get(
+    "TEST_DATABASE_URL",
+    "postgresql+asyncpg://orbtest:orbtest-only@127.0.0.1:15432/orb_test"
+)
 SESSION_ID = "test-session-01"
 CONFIG_DIGEST = "test-config-digest-abc123"
 FROZEN_AT = datetime(2026, 11, 28, 14, 35, 0, tzinfo=timezone.utc)

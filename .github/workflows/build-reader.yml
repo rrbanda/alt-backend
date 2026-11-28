@@ -38,7 +38,7 @@ jobs:
           python-version: "3.12"
 
       - name: Install dependencies
-        run: pip install --no-cache-dir -e .
+        run: pip install --no-cache-dir -e ".[dev]"
 
       - name: Run tests
         run: |
@@ -50,9 +50,11 @@ jobs:
             tests/test_process_breakout_integration.py \
             -v -q --tb=short
         env:
-          DATABASE_URL: postgresql+asyncpg://orbtest:orbtest-only@localhost:15432/orb_test
+          # Service postgres listens on port 5432 inside GH Actions runner
+          TEST_DATABASE_URL: postgresql+asyncpg://orbtest:orbtest-only@localhost:5432/orb_test
           ENVIRONMENT: test
           INSTALLATION_ID: ci-test
+          AGENT_API_KEY: ci-test-key
 
   build:
     needs: test
