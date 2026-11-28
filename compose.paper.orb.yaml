@@ -26,6 +26,7 @@ x-service: &service
   security_opt: ["no-new-privileges:true"]
   depends_on:
     migrate: {condition: service_completed_successfully}
+    init-db: {condition: service_completed_successfully}
 x-health: &health
   test: ["CMD","python","-c","import os,time; assert 0 <= time.time()-os.stat('/tmp/runtime-health').st_mtime < 50"]
   interval: 15s
@@ -63,8 +64,8 @@ services:
         async def verify():
             async with engine.connect() as c:
                 ver=(await c.execute(text('select version_num from alembic_version'))).scalar_one()
-            if ver != '0066_orb_schema':
-                raise SystemExit(f'MIGRATION_INCOMPLETE expected=0066_orb_schema got={ver}')
+            if ver != '0067_intelligence_attribution':
+                raise SystemExit(f'MIGRATION_INCOMPLETE expected=0067_intelligence_attribution got={ver}')
         asyncio.run(verify())
         PY
     restart: "no"
@@ -74,6 +75,56 @@ services:
     security_opt: ["no-new-privileges:true"]
     depends_on: {db: {condition: service_healthy}}
     secrets: [db_admin]
+  init-db:
+    # Creates all PostgreSQL application roles and ACL grants.
+    # Runs once after migration; exits. Idempotent — safe to repeat.
+    # Uses postgres:16-alpine (has psql) with inline SQL — no psql file mount needed.
+    image: postgres:16-alpine
+    restart: "no"
+    environment:
+      PGHOST: db
+      PGDATABASE: observer
+      PGUSER: postgres
+    command:
+      - sh
+      - -ec
+      - |
+        export PGPASSWORD="$$(cat /run/secrets/db_admin)"
+        EXECUTOR_PASS="$$(cat /run/secrets/executor_db)"
+        READER_PASS="$$(cat /run/secrets/read_db)"
+        # Create roles idempotently and apply grants
+        psql -v ON_ERROR_STOP=1 <<SQL
+        DO \$\$ BEGIN
+          IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname='alt_paper_executor') THEN
+            EXECUTE format('CREATE ROLE alt_paper_executor LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD %L', '$${EXECUTOR_PASS}');
+          ELSE
+            EXECUTE format('ALTER ROLE alt_paper_executor PASSWORD %L', '$${EXECUTOR_PASS}');
+          END IF;
+          IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname='alt_paper_reader') THEN
+            EXECUTE format('CREATE ROLE alt_paper_reader LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD %L', '$${READER_PASS}');
+          ELSE
+            EXECUTE format('ALTER ROLE alt_paper_reader PASSWORD %L', '$${READER_PASS}');
+          END IF;
+          IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname='alt_paper_control') THEN
+            EXECUTE format('CREATE ROLE alt_paper_control LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD %L', '$${EXECUTOR_PASS}');
+          ELSE
+            EXECUTE format('ALTER ROLE alt_paper_control PASSWORD %L', '$${EXECUTOR_PASS}');
+          END IF;
+        END \$\$;
+        GRANT USAGE ON SCHEMA public TO alt_paper_executor, alt_paper_reader, alt_paper_control;
+        GRANT SELECT ON ALL TABLES IN SCHEMA public TO alt_paper_reader;
+        GRANT SELECT, INSERT, UPDATE ON
+          public.orb_sessions, public.orb_universe, public.orb_volume_baseline,
+          public.orb_opening_ranges, public.orb_signals, public.orb_positions,
+          public.orb_reservations, public.orb_commands TO alt_paper_executor;
+        GRANT USAGE ON SEQUENCE
+          public.orb_universe_id_seq, public.orb_volume_baseline_id_seq
+          TO alt_paper_executor;
+        SELECT 'DB roles and grants applied' AS status;
+        SQL
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+    secrets: [db_admin, executor_db, read_db]
   api:
     <<: *service
     command: [api]

@@ -66,8 +66,8 @@ services:
         async def verify():
             async with engine.connect() as c:
                 ver=(await c.execute(text('select version_num from alembic_version'))).scalar_one()
-            if ver != '0066_orb_schema':
-                raise SystemExit(f'MIGRATION_INCOMPLETE expected=0066_orb_schema got={ver}')
+            if ver != '0067_intelligence_attribution':
+                raise SystemExit(f'MIGRATION_INCOMPLETE expected=0067_intelligence_attribution got={ver}')
         asyncio.run(verify())
         PY
     restart: "no"

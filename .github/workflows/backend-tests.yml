@@ -56,17 +56,28 @@ jobs:
         # This build uses a SHA256-pinned python:3.12-slim base.
         run: docker build -f Containerfile.paper -t paper-ci-verify .
 
-      - name: Verify Paper api role starts (uses compose Postgres on 127.0.0.1:5432)
-        # Containerfile.paper sets ENTRYPOINT ["python","-IB","/ops/runtime.py"].
-        # Passing "api" as CMD starts the FastAPI service on port 8000.
-        # Uses --network host so the container can reach the compose Postgres.
+      - name: Verify Paper api role starts
+        # Containerfile.paper entrypoint is python -IB /ops/runtime.py.
+        # Passing "api" as CMD starts FastAPI on port 8000.
+        # The paper image connects as alt_paper_reader (production DB role).
+        # For CI, we use the compose postgres (user=alt) so we CREATE the
+        # alt_paper_reader role first and grant SELECT so the API can start.
         run: |
+          # Create the alt_paper_reader role in the CI postgres so the paper
+          # image can connect with its production role name.
+          docker compose exec -T postgres psql -U alt -d alt_backend -c \
+            "DO \$\$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname='alt_paper_reader') THEN
+            CREATE ROLE alt_paper_reader LOGIN PASSWORD 'ci-reader-only';
+            GRANT SELECT ON ALL TABLES IN SCHEMA public TO alt_paper_reader;
+            ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO alt_paper_reader;
+            END IF; END \$\$;" || true
+
           docker run -d --network host --name paper-api-ci \
             -e ENVIRONMENT=paper -e TRADING_MODE=PAPER -e BOT_MODE=DISABLED \
             -e INSTALLATION_ID=ci-verify -e OWNER_SUBJECT=ci-owner \
             -e POSTGRES_HOST=127.0.0.1 \
-            -e POSTGRES_USER=alt \
-            -e "POSTGRES_PASSWORD=$POSTGRES_PASSWORD" \
+            -e POSTGRES_USER=alt_paper_reader \
+            -e POSTGRES_PASSWORD=ci-reader-only \
             -e POSTGRES_DB=alt_backend \
             paper-ci-verify api
           sleep 8
