@@ -59,14 +59,29 @@ def _snap_id(*parts: str) -> str:
 
 
 def _context(row: Any, source_type: str = "PAPER_ACTUAL") -> dict:
-    """Build canonical StrategyContext. Uses ALTOGUARDA_PAPER_ACCOUNT_ID, not scope string."""
+    """Build canonical StrategyContext. Uses ALTOGUARDA_PAPER_ACCOUNT_ID, not scope string.
+
+    strategy_id comes from the session row's strategy_version field (e.g. "ALT-ORB-01.1.0.0")
+    with just the strategy name extracted, or from ALTOGUARDA_PAPER_STRATEGY config.
+    This supports alt-agi's generalized multi-strategy framework — no longer hardcoded.
+    """
     account_ref = getattr(settings, "ALTOGUARDA_PAPER_ACCOUNT_ID", "") or str(getattr(row, "scope", ""))
+    # Derive strategy_id from the session row's strategy_version ("ALT-ORB-01.1.0.0" → "ALT-ORB-01")
+    # or from ALTOGUARDA_PAPER_STRATEGY env var, with fallback for backward compat.
+    row_strategy_version = str(getattr(row, "strategy_version", "") or "")
+    if row_strategy_version and "." in row_strategy_version:
+        # "ALT-ORB-01.1.0.0" → "ALT-ORB-01"
+        strategy_id = row_strategy_version.rsplit(".", 3)[0]
+    else:
+        strategy_id = (
+            str(getattr(settings, "ALTOGUARDA_PAPER_STRATEGY", "")) or "ALT-ORB-01"
+        )
     return {
         "installation_id": str(getattr(settings, "INSTALLATION_ID", "")),
         "environment": str(getattr(settings, "ENVIRONMENT", "paper")),
         "account_ref": account_ref,
-        "strategy_id": "ALT-ORB-01",
-        "strategy_version": str(getattr(row, "strategy_version", "") or ""),
+        "strategy_id": strategy_id,
+        "strategy_version": row_strategy_version,
         "config_digest": str(getattr(row, "config_digest", "") or ""),
         "session_id": str(getattr(row, "id", "")),
         "session_date": str(getattr(row, "session", "")),
@@ -105,7 +120,7 @@ async def capabilities(db: AsyncSession = Depends(_db_session)) -> dict:
 
     return {
         "schema_version": "v1",
-        "strategy_id": "ALT-ORB-01",
+        "strategy_id": str(getattr(settings, "ALTOGUARDA_PAPER_STRATEGY", "")) or "ALT-ORB-01",
         "installation_id": installation,
         "environment": environment,
         "account_ref": account_id,
