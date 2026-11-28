@@ -16,6 +16,10 @@ COPY migrations/ ./migrations/
 COPY scripts/ ./scripts/
 COPY alembic.ini .
 
+# Ensure non-root user can read all source files.
+# Some files may have been checked in with restrictive permissions (600).
+RUN chmod -R a+rX /app
+
 USER altpaper
 
 EXPOSE 8000

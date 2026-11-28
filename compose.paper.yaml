@@ -116,11 +116,17 @@ services:
       ALTOGUARDA_PAPER_SMOKE_TEST_ENABLED: "false"
       ALTOGUARDA_LIVE_EXECUTION_ENABLED: "false"
       ALTOGUARDA_LIVE_AUTONOMOUS_APPROVED: "false"
+      # Intelligence integration with alt-agi
+      ALT_AGI_API_URL: ${ALT_AGI_API_URL:-}       # e.g. http://alt-agi:8090
+      ALT_AGI_API_TOKEN: ${AGENT_API_KEY:-}        # shared token with alt-agi and reader
+      ALT_AGI_CONSUMER_MODE: ${ALT_AGI_CONSUMER_MODE:-shadow}
+      ALT_AGI_GATE_THRESHOLD: ${ALT_AGI_GATE_THRESHOLD:-0.5}
     depends_on:
       setup-db: {condition: service_completed_successfully}
     networks:
-      - default
-      - paper-egress
+      - default          # internal: postgres
+      - paper-egress     # external: Alpaca APIs
+      - intelligence     # bridge: reach alt-agi for intelligence queries
     secrets:
       - broker_key
       - broker_secret
@@ -133,12 +139,49 @@ services:
       timeout: 10s
       retries: 3
 
+  reader:
+    # Read-only intelligence export API for alt-agi.
+    # Connects to the same postgres as the trading stack (via internal 'default' network).
+    # Also exposed on 'intelligence' network so alt-agi can reach it at reader:8000.
+    # alt-agi config: ALT_AGI_BACKEND_BASE_URL=http://reader:8000
+    container_name: alt-backend-reader  # fixed name for predictable DNS within intelligence-bridge
+    image: ${READER_IMAGE:-ghcr.io/rrbanda/alt-backend-reader:latest}
+    pull_policy: never
+    restart: unless-stopped
+    environment:
+      POSTGRES_HOST: db
+      POSTGRES_DB: observer
+      POSTGRES_USER: alt_paper_reader
+      ENVIRONMENT: paper
+      INSTALLATION_ID: local-strategy-shadow
+      ALTOGUARDA_PAPER_ACCOUNT_ID: ${ALTOGUARDA_PAPER_ACCOUNT_ID:?set ALTOGUARDA_PAPER_ACCOUNT_ID}
+      AGENT_API_KEY: ${AGENT_API_KEY:?set AGENT_API_KEY — shared token with alt-agi}
+    depends_on:
+      setup-db: {condition: service_completed_successfully}
+    networks:
+      - default          # internal: reach trading postgres
+      - intelligence     # bridge: alt-agi reaches reader here
+    secrets:
+      - {source: read_db, target: db_login}
+    ports: ["127.0.0.1:${READER_PORT:-18851}:8000"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 30s
+      timeout: 10s
+      start_period: 40s
+      retries: 3
+
 networks:
   default:
     internal: true
   paper-egress:
     external: true
     name: ${PAPER_EGRESS_NETWORK:?set PAPER_EGRESS_NETWORK — run podman network create alpaca-egress first}
+  intelligence:
+    # Bridge network connecting the reader to alt-agi.
+    # alt-agi joins this network; reader is accessible as 'reader:8000'.
+    external: true
+    name: ${INTELLIGENCE_NETWORK:?set INTELLIGENCE_NETWORK — run podman network create intelligence-bridge first}
 
 volumes:
   # Podman/Docker manages this volume automatically.
