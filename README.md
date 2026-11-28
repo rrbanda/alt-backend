@@ -1,141 +1,254 @@
-# alt-backend
+# Altoguarda — Autonomous Paper Trading Backend
 
-Autonomous Paper trading backend for ALT-ORB-01 (opening range breakout) with a read-only intelligence export API.
+Altoguarda is a production-grade autonomous algorithmic trading backend for simulated Paper execution on the Alpaca brokerage platform. It implements the **ALT-ORB-01** opening range breakout strategy and operates without any human intervention during market hours.
 
-**Active strategy:** ALT-ORB-01 — 5-minute opening range breakout, IEX real-time feed, autonomous execution via Alpaca Paper account.
-
-**Live execution is permanently disabled.** `ALTOGUARDA_LIVE_EXECUTION_ENABLED=true` raises an error at startup.
+> **Live execution is permanently disabled.** This system executes only on the Alpaca Paper (simulated) account. No real-money orders are possible.
 
 ---
 
-## Architecture
+## What it does
 
-One OCI image, multiple roles:
+Every trading day, the system:
 
-```
-ghcr.io/rrbanda/alt-backend-paper:<sha>
+1. **Pre-market** — Fetches real-time IEX market data, computes ATR(14) and 14-session opening volume baselines for the top 30 US equities by average daily dollar volume
+2. **09:30–09:35 ET** — Observes the five-minute opening range for each eligible symbol using live IEX WebSocket trade data
+3. **09:35 ET** — Computes Relative Volume (RVOL), ranks candidates, and freezes the top 20 as the day's opportunity set
+4. **Entry window** — Monitors all 20 candidates continuously for breakout signals; sizes and submits bounded limit orders when qualifying crosses occur
+5. **Throughout the session** — Places protective stop-market orders after confirmed fills, reconciles fills and cancellations, manages concurrent positions with mathematically enforced risk limits
+6. **15 min before close** — Liquidates all remaining open positions and verifies the account is flat
+7. **Post-close** — Records realized P&L, signals, and attribution data for performance analysis
 
-  CMD: api         → FastAPI REST (port 8000)
-  CMD: orb-worker  → ALT-ORB-01 trading executor
-  CMD: setup-db    → alembic upgrade head + DB roles (exits)
-```
-
-Three canonical compose files:
-
-| File | Purpose |
-|------|---------|
-| `compose.paper.yaml` | **Production** — full trading stack |
-| `compose.dev.yaml` | Local development — fresh postgres, no credentials |
-| `compose.reader.yaml` | Intelligence reader sidecar for alt-agi |
+The system handles partial fills, cancellation races, lost broker acknowledgments, and container restarts automatically — no operator action required.
 
 ---
 
-## Deploying (production)
+## Strategy — ALT-ORB-01
 
-**One-time setup per machine:**
+**Type:** Intraday opening range breakout · Long-only · US equities
+
+| Parameter | Value | Classification |
+|-----------|-------|----------------|
+| Opening range | 09:30–09:35 ET (5 minutes) | Published rule |
+| Universe | Top 30 by ADV (IEX WebSocket limit) | Operational adaptation |
+| Candidate selection | Top 20 by RVOL ≥ 1.0 | Published rule |
+| Entry trigger | First trade crossing above OR high | Published rule |
+| Entry direction | Bullish candle only (OR close > OR open) | Published rule |
+| Entry price | Limit at OR high + 0.25 × (0.10 × ATR14) | Operational adaptation |
+| Stop distance | 0.10 × ATR14 from actual fill price | Operational adaptation |
+| Profit target | None — position held until stop or EOD | Published rule |
+| EOD liquidation | 15 minutes before scheduled exchange close | Operational adaptation |
+| Risk per trade | 0.25% of account equity | Operational adaptation |
+| Portfolio risk cap | 2.0% of account equity | Operational adaptation |
+| Symbol notional cap | 20% of account equity | Operational adaptation |
+| Data feed | IEX (paper accounts; SIP requires live account) | Operational constraint |
+
+Adapted from: Zarattini, Barbon and Aziz, *A Profitable Day Trading Strategy for the U.S. Equity Market*, Swiss Finance Institute Research Paper 24-98. ALT-ORB-01 excludes short positions, leverage, and borrowing from the published version.
+
+---
+
+## System components
+
+```
+┌─────────────────────────────────────────────────────────────────┐
+│                   alt-backend-paper image                       │
+│                                                                 │
+│  ┌───────────┐  ┌─────────────┐  ┌──────────────────────────┐  │
+│  │  api      │  │  orb-worker │  │  setup-db (exits)        │  │
+│  │  port 8000│  │  ALT-ORB-01 │  │  alembic + DB roles      │  │
+│  └─────┬─────┘  └──────┬──────┘  └──────────────────────────┘  │
+│        │               │                      │                 │
+└────────┼───────────────┼──────────────────────┼─────────────────┘
+         │               │                      │
+         └───────────────┴──────────────────────┘
+                         │
+              ┌──────────▼──────────┐
+              │   PostgreSQL 16     │  ← authoritative ledger
+              └─────────────────────┘
+                                                 ┌──────────────────┐
+                                                 │ alt-backend-reader│
+                                                 │ Intelligence export│
+                                                 │ API for alt-agi   │
+                                                 └──────────────────┘
+```
+
+**Images published to GitHub Container Registry:**
+
+| Image | Purpose |
+|-------|---------|
+| `ghcr.io/rrbanda/alt-backend-paper` | Multi-arch (arm64 + amd64). Runs api, orb-worker, setup-db roles |
+| `ghcr.io/rrbanda/alt-backend-reader` | Read-only intelligence export API consumed by alt-agi |
+
+---
+
+## Deployment
+
+### Prerequisites
+
+- Podman and podman-compose installed
+- Alpaca Paper account credentials (registered as podman secrets)
+- One-time network setup
+
+### Step 1 — Create the egress network
 
 ```bash
-# 1. Create the egress network
 podman network create alpaca-egress
-
-# 2. Export secrets from registered podman secrets
-mkdir -p /path/to/secrets && chmod 700 /path/to/secrets
-bash ops/scripts/export_secrets.sh /path/to/secrets
 ```
 
-**Start the stack:**
+### Step 2 — Export credentials to a secrets directory
 
 ```bash
-PAPER_IMAGE=ghcr.io/rrbanda/alt-backend-paper@sha256:<digest> \
-SECRET_DIR=/path/to/secrets \
+mkdir -p ~/.altoguarda/secrets && chmod 700 ~/.altoguarda/secrets
+bash ops/scripts/export_secrets.sh ~/.altoguarda/secrets
+```
+
+This script reads from the existing registered podman secrets (`alpharadar-basic-observe-*`) and writes them as files that podman-compose can mount. Run once per machine.
+
+### Step 3 — Start the trading stack
+
+```bash
+PAPER_IMAGE=ghcr.io/rrbanda/alt-backend-paper@sha256:<current-digest> \
+SECRET_DIR=~/.altoguarda/secrets \
 PAPER_EGRESS_NETWORK=alpaca-egress \
 ALTOGUARDA_PAPER_AUTONOMOUS_APPROVED=true \
 ALTOGUARDA_PAPER_ACCOUNT_ID=<verified-paper-account-uuid> \
 podman-compose -f compose.paper.yaml up -d
 ```
 
-The `setup-db` service runs once automatically: applies all 67 migrations through `0067_intelligence_attribution`, creates application DB roles, and applies grants. The API and orb-worker start after it exits cleanly.
+**What happens automatically on startup:**
+- `setup-db` runs alembic migrations through `0067_intelligence_attribution`
+- `setup-db` creates all application DB roles and applies table grants
+- `setup-db` exits cleanly
+- `api` and `orb-worker` start, connecting to the now-ready database
+- `orb-worker` authenticates with Alpaca, fetches the exchange calendar, and either begins pre-market preparation or sleeps until the next eligible session
 
-See [`ops/DEPLOYMENT.md`](ops/DEPLOYMENT.md) for the full deployment reference.
-
----
-
-## Development (local)
+### Step 4 — Verify
 
 ```bash
-# Start a fresh local database
-podman-compose -f compose.dev.yaml up -d
+# All services healthy
+podman ps | grep altoguarda
 
-# Install (editable, includes dev extras)
-pip install -e ".[dev,research]"
+# Worker connected and scheduled
+podman logs altoguarda-paper_orb-worker_1 | tail -5
 
-# Apply migrations to local DB
-export TEST_DATABASE_URL=postgresql+asyncpg://orbtest:orbtest-only@127.0.0.1:15432/orb_test
-alembic upgrade head
-
-# Start the API locally
-python -m app
+# API responding
+podman exec altoguarda-paper_api_1 \
+  python3 -c "import urllib.request,json; print(json.load(urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health')))"
 ```
 
+**Expected output when market is closed:**
+```
+orb_worker_start version=ALT-ORB-01.1.0.0 feed_config=iex
+GET https://paper-api.alpaca.markets/v2/calendar ... 200 OK
+market_closed — sleeping Ns until pre-market
+```
+
+For the complete deployment reference including first-time DB commissioning and existing DB scenarios, see [`ops/DEPLOYMENT.md`](ops/DEPLOYMENT.md).
+
 ---
 
-## Running tests
+## Compose files
+
+Three files, each with a single clear purpose:
+
+| File | Use |
+|------|-----|
+| `compose.paper.yaml` | **Production** — full trading stack. Use this. |
+| `compose.dev.yaml` | Local development — fresh postgres, no credentials needed |
+| `compose.reader.yaml` | Intelligence reader sidecar — connects to same DB as trading stack |
+
+---
+
+## Configuration reference
+
+### Required
+
+| Variable | Description |
+|----------|-------------|
+| `PAPER_IMAGE` | Full image reference with digest: `ghcr.io/rrbanda/alt-backend-paper@sha256:...` |
+| `SECRET_DIR` | Path to directory containing the 6 secret files |
+| `PAPER_EGRESS_NETWORK` | Podman network with internet access for Alpaca endpoints |
+| `ALTOGUARDA_PAPER_AUTONOMOUS_APPROVED` | Must be exactly `true` to enable order submission |
+| `ALTOGUARDA_PAPER_ACCOUNT_ID` | Verified Alpaca Paper account UUID |
+
+### Optional
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `ALTOGUARDA_PAPER_MARKET_DATA_FEED` | `iex` | Market data feed (`iex` or `auto`). SIP requires live-enabled account. |
+| `ALTOGUARDA_PAPER_MAX_ALLOCATED_CAPITAL_USD` | `ACCOUNT_EQUITY` | Capital ceiling for position sizing |
+| `API_PORT` | `18849` | Host port for the API service |
+
+### Secrets (files in `$SECRET_DIR`)
+
+| File | Contents |
+|------|---------|
+| `db_admin` | PostgreSQL superuser password |
+| `executor_db` | `alt_paper_executor` role password |
+| `read_db` | `alt_paper_reader` role password |
+| `broker_key` | Alpaca API key ID |
+| `broker_secret` | Alpaca API secret key |
+| `broker_number` | Alpaca account number |
+
+---
+
+## Development
 
 ```bash
-# Install
+# 1. Start local database
+podman-compose -f compose.dev.yaml up -d
+
+# 2. Install with dev extras
 pip install -e ".[dev,research]"
 
-# Start disposable test database
-podman run -d --rm --name alt-test-db \
-  -p 127.0.0.1:55432:5432 \
-  -e POSTGRES_DB=backend_ci_test \
-  -e POSTGRES_USER=ci \
-  -e POSTGRES_PASSWORD=ci-local-only \
-  postgres:16
-
-export TEST_DATABASE_URL=postgresql+asyncpg://ci:ci-local-only@127.0.0.1:55432/backend_ci_test
-
-# Run the full suite (excluding seeded-DB integration tests)
+# 3. Run tests
+export TEST_DATABASE_URL=postgresql+asyncpg://orbtest:orbtest-only@127.0.0.1:15432/orb_test
 python -m pytest -q \
   --ignore=tests/test_process_breakout_integration.py \
   --ignore=tests/test_intelligence_export_integration.py
-
-# Stop when done
-podman stop alt-test-db
 ```
 
-Integration tests in `tests/test_process_breakout_integration.py` and
-`tests/test_intelligence_export_integration.py` require a seeded database with specific test data. Run those locally only after seeding.
+Integration tests in `tests/test_process_breakout_integration.py` and `tests/test_intelligence_export_integration.py` require a seeded database with specific test data and run locally only.
 
 ---
 
 ## CI/CD
 
-| Workflow | Trigger | Produces |
-|----------|---------|---------|
-| `backend-tests.yml` | every push/PR | Unit tests + builds both images |
-| `paper-release-signer.yml` | `workflow_dispatch` or via trigger | Multi-arch paper image (arm64+amd64), tested, signed, pushed to GHCR |
-| `request-paper-release.yml` | push to `.github/paper-release-request` | Calls the signer automatically |
-| `build-reader.yml` | push to main | Builds `alt-backend-reader` for alt-agi |
+| Workflow | Trigger | Output |
+|----------|---------|--------|
+| `backend-tests.yml` | Every push and PR | Unit tests + paper image build verification |
+| `paper-release-signer.yml` | `workflow_dispatch` or via trigger file | Multi-arch image (arm64 + amd64), attested with build provenance, pushed to GHCR |
+| `request-paper-release.yml` | Push to `.github/paper-release-request` | Automatically calls the signer workflow |
+| `build-reader.yml` | Push to `main` | Builds and publishes `alt-backend-reader` |
 
-**Get a new paper image:**
-
+**Publishing a new paper image:**
 ```bash
 date > .github/paper-release-request
-git add .github/paper-release-request && git commit -m "ci: request paper release" && git push
+git add .github/paper-release-request
+git commit -m "ci: request paper release"
+git push
 ```
 
 ---
 
-## Strategy
+## Intelligence export API
 
-ALT-ORB-01 is an intraday opening range breakout strategy:
+The `alt-backend-reader` image provides a read-only FastAPI service consumed by the alt-agi intelligence engine. It exposes ORB session data, candidate rankings, signal decisions, and position attribution through authenticated endpoints.
 
-- **Universe:** Top 30 US common stocks by ADV (IEX WebSocket limit)
-- **Selection:** Top 20 by RVOL (opening volume / 14-session average)
-- **Entry:** First post-finalization trade above the 09:30–09:35 range high
-- **Stop:** 0.10 × ATR14 below actual fill price (static)
-- **Exit:** Protective stop or EOD liquidation 15 min before close
-- **Authorization:** `ALTOGUARDA_PAPER_AUTONOMOUS_APPROVED=true` — no interactive approval
+```bash
+# Start alongside the trading stack
+cp .env.reader.example .env.reader
+# Edit .env.reader with POSTGRES_*, AGENT_API_KEY, ALTOGUARDA_PAPER_ACCOUNT_ID
+podman-compose -f compose.reader.yaml up -d
+```
 
-ALT-MOM-01 (momentum swing strategy) code is preserved in the repository but not active. It is not running against the Paper account.
+The reader connects to the same PostgreSQL database as the trading stack using the `alt_paper_reader` role (read-only). It has no access to broker credentials or order submission.
+
+---
+
+## Safety guarantees
+
+- **Live execution blocked in code.** `ALTOGUARDA_LIVE_EXECUTION_ENABLED=true` raises `ValueError` at config load — it cannot be enabled at runtime.
+- **Account identity verified on startup.** The worker fetches account details from Alpaca and aborts if the account ID does not match `ALTOGUARDA_PAPER_ACCOUNT_ID`.
+- **No unrelated position modifications.** Symbols held by other strategies or manual positions are detected and excluded from ORB entry eligibility.
+- **Fail-safe holdings check.** If broker connectivity is unavailable when checking for unrelated holdings, the signal is quarantined rather than allowed.
+- **Deterministic client order IDs.** Every broker submission uses a deterministic `client_order_id` derived from the session and symbol, enabling recovery of accepted orders after a lost network response without duplicate submission.
