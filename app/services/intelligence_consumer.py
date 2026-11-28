@@ -143,7 +143,8 @@ class IntelligenceConsumer:
             # so Hermes can supersede it with a richer record within the first few minutes.
             # Once a non-deterministic (Hermes) record is cached, use the full TTL —
             # the gate decision is locked for the session.
-            cached_model = (cached_val.get("typed_output") or {}).get("model_id", "")
+            # model_id is a top-level field on the intelligence record, not inside typed_output
+            cached_model = cached_val.get("model_id", "") if cached_val else ""
             is_deterministic = cached_model == "deterministic" or not cached_model
             effective_ttl = 90 if is_deterministic else full_ttl
             if (_now_utc() - cached_at).total_seconds() < effective_ttl:
@@ -161,6 +162,7 @@ class IntelligenceConsumer:
                 "account_ref": str(getattr(settings, "ALTOGUARDA_PAPER_ACCOUNT_ID", "")),
                 "exclude_expired": "true",
                 "exclude_fixtures": "true",
+                "exclude_superseded": "true",
                 "limit": 20,
             })
         except (httpx.HTTPError, Exception) as exc:
@@ -184,7 +186,8 @@ class IntelligenceConsumer:
                 continue
             if typed_out.get("candidate_snapshot_id") != candidate_snapshot_id:
                 continue
-            model_id = typed_out.get("model_id", "")
+            # model_id is a top-level field on the intelligence record, not inside typed_output
+            model_id = item.get("model_id", "")
             if model_id == "deterministic" or not model_id:
                 # Keep as fallback; continue scanning for a Hermes record
                 if deterministic_fallback is None:
