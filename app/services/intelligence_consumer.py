@@ -218,19 +218,23 @@ class IntelligenceConsumer:
                         equity = _D(str(inputs["equity"]))
                         worst_entry = _D(str(inputs.get("worst_entry_price", inputs.get("entry_price", "0"))))
                         stop_price_v = _D(str(inputs["stop_price"]))
-                        # Scale cash_free by research multiplier (proxy for risk budget)
-                        base_cash_free = _D(str(inputs.get("cash_free", str(equity * _D("0.0025") / (worst_entry - stop_price_v + COST_RESERVE_PER_SHARE) * worst_entry))))
-                        shadow_cash_free = base_cash_free * multiplier
+                        cash_free = _D(str(inputs.get("cash_free", str(equity))))
+                        # Scale equity by research multiplier to adjust per-trade risk budget.
+                        # q_trade = floor(eff_eq * RISK_PER_TRADE / rshare), so scaling equity
+                        # proportionally scales the risk budget while preserving cash/liquidity
+                        # constraints at their actual values. multiplier=1.0 reproduces baseline.
+                        research_equity = equity * multiplier
 
                         result = allocate(
-                            equity=equity,
-                            cash_free=shadow_cash_free,
+                            equity=research_equity,
+                            cash_free=cash_free,  # actual cash — not scaled
                             open_risk_usd=_D(str(inputs.get("open_risk_usd", "0"))),
                             symbol_used_usd=_D(str(inputs.get("symbol_used_usd", "0"))),
                             gross_used_usd=_D(str(inputs.get("gross_used_usd", "0"))),
                             worst_entry_price=worst_entry,
                             stop_price=stop_price_v,
                             or_volume=int(inputs.get("or_volume", 100000)),
+                            capital_ceiling=str(inputs.get("capital_ceiling", "ACCOUNT_EQUITY")),
                         )
                         shadow_qty = result.quantity
                 except Exception as exc:

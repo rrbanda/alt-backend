@@ -24,6 +24,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import async_session_factory
 from app.config import settings
+from app.services.orb_snapshot import (
+    candidate_snap_id as _canon_snap_id,
+    candidate_content_digest as _canon_digest,
+)
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1/intelligence-export", tags=["intelligence-export"])
@@ -222,7 +226,7 @@ async def list_snapshots(
                 "source_ref": f"orb_sessions/{row.id}",
             })
         if (snapshot_type is None or snapshot_type == "CANDIDATES") and row.frozen_at:
-            snap_id = _snap_id("CANDIDATES", str(row.id), row.frozen_at.isoformat(), str(row.config_digest))
+            snap_id = _canon_snap_id(str(row.id), row.frozen_at, str(row.config_digest))
             items.append({
                 "snapshot_id": snap_id,
                 "snapshot_type": "CANDIDATES",
@@ -275,7 +279,7 @@ async def get_snapshot(snapshot_id: str, db: AsyncSession = Depends(_db_session)
             }
 
         if row.frozen_at:
-            cand_snap_id = _snap_id("CANDIDATES", str(row.id), row.frozen_at.isoformat(), str(row.config_digest))
+            cand_snap_id = _canon_snap_id(str(row.id), row.frozen_at, str(row.config_digest))
             if cand_snap_id == snapshot_id:
                 # Correct SQL: atr14 (not atr_14), finalized_at IS NOT NULL (not static_eligible)
                 cands_q = await db.execute(
@@ -313,28 +317,8 @@ async def get_snapshot(snapshot_id: str, db: AsyncSession = Depends(_db_session)
                         "strategy_version": str(row.strategy_version or ""),
                         "candidate_digest": cand_digest,
                     })
-                # Canonical digest covers complete candidate content, not just symbol names
-                canonical_cands = [
-                    {
-                        "symbol": c["symbol"],
-                        "baseline_rank": c["baseline_rank"],
-                        "or_high": c["or_high"],
-                        "or_volume": c["or_volume"],
-                        "relative_volume": c["relative_volume"],
-                        "atr": c["atr"],
-                        "is_bullish": c["is_bullish"],
-                        "freeze_timestamp": c["freeze_timestamp"],
-                    }
-                    for c in candidates
-                ]
-                content = json.dumps(
-                    {"candidates": canonical_cands,
-                     "candidate_count": len(candidates),
-                     "config_digest": str(row.config_digest),
-                     "session_id": str(row.id)},
-                    sort_keys=True, default=str,
-                )
-                payload_digest = hashlib.sha256(content.encode()).hexdigest()
+                # Use shared canonical digest (same function as orb_worker uses)
+                payload_digest = _canon_digest(candidates, str(row.id), str(row.config_digest))
                 return {
                     "snapshot_id": snapshot_id,
                     "snapshot_type": "CANDIDATES",
@@ -359,7 +343,7 @@ async def get_snapshot(snapshot_id: str, db: AsyncSession = Depends(_db_session)
 
 # ── Additional observation exports ────────────────────────────────────────────
 
-@router.get("/snapshots/executions", dependencies=[Depends(_require_reader)])
+@router.get("/executions", dependencies=[Depends(_require_reader)])
 async def executions_snapshot(
     session_id: str = Query(..., description="ORB session ID"),
     db: AsyncSession = Depends(_db_session),
@@ -428,7 +412,7 @@ async def executions_snapshot(
     }
 
 
-@router.get("/snapshots/performance", dependencies=[Depends(_require_reader)])
+@router.get("/performance", dependencies=[Depends(_require_reader)])
 async def performance_snapshot(
     session_id: str = Query(..., description="ORB session ID"),
     db: AsyncSession = Depends(_db_session),
@@ -499,5 +483,87 @@ async def performance_snapshot(
         "limitations": [
             "Net P&L unavailable — broker commission data not stored",
             "Account equity requires Alpaca API — not in PostgreSQL",
+        ],
+    }
+
+
+@router.get("/decisions", dependencies=[Depends(_require_reader)])
+async def decision_attribution_snapshot(
+    session_id: str = Query(..., description="ORB session ID"),
+    db: AsyncSession = Depends(_db_session),
+) -> dict:
+    """Export DECISION snapshot from orb_decision_attribution.
+    
+    Available after migration 0067 and shadow worker deployment.
+    """
+    # Check if attribution table exists
+    try:
+        await db.execute(text("SELECT COUNT(*) FROM orb_decision_attribution LIMIT 0"))
+    except Exception:
+        return {
+            "snapshot_type": "DECISION",
+            "quality": "UNAVAILABLE",
+            "limitations": ["orb_decision_attribution table not yet created — run migration 0067"],
+            "payload": {"decisions": [], "completeness": "UNAVAILABLE"},
+        }
+
+    sess_q = await db.execute(
+        text("SELECT id, session, strategy_version, config_digest, feed, scope, frozen_at FROM orb_sessions WHERE id=:sid"),
+        {"sid": session_id},
+    )
+    sess = sess_q.fetchone()
+    if sess is None:
+        raise HTTPException(404, f"Session {session_id!r} not found")
+
+    attr_q = await db.execute(
+        text("""
+            SELECT d.id, d.signal_id, d.symbol, d.candidate_snapshot_id,
+                   d.intelligence_ids_considered, d.intelligence_receipt_time,
+                   d.decision_timestamp, d.policy_id, d.policy_version,
+                   d.baseline_quantity, d.shadow_quantity, d.actual_quantity,
+                   d.consumption_result, d.reason_code
+            FROM orb_decision_attribution d
+            WHERE d.session_id = :sid
+            ORDER BY d.decision_timestamp
+        """),
+        {"sid": session_id},
+    )
+    decisions = []
+    for a in attr_q.fetchall():
+        decisions.append({
+            "decision_id": str(a.id),
+            "signal_id": a.signal_id,
+            "symbol": a.symbol,
+            "candidate_snapshot_id": a.candidate_snapshot_id,
+            "intelligence_ids_considered": list(a.intelligence_ids_considered or []),
+            "intelligence_receipt_time": a.intelligence_receipt_time.isoformat() if a.intelligence_receipt_time else None,
+            "decision_timestamp": a.decision_timestamp.isoformat() if a.decision_timestamp else None,
+            "policy_id": a.policy_id,
+            "policy_version": a.policy_version,
+            "baseline_quantity": a.baseline_quantity,
+            "shadow_quantity": a.shadow_quantity,
+            "actual_quantity": a.actual_quantity,
+            "consumption_result": a.consumption_result,
+            "reason_code": a.reason_code,
+        })
+
+    obs_at = datetime.now(timezone.utc).isoformat()
+    snap_id = _snap_id("DECISION", session_id, obs_at)
+    return {
+        "snapshot_id": snap_id,
+        "snapshot_type": "DECISION",
+        "context": _context(sess, "PAPER_ACTUAL"),
+        "source_ref": f"orb_sessions/{session_id}/decisions",
+        "content_digest": snap_id,
+        "observed_at": obs_at,
+        "available_at": obs_at,
+        "quality": "COMPLETE" if decisions else "PARTIAL",
+        "payload": {
+            "decisions": decisions,
+            "decision_count": len(decisions),
+        },
+        "limitations": [
+            "shadow_quantity is hypothetical only — actual_quantity was submitted to broker",
+            "intelligence_ids_applied is empty in shadow mode",
         ],
     }

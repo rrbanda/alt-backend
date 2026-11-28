@@ -44,6 +44,7 @@ from app.services import strategy_catalog as catalog
 from app.services.intelligence_consumer import (
     IntelligenceConsumer, build_consumer_from_settings, record_attribution,
 )
+from app.services.orb_snapshot import candidate_snap_id, candidate_content_digest
 
 ET = ZoneInfo("America/New_York")
 logger = logging.getLogger(__name__)
@@ -67,6 +68,8 @@ _intel_consumer: "IntelligenceConsumer | None" = None
 _intel_cache: "dict | None"      = None   # validated CandidateRanking or None
 _intel_cache_snap_id: "str | None" = None # snapshot ID cache was built for
 _intel_refresh_task: "asyncio.Task | None" = None  # background refresh
+_cand_snap_id: "str | None"      = None   # canonical candidate snapshot ID (from committed frozen_at)
+_cand_digest: "str | None"       = None   # canonical candidate content digest
 
 
 # ---------------------------------------------------------------------------
@@ -587,6 +590,80 @@ async def _persist_signal_rejection(
         logger.debug("signal_rejection_persist_error sym=%s err=%s", candidate["symbol"], exc)
 
 
+async def _persist_attribution_safe(
+    *,
+    session_id: str,
+    signal_id: "str | None",
+    account_id: str,
+    symbol: str,
+    shadow_result: dict,
+    baseline_quantity: int,
+    shadow_quantity: "int | None",
+    actual_quantity: int,
+    candidate_snapshot_id: "str | None",
+    candidate_content_digest: "str | None",
+) -> None:
+    """Persist decision attribution in a SEPARATE transaction.
+
+    Failure here MUST NOT abort or interrupt the trading transaction.
+    Uses its own DB session so a rollback cannot affect orb_positions/commands.
+    """
+    import uuid as _uuid
+    try:
+        async with _sessions() as _attr_db:
+            await _attr_db.execute(
+                text("""
+                    INSERT INTO orb_decision_attribution (
+                        id, session_id, signal_id, account_id, symbol,
+                        candidate_snapshot_id, candidate_content_digest,
+                        intelligence_ids_considered, intelligence_ids_applied,
+                        intelligence_receipt_time, decision_timestamp,
+                        policy_id, policy_version,
+                        baseline_quantity, shadow_quantity, actual_quantity,
+                        consumption_result, reason_code
+                    ) VALUES (
+                        :id, :session_id, :signal_id, :account_id, :symbol,
+                        :cand_snap_id, :cand_digest,
+                        :intel_considered, :intel_applied,
+                        :receipt_time, now(),
+                        :policy_id, :policy_version,
+                        :baseline_qty, :shadow_qty, :actual_qty,
+                        :consumption_result, :reason_code
+                    )
+                    ON CONFLICT DO NOTHING
+                """),
+                {
+                    "id": str(_uuid.uuid4()),
+                    "session_id": session_id,
+                    "signal_id": signal_id,
+                    "account_id": account_id,
+                    "symbol": symbol,
+                    "cand_snap_id": candidate_snapshot_id,
+                    "cand_digest": candidate_content_digest,
+                    "intel_considered": (
+                        [shadow_result.get("intelligence_id")]
+                        if shadow_result.get("intelligence_id") else []
+                    ),
+                    "intel_applied": [],  # empty in shadow mode — not applied to actual execution
+                    "receipt_time": None,
+                    "policy_id": shadow_result.get("policy_id", "BASELINE"),
+                    "policy_version": shadow_result.get("policy_version", ""),
+                    "baseline_qty": baseline_quantity,
+                    "shadow_qty": shadow_quantity,
+                    "actual_qty": actual_quantity,
+                    "consumption_result": shadow_result.get("consumption_result", "FALLBACK"),
+                    "reason_code": shadow_result.get("reason_code"),
+                },
+            )
+            await _attr_db.commit()
+    except Exception as _e:
+        logger.warning(
+            "attribution_persist_failed signal=%s symbol=%s error=%s",
+            signal_id, symbol, _e,
+        )
+        # Attribution failure MUST NOT propagate — baseline execution continues
+
+
 async def process_breakout_signal(
     session_id:    str,
     candidate:     dict,
@@ -744,6 +821,51 @@ async def process_breakout_signal(
 
         planned_risk = (entry_limit - stop_ref) * alloc.quantity
 
+        # ── Shadow evaluation (non-blocking — reads module-level cache) ──────
+        # Runs AFTER baseline allocation is determined, BEFORE any broker submission.
+        # _intel_cache is populated by the background refresh task — no HTTP call here.
+        _shadow_result: "dict | None" = None
+        _shadow_qty: "int | None" = None
+        if _intel_consumer and _intel_consumer.enabled:
+            _cached_intel = _intel_cache
+            _cached_snap  = _intel_cache_snap_id
+            # Revalidate: cache must match the exact committed candidate snapshot
+            if _cached_intel is None or _cached_snap != _cand_snap_id:
+                _cached_intel = None  # cache miss or stale — baseline fallback
+            _shadow_result = _intel_consumer.shadow_evaluate(
+                baseline_decision={"allocations": {sym: alloc.quantity}},
+                candidate_snapshot_id=_cand_snap_id or "",
+                ranking_record=_cached_intel,
+                session_date=str(finalized_at.date() if finalized_at else ""),
+                config_digest=alt_orb.config()["digest"],
+                allocation_inputs={
+                    sym: {
+                        "equity": float(equity),
+                        "cash_free": float(cash_free),
+                        "open_risk_usd": float(open_risk),
+                        "symbol_used_usd": float(sym_used),
+                        "gross_used_usd": float(gross_used),
+                        "worst_entry_price": str(entry_limit),
+                        "stop_price": str(stop_ref),
+                        "or_volume": candidate["or_volume"],
+                        "capital_ceiling": settings.ALTOGUARDA_PAPER_MAX_ALLOCATED_CAPITAL_USD,
+                        "ranking_record": _cached_intel,
+                    }
+                },
+            )
+            if _shadow_result:
+                _sd = _shadow_result.get("shadow_decision", {})
+                _allocs = _sd.get("allocations", {}) if isinstance(_sd, dict) else {}
+                if sym in _allocs:
+                    _shadow_qty = _allocs[sym].get("shadow_qty")
+            logger.info(
+                "shadow_eval sym=%s consumption=%s baseline_qty=%d shadow_qty=%s",
+                sym,
+                (_shadow_result or {}).get("consumption_result", "DISABLED"),
+                alloc.quantity,
+                _shadow_qty,
+            )
+
         # F3: insert in FK dependency order  ───────────────────────────────
         # 1. orb_signals  (no FK dependencies)
         sig_id = alt_orb.signal_id(
@@ -769,6 +891,27 @@ async def process_breakout_signal(
                 qty=alloc.quantity,
                 digest=alt_orb.config()["digest"],
             ),
+        )
+
+        # ── Attribution persistence (separate background task — must not abort trading) ──
+        asyncio.create_task(
+            _persist_attribution_safe(
+                session_id=session_id,
+                signal_id=sig_id,
+                account_id=str(account.get("account_id",
+                               getattr(settings, "ALTOGUARDA_PAPER_ACCOUNT_ID", ""))),
+                symbol=sym,
+                shadow_result=_shadow_result or {
+                    "consumption_result": "DISABLED",
+                    "reason_code": "CONSUMER_DISABLED_OR_UNCONFIGURED",
+                },
+                baseline_quantity=alloc.quantity,
+                shadow_quantity=_shadow_qty,
+                actual_quantity=alloc.quantity,  # actual order = baseline; shadow never changes this
+                candidate_snapshot_id=_cand_snap_id,
+                candidate_content_digest=_cand_digest,
+            ),
+            name=f"orb-attribution-{sig_id[:8]}",
         )
 
         # 2. orb_positions  (FK → orb_signals)
@@ -1757,6 +1900,7 @@ async def run_session(session_date: date) -> None:  # noqa: C901 (complexity OK 
     global _session_entries, _active_positions, _or_data, _candidates
     global _session_id, _new_entries_open, _resolved_feed
     global _intel_consumer, _intel_cache, _intel_cache_snap_id, _intel_refresh_task
+    global _cand_snap_id, _cand_digest
 
     if not _authorized():
         logger.error("ORB_SESSION_NOT_AUTHORIZED")
@@ -1777,6 +1921,8 @@ async def run_session(session_date: date) -> None:  # noqa: C901 (complexity OK 
     _intel_cache        = None
     _intel_cache_snap_id = None
     _intel_refresh_task = None
+    _cand_snap_id       = None
+    _cand_digest        = None
 
     logger.info("orb_session_start date=%s feed=%s intel_mode=%s",
                 session_date, _resolved_feed,
@@ -2039,22 +2185,32 @@ async def run_session(session_date: date) -> None:  # noqa: C901 (complexity OK 
 
             logger.info("candidates_finalized count=%d", len(_candidates))
 
+            # Build canonical candidate snapshot identity from committed DB data
+            if _candidates and _session_id:
+                _frozen_at_row = await db.execute(
+                    text("SELECT frozen_at FROM orb_sessions WHERE id=:sid"),
+                    {"sid": _session_id},
+                )
+                _frozen_at_committed = (_frozen_at_row.fetchone() or [None])[0]
+                if _frozen_at_committed is None:
+                    _frozen_at_committed = datetime.now(UTC)  # fallback only
+                _cand_snap_id = candidate_snap_id(
+                    _session_id, _frozen_at_committed, alt_orb.config()["digest"]
+                )
+                _cand_digest = candidate_content_digest(
+                    _candidates, _session_id, alt_orb.config()["digest"]
+                )
+                logger.info("canonical_snap_id=%s digest=%s", _cand_snap_id[:12], _cand_digest[:12])
+
             # Start background intelligence refresh if enabled (non-blocking)
-            if _intel_consumer and _intel_consumer.enabled and _candidates and _session_id:
-                # Use the backend-exported CANDIDATES snapshot ID format
-                # (approximation: the exact ID is computed by the backend exporter)
-                _cand_snap_key = hashlib.sha256(
-                    json.dumps(["CANDIDATES", _session_id,
-                                datetime.now(UTC).isoformat()[:19],
-                                alt_orb.config()["digest"]], separators=(",", ":")).encode()
-                ).hexdigest()
+            if _intel_consumer and _intel_consumer.enabled and _candidates and _session_id and _cand_snap_id:
                 if _intel_refresh_task:
                     _intel_refresh_task.cancel()
                 _intel_refresh_task = asyncio.create_task(
-                    _intel_refresh_loop(_cand_snap_key, str(session_date)),
+                    _intel_refresh_loop(_cand_snap_id, str(session_date)),
                     name="orb-intel-refresh",
                 )
-                logger.info("intel_refresh_started snap_key=%s", _cand_snap_key[:12])
+                logger.info("intel_refresh_started snap_id=%s", _cand_snap_id[:12])
 
         # Start trade-update listener and periodic REST reconciliation alongside stream
         trade_task = asyncio.create_task(
