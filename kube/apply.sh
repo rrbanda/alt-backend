@@ -5,7 +5,9 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+AGI_ROOT="${ALT_AGI_ROOT:-$HOME/alt-agi}"   # path to alt-agi repo
 IMAGE_TAG="${PAPER_IMAGE:-localhost/alt-backend-paper:local}"
+AGI_IMAGE_TAG="${AGI_IMAGE:-localhost/alt-agi:local}"
 
 GREEN='\033[0;32m'; YELLOW='\033[1;33m'; RED='\033[0;31m'; NC='\033[0m'
 info()  { echo -e "${GREEN}[apply]${NC} $*"; }
@@ -15,21 +17,21 @@ step()  { echo -e "\n${GREEN}══ $* ══${NC}"; }
 
 # ── Teardown ───────────────────────────────────────────────────────────────────
 if [[ "${1:-}" == "--down" ]]; then
-    info "Tearing down altoguarda paper stack..."
-    for name in services_applied db; do
-        [[ -f "/tmp/altoguarda_${name}.yaml" ]] && \
-            podman kube play --down "/tmp/altoguarda_${name}.yaml" 2>/dev/null || true
+    info "Tearing down full altoguarda stack (alt-agi + alt-backend)..."
+    for tmp in /tmp/altoguarda_services_applied.yaml /tmp/altoguarda_db.yaml /tmp/altoguarda_agi.yaml; do
+        [[ -f "$tmp" ]] && podman kube play --down "$tmp" 2>/dev/null || true
     done
-    # Also try by pod name in case temp files are gone
-    for pod in api orb-worker alt-backend-reader db; do
+    # By pod name as fallback
+    for pod in api orb-worker alt-backend-reader db alt-agi; do
         podman pod rm -f "$pod" 2>/dev/null || true
     done
     # Remove kube-managed secrets
-    for s in altoguarda-db-env altoguarda-api-env altoguarda-worker-env altoguarda-reader-env altoguarda-pgpassword-env; do
+    for s in altoguarda-db-env altoguarda-api-env altoguarda-worker-env altoguarda-reader-env altoguarda-pgpassword-env altoguarda-agi-runtime-env; do
         podman secret rm "$s" 2>/dev/null || true
     done
-    info "Stack stopped. Data volume preserved."
-    info "To destroy DB data: podman volume rm altoguarda-paper-data"
+    info "Stack stopped. Data volumes preserved."
+    info "To destroy DB data:  podman volume rm altoguarda-paper-data"
+    info "To destroy AGI data: podman volume rm alt-agi-data"
     exit 0
 fi
 
@@ -54,8 +56,21 @@ for net in altoguarda-paper intelligence-bridge; do
     fi
 done
 
-# ── 3. Secrets ─────────────────────────────────────────────────────────────────
-step "3. Secrets"
+# ── 3. Build alt-agi image if not present ─────────────────────────────────────
+step "3. alt-agi image"
+if podman image exists "$AGI_IMAGE_TAG" 2>/dev/null; then
+    info "alt-agi image already present: $AGI_IMAGE_TAG"
+elif [[ -d "$AGI_ROOT" && -f "$AGI_ROOT/Containerfile" ]]; then
+    info "Building alt-agi image from $AGI_ROOT..."
+    podman build -f "$AGI_ROOT/Containerfile" -t "$AGI_IMAGE_TAG" "$AGI_ROOT" || die "alt-agi image build failed"
+    info "alt-agi image built: $AGI_IMAGE_TAG"
+else
+    warn "ALT_AGI_ROOT=$AGI_ROOT not found — skipping alt-agi (set ALT_AGI_ROOT to alt-agi repo path)"
+    AGI_IMAGE_TAG=""
+fi
+
+# ── 4. Secrets ─────────────────────────────────────────────────────────────────
+step "4. Secrets"
 
 read_secret() {
     local name="$1"
@@ -159,8 +174,62 @@ PYEOF
 podman kube play "$SCRIPT_DIR/secrets.yaml"
 info "Secrets applied"
 
-# ── 4. Postgres pod ────────────────────────────────────────────────────────────
-step "4. PostgreSQL pod"
+# AGI runtime secret — ALT_AGI_API_TOKEN and optional MARKETAUX_API_TOKEN
+podman secret rm altoguarda-agi-runtime-env 2>/dev/null || true
+AGI_TOKEN="$AGENT_API_KEY"
+MARKETAUX_TOKEN="${MARKETAUX_API_TOKEN_VALUE:-}"
+if [[ -z "$MARKETAUX_TOKEN" ]]; then
+    # Try known podman secret names for Marketaux
+    for cand in "marketaux-api-token" "marketaux-token" "alt-agi-marketaux"; do
+        val=$(podman secret inspect --showsecret "$cand" --format '{{.SecretData}}' 2>/dev/null | tr -d '\n' || true)
+        [[ -n "$val" ]] && { MARKETAUX_TOKEN="$val"; break; }
+    done
+fi
+
+export AGI_TOKEN MARKETAUX_TOKEN
+python3 - <<'PYEOF'
+import yaml, os
+docs = [{'apiVersion':'v1','kind':'Secret','metadata':{'name':'altoguarda-agi-runtime-env'},
+         'stringData':{'ALT_AGI_API_TOKEN':os.environ['AGI_TOKEN'],
+                       'MARKETAUX_API_TOKEN':os.environ.get('MARKETAUX_TOKEN',''),
+                       'SEC_EDGAR_USER_AGENT':os.environ.get('SEC_EDGAR_USER_AGENT','altagi/1.0 contact@example.com')}}]
+with open(os.environ['SCRIPT_DIR']+'/secrets.yaml','a') as f:
+    f.write('\n')
+    yaml.dump_all(docs,f,default_flow_style=False,allow_unicode=True)
+print('altoguarda-agi-runtime-env appended to secrets.yaml')
+PYEOF
+export SCRIPT_DIR
+python3 - <<'PYEOF'
+import yaml, os
+docs = [{'apiVersion':'v1','kind':'Secret','metadata':{'name':'altoguarda-agi-runtime-env'},
+         'stringData':{'ALT_AGI_API_TOKEN':os.environ['AGI_TOKEN'],
+                       'MARKETAUX_API_TOKEN':os.environ.get('MARKETAUX_TOKEN',''),
+                       'SEC_EDGAR_USER_AGENT':os.environ.get('SEC_EDGAR_USER_AGENT','altagi/1.0 contact@example.com')}}]
+with open('/tmp/altoguarda_agi_secret.yaml','w') as f:
+    yaml.dump_all(docs,f,default_flow_style=False,allow_unicode=True)
+PYEOF
+podman kube play /tmp/altoguarda_agi_secret.yaml
+info "AGI secret applied"
+
+# ── 5. alt-agi pod (starts before postgres — no DB dependency) ─────────────────
+step "5. alt-agi pod"
+if [[ -n "$AGI_IMAGE_TAG" ]]; then
+    sed "s|AGI_IMAGE_PLACEHOLDER|${AGI_IMAGE_TAG}|g" "$SCRIPT_DIR/agi.yaml" \
+        > /tmp/altoguarda_agi.yaml
+    podman kube play /tmp/altoguarda_agi.yaml \
+        --configmap "$SCRIPT_DIR/agi-configmap.yaml" \
+        --network intelligence-bridge
+    info "alt-agi pod started — waiting for health..."
+    until curl -sf http://127.0.0.1:8090/health 2>/dev/null | grep -q "ok\|UP\|healthy"; do
+        printf "."; sleep 3
+    done; echo ""
+    info "✓ alt-agi healthy: $(curl -sf http://127.0.0.1:8090/health 2>/dev/null)"
+else
+    warn "alt-agi skipped — set ALT_AGI_ROOT to enable"
+fi
+
+# ── 6. Postgres pod ────────────────────────────────────────────────────────────
+step "6. PostgreSQL pod"
 cp "$SCRIPT_DIR/db.yaml" /tmp/altoguarda_db.yaml
 podman kube play /tmp/altoguarda_db.yaml \
     --configmap "$SCRIPT_DIR/configmap.yaml" \
@@ -178,7 +247,7 @@ echo ""
 info "PostgreSQL is ready"
 
 # ── 5. Service pods ────────────────────────────────────────────────────────────
-step "5. Service pods (api + orb-worker + reader)"
+step "7. Service pods (api + orb-worker + reader)"
 sed "s|PAPER_IMAGE_PLACEHOLDER|${IMAGE_TAG}|g" "$SCRIPT_DIR/services.yaml" \
     > /tmp/altoguarda_services_applied.yaml
 
@@ -189,7 +258,7 @@ podman kube play /tmp/altoguarda_services_applied.yaml \
 info "Service pods started"
 
 # ── 6. Verification ────────────────────────────────────────────────────────────
-step "6. Verification"
+step "8. Verification"
 info "Waiting for services to initialize..."
 until podman ps --filter name=api-api --format '{{.Status}}' 2>/dev/null | grep -q "Up"; do sleep 3; done
 
@@ -228,11 +297,20 @@ info "orb-worker startup log:"
 podman logs --tail 10 orb-worker-orb-worker 2>/dev/null || warn "Could not fetch orb-worker logs yet"
 
 echo ""
+# alt-agi health
+if [[ -n "$AGI_IMAGE_TAG" ]]; then
+    AGI_H=$(curl -sf http://127.0.0.1:8090/health 2>/dev/null || echo "unreachable")
+    info "alt-agi (127.0.0.1:8090): $AGI_H"
+fi
+
+echo ""
 info "════════════════════════════════════════════"
-info "Stack running:"
-info "  API:    http://127.0.0.1:18849/api/v1/health"
-info "  Reader: http://127.0.0.1:18851/health"
+info "Full stack running:"
+info "  alt-agi:  http://127.0.0.1:8090/health"
+info "  API:      http://127.0.0.1:18849/api/v1/health"
+info "  Reader:   http://127.0.0.1:18851/health"
 info ""
-info "Monitor: podman logs -f orb-worker-orb-worker"
-info "Teardown: bash kube/apply.sh --down"
+info "Monitor orb-worker: podman logs -f orb-worker-orb-worker"
+info "Monitor alt-agi:    podman logs -f alt-agi-alt-agi"
+info "Teardown all:       bash kube/apply.sh --down"
 info "════════════════════════════════════════════"

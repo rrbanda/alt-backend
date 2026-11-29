@@ -1,0 +1,72 @@
+# ALT-AGI intelligence service pod + PersistentVolumeClaim
+# Apply before alt-backend services (alt-agi has no dependencies):
+#   podman kube play kube/agi.yaml \
+#     --configmap kube/agi-configmap.yaml \
+#     --network intelligence-bridge
+#
+# After this starts, alt-backend reader joins intelligence-bridge and
+# alt-agi reaches it at http://alt-backend-reader:8000
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: alt-agi-data
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 5Gi
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: alt-agi
+  labels:
+    app: altoguarda-intelligence
+    role: alt-agi
+spec:
+  restartPolicy: Always
+
+  containers:
+  - name: alt-agi
+    image: AGI_IMAGE_PLACEHOLDER
+    envFrom:
+    - configMapRef:
+        name: altoguarda-agi-config
+    - secretRef:
+        name: altoguarda-agi-runtime-env   # injects ALT_AGI_API_TOKEN, MARKETAUX_API_TOKEN
+    env:
+    - name: ALT_AGI_DB_PATH
+      value: /data/intelligence.duckdb
+
+    ports:
+    - containerPort: 8090
+      hostPort: 8090
+      hostIP: "127.0.0.1"
+      protocol: TCP
+
+    livenessProbe:
+      httpGet:
+        path: /health
+        port: 8090
+      initialDelaySeconds: 15
+      periodSeconds: 30
+      failureThreshold: 5
+
+    volumeMounts:
+    - name: data
+      mountPath: /data
+    - name: tmp
+      mountPath: /tmp
+
+    securityContext:
+      allowPrivilegeEscalation: false
+      capabilities:
+        drop: [ALL]
+
+  volumes:
+  - name: data
+    persistentVolumeClaim:
+      claimName: alt-agi-data
+  - name: tmp
+    emptyDir: {}

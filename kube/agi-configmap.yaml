@@ -1,0 +1,26 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: altoguarda-agi-config
+data:
+  ALT_AGI_ENVIRONMENT: "production"
+  ALT_AGI_LOG_LEVEL: "INFO"
+  ALT_AGI_CORS_ORIGINS: "*"
+
+  # Pipeline — enabled so the PremarketScanner and CandidateRanking pipeline run automatically
+  ALT_AGI_PIPELINE_ENABLED: "true"
+  ALT_AGI_PIPELINE_POLL_INTERVAL_SECONDS: "30"
+  ALT_AGI_PIPELINE_MAX_RUNTIME_SECONDS: "90"
+  ALT_AGI_PIPELINE_INSTALLATION_ID: "pipeline-runner-01"
+  ALT_AGI_PIPELINE_HERMES_URL: ""
+  ALT_AGI_PIPELINE_HERMES_API_KEY: ""
+
+  # Backend reader — alt-agi imports CANDIDATES snapshots from reader on intelligence-bridge
+  # alt-backend-reader pod is reachable at this address on the shared network
+  ALT_AGI_BACKEND_BASE_URL: "http://alt-backend-reader:8000"
+
+  # Data retention
+  ALT_AGI_INTEL_RETENTION_DAYS: "90"
+  ALT_AGI_SNAPSHOT_RETENTION_DAYS: "90"
+  ALT_AGI_FIXTURE_RETENTION_DAYS: "7"
+  ALT_AGI_DB_ALERT_ROW_THRESHOLD: "100000"
