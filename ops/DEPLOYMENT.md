@@ -56,17 +56,28 @@ chmod 600 /path/to/secrets/*
 
 ```bash
 # Copy the template
-cp .env.reader.example .env.paper.orb
+cp .env.example .env.paper.orb
 
 # Then set these values:
 PAPER_IMAGE=ghcr.io/rrbanda/alt-backend-paper@sha256:<current-digest>
 SECRET_DIR=/path/to/secrets
-DATA_VOLUME=<existing-postgres-volume-name>   # see note below
 PAPER_EGRESS_NETWORK=alpaca-egress
+API_PORT=18849
+
+# Required — ORB trading authorization
 ALTOGUARDA_PAPER_AUTONOMOUS_APPROVED=true
 ALTOGUARDA_PAPER_ACCOUNT_ID=<verified-alpaca-paper-account-uuid>
 ALTOGUARDA_PAPER_MARKET_DATA_FEED=iex
-API_PORT=18849
+
+# Recommended — stop after this cumulative loss per session
+ALTOGUARDA_ORB_MAX_DAILY_LOSS_USD=500
+
+# Intelligence integration (optional but strongly recommended)
+# Start alt-agi first, then set:
+AGENT_API_KEY=<shared-bearer-token>          # same token in both stacks
+ALT_AGI_API_URL=http://alt-agi:8090          # or container/host name
+ALT_AGI_CONSUMER_MODE=shadow                 # shadow first, active_paper after validation
+INTELLIGENCE_NETWORK=intelligence-bridge     # podman network create intelligence-bridge
 ```
 
 **DATA_VOLUME note:** For a **fresh deployment** (no existing DB), skip DATA_VOLUME
@@ -131,6 +142,37 @@ podman-compose -f compose.reader.yaml up -d
 
 ---
 
+## Intelligence integration (alt-agi)
+
+The orb-worker can consume intelligence from alt-agi to gate candidates by catalyst quality and use a catalyst-first pre-market universe instead of the ADV top-30.
+
+**Setup:**
+```bash
+# 1. Create the intelligence bridge network (once)
+podman network create intelligence-bridge
+
+# 2. Start alt-agi (joins the intelligence-bridge network automatically)
+cd /path/to/alt-agi
+podman-compose up -d alt-agi
+
+# 3. Set env vars in .env.paper.orb (see above)
+# 4. Start the trading stack — reader and orb-worker connect automatically
+podman-compose -f compose.paper.yaml up -d
+```
+
+**Validation (run after first session):**
+```bash
+# Check intelligence tiers were assigned (shadow mode — no gating yet)
+podman exec <db-container> psql -U alt_paper_reader -d observer -XAt \
+  -c "SELECT symbol, intelligence_tier, consumption_result, decision_timestamp
+      FROM orb_decision_attribution ORDER BY decision_timestamp DESC LIMIT 10"
+
+# When tiers look correct, switch to active_paper mode:
+# ALT_AGI_CONSUMER_MODE=active_paper
+```
+
+---
+
 ## Compose files — Three canonical files
 
 | File | Use |
@@ -178,7 +220,7 @@ podman logs altoguarda-orb-worker | grep -E "calendar|sleeping|AUTHORIZED"
 # DB migration is current
 podman exec <db-container> psql -U observer -d observer -XAt \
   -c "SELECT version_num FROM alembic_version"
-# Expected: 0067_intelligence_attribution
+# Expected: 0068_intelligence_gate
 
 # DB roles exist
 podman exec <db-container> psql -U observer -d observer -XAt \

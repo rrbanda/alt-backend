@@ -116,11 +116,14 @@ services:
       ALTOGUARDA_PAPER_SMOKE_TEST_ENABLED: "false"
       ALTOGUARDA_LIVE_EXECUTION_ENABLED: "false"
       ALTOGUARDA_LIVE_AUTONOMOUS_APPROVED: "false"
+      # Risk limits
+      ALTOGUARDA_ORB_MAX_DAILY_LOSS_USD: ${ALTOGUARDA_ORB_MAX_DAILY_LOSS_USD:-500}
       # Intelligence integration with alt-agi
       ALT_AGI_API_URL: ${ALT_AGI_API_URL:-}       # e.g. http://alt-agi:8090
       ALT_AGI_API_TOKEN: ${AGENT_API_KEY:-}        # shared token with alt-agi and reader
       ALT_AGI_CONSUMER_MODE: ${ALT_AGI_CONSUMER_MODE:-shadow}
       ALT_AGI_GATE_THRESHOLD: ${ALT_AGI_GATE_THRESHOLD:-0.5}
+      ALT_AGI_PREMARKET_SCAN_ENABLED: ${ALT_AGI_PREMARKET_SCAN_ENABLED:-true}
     depends_on:
       setup-db: {condition: service_completed_successfully}
     networks:
