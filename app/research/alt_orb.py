@@ -42,7 +42,7 @@ RULE_MANIFEST: dict[str, tuple] = {
     "d_atr_fraction": (Decimal("0.10"), ALT_ADAPTATION),
     "risk_per_trade_pct": (Decimal("0.0025"), ALT_ADAPTATION, "original paper uses 1%"),
     "max_portfolio_risk_pct": (Decimal("0.02"), ALT_ADAPTATION),
-    "max_symbol_notional_pct": (Decimal("0.20"), ALT_ADAPTATION),
+    "max_symbol_notional_pct": (Decimal("0.10"), ALT_ADAPTATION, "reduced from 0.20 — intraday concentration limit"),
     "liquidity_cap_pct": (Decimal("0.01"), ALT_ADAPTATION, "1% of OR 5-min volume"),
     "entry_cutoff_min_before_close": (30, ALT_ADAPTATION),
     "eod_liquidation_min_before_close": (15, ALT_ADAPTATION),

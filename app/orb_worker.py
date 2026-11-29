@@ -1262,7 +1262,7 @@ async def _cancel_if_unfilled(
     A cancel request is not confirmation. Poll the order state until terminal.
     If a partial fill occurred before cancellation, protect the actual filled shares.
     """
-    await asyncio.sleep(10)
+    await asyncio.sleep(int(alt_orb.RULE_MANIFEST["entry_ttl_seconds"][0]))
     pos = _active_positions.get(position_id, {})
     if pos.get("state") not in ("SUBMITTED",):
         return
@@ -2358,6 +2358,16 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
                         }
             logger.info("session_restored candidates=%d active_positions=%d session_entries=%d",
                         len(_candidates), len(_active_positions), len(_session_entries))
+            # Recompute vwap_or for each restored candidate (not stored in orb_opening_ranges).
+            # Prevents the VWAP filter from silently no-oping after restart.
+            for _c in _candidates:
+                if all(_c.get(_k) for _k in ("or_high", "or_low", "or_close")):
+                    try:
+                        _c["vwap_or"] = alt_orb.compute_vwap_or(
+                            _c["or_high"], _c["or_low"], _c["or_close"]
+                        )
+                    except Exception:
+                        pass  # leave vwap_or absent → VWAP filter fails open
 
             # Recompute snap_id from the restored session's committed frozen_at
             if _candidates and existing_sid:
@@ -2547,9 +2557,10 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
             # Fetches the first 5-min bar via REST for ALL universe symbols at 09:35.
             # Supplements WebSocket OR data; never removes data already collected.
             # Critical when PREMARKET_SCAN universe has 100-200 symbols.
+            # Uses _et() helper for DST-correct ET→UTC conversion (not hardcoded offset).
             try:
-                _or_start_str = f"{session_date.isoformat()}T09:30:00-05:00"
-                _or_end_str   = f"{session_date.isoformat()}T09:35:00-05:00"
+                _or_start_str = _et(session_date, time(9, 30)).isoformat()
+                _or_end_str   = _et(session_date, time(9, 35)).isoformat()
                 _all_syms     = [u["symbol"] for u in universe]
                 logger.info("or_rest_batch: fetching first 5-min bar for %d symbols", len(_all_syms))
                 _batch_sz = 100
