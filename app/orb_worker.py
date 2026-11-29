@@ -83,6 +83,9 @@ _intel_refresh_task: "asyncio.Task | None" = None  # placeholder for future peri
 _regime_long_ok: bool = True                        # SPY SMA200 regime check at session start
 _pending_confirmations: dict[str, asyncio.Task] = {} # symbol → candle-close confirmation task
 _session_stats: dict = {}                            # per-session summary counters
+_session_realized_pnl: Decimal = Decimal("0")        # cumulative realized P&L this session
+_spy_prior_close: Decimal | None = None              # SPY prior close for relative strength
+_session_rearm_count: dict[str, int] = {}            # symbol → re-arm attempts this session
 
 
 # ---------------------------------------------------------------------------
@@ -145,6 +148,8 @@ async def _check_spy_regime(executor: Executor, session_date: date) -> bool:
         below = last_close < sma200
         logger.info("spy_regime_check: last_close=%.2f sma200=%.2f regime=%s",
                     last_close, sma200, "CAUTION" if below else "OK")
+        global _spy_prior_close
+        _spy_prior_close = Decimal(str(last_close))
         return not below
     except Exception as exc:
         logger.warning("spy_regime_check failed err=%s — fail-open (allow longs)", exc)
@@ -265,6 +270,30 @@ async def build_universe(
     universe = gap_stocks + adv_stocks
     for i, item in enumerate(universe):
         item["rank"] = i + 1
+
+    # Fetch actual pre-market bars to compute today's gap from prior close.
+    # Overwrites the prior-close proxy with real Alpaca pre-market data where available.
+    # Pre-market window: 04:00–09:28 ET. Falls back to proxy on any error.
+    try:
+        session_str     = session_date.isoformat()
+        premarket_start = f"{session_str}T04:00:00-05:00"
+        premarket_end   = f"{session_str}T09:28:00-05:00"
+        pm_bars = await executor.get_bars(
+            [u["symbol"] for u in universe],
+            premarket_start, premarket_end,
+            timeframe="1Min", feed=feed, limit=200,
+        )
+        for item in universe:
+            bars_today = pm_bars.get(item["symbol"], [])
+            if bars_today:
+                pm_last = Decimal(str(bars_today[-1]["c"]))
+                pc = item["prior_close"]
+                if pc > 0:
+                    item["gap_pct"] = (pm_last - pc) / pc
+        logger.info("premarket_gaps_updated session=%s symbols_with_pm_data=%d",
+                    session_date, sum(1 for u in universe if pm_bars.get(u["symbol"])))
+    except Exception as exc:
+        logger.warning("premarket_bar_fetch_failed err=%s — using prior-close gap proxy", exc)
 
     logger.info(
         "universe_built session=%s eligible=%d selected=%d",
@@ -402,6 +431,8 @@ async def finalize_candidates(
         entry_lim = alt_orb.entry_limit_price(or_high, atr)
         # Use OR low as stop (structural invalidation level) instead of 0.10×ATR
         stop_ref  = alt_orb.stop_at_or_low(snap["or_low"])
+        # OR VWAP proxy: typical price = (high + low + close) / 3
+        vwap_or   = alt_orb.compute_vwap_or(or_high, snap["or_low"], snap["or_close"])
         candidates_raw.append({
             "symbol":         sym,
             "asset_id":       u["asset_id"],
@@ -416,6 +447,7 @@ async def finalize_candidates(
             "entry_limit":    entry_lim,
             "stop_reference": stop_ref,
             "prior_close":    u["prior_close"],
+            "vwap_or":        vwap_or,
         })
 
     candidates_raw.sort(key=lambda x: (-x["rvol"], x["symbol"]))
@@ -662,6 +694,27 @@ async def _confirm_and_enter(
         )
         return
 
+    # Relative strength vs SPY: stock must outperform SPY from prior close.
+    # If the stock is lagging the market, the OR breakout has lower probability.
+    if _spy_prior_close and _spy_prior_close > 0:
+        try:
+            spy_qt  = await executor.get_latest_quote("SPY", _resolved_feed)
+            spy_ask = Decimal(str(spy_qt.get("ap", 0) or 0))
+            stock_prior = candidate.get("prior_close")
+            if spy_ask > 0 and stock_prior and Decimal(str(stock_prior)) > 0:
+                stock_move = (latest_price - Decimal(str(stock_prior))) / Decimal(str(stock_prior))
+                spy_move   = (spy_ask - _spy_prior_close) / _spy_prior_close
+                if stock_move <= spy_move:
+                    logger.info("confirmation_rejected symbol=%s reason=RELATIVE_WEAKNESS "
+                                "stock_move=%.4f spy_move=%.4f",
+                                sym, float(stock_move), float(spy_move))
+                    await _persist_signal_rejection(
+                        session_id, candidate, trigger_price, trigger_time, "RELATIVE_WEAKNESS"
+                    )
+                    return
+        except Exception as exc:
+            logger.debug("relative_strength_check_failed symbol=%s err=%s — proceeding", sym, exc)
+
     # Breakout confirmed. Determine the trigger_price to pass downstream.
     # entry_limit is OR_high + 0.025*ATR — a narrow 0.1% buffer.
     # After 60s a confirmed breakout often has latest_price > entry_limit.
@@ -757,6 +810,31 @@ async def process_breakout_signal(
                     sym, reason, trigger_price, entry_limit)
         await _persist_signal_rejection(session_id, candidate, trigger_price, trigger_time, reason)
         return
+
+    # VWAP filter: long entries only when entry_limit is above the OR VWAP proxy.
+    # If the OR formed below VWAP, buyers are underwater on average — high false-breakout rate.
+    vwap_or = candidate.get("vwap_or")
+    if vwap_or and entry_limit <= vwap_or:
+        reason = "ENTRY_BELOW_VWAP"
+        logger.info("signal_rejected symbol=%s reason=%s entry_limit=%s vwap=%s",
+                    sym, reason, entry_limit, vwap_or)
+        await _persist_signal_rejection(session_id, candidate, trigger_price, trigger_time, reason)
+        return
+
+    # Daily session loss limit — stop taking new signals after configured max loss.
+    max_loss_str = getattr(settings, "ALTOGUARDA_ORB_MAX_DAILY_LOSS_USD", "NONE")
+    if max_loss_str and max_loss_str != "NONE":
+        try:
+            max_loss = Decimal(max_loss_str)
+            if _session_realized_pnl <= -abs(max_loss):
+                logger.info("signal_rejected symbol=%s reason=DAILY_LOSS_LIMIT_REACHED pnl=%s limit=%s",
+                            sym, _session_realized_pnl, -abs(max_loss))
+                await _persist_signal_rejection(
+                    session_id, candidate, trigger_price, trigger_time, "DAILY_LOSS_LIMIT_REACHED"
+                )
+                return
+        except Exception:
+            pass  # misconfigured limit — fail open
 
     # Fetch a current quote for observability. The order is a DAY LIMIT at entry_limit,
     # so it only fills at entry_limit or better regardless of the current ask.
@@ -1101,6 +1179,15 @@ async def _cancel_if_unfilled(
                         _active_positions[position_id]["state"] = "CANCELED"
                     logger.info("entry_canceled_confirmed symbol=%s broker_id=%s",
                                 sym, broker_order_id[:8])
+                    # Re-arm: allow one retry if this was the first zero-fill cancel.
+                    # A retest breakout is often stronger than the initial attempt.
+                    _session_rearm_count[sym] = _session_rearm_count.get(sym, 0) + 1
+                    if _session_rearm_count.get(sym, 0) < 2:
+                        _session_entries.discard(sym)
+                        logger.info("rearm_allowed symbol=%s attempt=%d — re-armed for retest entry",
+                                    sym, _session_rearm_count[sym])
+                    else:
+                        logger.info("rearm_blacklisted symbol=%s — max 2 attempts reached", sym)
                 return
 
             # Still pending — back off and retry
@@ -1254,6 +1341,11 @@ async def reconcile_position(position_id: str, executor: Executor) -> None:
         if position_id in _active_positions:
             _active_positions[position_id]["state"] = "CLOSED"
         logger.info("position_closed symbol=%s qty=%d pnl=%s", sym, cum_buy_qty, pnl_gross)
+        # Accumulate session P&L for daily loss limit tracking.
+        global _session_realized_pnl
+        _session_realized_pnl += pnl_gross
+        logger.info("session_pnl_update symbol=%s trade_pnl=%s cumulative=%s",
+                    sym, pnl_gross, _session_realized_pnl)
         # Cancel any remaining STOP or TARGET orders (position already flat).
         # DAY orders expire EOD anyway, but cancel eagerly to free buying power.
         stop_oid = pos_row.get("stop_order_id")
@@ -1623,6 +1715,102 @@ async def _poll_orders_fallback(executor: Executor) -> None:
         await asyncio.sleep(5)
 
 
+async def _check_and_move_breakeven(position_id: str, executor: Executor) -> None:
+    """Move the protective stop to breakeven (avg_entry) when unrealized profit >= 1R.
+
+    Called periodically for PROTECTED positions. Never moves stop below entry.
+    Uses bid price as a conservative unrealized P&L estimate.
+    Fail-safe: any error is logged and ignored — the existing stop remains unchanged.
+    """
+    try:
+        async with _sessions() as db:
+            pos = (await db.execute(
+                text("""SELECT symbol, actual_avg_entry, actual_stop_price,
+                               actual_quantity, stop_order_id, state
+                        FROM orb_positions WHERE id=:pid"""),
+                {"pid": position_id},
+            )).mappings().one_or_none()
+
+        if not pos or pos["state"] != "PROTECTED":
+            return
+        avg_entry   = Decimal(str(pos["actual_avg_entry"] or 0))
+        actual_stop = Decimal(str(pos["actual_stop_price"] or 0))
+        actual_qty  = int(pos["actual_quantity"] or 0)
+        stop_oid    = pos["stop_order_id"]
+        sym         = pos["symbol"]
+
+        if avg_entry <= 0 or actual_stop <= 0 or not stop_oid or actual_qty <= 0:
+            return
+        if actual_stop >= avg_entry:
+            return  # already at breakeven or better
+
+        risk_per_share = avg_entry - actual_stop
+        one_r_target   = avg_entry + risk_per_share
+
+        # Fetch current bid (conservative estimate of unrealized P&L)
+        try:
+            qt  = await executor.get_latest_quote(sym, _resolved_feed)
+            bid = Decimal(str(qt.get("bp", 0) or 0))
+        except Exception:
+            return  # quote failure — leave stop as-is
+
+        if bid < one_r_target:
+            return  # not yet at 1R profit — stop stays
+
+        logger.info("breakeven_trigger symbol=%s bid=%.4f entry=%.4f risk=%.4f 1R_target=%.4f — moving stop",
+                    sym, float(bid), float(avg_entry), float(risk_per_share), float(one_r_target))
+
+        # Cancel existing stop, then resubmit at breakeven (avg_entry).
+        try:
+            await executor.cancel_order(stop_oid)
+            for _ in range(5):
+                await asyncio.sleep(1)
+                os_state = await executor.get_order_state_by_broker_id(stop_oid)
+                if os_state is None or os_state.status in ("canceled", "expired", "rejected", "filled"):
+                    if os_state and os_state.status == "filled":
+                        logger.info("breakeven_stop_filled symbol=%s — position already closed", sym)
+                        return
+                    break
+        except Exception as exc:
+            logger.warning("breakeven_cancel_failed symbol=%s err=%s — stop unchanged", sym, exc)
+            return
+
+        # Submit new breakeven stop
+        be_cmd_id = hashlib.sha256(f"be:{position_id}:{actual_qty}".encode()).hexdigest()[:32]
+        try:
+            be_result = await executor.submit_stop(
+                StopIntent(symbol=sym, quantity=actual_qty,
+                           stop_price=avg_entry, client_order_id=be_cmd_id)
+            )
+            async with _sessions.begin() as db:
+                await db.execute(
+                    text("""UPDATE orb_positions
+                            SET actual_stop_price=:stop, stop_order_id=:soid
+                            WHERE id=:pid"""),
+                    dict(stop=str(avg_entry), soid=be_result.broker_order_id, pid=position_id),
+                )
+                await db.execute(
+                    text("""INSERT INTO orb_commands
+                            (id, position_id, command_type, payload, submitted_at)
+                            VALUES (:id, :pid, 'STOP', :payload, now())
+                            ON CONFLICT (id) DO NOTHING"""),
+                    dict(id=be_cmd_id, pid=position_id,
+                         payload=json.dumps({"symbol": sym, "qty": actual_qty,
+                                             "stop_price": str(avg_entry),
+                                             "breakeven": True})),
+                )
+            if position_id in _active_positions:
+                _active_positions[position_id]["stop_order_id"] = be_result.broker_order_id
+            logger.info("breakeven_set symbol=%s stop=%.4f qty=%d broker_id=%s",
+                        sym, float(avg_entry), actual_qty,
+                        be_result.broker_order_id[:8] if be_result.broker_order_id else "?")
+        except Exception as exc:
+            logger.error("breakeven_resubmit_failed symbol=%s err=%s", sym, exc)
+
+    except Exception as exc:
+        logger.debug("breakeven_check_error pos=%s err=%s", position_id[:8], exc)
+
+
 async def _periodic_reconciliation(executor: Executor) -> None:
     """REST reconciliation every 30 s for all active positions.
 
@@ -1644,6 +1832,14 @@ async def _periodic_reconciliation(executor: Executor) -> None:
                     raise
                 except Exception as exc:
                     logger.debug("periodic_reconcile_error pid=%s err=%s", pid[:8], exc)
+                # Breakeven check: move stop to entry price after 1R profit
+                if _active_positions.get(pid, {}).get("state") == "PROTECTED":
+                    try:
+                        await _check_and_move_breakeven(pid, executor)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        logger.debug("breakeven_check_failed pid=%s err=%s", pid[:8], exc)
         except asyncio.CancelledError:
             break
         except Exception as exc:
@@ -1916,6 +2112,10 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
     _regime_long_ok = True
     _pending_confirmations.clear()
     _session_stats = {}
+    global _session_realized_pnl, _spy_prior_close, _session_rearm_count
+    _session_realized_pnl = Decimal("0")
+    _spy_prior_close = None
+    _session_rearm_count.clear()
     # Reset intelligence consumer state
     _intel_consumer    = build_consumer_from_settings()
     _intel_tier        = {}
@@ -2038,6 +2238,11 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
             async def _on_breakout(event) -> None:  # type: ignore[misc]
                 if not _new_entries_open or finalized_at is None:
                     return
+                # Dead zone: 10:00–10:30 ET has lowest ORB success rates
+                _now_et_time = datetime.now(ET).time()
+                if time(10, 0) <= _now_et_time <= time(10, 30):
+                    logger.debug("breakout_dead_zone symbol=%s time=%s — skipping", event.symbol, _now_et_time)
+                    return
                 cand = next((c for c in _candidates if c["symbol"] == event.symbol), None)
                 if not cand:
                     return
@@ -2129,6 +2334,11 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
 
             async def _on_breakout(event) -> None:
                 if not _new_entries_open or finalized_at is None:
+                    return
+                # Dead zone: 10:00–10:30 ET has lowest ORB success rates
+                _now_et_time = datetime.now(ET).time()
+                if time(10, 0) <= _now_et_time <= time(10, 30):
+                    logger.debug("breakout_dead_zone symbol=%s time=%s — skipping", event.symbol, _now_et_time)
                     return
                 cand = next((c for c in _candidates if c["symbol"] == event.symbol), None)
                 if not cand:

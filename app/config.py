@@ -128,6 +128,7 @@ class Settings(BaseSettings):
     ALTOGUARDA_PAPER_ACCOUNT_ID: str = ""               # verified existing Alpaca Paper account ID
     ALTOGUARDA_PAPER_STRATEGY: str = ""                 # active strategy version e.g. "ALT-ORB-01"
     ALTOGUARDA_PAPER_MAX_ALLOCATED_CAPITAL_USD: str = "ACCOUNT_EQUITY"  # ceiling or "ACCOUNT_EQUITY"
+    ALTOGUARDA_ORB_MAX_DAILY_LOSS_USD: str = "NONE"  # "NONE" = unlimited; "500" = stop after $500 loss
     ALTOGUARDA_PAPER_MARKET_DATA_FEED: Literal["auto", "iex", "sip"] = "auto"
     ALTOGUARDA_PAPER_SMOKE_TEST_ENABLED: bool = False   # operational smoke test; default false
     ALTOGUARDA_LIVE_EXECUTION_ENABLED: bool = False     # never true from this release

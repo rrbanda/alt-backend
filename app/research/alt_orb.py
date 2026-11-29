@@ -60,6 +60,9 @@ RULE_MANIFEST: dict[str, tuple] = {
     "profit_target_r":       (Decimal("2.0"), ALT_ADAPTATION, "2R limit sell target placed immediately after entry fill"),
     "no_leverage": (True, ALT_ADAPTATION),
     "no_shorts": (True, ALT_ADAPTATION),
+    "vwap_filter": (True, ALT_ADAPTATION, "long entries only when entry_limit > opening range VWAP proxy"),
+    "dead_zone_start_et": ("10:00", ALT_ADAPTATION, "10AM dead zone start — lowest ORB win rate window"),
+    "dead_zone_end_et":   ("10:30", ALT_ADAPTATION, "10AM dead zone end"),
 }
 
 # Opening range window: [OR_START, OR_END)
@@ -439,6 +442,27 @@ def is_range_valid(or_high: Decimal, or_low: Decimal) -> tuple[bool, str]:
         if range_pct > max_pct:
             return False, "RANGE_TOO_WIDE"
     return True, "VALID"
+
+
+def compute_vwap_or(or_high: Decimal, or_low: Decimal, or_close: Decimal) -> Decimal:
+    """Opening range VWAP proxy using the typical-price formula.
+
+    VWAP = (high + low + close) / 3 — standard OHLC typical price.
+    Accurate for a single-bar OR period where per-tick volume isn't tracked.
+    Used as the intraday reference level: long entries only above this.
+
+    Raises ValueError for non-positive inputs.
+    """
+    for name, val in (("or_high", or_high), ("or_low", or_low), ("or_close", or_close)):
+        if not isinstance(val, Decimal):
+            raise TypeError(f"{name} must be Decimal")
+        if val <= 0:
+            raise ValueError(f"{name} must be positive, got {val}")
+    if or_high < or_low:
+        raise ValueError(f"or_high ({or_high}) must be >= or_low ({or_low})")
+    with localcontext() as ctx:
+        ctx.prec = 60
+        return (or_high + or_low + or_close) / Decimal("3")
 
 
 if __name__ == "__main__":
