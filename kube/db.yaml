@@ -27,12 +27,8 @@ spec:
     envFrom:
     - configMapRef:
         name: altoguarda-postgres-config
-    env:
-    - name: POSTGRES_PASSWORD
-      valueFrom:
-        secretKeyRef:
-          name: altoguarda-db-secrets
-          key: db_admin
+    - secretRef:
+        name: altoguarda-db-env   # injects POSTGRES_PASSWORD (= db_admin) and other role passwords
 
     ports:
     - containerPort: 5432

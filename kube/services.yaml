@@ -1,9 +1,10 @@
 # Three service pods: api, orb-worker, alt-backend-reader
-# Apply after db pod is ready:
-#   sed "s|PAPER_IMAGE_PLACEHOLDER|localhost/alt-backend-paper:local|g" kube/services.yaml | \
-#     podman kube play - --configmap kube/configmap.yaml \
-#                        --network altoguarda-paper \
-#                        --network intelligence-bridge
+#
+# Images (all GH Actions-built, pulled from GHCR):
+#   api + orb-worker: PAPER_IMAGE_PLACEHOLDER  → ghcr.io/rrbanda/alt-backend-paper@sha256:<digest>
+#   alt-backend-reader:                        → READER_IMAGE_PLACEHOLDER (ghcr.io/rrbanda/alt-backend-reader:latest)
+#
+# Apply via: bash kube/apply.sh (handles substitution automatically)
 #
 # Secrets use envFrom: secretRef — each secret's keys are injected as env vars directly.
 # Secret key names == env var names. No secretKeyRef needed.
@@ -21,7 +22,6 @@ spec:
 
   initContainers:
 
-  # Init 1: run alembic migrations + create DB roles (idempotent, exits when done)
   - name: setup-db
     image: PAPER_IMAGE_PLACEHOLDER
     command: ["python", "-IB", "/ops/setup_db.py"]
@@ -29,7 +29,7 @@ spec:
     - configMapRef:
         name: altoguarda-paper-config
     - secretRef:
-        name: altoguarda-db-env   # injects ALPHARADAR_BASIC_OBSERVE_POSTGRES_PASSWORD, ALT_PAPER_EXECUTOR_DB, ALT_PAPER_READER_DB
+        name: altoguarda-db-env
     volumeMounts:
     - name: tmp
       mountPath: /tmp
@@ -49,7 +49,7 @@ spec:
     - configMapRef:
         name: altoguarda-paper-config
     - secretRef:
-        name: altoguarda-api-env  # injects POSTGRES_PASSWORD, AGENT_API_KEY, ALT_AGI_API_TOKEN
+        name: altoguarda-api-env
     env:
     - name: POSTGRES_USER
       value: alt_paper_reader
@@ -110,7 +110,7 @@ spec:
       echo "Postgres is ready"
     envFrom:
     - secretRef:
-        name: altoguarda-pgpassword-env   # injects PGPASSWORD
+        name: altoguarda-pgpassword-env
     securityContext:
       allowPrivilegeEscalation: false
       capabilities:
@@ -126,7 +126,7 @@ spec:
     - configMapRef:
         name: altoguarda-paper-config
     - secretRef:
-        name: altoguarda-worker-env   # injects POSTGRES_PASSWORD, ALPACA_*, ALTOGUARDA_PAPER_ACCOUNT_ID, ALT_AGI_API_TOKEN
+        name: altoguarda-worker-env
     env:
     - name: POSTGRES_USER
       value: alt_paper_executor
@@ -163,6 +163,8 @@ spec:
     emptyDir: {}
 ---
 # ── alt-backend-reader pod ─────────────────────────────────────────────────────
+# Uses ghcr.io/rrbanda/alt-backend-reader:latest — a separate, lighter image
+# built by build-reader.yml on every push to main (not the full paper image).
 # Pod name = DNS on intelligence-bridge: alt-backend-reader:8000
 apiVersion: v1
 kind: Pod
@@ -198,14 +200,12 @@ spec:
   containers:
 
   - name: reader
-    image: PAPER_IMAGE_PLACEHOLDER
-    command: ["python", "-IB", "/ops/runtime.py"]
-    args: ["api"]
+    image: READER_IMAGE_PLACEHOLDER
     envFrom:
     - configMapRef:
         name: altoguarda-paper-config
     - secretRef:
-        name: altoguarda-reader-env   # injects POSTGRES_PASSWORD, AGENT_API_KEY, ALTOGUARDA_PAPER_ACCOUNT_ID
+        name: altoguarda-reader-env
     env:
     - name: POSTGRES_USER
       value: alt_paper_reader
