@@ -320,13 +320,17 @@ def test_rank_candidates_top20_selection():
 def test_rank_candidates_excludes_below_threshold():
     cands = [
         _make_cand("AAPL", "a1", 3.0),
-        _make_cand("TSLA", "a2", 0.5),  # below 1.0
-        _make_cand("NVDA", "a3", 1.0),  # exactly 1.0 → included
+        _make_cand("TSLA", "a2", 0.5),   # below 1.5 → excluded
+        _make_cand("NVDA", "a3", 1.0),   # below 1.5 → excluded (was included at old 1.0 threshold)
+        _make_cand("MSFT", "a4", 1.5),   # exactly 1.5 → included
     ]
     ranked = rank_candidates(cands)
     assert len(ranked) == 2
     symbols = [c["symbol"] for c in ranked]
     assert "TSLA" not in symbols
+    assert "NVDA" not in symbols
+    assert "MSFT" in symbols
+    assert "AAPL" in symbols
 
 
 def test_rank_candidates_excludes_none_rvol():

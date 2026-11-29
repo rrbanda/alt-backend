@@ -173,25 +173,25 @@ def test_q_cash_negative_returns_zero():
 # ── q_symbol() ───────────────────────────────────────────────────────────────
 
 def test_q_symbol_no_existing_holding():
-    # 20% of 25000 = 5000; floor(5000/50) = 100
+    # 10% of 25000 = 2500; floor(2500/50) = 50
     result = q_symbol(D("25000"), D("0"), D("50.00"))
-    assert result == 100
+    assert result == 50
 
 
 def test_q_symbol_at_cap():
-    # already at 20% of equity
-    result = q_symbol(D("25000"), D("5000"), D("50.00"))
+    # already at 10% of equity
+    result = q_symbol(D("25000"), D("2500"), D("50.00"))
     assert result == 0
 
 
 def test_q_symbol_partial():
-    # 2500 used; remaining = 2500; floor(2500/50) = 50
-    result = q_symbol(D("25000"), D("2500"), D("50.00"))
-    assert result == 50
+    # 1250 used; remaining = 1250; floor(1250/50) = 25
+    result = q_symbol(D("25000"), D("1250"), D("50.00"))
+    assert result == 25
 
 
 def test_q_symbol_over_cap_returns_zero():
-    result = q_symbol(D("25000"), D("6000"), D("50.00"))
+    result = q_symbol(D("25000"), D("3000"), D("50.00"))
     assert result == 0
 
 
@@ -277,9 +277,9 @@ def test_allocate_all_fields_populated():
 
 
 def test_allocate_normal_case_q_symbol_binding():
-    # q_symbol = floor(0.20 * 25000 / 50) = 100 → binding (q_trade = 122, q_portfolio = 980)
+    # q_symbol = floor(0.10 * 25000 / 50) = 50 → binding (q_trade = 122, q_portfolio = 980)
     r = _base_alloc()
-    assert r.quantity == 100
+    assert r.quantity == 50
     assert r.binding_constraint == "q_symbol"
 
 
@@ -296,7 +296,8 @@ def test_allocate_zero_cash():
 
 
 def test_allocate_symbol_at_cap():
-    r = _base_alloc(symbol_used_usd=D("5000"))
+    # already at 10% of equity (25000 * 0.10 = 2500)
+    r = _base_alloc(symbol_used_usd=D("2500"))
     assert r.quantity == 0
     assert r.binding_constraint == "q_symbol"
 
@@ -339,15 +340,14 @@ def test_allocate_capital_ceiling():
         capital_ceiling=D("25000"),  # capped at 25k
     )
     assert r.effective_equity == D("25000")
-    assert r.quantity == 100  # q_symbol binding on 25k
+    assert r.quantity == 50  # q_symbol binding on 25k: floor(0.10*25000/50) = 50
 
 
 def test_allocate_multiple_stocks_open_risk_reduces_q_portfolio():
     """Second position: open_risk from first reduces portfolio budget."""
-    # First position: rshare = 0.51, q_trade = 122
     r1 = _base_alloc()
-    # risk consumed by r1: 100 shares * 0.51 rshare = 51 USD
-    r2 = _base_alloc(open_risk_usd=D("51"), symbol_used_usd=D("5000"))
+    # r1.quantity = 50 at 10% cap; risk consumed = 50 * 0.51 = 25.5 USD
+    r2 = _base_alloc(open_risk_usd=D("25.5"), symbol_used_usd=D("2500"))
     # q_symbol now 0 (at cap), so we expect 0
     assert r2.quantity == 0
 
@@ -380,9 +380,9 @@ def test_allocate_all_constraint_values_accessible():
 def test_allocate_equity_sizes():
     """Different equity sizes produce proportionally different quantities."""
     for equity, expected_q_symbol in [
-        ("10000",  40),   # 20% of 10k / 50 = 40
-        ("25000", 100),   # 20% of 25k / 50 = 100
-        ("100000", 100),  # 20% of 100k / 50 = 400 — but q_trade is 490 so q_symbol=400
+        ("10000",  20),   # 10% of 10k / 50 = 20
+        ("25000",  50),   # 10% of 25k / 50 = 50
+        ("100000", 200),  # 10% of 100k / 50 = 200
     ]:
         r = allocate(
             equity=D(equity), cash_free=D(equity), open_risk_usd=D("0"),
@@ -390,5 +390,5 @@ def test_allocate_equity_sizes():
             worst_entry_price=D("50.00"), stop_price=D("49.50"),
             or_volume=1_000_000,
         )
-        q_sym = int(D("0.20") * D(equity) / D("50.00"))
+        q_sym = int(D("0.10") * D(equity) / D("50.00"))
         assert r.q_symbol == q_sym, f"equity={equity}: expected q_symbol={q_sym}, got {r.q_symbol}"

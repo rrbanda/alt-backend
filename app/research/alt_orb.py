@@ -34,7 +34,7 @@ UNVERIFIED = "UNVERIFIED"
 
 RULE_MANIFEST: dict[str, tuple] = {
     "opening_range_minutes": (5, PUBLISHED_RULE, "09:30-09:35 ET"),
-    "rvol_threshold": (Decimal("1.0"), PUBLISHED_RULE),
+    "rvol_threshold": (Decimal("1.5"), ALT_ADAPTATION, "raised from paper's 1.0 — edge nonlinear above 1.5x"),
     "candidate_count": (20, PUBLISHED_RULE),
     "direction": ("long_only", ALT_ADAPTATION, "original paper includes shorts"),
     "stop_atr_multiple": (Decimal("0.10"), ALT_ADAPTATION),
@@ -51,7 +51,13 @@ RULE_MANIFEST: dict[str, tuple] = {
     "universe_atr_min": (Decimal("0.50"), PUBLISHED_RULE),
     "rvol_lookback_sessions": (14, PUBLISHED_RULE),
     "atr_lookback_sessions": (14, PUBLISHED_RULE),
-    "entry_ttl_seconds": (10, ALT_ADAPTATION),
+    "entry_ttl_seconds": (60, ALT_ADAPTATION, "extended from 10s — allows slower breakouts to fill"),
+    "premarket_gap_min_pct": (Decimal("0.02"), ALT_ADAPTATION, "2% gap from prior close → catalyst proxy for universe slot priority"),
+    "or_range_min_pct":      (Decimal("0.001"), ALT_ADAPTATION, "exclude sub-0.1% OR ranges — spread noise"),
+    "or_range_max_pct":      (Decimal("0.080"), ALT_ADAPTATION, "exclude >8% OR ranges — gap-and-trap risk"),
+    "spy_sma_period":        (200, ALT_ADAPTATION, "SPY SMA period for regime filter — longs only above SMA200"),
+    "candle_confirm_seconds":(60, ALT_ADAPTATION, "require price above OR high for 60s before submitting entry"),
+    "profit_target_r":       (Decimal("2.0"), ALT_ADAPTATION, "2R limit sell target placed immediately after entry fill"),
     "no_leverage": (True, ALT_ADAPTATION),
     "no_shorts": (True, ALT_ADAPTATION),
 }
@@ -397,6 +403,42 @@ def eod_liquidation_time(session_close: datetime) -> datetime:
 def entry_cutoff_time(session_close: datetime) -> datetime:
     """Return the last time a new entry may be submitted (30 min before close)."""
     return session_close - _ENTRY_CUTOFF_DELTA
+
+
+def stop_at_or_low(or_low: Decimal) -> Decimal:
+    """Stop at the opening range low — natural ORB invalidation level.
+
+    If price returns below the OR low, the breakout has structurally failed.
+    Wider than 0.10×ATR but prevents noise-triggered stop-outs.
+    """
+    if not isinstance(or_low, Decimal):
+        raise TypeError(f"or_low must be Decimal, got {type(or_low)}")
+    if or_low <= 0:
+        raise ValueError(f"or_low must be positive, got {or_low}")
+    return tick_round_down(or_low)
+
+
+def is_range_valid(or_high: Decimal, or_low: Decimal) -> tuple[bool, str]:
+    """Check whether the OR range width is in the tradeable zone.
+
+    Excludes:
+    - Sub-0.1% range: spread noise dominates
+    - Over 8% range: gap-and-trap risk
+
+    Returns (True, "VALID") or (False, rejection_reason).
+    """
+    if or_low <= 0 or or_high <= or_low:
+        return False, "INVALID_OR_BOUNDARIES"
+    with localcontext() as ctx:
+        ctx.prec = 60
+        range_pct = (or_high - or_low) / or_low
+        min_pct = RULE_MANIFEST["or_range_min_pct"][0]
+        max_pct = RULE_MANIFEST["or_range_max_pct"][0]
+        if range_pct < min_pct:
+            return False, "RANGE_TOO_NARROW"
+        if range_pct > max_pct:
+            return False, "RANGE_TOO_WIDE"
+    return True, "VALID"
 
 
 if __name__ == "__main__":

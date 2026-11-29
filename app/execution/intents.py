@@ -37,6 +37,15 @@ class ExitIntent:
 
 
 @dataclass(frozen=True)
+class TargetIntent:
+    """Profit-target limit sell order intent."""
+    symbol: str
+    quantity: int
+    limit_price: Decimal
+    client_order_id: str
+
+
+@dataclass(frozen=True)
 class SubmittedOrder:
     """Result of submitting an intent to the broker."""
     broker_order_id: str

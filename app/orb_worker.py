@@ -38,7 +38,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from app.config import settings
 from app.database import async_session_factory as _sessions
 from app.execution.base import Executor
-from app.execution.intents import BuyIntent, StopIntent, ExitIntent, AccountState
+from app.execution.intents import BuyIntent, StopIntent, ExitIntent, TargetIntent, AccountState
 from app.research import alt_orb
 from app.research import orb_portfolio
 from app.services import strategy_catalog as catalog
@@ -77,6 +77,13 @@ _cand_snap_id: "str | None"      = None   # canonical candidate snapshot ID (fro
 _cand_digest: "str | None"       = None   # canonical candidate content digest
 _intel_refresh_task: "asyncio.Task | None" = None  # placeholder for future periodic refresh
 
+# ---------------------------------------------------------------------------
+# Improvement state  (reset at start of each session)
+# ---------------------------------------------------------------------------
+_regime_long_ok: bool = True                        # SPY SMA200 regime check at session start
+_pending_confirmations: dict[str, asyncio.Task] = {} # symbol → candle-close confirmation task
+_session_stats: dict = {}                            # per-session summary counters
+
 
 # ---------------------------------------------------------------------------
 # F6: Feed resolution
@@ -112,6 +119,36 @@ def _authorized() -> bool:
             logger.warning("ORB_AUTHORIZATION_FAILED reason=%s", reason)
             return False
     return True
+
+
+# ---------------------------------------------------------------------------
+# SPY regime filter
+# ---------------------------------------------------------------------------
+
+async def _check_spy_regime(executor: Executor, session_date: date) -> bool:
+    """Return True if SPY is above its 200-day SMA — regime permits long entries.
+
+    Fetches SPY daily bars for the last 310 calendar days (~210 trading sessions).
+    Fail-open: returns True on any error so entries are never blocked by data failure.
+    """
+    try:
+        end_dt   = session_date.isoformat()
+        start_dt = (session_date - timedelta(days=310)).isoformat()
+        bars = await executor.get_bars(["SPY"], start_dt, end_dt, timeframe="1Day", feed="iex", limit=250)
+        spy_bars = bars.get("SPY", [])
+        if len(spy_bars) < 201:
+            logger.warning("spy_regime_check: insufficient bars=%d — fail-open (allow longs)", len(spy_bars))
+            return True
+        closes = [float(b["c"]) for b in spy_bars]
+        sma200 = sum(closes[-200:]) / 200
+        last_close = closes[-1]
+        below = last_close < sma200
+        logger.info("spy_regime_check: last_close=%.2f sma200=%.2f regime=%s",
+                    last_close, sma200, "CAUTION" if below else "OK")
+        return not below
+    except Exception as exc:
+        logger.warning("spy_regime_check failed err=%s — fail-open (allow longs)", exc)
+        return True
 
 
 # ---------------------------------------------------------------------------
@@ -197,6 +234,9 @@ async def build_universe(
             if not a:
                 continue
 
+            # Gap approximation: (last bar close - prior bar close) / prior bar close
+            gap_pct = (bar_objs[-1].close - bar_objs[-2].close) / bar_objs[-2].close if len(bar_objs) >= 2 else Decimal("0")
+
             universe.append({
                 "symbol":      sym,
                 "asset_id":    a["id"],
@@ -204,12 +244,25 @@ async def build_universe(
                 "adv20":       adv_dollar,
                 "adv_shares":  adv_shares,
                 "prior_close": prior_close,
+                "gap_pct":     gap_pct,
             })
         except Exception as exc:
             logger.debug("universe_filter_skip symbol=%s err=%s", sym, exc)
 
     universe.sort(key=lambda x: x["adv20"], reverse=True)
     universe = universe[:30]       # IEX cap: 30 WebSocket symbols
+
+    # Catalyst-first slot allocation: stocks with >= 2% gap from prior close get priority slots (top 20).
+    # Remaining 10 slots filled by ADV rank. Ensures high-catalyst names are watched
+    # even if they don't rank by historical ADV.
+    gap_min = alt_orb.RULE_MANIFEST["premarket_gap_min_pct"][0]
+    gap_stocks = sorted(
+        [u for u in universe if u.get("gap_pct", Decimal("0")) >= gap_min],
+        key=lambda x: x["gap_pct"], reverse=True,
+    )[:20]
+    gap_syms = {u["symbol"] for u in gap_stocks}
+    adv_stocks = [u for u in universe if u["symbol"] not in gap_syms][:10]
+    universe = gap_stocks + adv_stocks
     for i, item in enumerate(universe):
         item["rank"] = i + 1
 
@@ -335,13 +388,20 @@ async def finalize_candidates(
         if sym not in baseline or sym not in universe_by_sym:
             continue
         rv = alt_orb.rvol(snap["or_volume"], baseline[sym])
-        if rv is None or rv < Decimal("1.0"):
+        threshold = alt_orb.RULE_MANIFEST["rvol_threshold"][0]
+        if rv is None or rv < threshold:
+            continue
+        # OR range validity filter
+        range_ok, range_reason = alt_orb.is_range_valid(snap["or_high"], snap["or_low"])
+        if not range_ok:
+            logger.debug("candidate_filtered symbol=%s reason=%s", sym, range_reason)
             continue
         u         = universe_by_sym[sym]
         atr       = u["atr14"]
         or_high   = snap["or_high"]
         entry_lim = alt_orb.entry_limit_price(or_high, atr)
-        stop_ref  = alt_orb.stop_reference_price(entry_lim or or_high, atr) if entry_lim else None
+        # Use OR low as stop (structural invalidation level) instead of 0.10×ATR
+        stop_ref  = alt_orb.stop_at_or_low(snap["or_low"])
         candidates_raw.append({
             "symbol":         sym,
             "asset_id":       u["asset_id"],
@@ -558,6 +618,65 @@ async def _persist_attribution_safe(
         # Attribution failure MUST NOT propagate — baseline execution continues
 
 
+# ---------------------------------------------------------------------------
+# Candle-close confirmation buffer
+# ---------------------------------------------------------------------------
+
+async def _confirm_and_enter(
+    sym: str,
+    session_id: str,
+    candidate: dict,
+    trigger_price: Decimal,
+    trigger_time: datetime,
+    executor: Executor,
+    session_close: datetime,
+    finalized_at: datetime,
+) -> None:
+    """Wait 60 seconds then confirm price is still above OR high before entering.
+
+    If price drops back to or below the OR high within the confirmation window,
+    the signal is discarded as a false breakout.
+    """
+    confirm_secs = int(alt_orb.RULE_MANIFEST["candle_confirm_seconds"][0])
+    await asyncio.sleep(confirm_secs)
+    _pending_confirmations.pop(sym, None)
+
+    if not _new_entries_open:
+        logger.info("confirmation_expired symbol=%s reason=ENTRY_WINDOW_CLOSED", sym)
+        return
+
+    # Re-check: get latest ask price from quote
+    try:
+        qt = await executor.get_latest_quote(sym, _resolved_feed)
+        latest_price = Decimal(str(qt.get("ap", 0) or 0))
+    except Exception as exc:
+        logger.warning("confirmation_quote_failed symbol=%s err=%s — skipping", sym, exc)
+        return
+
+    or_high = candidate["or_high"]
+    if latest_price <= 0 or latest_price <= or_high:
+        logger.info("confirmation_failed symbol=%s latest=%.4f or_high=%.4f — false breakout discarded",
+                    sym, float(latest_price), float(or_high))
+        await _persist_signal_rejection(
+            session_id, candidate, trigger_price, trigger_time, "CANDLE_CLOSE_REJECTED"
+        )
+        return
+
+    logger.info("confirmation_passed symbol=%s latest=%.4f or_high=%.4f — submitting entry",
+                sym, float(latest_price), float(or_high))
+    account_now = await executor.get_account()
+    await process_breakout_signal(
+        session_id, candidate,
+        trigger_price=latest_price,
+        trigger_time=trigger_time,
+        observed_at=datetime.now(UTC),
+        account=account_now,
+        executor=executor,
+        session_close=session_close,
+        finalized_at=finalized_at,
+    )
+
+
 async def process_breakout_signal(
     session_id:    str,
     candidate:     dict,
@@ -578,6 +697,12 @@ async def process_breakout_signal(
     sym = candidate["symbol"]
 
     if sym in _session_entries:
+        return
+
+    if not _regime_long_ok:
+        logger.info("signal_shadow symbol=%s reason=REGIME_FILTER", sym)
+        await _persist_signal_rejection(session_id, candidate, trigger_price, trigger_time, "REGIME_FILTER_SHADOW")
+        return
         return
 
     # Exclude symbols already held by unrelated (non-ORB) positions in the account.
@@ -1064,13 +1189,15 @@ async def reconcile_position(position_id: str, executor: Executor) -> None:
                 cum_buy_cost += avg_p * filled
             if not is_terminal:
                 all_entries_terminal = False
-        elif ctype in ("STOP", "EXIT", "EMERGENCY_EXIT"):
+        elif ctype in ("STOP", "EXIT", "EMERGENCY_EXIT", "TARGET"):
             cum_sell_qty += filled
             if avg_p > 0:
                 cum_sell_proceeds += avg_p * filled
             if not is_terminal and status in ("new", "partially_filled", "accepted", "pending_new"):
-                has_active_stop = True
-                active_stop_broker_id = os.broker_order_id
+                # TARGET is not a protective stop, so we only track stop presence for STOP-type orders
+                if ctype != "TARGET":
+                    has_active_stop = True
+                    active_stop_broker_id = os.broker_order_id
 
     remaining_shares = max(0, cum_buy_qty - cum_sell_qty)
     avg_entry = (cum_buy_cost / cum_buy_qty) if cum_buy_qty > 0 else Decimal("0")
@@ -1163,6 +1290,39 @@ async def reconcile_position(position_id: str, executor: Executor) -> None:
             })
             logger.info("protection_placed symbol=%s qty=%d stop=%s broker_id=%s",
                         sym, remaining_shares, actual_stop_price, broker_stop_id[:8] if broker_stop_id else "?")
+
+            # Submit 2R profit target alongside the stop
+            target_r = alt_orb.RULE_MANIFEST["profit_target_r"][0]  # Decimal("2.0")
+            if actual_stop_price and avg_entry > actual_stop_price:
+                risk_per_share_val = avg_entry - actual_stop_price
+                target_price_raw = avg_entry + target_r * risk_per_share_val
+                target_price = alt_orb.tick_round_down(target_price_raw)
+                target_cmd_id = hashlib.sha256(f"target:{position_id}:{remaining_shares}".encode()).hexdigest()[:32]
+                try:
+                    async with _sessions.begin() as db:
+                        await db.execute(
+                            text("""INSERT INTO orb_commands
+                                    (id, position_id, command_type, payload, submitted_at)
+                                    VALUES (:id, :pid, 'TARGET', :payload, now())
+                                    ON CONFLICT (id) DO NOTHING"""),
+                            dict(id=target_cmd_id, pid=position_id,
+                                 payload=json.dumps({"symbol": sym, "qty": remaining_shares,
+                                                     "limit_price": str(target_price),
+                                                     "client_order_id": target_cmd_id})),
+                        )
+                    target_result = await executor.submit_target(
+                        TargetIntent(
+                            symbol=sym,
+                            quantity=remaining_shares,
+                            limit_price=target_price,
+                            client_order_id=target_cmd_id,
+                        )
+                    )
+                    logger.info("target_placed symbol=%s qty=%d target=%s broker_id=%s",
+                                sym, remaining_shares, target_price,
+                                target_result.broker_order_id[:8] if target_result.broker_order_id else "?")
+                except Exception as target_exc:
+                    logger.warning("target_submit_failed symbol=%s err=%s — stop remains", sym, target_exc)
 
         except Exception as exc:
             logger.error("protection_failed symbol=%s err=%s", sym, exc)
@@ -1536,6 +1696,23 @@ async def eod_liquidation(session_id: str, executor: Executor) -> None:
                 except Exception as exc:
                     logger.warning("eod_stop_cancel_failed symbol=%s err=%s", sym, exc)
 
+            # Cancel any open TARGET command before EOD market exit
+            try:
+                async with _sessions() as db:
+                    target_rows = (await db.execute(
+                        text("SELECT id FROM orb_commands WHERE position_id=:pid AND command_type='TARGET'"),
+                        {"pid": position_id},
+                    )).mappings().all()
+                for tr in target_rows:
+                    try:
+                        t_state = await executor.get_order_state(tr["id"])
+                        if t_state and t_state.status in ("new", "partially_filled", "accepted", "pending_new"):
+                            await executor.cancel_order(t_state.broker_order_id)
+                    except Exception:
+                        pass
+            except Exception as exc:
+                logger.debug("eod_target_cancel_error symbol=%s err=%s", sym, exc)
+
             if not qty or qty <= 0:
                 # Stop filled the position — skip market exit
                 continue
@@ -1682,6 +1859,7 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
     global _session_id, _new_entries_open, _resolved_feed
     global _intel_consumer, _intel_tier, _intel_fetch_time
     global _cand_snap_id, _cand_digest
+    global _regime_long_ok, _pending_confirmations, _session_stats
 
     if not _authorized():
         logger.error("ORB_SESSION_NOT_AUTHORIZED")
@@ -1697,6 +1875,10 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
     _candidates       = []
     _session_id       = None
     _new_entries_open = True
+    # Reset improvement state
+    _regime_long_ok = True
+    _pending_confirmations.clear()
+    _session_stats = {}
     # Reset intelligence consumer state
     _intel_consumer    = build_consumer_from_settings()
     _intel_tier        = {}
@@ -1729,6 +1911,13 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
             logger.error("ACCOUNT_IDENTITY_MISMATCH expected=%s got=%s",
                          expected[:8], str(account.id)[:8])
             return
+
+        # SPY SMA200 regime filter — only long when SPY is above its 200-day SMA
+        _regime_long_ok = await _check_spy_regime(executor, session_date)
+        _session_stats = {"attempted": 0, "filled": 0, "stopped": 0,
+                          "target_hit": 0, "eod": 0, "gross_pnl": Decimal("0")}
+        if not _regime_long_ok:
+            logger.warning("SPY_BELOW_SMA200 regime=CAUTION — entries will be shadow-only (no order submission)")
 
         # F9: Restart recovery — check for existing frozen session in DB
         version = f"{alt_orb.ID}.{alt_orb.VERSION}"
@@ -1820,17 +2009,23 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
                     if tier == "doubtful":
                         logger.info("intel_gate_blocked sym=%s tier=doubtful — skipping (restart)", event.symbol)
                         return
-                account_now = await executor.get_account()
-                await process_breakout_signal(
-                    _session_id, cand,
-                    trigger_price=event.trigger_price,
-                    trigger_time=event.trigger_time,
-                    observed_at=event.observed_at,
-                    account=account_now,
-                    executor=executor,
-                    session_close=session_close,
-                    finalized_at=finalized_at,
-                )
+                # Candle-close confirmation: buffer 60s before submitting entry
+                sym = cand["symbol"]
+                if sym not in _pending_confirmations and sym not in _session_entries:
+                    _pending_confirmations[sym] = asyncio.create_task(
+                        _confirm_and_enter(
+                            sym=sym,
+                            session_id=_session_id,
+                            candidate=cand,
+                            trigger_price=event.trigger_price,
+                            trigger_time=event.trigger_time,
+                            executor=executor,
+                            session_close=session_close,
+                            finalized_at=finalized_at,
+                        ),
+                        name=f"confirm-{sym}",
+                    )
+                    logger.info("confirmation_pending symbol=%s — waiting 60s", sym)
 
             # Recreate IEX stream from persisted candidate list
             stream = None
@@ -1908,17 +2103,23 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
                     if tier == "doubtful":
                         logger.info("intel_gate_blocked sym=%s tier=doubtful — skipping", event.symbol)
                         return
-                account_now = await executor.get_account()
-                await process_breakout_signal(
-                    _session_id, cand,
-                    trigger_price=event.trigger_price,
-                    trigger_time=event.trigger_time,
-                    observed_at=event.observed_at,
-                    account=account_now,
-                    executor=executor,
-                    session_close=session_close,
-                    finalized_at=finalized_at,
-                )
+                # Candle-close confirmation: buffer 60s before submitting entry
+                sym = cand["symbol"]
+                if sym not in _pending_confirmations and sym not in _session_entries:
+                    _pending_confirmations[sym] = asyncio.create_task(
+                        _confirm_and_enter(
+                            sym=sym,
+                            session_id=_session_id,
+                            candidate=cand,
+                            trigger_price=event.trigger_price,
+                            trigger_time=event.trigger_time,
+                            executor=executor,
+                            session_close=session_close,
+                            finalized_at=finalized_at,
+                        ),
+                        name=f"confirm-{sym}",
+                    )
+                    logger.info("confirmation_pending symbol=%s — waiting 60s", sym)
 
             if ORBStream:
                 stream = ORBStream(
@@ -2084,6 +2285,17 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
             except asyncio.CancelledError:
                 pass
 
+    # Cancel any dangling candle-close confirmation tasks
+    for _sym, _task in list(_pending_confirmations.items()):
+        _task.cancel()
+    _pending_confirmations.clear()
+
+    logger.info(
+        "orb_session_summary date=%s entries_attempted=%d regime_ok=%s",
+        session_date,
+        _session_stats.get("attempted", 0),
+        _regime_long_ok,
+    )
     logger.info("orb_session_complete date=%s", session_date)
 
 

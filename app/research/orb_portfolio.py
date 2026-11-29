@@ -12,7 +12,7 @@ from typing import NamedTuple
 # ── Strategy constants (ALT_ADAPTATION unless noted) ────────────────────────
 RISK_PER_TRADE = Decimal("0.0025")      # 0.25% of equity per trade
 MAX_PORTFOLIO_RISK = Decimal("0.02")    # 2.0% max aggregate planned stop-risk
-MAX_SYMBOL_NOTIONAL = Decimal("0.20")   # 20% of equity per symbol
+MAX_SYMBOL_NOTIONAL = Decimal("0.10")   # 10% of equity per symbol (reduced from 20% — intraday concentration limit)
 LIQUIDITY_CAP_PCT = Decimal("0.01")     # 1% of OR 5-min share volume
 COST_RESERVE_PER_SHARE = Decimal("0.01")  # conservative slippage/cost reserve
 FIXED_ENTRY_COST = Decimal("0.00")      # Alpaca paper: zero commission

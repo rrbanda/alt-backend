@@ -20,7 +20,7 @@ import httpx
 from app.config import settings
 from app.execution.base import Executor
 from app.execution.intents import (
-    BuyIntent, StopIntent, ExitIntent,
+    BuyIntent, StopIntent, ExitIntent, TargetIntent,
     SubmittedOrder, OrderState, AccountState, SessionSchedule,
 )
 
@@ -160,6 +160,36 @@ class AlpacaExecutor(Executor):
             "side":             "sell",
             "type":             "market",
             "time_in_force":    "day",
+            "client_order_id":  intent.client_order_id,
+        })
+        if r.status_code == 422:
+            vr = await self._client.get(
+                f"{self._base}/v2/orders:by_client_order_id",
+                params={"client_order_id": intent.client_order_id},
+            )
+            if vr.status_code == 200:
+                d = vr.json()
+                return SubmittedOrder(
+                    broker_order_id=d.get("id", ""),
+                    client_order_id=intent.client_order_id,
+                    status=d.get("status", "new"),
+                )
+        r.raise_for_status()
+        d = r.json()
+        return SubmittedOrder(
+            broker_order_id=d.get("id", ""),
+            client_order_id=intent.client_order_id,
+            status=d.get("status", "new"),
+        )
+
+    async def submit_target(self, intent: TargetIntent) -> SubmittedOrder:
+        r = await self._client.post(f"{self._base}/v2/orders", json={
+            "symbol":           intent.symbol,
+            "qty":              str(intent.quantity),
+            "side":             "sell",
+            "type":             "limit",
+            "time_in_force":    "day",
+            "limit_price":      str(intent.limit_price),
             "client_order_id":  intent.client_order_id,
         })
         if r.status_code == 422:
