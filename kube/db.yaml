@@ -1,0 +1,76 @@
+# PostgreSQL pod + PersistentVolumeClaim
+# Apply first: podman kube play kube/db.yaml --network altoguarda-paper
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: altoguarda-paper-data
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 10Gi
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: db
+  labels:
+    app: altoguarda-paper
+    role: db
+spec:
+  restartPolicy: Always
+
+  containers:
+  - name: db
+    image: docker.io/library/postgres:16-alpine
+    envFrom:
+    - configMapRef:
+        name: altoguarda-postgres-config
+    env:
+    - name: POSTGRES_PASSWORD
+      valueFrom:
+        secretKeyRef:
+          name: altoguarda-db-secrets
+          key: db_admin
+
+    ports:
+    - containerPort: 5432
+      protocol: TCP
+
+    volumeMounts:
+    - name: data
+      mountPath: /var/lib/postgresql/data
+    - name: tmp
+      mountPath: /tmp
+    - name: run
+      mountPath: /var/run/postgresql
+
+    readinessProbe:
+      exec:
+        command: ["pg_isready", "-U", "postgres", "-d", "observer"]
+      initialDelaySeconds: 5
+      periodSeconds: 5
+      failureThreshold: 20
+
+    livenessProbe:
+      exec:
+        command: ["pg_isready", "-U", "postgres", "-d", "observer"]
+      initialDelaySeconds: 30
+      periodSeconds: 15
+
+    securityContext:
+      allowPrivilegeEscalation: false
+      capabilities:
+        drop: [ALL]
+        # postgres needs DAC_OVERRIDE to manage its data directory permissions
+        add: [DAC_OVERRIDE, SETUID, SETGID, CHOWN, FOWNER]
+
+  volumes:
+  - name: data
+    persistentVolumeClaim:
+      claimName: altoguarda-paper-data
+  - name: tmp
+    emptyDir: {}
+  - name: run
+    emptyDir: {}

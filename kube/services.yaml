@@ -1,0 +1,241 @@
+# Three service pods: api, orb-worker, alt-backend-reader
+# Apply after db pod is ready:
+#   sed "s|PAPER_IMAGE_PLACEHOLDER|localhost/alt-backend-paper:local|g" kube/services.yaml | \
+#     podman kube play - --configmap kube/configmap.yaml \
+#                        --network altoguarda-paper \
+#                        --network intelligence-bridge
+#
+# Secrets use envFrom: secretRef — each secret's keys are injected as env vars directly.
+# Secret key names == env var names. No secretKeyRef needed.
+---
+# ── api pod ────────────────────────────────────────────────────────────────────
+apiVersion: v1
+kind: Pod
+metadata:
+  name: api
+  labels:
+    app: altoguarda-paper
+    role: api
+spec:
+  restartPolicy: Always
+
+  initContainers:
+
+  # Init 1: run alembic migrations + create DB roles (idempotent, exits when done)
+  - name: setup-db
+    image: PAPER_IMAGE_PLACEHOLDER
+    command: ["python", "-IB", "/ops/setup_db.py"]
+    envFrom:
+    - configMapRef:
+        name: altoguarda-paper-config
+    - secretRef:
+        name: altoguarda-db-env   # injects ALPHARADAR_BASIC_OBSERVE_POSTGRES_PASSWORD, ALT_PAPER_EXECUTOR_DB, ALT_PAPER_READER_DB
+    volumeMounts:
+    - name: tmp
+      mountPath: /tmp
+    securityContext:
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      capabilities:
+        drop: [ALL]
+
+  containers:
+
+  - name: api
+    image: PAPER_IMAGE_PLACEHOLDER
+    command: ["python", "-IB", "/ops/runtime.py"]
+    args: ["api"]
+    envFrom:
+    - configMapRef:
+        name: altoguarda-paper-config
+    - secretRef:
+        name: altoguarda-api-env  # injects POSTGRES_PASSWORD, AGENT_API_KEY, ALT_AGI_API_TOKEN
+    env:
+    - name: POSTGRES_USER
+      value: alt_paper_reader
+    - name: BOT_MODE
+      value: DISABLED
+
+    ports:
+    - containerPort: 8000
+      hostPort: 18849
+      hostIP: "127.0.0.1"
+      protocol: TCP
+
+    livenessProbe:
+      httpGet:
+        path: /api/v1/health
+        port: 8000
+      initialDelaySeconds: 20
+      periodSeconds: 15
+      failureThreshold: 5
+
+    volumeMounts:
+    - name: tmp
+      mountPath: /tmp
+
+    securityContext:
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      capabilities:
+        drop: [ALL]
+
+  volumes:
+  - name: tmp
+    emptyDir: {}
+---
+# ── orb-worker pod ─────────────────────────────────────────────────────────────
+apiVersion: v1
+kind: Pod
+metadata:
+  name: orb-worker
+  labels:
+    app: altoguarda-paper
+    role: orb-worker
+spec:
+  restartPolicy: Always
+
+  initContainers:
+
+  - name: wait-for-db
+    image: docker.io/library/postgres:16-alpine
+    command:
+    - sh
+    - -c
+    - |
+      echo "Waiting for postgres at db:5432..."
+      until pg_isready -h db -U postgres -d observer -q; do
+        sleep 2
+      done
+      echo "Postgres is ready"
+    envFrom:
+    - secretRef:
+        name: altoguarda-pgpassword-env   # injects PGPASSWORD
+    securityContext:
+      allowPrivilegeEscalation: false
+      capabilities:
+        drop: [ALL]
+
+  containers:
+
+  - name: orb-worker
+    image: PAPER_IMAGE_PLACEHOLDER
+    command: ["python", "-IB", "/ops/runtime.py"]
+    args: ["orb-worker"]
+    envFrom:
+    - configMapRef:
+        name: altoguarda-paper-config
+    - secretRef:
+        name: altoguarda-worker-env   # injects POSTGRES_PASSWORD, ALPACA_*, ALTOGUARDA_PAPER_ACCOUNT_ID, ALT_AGI_API_TOKEN
+    env:
+    - name: POSTGRES_USER
+      value: alt_paper_executor
+    - name: ALTOGUARDA_PAPER_AUTONOMOUS_APPROVED
+      value: "true"
+
+    livenessProbe:
+      exec:
+        command:
+        - python3
+        - -c
+        - |
+          import os, time
+          p = '/tmp/runtime-health'
+          if not os.path.exists(p):
+            exit(0)
+          exit(0 if time.time() - os.stat(p).st_mtime < 120 else 1)
+      initialDelaySeconds: 30
+      periodSeconds: 60
+      failureThreshold: 3
+
+    volumeMounts:
+    - name: tmp
+      mountPath: /tmp
+
+    securityContext:
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      capabilities:
+        drop: [ALL]
+
+  volumes:
+  - name: tmp
+    emptyDir: {}
+---
+# ── alt-backend-reader pod ─────────────────────────────────────────────────────
+# Pod name = DNS on intelligence-bridge: alt-backend-reader:8000
+apiVersion: v1
+kind: Pod
+metadata:
+  name: alt-backend-reader
+  labels:
+    app: altoguarda-paper
+    role: reader
+spec:
+  restartPolicy: Always
+
+  initContainers:
+
+  - name: wait-for-db
+    image: docker.io/library/postgres:16-alpine
+    command:
+    - sh
+    - -c
+    - |
+      echo "Waiting for postgres at db:5432..."
+      until pg_isready -h db -U postgres -d observer -q; do
+        sleep 2
+      done
+      echo "Postgres is ready"
+    envFrom:
+    - secretRef:
+        name: altoguarda-pgpassword-env
+    securityContext:
+      allowPrivilegeEscalation: false
+      capabilities:
+        drop: [ALL]
+
+  containers:
+
+  - name: reader
+    image: PAPER_IMAGE_PLACEHOLDER
+    command: ["python", "-IB", "/ops/runtime.py"]
+    args: ["api"]
+    envFrom:
+    - configMapRef:
+        name: altoguarda-paper-config
+    - secretRef:
+        name: altoguarda-reader-env   # injects POSTGRES_PASSWORD, AGENT_API_KEY, ALTOGUARDA_PAPER_ACCOUNT_ID
+    env:
+    - name: POSTGRES_USER
+      value: alt_paper_reader
+    - name: BOT_MODE
+      value: DISABLED
+
+    ports:
+    - containerPort: 8000
+      hostPort: 18851
+      hostIP: "127.0.0.1"
+      protocol: TCP
+
+    livenessProbe:
+      httpGet:
+        path: /health
+        port: 8000
+      initialDelaySeconds: 20
+      periodSeconds: 30
+      failureThreshold: 5
+
+    volumeMounts:
+    - name: tmp
+      mountPath: /tmp
+
+    securityContext:
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      capabilities:
+        drop: [ALL]
+
+  volumes:
+  - name: tmp
+    emptyDir: {}

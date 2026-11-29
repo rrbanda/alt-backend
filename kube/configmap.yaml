@@ -1,0 +1,49 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: altoguarda-paper-config
+data:
+  # Runtime environment
+  ENVIRONMENT: "paper"
+  TRADING_MODE: "PAPER"
+  BOT_MODE: "PAPER"
+  INSTALLATION_ID: "local-strategy-shadow"
+  OWNER_SUBJECT: "local-shadow-owner"
+
+  # Database (TCP — no Unix socket)
+  POSTGRES_HOST: "db"
+  POSTGRES_DB: "observer"
+
+  # Alpaca
+  ALPACA_BASE_URL: "https://paper-api.alpaca.markets"
+
+  # ORB safety flags (never live)
+  ALTOGUARDA_LIVE_EXECUTION_ENABLED: "false"
+  ALTOGUARDA_LIVE_AUTONOMOUS_APPROVED: "false"
+  ALTOGUARDA_PAPER_SMOKE_TEST_ENABLED: "false"
+  ALTOGUARDA_PAPER_STRATEGY: "ALT-ORB-01"
+  ALTOGUARDA_PAPER_MARKET_DATA_FEED: "iex"
+  ALTOGUARDA_PAPER_MAX_ALLOCATED_CAPITAL_USD: "ACCOUNT_EQUITY"
+
+  # Risk limits
+  ALTOGUARDA_ORB_MAX_DAILY_LOSS_USD: "500"
+
+  # Intelligence integration
+  ALT_AGI_API_URL: "http://alt-agi:8090"
+  ALT_AGI_CONSUMER_MODE: "shadow"
+  ALT_AGI_GATE_THRESHOLD: "0.5"
+  ALT_AGI_PREMARKET_SCAN_ENABLED: "true"
+
+  # API
+  API_HOST: "0.0.0.0"
+  PORTABLE_PAPER_READ_PROJECTIONS: "1"
+---
+# Separate ConfigMap for the database container (postgres-specific vars)
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: altoguarda-postgres-config
+data:
+  POSTGRES_DB: "observer"
+  POSTGRES_USER: "postgres"
+  POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256 --auth-local=scram-sha-256"
