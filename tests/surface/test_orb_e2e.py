@@ -287,12 +287,12 @@ def test_eod_queries_db_for_actual_qty():
 
 
 def test_cancel_does_rest_get_after_delete():
-    """_cancel_if_unfilled must do a GET after DELETE to confirm terminal state."""
+    """_cancel_if_unfilled must cancel an order then confirm terminal state via a broker fetch."""
     import inspect, app.orb_worker as w
     src = inspect.getsource(w._cancel_if_unfilled)
-    # Must have both DELETE and a subsequent GET for confirmation
-    assert "delete" in src.lower(), "_cancel_if_unfilled must call DELETE"
-    assert "get" in src.lower(), "_cancel_if_unfilled must do GET to confirm cancel"
+    # cancel_order wraps the DELETE; get_order_state_by_broker_id wraps the confirming GET
+    assert "cancel_order" in src, "_cancel_if_unfilled must call executor.cancel_order (DELETE)"
+    assert "get_order_state" in src, "_cancel_if_unfilled must fetch order state to confirm cancel (GET)"
 
 
 def test_orb_not_in_execution_registry():
@@ -371,7 +371,7 @@ def test_handle_fill_fetches_order_from_broker():
     recon_src = inspect.getsource(w.reconcile_position)
     assert "reconcile_position" in fill_src, "handle_fill must route to reconcile_position"
     # reconcile_position does the authoritative order fetch
-    assert "v2/orders" in recon_src, "reconcile_position must fetch order from broker"
+    assert "get_order_state" in recon_src, "reconcile_position must fetch order state from broker via executor"
     assert "filled_qty" in recon_src, "reconcile_position must reference cumulative filled_qty"
     # Verify handle_fill does NOT early-return for PROTECTED state
     assert '"PROTECTED"' not in fill_src or "return" not in fill_src.split('"PROTECTED"')[0].split('\n')[-1], \
