@@ -1860,7 +1860,7 @@ async def _fetch_intel_tiers_at_freeze(candidates: list[dict], cand_snap_id: str
     try:
         ranking = await _intel_consumer.fetch_candidate_ranking(
             candidate_snapshot_id=cand_snap_id,
-            strategy_id=f"{alt_orb.ID}.{alt_orb.VERSION}",
+            strategy_id=alt_orb.ID,
         )
         threshold = float(getattr(settings, "ALT_AGI_GATE_THRESHOLD", 0.5) or 0.5)
         tiers = _intel_consumer.get_candidate_tiers(candidates, ranking, threshold=threshold)
