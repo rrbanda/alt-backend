@@ -173,17 +173,19 @@ async def build_universe_from_premarket_scan(
     scan_by_symbol = {c["symbol"]: c for c in scan_candidates if c.get("symbol")}
     universe: list[dict] = []
 
+    class _ScanBar:
+        __slots__ = ("high", "low", "close", "volume")
+        def __init__(self, b: dict) -> None:
+            self.high   = Decimal(str(b["h"]))
+            self.low    = Decimal(str(b["l"]))
+            self.close  = Decimal(str(b["c"]))
+            self.volume = int(b["v"])
+
     for sym, bars in bar_data.items():
         if len(bars) < 15:
             continue
         try:
-            class _Bar:
-                __slots__ = ("high", "low", "close", "volume")
-                def __init__(self, b: dict) -> None:
-                    self.high   = Decimal(str(b["h"]))
-                    self.low    = Decimal(str(b["l"]))
-                    self.close  = Decimal(str(b["c"]))
-                    self.volume = int(b["v"])
+            _Bar = _ScanBar  # local alias for readability
 
             bar_objs    = [_Bar(b) for b in bars]
             prior_close = bar_objs[-1].close
@@ -206,7 +208,10 @@ async def build_universe_from_premarket_scan(
                 "adv20":       adv_dollar,
                 "adv_shares":  adv_shares,
                 "prior_close": prior_close,
-                "gap_pct":     Decimal(str(scan_data.get("gap_pct") or 0)),
+                # TradingView returns gap_pct as a percentage (e.g. 3.5 for 3.5%).
+                # Divide by 100 to convert to fraction matching the rest of the codebase
+                # (gap_min threshold is Decimal("0.02") = 2%).
+                "gap_pct":     Decimal(str(scan_data.get("gap_pct") or 0)) / Decimal("100"),
                 "from_scan":   True,
             })
         except Exception as exc:
@@ -420,8 +425,8 @@ async def build_universe(
     # Pre-market window: 04:00–09:28 ET. Falls back to proxy on any error.
     try:
         session_str     = session_date.isoformat()
-        premarket_start = f"{session_str}T04:00:00-05:00"
-        premarket_end   = f"{session_str}T09:28:00-05:00"
+        premarket_start = _et(session_date, time(4, 0)).isoformat()
+        premarket_end   = _et(session_date, time(9, 28)).isoformat()
         pm_bars = await executor.get_bars(
             [u["symbol"] for u in universe],
             premarket_start, premarket_end,
@@ -467,8 +472,8 @@ async def fetch_or_baseline(
         try:
             bars = await executor.get_bars(
                 batch,
-                f"{start_dt}T09:30:00-05:00",
-                f"{end_dt}T09:35:00-05:00",
+                _et(datetime.strptime(start_dt, "%Y-%m-%d").date(), time(9, 30)).isoformat(),
+                _et(datetime.strptime(end_dt, "%Y-%m-%d").date(), time(9, 35)).isoformat(),
                 timeframe="1Min",
                 feed=feed,
                 limit=500,
