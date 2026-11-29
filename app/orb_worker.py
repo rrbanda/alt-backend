@@ -662,12 +662,22 @@ async def _confirm_and_enter(
         )
         return
 
-    logger.info("confirmation_passed symbol=%s latest=%.4f or_high=%.4f — submitting entry",
-                sym, float(latest_price), float(or_high))
+    # Breakout confirmed. Determine the trigger_price to pass downstream.
+    # entry_limit is OR_high + 0.025*ATR — a narrow 0.1% buffer.
+    # After 60s a confirmed breakout often has latest_price > entry_limit.
+    # We still want to submit the LIMIT order at entry_limit because the order itself
+    # caps the fill price — it will only execute if ask pulls back to entry_limit or
+    # better. Using entry_limit as trigger_price satisfies the PRICE_EXCEEDS_LIMIT
+    # guard in process_breakout_signal without preventing a valid retest entry.
+    entry_lim = candidate.get("entry_limit")
+    confirmed_trigger = latest_price if (not entry_lim or latest_price <= entry_lim) else entry_lim
+    logger.info("confirmation_passed symbol=%s latest=%.4f or_high=%.4f entry_limit=%s trigger=%.4f",
+                sym, float(latest_price), float(or_high),
+                str(entry_lim), float(confirmed_trigger))
     account_now = await executor.get_account()
     await process_breakout_signal(
         session_id, candidate,
-        trigger_price=latest_price,
+        trigger_price=confirmed_trigger,
         trigger_time=trigger_time,
         observed_at=datetime.now(UTC),
         account=account_now,
@@ -702,7 +712,6 @@ async def process_breakout_signal(
     if not _regime_long_ok:
         logger.info("signal_shadow symbol=%s reason=REGIME_FILTER", sym)
         await _persist_signal_rejection(session_id, candidate, trigger_price, trigger_time, "REGIME_FILTER_SHADOW")
-        return
         return
 
     # Exclude symbols already held by unrelated (non-ORB) positions in the account.
@@ -749,24 +758,28 @@ async def process_breakout_signal(
         await _persist_signal_rejection(session_id, candidate, trigger_price, trigger_time, reason)
         return
 
-    # Fetch a current executable quote — require ask <= entry_limit and age <= 10s
+    # Fetch a current quote for observability. The order is a DAY LIMIT at entry_limit,
+    # so it only fills at entry_limit or better regardless of the current ask.
+    # We reject only if ask == 0 (bad quote data) — not if ask > entry_limit, because
+    # the limit order itself is the price cap and will fill on a retest or expire in 60s.
     try:
         qt  = await executor.get_latest_quote(sym, _resolved_feed)
         ask = Decimal(str(qt.get("ap", 0) or 0))
-        if ask <= 0 or ask > entry_limit:
-            reason = "ASK_EXCEEDS_LIMIT"
-            logger.info("signal_rejected symbol=%s reason=%s ask=%s limit=%s", sym, reason, ask, entry_limit)
+        if ask <= 0:
+            reason = "INVALID_QUOTE"
+            logger.info("signal_rejected symbol=%s reason=%s ask=%s", sym, reason, ask)
             await _persist_signal_rejection(session_id, candidate, trigger_price, trigger_time, reason)
             return
+        if ask > entry_limit:
+            # Ask is above entry limit — limit order will wait for a retest.
+            logger.info("quote_above_limit symbol=%s ask=%s limit=%s — submitting limit order (retest entry)",
+                        sym, ask, entry_limit)
         qt_ts = qt.get("t", "")
         if qt_ts:
             age = (datetime.now(UTC) - datetime.fromisoformat(qt_ts.replace("Z", "+00:00"))).total_seconds()
             if age > 30:
-                # IEX quotes can lag 15-20s in slower symbols — log but don't reject.
-                # The ask price check above already guards against a bad fill.
-                logger.info("quote_stale symbol=%s age=%.1fs — proceeding (ask already checked)", sym, age)
+                logger.info("quote_stale symbol=%s age=%.1fs — proceeding", sym, age)
     except Exception as exc:
-        # Quote API error — trigger already came from a live trade tick. Proceed.
         logger.warning("quote_fetch_failed symbol=%s err=%s — proceeding (fail open)", sym, exc)
 
     position_id  = _position_id(session_id, sym)
@@ -1100,6 +1113,20 @@ async def _cancel_if_unfilled(
     logger.warning("cancel_unconfirmed symbol=%s — state left as SUBMITTED for REST reconciliation", sym)
 
 
+async def _cancel_residual_order(broker_order_id: str, sym: str, label: str, executor: Executor) -> None:
+    """Best-effort cancel of a residual STOP or TARGET order after position closes.
+
+    DAY orders expire at EOD anyway; this eagerly frees buying power.
+    Failure is logged but never propagated — position is already CLOSED.
+    """
+    try:
+        await asyncio.sleep(1)  # give broker a moment after the closing fill settles
+        await executor.cancel_order(broker_order_id)
+        logger.info("residual_%s_cancelled symbol=%s broker_id=%s", label, sym, broker_order_id[:8])
+    except Exception as exc:
+        logger.debug("residual_%s_cancel_failed symbol=%s err=%s", label, sym, exc)
+
+
 # ---------------------------------------------------------------------------
 # Unified position reconciliation — single source of truth for all order types
 # ---------------------------------------------------------------------------
@@ -1227,14 +1254,24 @@ async def reconcile_position(position_id: str, executor: Executor) -> None:
         if position_id in _active_positions:
             _active_positions[position_id]["state"] = "CLOSED"
         logger.info("position_closed symbol=%s qty=%d pnl=%s", sym, cum_buy_qty, pnl_gross)
+        # Cancel any remaining STOP or TARGET orders (position already flat).
+        # DAY orders expire EOD anyway, but cancel eagerly to free buying power.
+        stop_oid = pos_row.get("stop_order_id")
+        if stop_oid:
+            asyncio.create_task(
+                _cancel_residual_order(stop_oid, sym, "stop", executor),
+                name=f"cancel-residual-stop-{position_id[:8]}",
+            )
         return
 
     if remaining_shares > 0 and all_entries_terminal and not has_active_stop:
-        # Own shares but no active protection — compute and submit stop
+        # Own shares but no active protection — compute and submit stop.
+        # Priority: actual_stop_price from a previous protection placement, then
+        # planned_stop_price which is the OR-low set at candidate freeze time.
+        # Never recalculate from ATR — the OR-low is a fixed structural level,
+        # independent of the actual fill price.
         actual_stop_price: Decimal | None = None
-        if atr > 0 and avg_entry > 0:
-            actual_stop_price = alt_orb.stop_reference_price(avg_entry, atr)
-        elif pos_row.get("actual_stop_price"):
+        if pos_row.get("actual_stop_price"):
             actual_stop_price = Decimal(str(pos_row["actual_stop_price"]))
         elif pos_row.get("planned_stop_price"):
             actual_stop_price = Decimal(str(pos_row["planned_stop_price"]))
@@ -1381,8 +1418,8 @@ async def reconcile_position(position_id: str, executor: Executor) -> None:
                                 {"pid": position_id}
                             )
                         actual_stop = Decimal(str(sp_row)) if sp_row else None
-                        if not actual_stop and atr > 0 and avg_entry > 0:
-                            actual_stop = alt_orb.stop_reference_price(avg_entry, atr)
+                        if not actual_stop and pos_row.get("planned_stop_price"):
+                            actual_stop = Decimal(str(pos_row["planned_stop_price"]))
                         if actual_stop:
                             new_stop_cid = hashlib.sha256(
                                 f"stop:{position_id}:{remaining_shares}".encode()
