@@ -95,28 +95,19 @@ podman volume ls | grep data
 # 1. Pull the latest image
 podman pull ghcr.io/rrbanda/alt-backend-paper@sha256:<current-digest>
 
-# 2. Start db + migrate + init-db (roles + schema applied automatically)
-podman-compose -f compose.paper.orb.yaml up db migrate init-db
+# 2. Start db and run setup-db (migrations + DB roles — handled by init container)
+#    setup-db runs automatically as an init container in the api pod.
+PAPER_IMAGE="ghcr.io/rrbanda/alt-backend-paper@sha256:<digest>" bash kube/apply.sh
 
-# Wait for init-db to exit successfully, then:
-
-# 3. Apply observer schema (needs Alpaca account data — one-time commissioning)
-#    This creates the risk_capture schema used by the observer service.
-#    You need: epoch_ref (from pilot_risk_epochs), native_id (Alpaca account ID),
-#              desk_id (UUID of the account row in accounts table)
-podman exec <db-container> psql -U postgres -d observer \
-  -v epoch_ref=<ref> -v native_id=<alpaca-acct-id> -v desk_id=<desk-uuid> \
-  -f /tmp/observer.sql   # copy from ops/portable/observer.sql first
-
-# 4. Start the full stack
-podman-compose -f compose.paper.orb.yaml up -d
+# See kube/README.md for full deployment instructions.
 ```
 
 ## Restarting on existing commissioned database
 
 ```bash
-# Just bring up the stack — migrate and init-db are idempotent
-podman-compose -f compose.paper.orb.yaml up -d
+# Data volume is preserved on --down. Just redeploy:
+bash kube/apply.sh --down
+PAPER_IMAGE="ghcr.io/rrbanda/alt-backend-paper@sha256:<digest>" bash kube/apply.sh
 ```
 
 ---
