@@ -32,6 +32,8 @@ from decimal import Decimal, ROUND_DOWN, localcontext
 from typing import Any
 from zoneinfo import ZoneInfo
 
+import httpx
+
 from sqlalchemy import text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
@@ -86,6 +88,148 @@ _session_stats: dict = {}                            # per-session summary count
 _session_realized_pnl: Decimal = Decimal("0")        # cumulative realized P&L this session
 _spy_prior_close: Decimal | None = None              # SPY prior close for relative strength
 _session_rearm_count: dict[str, int] = {}            # symbol → re-arm attempts this session
+
+
+# ---------------------------------------------------------------------------
+# Catalyst-first universe: pre-market scan from alt-agi
+# ---------------------------------------------------------------------------
+
+async def _fetch_premarket_scan_symbols(session_date: str) -> list[dict]:
+    """Fetch pre-market scan candidates from alt-agi /v1/premarket-scan.
+
+    Returns list of candidate dicts (symbol, gap_pct, relative_volume, …)
+    or empty list if alt-agi is unavailable, not configured, or scan not ready.
+    Always fails open — empty list causes ADV fallback in build_universe.
+    """
+    if not getattr(settings, "ALT_AGI_PREMARKET_SCAN_ENABLED", True):
+        return []
+    agi_url   = getattr(settings, "ALT_AGI_API_URL", "")
+    agi_token = getattr(settings, "ALT_AGI_API_TOKEN", "")
+    if not agi_url:
+        logger.debug("premarket_scan: ALT_AGI_API_URL not configured — using ADV fallback")
+        return []
+
+    url = f"{agi_url.rstrip('/')}/v1/premarket-scan"
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            headers = {"Authorization": f"Bearer {agi_token}"} if agi_token else {}
+            resp = await client.get(url, params={"session_date": session_date}, headers=headers)
+        if resp.status_code != 200:
+            logger.debug("premarket_scan: alt-agi returned %d — using ADV fallback", resp.status_code)
+            return []
+        data = resp.json()
+        if not data.get("available"):
+            logger.debug("premarket_scan: not available — using ADV fallback")
+            return []
+        candidates = data.get("candidates", [])
+        logger.info("premarket_scan: fetched %d candidates session=%s", len(candidates), session_date)
+        return candidates
+    except Exception as exc:
+        logger.debug("premarket_scan: fetch failed err=%s — using ADV fallback", exc)
+        return []
+
+
+async def build_universe_from_premarket_scan(
+    scan_candidates: list[dict],
+    session_date: date,
+    executor: Executor,
+    feed: str = "iex",
+) -> list[dict]:
+    """Build ORB universe from alt-agi pre-market scan candidates.
+
+    Fetches daily bars for each symbol to compute ATR14 / ADV, applies price
+    and volume filters, then returns a universe list in the same format as
+    build_universe(). Gap stocks (gap_pct ≥ threshold) fill the first 20 slots;
+    remaining 10 slots go to highest-ADV non-gap stocks.
+
+    Returns empty list on any error — caller falls back to build_universe().
+    """
+    if not scan_candidates:
+        return []
+
+    symbols = [c["symbol"] for c in scan_candidates if c.get("symbol")]
+    if not symbols:
+        return []
+
+    logger.info("universe_from_scan: processing %d scan candidates session=%s",
+                len(symbols), session_date)
+
+    end_dt   = session_date.isoformat()
+    start_dt = (session_date - timedelta(days=60)).isoformat()
+    bar_data: dict[str, list[dict]] = {}
+
+    batch_size = 100
+    for i in range(0, len(symbols), batch_size):
+        batch = symbols[i: i + batch_size]
+        try:
+            bars = await executor.get_bars(
+                batch, start_dt, end_dt, timeframe="1Day", feed=feed, limit=1000,
+            )
+            bar_data.update(bars)
+        except Exception as exc:
+            logger.warning("universe_from_scan: bar fetch failed batch_start=%d err=%s", i, exc)
+        await asyncio.sleep(0.12)
+
+    scan_by_symbol = {c["symbol"]: c for c in scan_candidates if c.get("symbol")}
+    universe: list[dict] = []
+
+    for sym, bars in bar_data.items():
+        if len(bars) < 15:
+            continue
+        try:
+            class _Bar:
+                __slots__ = ("high", "low", "close", "volume")
+                def __init__(self, b: dict) -> None:
+                    self.high   = Decimal(str(b["h"]))
+                    self.low    = Decimal(str(b["l"]))
+                    self.close  = Decimal(str(b["c"]))
+                    self.volume = int(b["v"])
+
+            bar_objs    = [_Bar(b) for b in bars]
+            prior_close = bar_objs[-1].close
+            atr_val     = alt_orb.atr14(bar_objs)
+            lookback    = bar_objs[-20:]
+            adv_shares  = Decimal(sum(b.volume for b in lookback)) / Decimal(len(lookback))
+            adv_dollar  = Decimal(sum(b.close * b.volume for b in lookback)) / Decimal(len(lookback))
+
+            # Relaxed filters for scan results (wider ATR/ADV floor than ADV build_universe)
+            if (prior_close <= Decimal("5")
+                    or adv_shares < Decimal("500000")
+                    or atr_val    <= Decimal("0.30")):
+                continue
+
+            scan_data = scan_by_symbol.get(sym, {})
+            universe.append({
+                "symbol":      sym,
+                "asset_id":    sym,          # placeholder — ORB flow uses symbol strings
+                "atr14":       atr_val,
+                "adv20":       adv_dollar,
+                "adv_shares":  adv_shares,
+                "prior_close": prior_close,
+                "gap_pct":     Decimal(str(scan_data.get("gap_pct") or 0)),
+                "from_scan":   True,
+            })
+        except Exception as exc:
+            logger.debug("universe_from_scan: skip symbol=%s err=%s", sym, exc)
+
+    # Catalyst-first allocation: gap stocks (≥ threshold) fill first 20 slots
+    gap_min = alt_orb.RULE_MANIFEST["premarket_gap_min_pct"][0]
+    gap_stocks = sorted(
+        [u for u in universe if u["gap_pct"] >= gap_min],
+        key=lambda x: x["gap_pct"], reverse=True,
+    )[:20]
+    gap_syms = {u["symbol"] for u in gap_stocks}
+    adv_stocks = sorted(
+        [u for u in universe if u["symbol"] not in gap_syms],
+        key=lambda x: x["adv20"], reverse=True,
+    )[:10]
+    universe = gap_stocks + adv_stocks
+    for i, item in enumerate(universe):
+        item["rank"] = i + 1
+
+    logger.info("universe_from_scan: built %d candidates from %d scan symbols",
+                len(universe), len(symbols))
+    return universe
 
 
 # ---------------------------------------------------------------------------
@@ -2303,8 +2447,22 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
             # Reconcile broker state before resuming (ensures stops are placed)
             await _reconcile_broker_state(executor, existing_sid)
         else:
-            # PRE-MARKET: build universe, fetch OR baseline
-            universe = await build_universe(session_date, executor, feed=_resolved_feed)
+            # PRE-MARKET: try catalyst-first universe from alt-agi pre-market scan;
+            # fall back to ADV top-30 when scan is unavailable or returns nothing.
+            scan_candidates = await _fetch_premarket_scan_symbols(session_date.isoformat())
+            if scan_candidates:
+                logger.info("universe_strategy: using premarket scan (%d candidates)",
+                            len(scan_candidates))
+                universe = await build_universe_from_premarket_scan(
+                    scan_candidates, session_date, executor, feed=_resolved_feed
+                )
+                if not universe:
+                    logger.warning("premarket_scan_universe_empty — falling back to ADV")
+                    universe = await build_universe(session_date, executor, feed=_resolved_feed)
+            else:
+                logger.info("universe_strategy: no premarket scan available — using ADV top-30")
+                universe = await build_universe(session_date, executor, feed=_resolved_feed)
+
             if not universe:
                 logger.warning("EMPTY_UNIVERSE session=%s", session_date)
                 return
@@ -2384,6 +2542,47 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
             # Wait until finalize target (09:35:30 ET)
             await _wait_until(finalize_target)
             logger.info("or_window_closed — finalizing")
+
+            # ── REST batch OR fetch — covers symbols outside the 30-symbol WebSocket cap ──
+            # Fetches the first 5-min bar via REST for ALL universe symbols at 09:35.
+            # Supplements WebSocket OR data; never removes data already collected.
+            # Critical when PREMARKET_SCAN universe has 100-200 symbols.
+            try:
+                _or_start_str = f"{session_date.isoformat()}T09:30:00-05:00"
+                _or_end_str   = f"{session_date.isoformat()}T09:35:00-05:00"
+                _all_syms     = [u["symbol"] for u in universe]
+                logger.info("or_rest_batch: fetching first 5-min bar for %d symbols", len(_all_syms))
+                _batch_sz = 100
+                for _i in range(0, len(_all_syms), _batch_sz):
+                    _batch = _all_syms[_i: _i + _batch_sz]
+                    try:
+                        _bars = await executor.get_bars(
+                            _batch, _or_start_str, _or_end_str,
+                            timeframe="1Min", feed=_resolved_feed, limit=10,
+                        )
+                        for _sym, _sym_bars in _bars.items():
+                            if not _sym_bars:
+                                continue
+                            _opens  = [Decimal(str(b["o"])) for b in _sym_bars]
+                            _highs  = [Decimal(str(b["h"])) for b in _sym_bars]
+                            _lows   = [Decimal(str(b["l"])) for b in _sym_bars]
+                            _closes = [Decimal(str(b["c"])) for b in _sym_bars]
+                            _vols   = [int(b["v"]) for b in _sym_bars]
+                            _or_data[_sym] = {
+                                "or_open":    _opens[0],
+                                "or_high":    max(_highs),
+                                "or_low":     min(_lows),
+                                "or_close":   _closes[-1],
+                                "or_volume":  sum(_vols),
+                                "is_bullish": _closes[-1] > _opens[0],
+                            }
+                    except Exception as _exc:
+                        logger.warning("or_rest_batch: failed batch_start=%d err=%s", _i, _exc)
+                    await asyncio.sleep(0.1)
+                logger.info("or_rest_batch: got OR data for %d/%d symbols",
+                            sum(1 for s in _all_syms if s in _or_data), len(_all_syms))
+            except Exception as _exc:
+                logger.warning("or_rest_batch: overall error err=%s — using WebSocket OR data only", _exc)
 
             # ── F1: correct finalization sequence ──────────────────────────
             # Step 1: finalize_opening_range() first (moves _accum → _finalized)
