@@ -26,6 +26,7 @@ class StopIntent:
     quantity: int
     stop_price: Decimal
     client_order_id: str
+    oca_group: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -43,6 +44,7 @@ class TargetIntent:
     quantity: int
     limit_price: Decimal
     client_order_id: str
+    oca_group: Optional[str] = None
 
 
 @dataclass(frozen=True)

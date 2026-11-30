@@ -789,7 +789,7 @@ async def _persist_attribution_safe(
                     "cand_digest": candidate_content_digest,
                     "intel_considered": [],
                     "intel_applied": [],
-                    "receipt_time": _intel_fetch_time.isoformat() if _intel_fetch_time else None,
+                    "receipt_time": _intel_fetch_time if _intel_fetch_time else None,
                     "policy_id": POLICY_ID,
                     "policy_version": POLICY_VERSION,
                     "baseline_qty": baseline_quantity,
@@ -1517,6 +1517,14 @@ async def reconcile_position(position_id: str, executor: Executor) -> None:
         return
 
     if remaining_shares > 0 and all_entries_terminal and not has_active_stop:
+        # Guard: EOD liquidation has already taken ownership — do not re-place
+        # protection while EOD is cancelling orders and submitting a market exit.
+        # Competing stop placement during EOD cancel causes the market exit to
+        # get 403 (Alpaca rejects sell when pending stop still covers the shares).
+        if _active_positions.get(position_id, {}).get("eod_exit_attempted"):
+            logger.debug("reconcile_skip_protection pos=%s — eod_exit_attempted", position_id[:8])
+            return
+
         # Own shares but no active protection — compute and submit stop.
         # Priority: actual_stop_price from a previous protection placement, then
         # planned_stop_price which is the OR-low set at candidate freeze time.
@@ -1534,6 +1542,7 @@ async def reconcile_position(position_id: str, executor: Executor) -> None:
             return
 
         stop_cmd_id = hashlib.sha256(f"stop:{position_id}:{remaining_shares}".encode()).hexdigest()[:32]
+        oca_group_id = f"oca-{position_id[:24]}"
         try:
             stop_result = await executor.submit_stop(
                 StopIntent(
@@ -1541,6 +1550,7 @@ async def reconcile_position(position_id: str, executor: Executor) -> None:
                     quantity=remaining_shares,
                     stop_price=actual_stop_price,
                     client_order_id=stop_cmd_id,
+                    oca_group=oca_group_id,
                 )
             )
             broker_stop_id = stop_result.broker_order_id
@@ -1605,6 +1615,7 @@ async def reconcile_position(position_id: str, executor: Executor) -> None:
                             quantity=remaining_shares,
                             limit_price=target_price,
                             client_order_id=target_cmd_id,
+                            oca_group=oca_group_id,
                         )
                     )
                     logger.info("target_placed symbol=%s qty=%d target=%s broker_id=%s",
@@ -2071,25 +2082,15 @@ async def eod_liquidation(session_id: str, executor: Executor) -> None:
                 logger.warning("eod_skip symbol=%s reason=UNKNOWN_ACTUAL_QUANTITY state=%s", sym, state)
                 continue
 
-            # Cancel existing stop — verify terminal before proceeding.
-            stop_oid = p.get("stop_order_id")
-            if stop_oid:
-                try:
-                    await executor.cancel_order(stop_oid)
-                    # Poll until stop is terminal (up to 5 attempts × 1s)
-                    for _ in range(5):
-                        await asyncio.sleep(1)
-                        st_os = await executor.get_order_state_by_broker_id(stop_oid)
-                        if st_os is None or st_os.status in ("canceled", "expired", "rejected", "filled"):
-                            if st_os and st_os.status == "filled":
-                                # Stop filled before cancel landed — reconcile
-                                asyncio.create_task(reconcile_position(position_id, executor))
-                                qty = 0
-                            break
-                except Exception as exc:
-                    logger.warning("eod_stop_cancel_failed symbol=%s err=%s", sym, exc)
+            # Mark EOD ownership FIRST — prevents reconcile_position from
+            # re-placing the stop concurrently while we cancel it, which would
+            # cause the market exit to 403 (Alpaca rejects sell when a competing
+            # stop still covers the same shares).
+            if position_id in _active_positions:
+                _active_positions[position_id]["eod_exit_attempted"] = True
 
-            # Cancel any open TARGET command before EOD market exit
+            # Step 1: cancel TARGET first — eliminates one sell-order source
+            # before we touch the stop, keeping total sell exposure at ≤ 1×qty.
             try:
                 async with _sessions() as db:
                     target_rows = (await db.execute(
@@ -2099,18 +2100,57 @@ async def eod_liquidation(session_id: str, executor: Executor) -> None:
                 for tr in target_rows:
                     try:
                         t_state = await executor.get_order_state(tr["id"])
-                        if t_state and t_state.status in ("new", "partially_filled", "accepted", "pending_new"):
+                        if t_state and t_state.status not in ("canceled", "expired", "rejected", "filled"):
                             await executor.cancel_order(t_state.broker_order_id)
+                            logger.info("eod_target_cancelled symbol=%s", sym)
                     except Exception:
                         pass
             except Exception as exc:
                 logger.debug("eod_target_cancel_error symbol=%s err=%s", sym, exc)
 
+            # Brief pause — let Alpaca settle the target cancellation before
+            # we cancel the stop (avoids transient over-sell validation errors).
+            await asyncio.sleep(2)
+
+            # Step 2: cancel stop, then wait up to 30s for it to be terminal.
+            # "pending_cancel" is NOT terminal — keep polling until truly gone.
+            stop_oid = p.get("stop_order_id")
+            if stop_oid:
+                try:
+                    await executor.cancel_order(stop_oid)
+                    for _ in range(15):
+                        await asyncio.sleep(2)
+                        st_os = await executor.get_order_state_by_broker_id(stop_oid)
+                        if st_os is None:
+                            break
+                        if st_os.status == "filled":
+                            # Stop filled before cancel landed — position already closed
+                            asyncio.create_task(reconcile_position(position_id, executor))
+                            qty = 0
+                            break
+                        if st_os.status in ("canceled", "expired", "rejected"):
+                            break
+                        # "pending_cancel" or still "new" — keep waiting
+                        logger.debug("eod_stop_waiting symbol=%s status=%s", sym, st_os.status)
+                except Exception as exc:
+                    logger.warning("eod_stop_cancel_failed symbol=%s err=%s", sym, exc)
+
             if not qty or qty <= 0:
                 # Stop filled the position — skip market exit
                 continue
 
-            # Submit market exit (idempotent via client_order_id)
+            # Step 3: verify broker actually holds the position before selling.
+            # If reconcile_position already closed it, skip the market exit.
+            try:
+                held = await executor.get_symbol_holding(sym)
+                if held is None or held <= 0:
+                    logger.info("eod_skip_exit symbol=%s — no broker position found", sym)
+                    continue
+                qty = min(qty, held)
+            except Exception as exc:
+                logger.warning("eod_holding_check_failed symbol=%s err=%s — proceeding with DB qty", sym, exc)
+
+            # Step 4: submit market exit (idempotent via client_order_id)
             exit_id = hashlib.sha256(f"exit:{position_id}".encode()).hexdigest()[:32]
             try:
                 async with _sessions.begin() as db:
@@ -2184,6 +2224,20 @@ async def _wait_until(target: datetime) -> None:
     now = datetime.now(UTC)
     if target > now:
         await asyncio.sleep((target - now).total_seconds())
+
+
+async def _sleep_until(target: datetime) -> None:
+    """Wall-clock sleep in 60-second chunks.
+
+    asyncio.sleep() uses CLOCK_MONOTONIC which may freeze when the Mac host
+    suspends (the VM clock pauses). Polling with datetime.now(UTC) uses the
+    real-time clock, which is always correct after host wake.
+    """
+    while True:
+        remaining = (target - datetime.now(UTC)).total_seconds()
+        if remaining <= 0:
+            return
+        await asyncio.sleep(min(60.0, remaining))
 
 
 def _today_et() -> date:
@@ -2825,9 +2879,10 @@ async def main() -> None:
                     next_open = await probe.get_next_market_open(datetime.now(UTC))
                 except Exception:
                     next_open = _et(today + timedelta(days=1), time(8, 0))
-                wait_secs = max((next_open - datetime.now(UTC)).total_seconds() - 3600, 60)
+                wakeup = next_open - timedelta(hours=1)
+                wait_secs = max((wakeup - datetime.now(UTC)).total_seconds(), 60)
                 logger.info("market_closed date=%s — sleeping %.0fs until pre-market", today, wait_secs)
-                await asyncio.sleep(wait_secs)
+                await _sleep_until(wakeup)
                 continue
 
             market_open  = schedule.open_utc
@@ -2839,9 +2894,10 @@ async def main() -> None:
                     next_open = await probe.get_next_market_open(datetime.now(UTC))
                 except Exception:
                     next_open = _et(today + timedelta(days=1), time(8, 0))
-                wait_secs = max((next_open - datetime.now(UTC)).total_seconds() - 3600, 60)
+                wakeup = next_open - timedelta(hours=1)
+                wait_secs = max((wakeup - datetime.now(UTC)).total_seconds(), 60)
                 logger.info("session_complete — sleeping %.0fs until next pre-market", wait_secs)
-                await asyncio.sleep(wait_secs)
+                await _sleep_until(wakeup)
                 continue
 
             # If before pre-market prep time (market_open - 90 min), wait
@@ -2849,7 +2905,7 @@ async def main() -> None:
             if datetime.now(UTC) < prep_time:
                 wait_secs = (prep_time - datetime.now(UTC)).total_seconds()
                 logger.info("pre_market_wait %.0fs", wait_secs)
-                await asyncio.sleep(max(wait_secs, 1))
+                await _sleep_until(prep_time)
                 continue
 
             try:
@@ -2860,10 +2916,11 @@ async def main() -> None:
             # After session complete, sleep until next day's pre-market
             try:
                 next_open = await probe.get_next_market_open(datetime.now(UTC))
-                wait_secs = max((next_open - datetime.now(UTC)).total_seconds() - 3600, 60)
+                wakeup = next_open - timedelta(hours=1)
             except Exception:
-                wait_secs = 3600
-            await asyncio.sleep(wait_secs)
+                wakeup = datetime.now(UTC) + timedelta(hours=1)
+            wait_secs = max((wakeup - datetime.now(UTC)).total_seconds(), 60)
+            await _sleep_until(wakeup)
 
 
 if __name__ == "__main__":

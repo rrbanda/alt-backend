@@ -123,7 +123,7 @@ class AlpacaExecutor(Executor):
         )
 
     async def submit_stop(self, intent: StopIntent) -> SubmittedOrder:
-        r = await self._client.post(f"{self._base}/v2/orders", json={
+        body: dict = {
             "symbol":           intent.symbol,
             "qty":              str(intent.quantity),
             "side":             "sell",
@@ -131,7 +131,11 @@ class AlpacaExecutor(Executor):
             "time_in_force":    "day",
             "stop_price":       str(intent.stop_price),
             "client_order_id":  intent.client_order_id,
-        })
+        }
+        if intent.oca_group:
+            body["oca_group"] = intent.oca_group
+            body["oca_type"]  = "REDUCE_ONLY"
+        r = await self._client.post(f"{self._base}/v2/orders", json=body)
         if r.status_code == 422:
             # Idempotent: order may already exist — verify before treating as failure
             vr = await self._client.get(
@@ -183,7 +187,7 @@ class AlpacaExecutor(Executor):
         )
 
     async def submit_target(self, intent: TargetIntent) -> SubmittedOrder:
-        r = await self._client.post(f"{self._base}/v2/orders", json={
+        body: dict = {
             "symbol":           intent.symbol,
             "qty":              str(intent.quantity),
             "side":             "sell",
@@ -191,7 +195,11 @@ class AlpacaExecutor(Executor):
             "time_in_force":    "day",
             "limit_price":      str(intent.limit_price),
             "client_order_id":  intent.client_order_id,
-        })
+        }
+        if intent.oca_group:
+            body["oca_group"] = intent.oca_group
+            body["oca_type"]  = "REDUCE_ONLY"
+        r = await self._client.post(f"{self._base}/v2/orders", json=body)
         if r.status_code == 422:
             vr = await self._client.get(
                 f"{self._base}/v2/orders:by_client_order_id",
