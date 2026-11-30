@@ -277,32 +277,41 @@ def _authorized() -> bool:
 # SPY regime filter
 # ---------------------------------------------------------------------------
 
-async def _check_spy_regime(executor: Executor, session_date: date) -> bool:
-    """Return True if SPY is above its 200-day SMA — regime permits long entries.
+async def _check_spy_regime(executor: Executor, session_date: date) -> None:
+    """Fetch SPY prior close and log the 200-day SMA context for observability.
 
-    Fetches SPY daily bars for the last 310 calendar days (~210 trading sessions).
-    Fail-open: returns True on any error so entries are never blocked by data failure.
+    Day traders care about today's price action, not a 200-day lagging average.
+    The SMA200 is a swing-trader tool — blocking an ORB trade on a stock with
+    500% RVOL on FDA approval because SPY is 1% below its SMA200 is wrong.
+    The RVOL ≥ 1.5 filter and catalyst filters already handle directionless days.
+
+    This function:
+      - Sets _spy_prior_close for the relative-strength-vs-SPY check
+      - Logs the SMA200 position for analytics and observability
+      - Never blocks entries (always returns None, _regime_long_ok stays True)
     """
+    global _spy_prior_close
     try:
         end_dt   = session_date.isoformat()
         start_dt = (session_date - timedelta(days=310)).isoformat()
         bars = await executor.get_bars(["SPY"], start_dt, end_dt, timeframe="1Day", feed="iex", limit=250)
         spy_bars = bars.get("SPY", [])
-        if len(spy_bars) < 201:
-            logger.warning("spy_regime_check: insufficient bars=%d — fail-open (allow longs)", len(spy_bars))
-            return True
+        if len(spy_bars) < 2:
+            logger.warning("spy_context: insufficient bars=%d — skipping", len(spy_bars))
+            return
         closes = [float(b["c"]) for b in spy_bars]
-        sma200 = sum(closes[-200:]) / 200
         last_close = closes[-1]
-        below = last_close < sma200
-        logger.info("spy_regime_check: last_close=%.2f sma200=%.2f regime=%s",
-                    last_close, sma200, "CAUTION" if below else "OK")
-        global _spy_prior_close
         _spy_prior_close = Decimal(str(last_close))
-        return not below
+        if len(closes) >= 200:
+            sma200 = sum(closes[-200:]) / 200
+            context = "below_sma200" if last_close < sma200 else "above_sma200"
+            logger.info("spy_context: prior_close=%.2f sma200=%.2f position=%s "
+                        "(informational only — does not block entries)",
+                        last_close, sma200, context)
+        else:
+            logger.info("spy_context: prior_close=%.2f (< 200 bars for SMA)", last_close)
     except Exception as exc:
-        logger.warning("spy_regime_check failed err=%s — fail-open (allow longs)", exc)
-        return True
+        logger.debug("spy_context fetch failed err=%s — _spy_prior_close not set", exc)
 
 
 # ---------------------------------------------------------------------------
@@ -911,10 +920,8 @@ async def process_breakout_signal(
     if sym in _session_entries:
         return
 
-    if not _regime_long_ok:
-        logger.info("signal_shadow symbol=%s reason=REGIME_FILTER", sym)
-        await _persist_signal_rejection(session_id, candidate, trigger_price, trigger_time, "REGIME_FILTER_SHADOW")
-        return
+    # _regime_long_ok is always True — SPY SMA200 is logged for context, not enforced.
+    # Day traders trade catalyst moves regardless of where SPY sits vs its 200-day SMA.
 
     # Exclude symbols already held by unrelated (non-ORB) positions in the account.
     # ORB must not enter a symbol that another strategy owns — it cannot sell those shares.
@@ -2298,12 +2305,11 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
                          expected[:8], str(account.id)[:8])
             return
 
-        # SPY SMA200 regime filter — only long when SPY is above its 200-day SMA
-        _regime_long_ok = await _check_spy_regime(executor, session_date)
+        # Fetch SPY prior close for relative-strength check + log SMA200 context.
+        # Does NOT block entries — RVOL and catalyst filters handle directionless days.
+        await _check_spy_regime(executor, session_date)
         _session_stats = {"attempted": 0, "filled": 0, "stopped": 0,
                           "target_hit": 0, "eod": 0, "gross_pnl": Decimal("0")}
-        if not _regime_long_ok:
-            logger.warning("SPY_BELOW_SMA200 regime=CAUTION — entries will be shadow-only (no order submission)")
 
         # F9: Restart recovery — check for existing frozen session in DB
         version = f"{alt_orb.ID}.{alt_orb.VERSION}"

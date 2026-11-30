@@ -55,7 +55,7 @@ RULE_MANIFEST: dict[str, tuple] = {
     "premarket_gap_min_pct": (Decimal("0.02"), ALT_ADAPTATION, "2% gap from prior close → catalyst proxy for universe slot priority"),
     "or_range_min_pct":      (Decimal("0.001"), ALT_ADAPTATION, "exclude sub-0.1% OR ranges — spread noise"),
     "or_range_max_pct":      (Decimal("0.080"), ALT_ADAPTATION, "exclude >8% OR ranges — gap-and-trap risk"),
-    "spy_sma_period":        (200, ALT_ADAPTATION, "SPY SMA period for regime filter — longs only above SMA200"),
+    "spy_sma_period":        (200, ALT_ADAPTATION, "SPY SMA200 logged for context only — not used as an entry gate (day traders trade catalysts regardless of SMA200)"),
     "candle_confirm_seconds":(60, ALT_ADAPTATION, "require price above OR high for 60s before submitting entry"),
     "profit_target_r":       (Decimal("2.0"), ALT_ADAPTATION, "2R limit sell target placed immediately after entry fill"),
     "no_leverage": (True, ALT_ADAPTATION),
