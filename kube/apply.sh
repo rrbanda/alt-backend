@@ -3,14 +3,13 @@
 # All images pulled from GHCR (GitHub Container Registry). No local builds.
 #
 # Usage:
+#   bash kube/apply.sh              # auto-detects latest paper image from GHCR
+#   bash kube/apply.sh --down       # tear down stack (data preserved)
+#
+# PAPER_IMAGE can be overridden if you need a specific digest:
 #   PAPER_IMAGE="ghcr.io/rrbanda/alt-backend-paper@sha256:<digest>" bash kube/apply.sh
-#   bash kube/apply.sh --down
 #
-# PAPER_IMAGE: set to the manifest digest output from the paper-release-signer CI run.
-#   Get it from: gh run view <signer-run-id> --repo rrbanda/alt-backend --log | grep "manifest="
-#   Or: gh api users/rrbanda/packages/container/alt-backend-paper/versions --jq '.[0].name'
-#
-# Reader + alt-agi always use :latest (auto-updated by CI on every main push).
+# Reader + alt-agi always use :latest (CI-updated on every push to main).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -39,13 +38,25 @@ if [[ "${1:-}" == "--down" ]]; then
     exit 0
 fi
 
-# ── Validate PAPER_IMAGE ───────────────────────────────────────────────────────
+# ── Resolve PAPER_IMAGE ───────────────────────────────────────────────────────
+# If PAPER_IMAGE is not set, auto-detect the latest signed image from GHCR.
+# The paper image is published by paper-release-signer CI (qualified + attested).
 PAPER_IMAGE="${PAPER_IMAGE:-}"
 if [[ -z "$PAPER_IMAGE" ]]; then
-    die "PAPER_IMAGE is required. Get it from the paper-release-signer CI run:
-  gh run list --repo rrbanda/alt-backend --workflow paper-release-signer.yml --limit 1
-  gh run view <id> --repo rrbanda/alt-backend --log | grep 'manifest='
-  Then: export PAPER_IMAGE=ghcr.io/rrbanda/alt-backend-paper@sha256:<digest>"
+    info "PAPER_IMAGE not set — auto-detecting latest from GHCR..."
+    if ! command -v gh &>/dev/null; then
+        die "gh CLI not found. Either install it or set PAPER_IMAGE manually:
+  export PAPER_IMAGE=ghcr.io/rrbanda/alt-backend-paper@sha256:<digest>"
+    fi
+    LATEST_DIGEST=$(gh api "users/rrbanda/packages/container/alt-backend-paper/versions?per_page=1" \
+        --jq '.[0].name' 2>/dev/null || true)
+    if [[ -z "$LATEST_DIGEST" ]] || [[ "$LATEST_DIGEST" == "null" ]]; then
+        die "Could not fetch latest paper image from GHCR. Set PAPER_IMAGE manually:
+  export PAPER_IMAGE=ghcr.io/rrbanda/alt-backend-paper@sha256:<digest>
+  (Get digest from: gh api users/rrbanda/packages/container/alt-backend-paper/versions --jq '.[0].name')"
+    fi
+    PAPER_IMAGE="ghcr.io/rrbanda/alt-backend-paper@${LATEST_DIGEST}"
+    info "Auto-detected: $PAPER_IMAGE"
 fi
 
 # Fixed GHCR images for reader and alt-agi (always :latest, CI-updated on every push)
