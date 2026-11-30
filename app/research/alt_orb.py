@@ -60,7 +60,9 @@ RULE_MANIFEST: dict[str, tuple] = {
     "profit_target_r":       (Decimal("2.0"), ALT_ADAPTATION, "2R limit sell target placed immediately after entry fill"),
     "no_leverage": (True, ALT_ADAPTATION),
     "no_shorts": (True, ALT_ADAPTATION),
-    "vwap_filter": (True, ALT_ADAPTATION, "long entries only when entry_limit > opening range VWAP proxy"),
+    # vwap_filter removed: entry_limit = OR_high + 0.025*ATR always exceeds OR VWAP proxy for
+    # bullish ORs — the check was mathematically always False (dead code). The 60s confirmation
+    # already ensures price remains above OR_high (above VWAP) at entry.
     "dead_zone_start_et": ("10:00", ALT_ADAPTATION, "10AM dead zone start — lowest ORB win rate window"),
     "dead_zone_end_et":   ("10:30", ALT_ADAPTATION, "10AM dead zone end"),
 }

@@ -65,10 +65,10 @@ def test_vwap_or_decimal_precision():
 
 # ── RULE_MANIFEST new entries ────────────────────────────────────────────────
 
-def test_vwap_filter_in_manifest():
-    assert "vwap_filter" in RULE_MANIFEST
-    assert RULE_MANIFEST["vwap_filter"][0] is True
-    assert RULE_MANIFEST["vwap_filter"][1] == "ALT_ADAPTATION"
+def test_vwap_filter_removed_from_manifest():
+    # vwap_filter was a dead gate: entry_limit > OR_high > OR VWAP for all bullish ORs.
+    # The check always passed and was removed. compute_vwap_or() still exists for analytics.
+    assert "vwap_filter" not in RULE_MANIFEST
 
 
 def test_dead_zone_start_in_manifest():
@@ -81,26 +81,21 @@ def test_dead_zone_end_in_manifest():
     assert RULE_MANIFEST["dead_zone_end_et"][0] == "10:30"
 
 
-# ── VWAP filter logic ────────────────────────────────────────────────────────
+# ── VWAP analytics (compute_vwap_or still used for observability) ───────────
 
-def test_vwap_filter_entry_above_vwap_passes():
-    # entry_limit > vwap_or → allowed
-    or_high, or_low, or_close = D("100.25"), D("99.75"), D("100.10")
-    vwap = compute_vwap_or(or_high, or_low, or_close)
-    entry_limit = D("100.52")   # well above vwap
-    assert entry_limit > vwap
-
-
-def test_vwap_filter_entry_below_vwap_blocked():
-    # entry_limit <= vwap_or → rejected (ENTRY_BELOW_VWAP)
-    or_high, or_low, or_close = D("100.25"), D("99.75"), D("99.80")
-    vwap = compute_vwap_or(or_high, or_low, or_close)
-    # (100.25 + 99.75 + 99.80)/3 = 299.80/3 = 99.933...
-    # entry_limit = OR_high + tiny buffer ≈ 100.25 + 0.025 = 100.275 > vwap — passes
-    # For below: use a scenario where OR formed entirely below VWAP
-    # vwap = 99.933, entry_limit = 99.90 (hypothetical)
-    entry_limit = D("99.90")
-    assert entry_limit <= vwap
+def test_vwap_or_always_below_entry_limit_for_bullish_or():
+    """entry_limit > vwap_or is ALWAYS true for bullish ORs — proves the gate was dead code."""
+    from app.research.alt_orb import entry_limit_price
+    test_cases = [
+        (D("100.25"), D("99.75"), D("100.10"), D("2.00")),  # typical
+        (D("52.00"),  D("49.00"), D("51.50"),  D("2.50")),  # wide OR
+        (D("100.10"), D("100.00"),D("100.08"), D("1.50")),  # narrow OR
+    ]
+    for or_high, or_low, or_close, atr in test_cases:
+        vwap  = compute_vwap_or(or_high, or_low, or_close)
+        elim  = entry_limit_price(or_high, atr)
+        if elim:  # entry_limit may be None for tiny ATR
+            assert elim > vwap, f"entry_limit={elim} should exceed vwap={vwap}"
 
 
 # ── Breakeven trigger math ────────────────────────────────────────────────────

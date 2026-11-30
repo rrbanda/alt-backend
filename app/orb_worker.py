@@ -82,7 +82,7 @@ _intel_refresh_task: "asyncio.Task | None" = None  # placeholder for future peri
 # ---------------------------------------------------------------------------
 # Improvement state  (reset at start of each session)
 # ---------------------------------------------------------------------------
-_regime_long_ok: bool = True                        # SPY SMA200 regime check at session start
+# _regime_long_ok removed — SPY SMA200 is logged for context, never used as an entry gate.
 _pending_confirmations: dict[str, asyncio.Task] = {} # symbol → candle-close confirmation task
 _session_stats: dict = {}                            # per-session summary counters
 _session_realized_pnl: Decimal = Decimal("0")        # cumulative realized P&L this session
@@ -288,7 +288,7 @@ async def _check_spy_regime(executor: Executor, session_date: date) -> None:
     This function:
       - Sets _spy_prior_close for the relative-strength-vs-SPY check
       - Logs the SMA200 position for analytics and observability
-      - Never blocks entries (always returns None, _regime_long_ok stays True)
+      - Never blocks entries (always returns None)
     """
     global _spy_prior_close
     try:
@@ -920,8 +920,6 @@ async def process_breakout_signal(
     if sym in _session_entries:
         return
 
-    # _regime_long_ok is always True — SPY SMA200 is logged for context, not enforced.
-    # Day traders trade catalyst moves regardless of where SPY sits vs its 200-day SMA.
 
     # Exclude symbols already held by unrelated (non-ORB) positions in the account.
     # ORB must not enter a symbol that another strategy owns — it cannot sell those shares.
@@ -967,15 +965,11 @@ async def process_breakout_signal(
         await _persist_signal_rejection(session_id, candidate, trigger_price, trigger_time, reason)
         return
 
-    # VWAP filter: long entries only when entry_limit is above the OR VWAP proxy.
-    # If the OR formed below VWAP, buyers are underwater on average — high false-breakout rate.
-    vwap_or = candidate.get("vwap_or")
-    if vwap_or and entry_limit <= vwap_or:
-        reason = "ENTRY_BELOW_VWAP"
-        logger.info("signal_rejected symbol=%s reason=%s entry_limit=%s vwap=%s",
-                    sym, reason, entry_limit, vwap_or)
-        await _persist_signal_rejection(session_id, candidate, trigger_price, trigger_time, reason)
-        return
+    # VWAP note: entry_limit = OR_high + 0.025*ATR, vwap_or = (H+L+C)/3.
+    # For any bullish OR, entry_limit > OR_high > OR_close > VWAP proxy — the
+    # check entry_limit <= vwap_or is mathematically always False and was dead code.
+    # Removed. The 60s confirmation in _confirm_and_enter already enforces that
+    # price remains above OR_high (which is above the OR VWAP) at entry time.
 
     # Daily session loss limit — stop taking new signals after configured max loss.
     max_loss_str = getattr(settings, "ALTOGUARDA_ORB_MAX_DAILY_LOSS_USD", "NONE")
@@ -2248,7 +2242,7 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
     global _session_id, _new_entries_open, _resolved_feed
     global _intel_consumer, _intel_tier, _intel_fetch_time
     global _cand_snap_id, _cand_digest
-    global _regime_long_ok, _pending_confirmations, _session_stats
+    global _pending_confirmations, _session_stats
 
     if not _authorized():
         logger.error("ORB_SESSION_NOT_AUTHORIZED")
@@ -2264,8 +2258,6 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
     _candidates       = []
     _session_id       = None
     _new_entries_open = True
-    # Reset improvement state
-    _regime_long_ok = True
     _pending_confirmations.clear()
     _session_stats = {}
     global _session_realized_pnl, _spy_prior_close, _session_rearm_count
@@ -2759,10 +2751,9 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
     _pending_confirmations.clear()
 
     logger.info(
-        "orb_session_summary date=%s entries_attempted=%d regime_ok=%s",
+        "orb_session_summary date=%s entries_attempted=%d",
         session_date,
         _session_stats.get("attempted", 0),
-        _regime_long_ok,
     )
     logger.info("orb_session_complete date=%s", session_date)
 
