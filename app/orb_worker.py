@@ -2683,10 +2683,26 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
                     )
                     logger.info("canonical_snap_id=%s digest=%s", _cand_snap_id[:12], _cand_digest[:12])
 
-            # Fetch intelligence tiers at freeze time — the ONLY place intelligence is fetched.
-            # Intelligence gates WHICH candidates are watched, not how much to trade.
-            # Fail-open: if unavailable, all candidates get tier='unranked' and proceed.
+            # Initial intelligence fetch at freeze time (09:35:30 ET).
+            # alt-agi's pipeline hasn't had time to import CANDIDATES + run ranking yet,
+            # so this call almost always returns all "unranked" (fail-open).
             _tiers = await _fetch_intel_tiers_at_freeze(_candidates, _cand_snap_id or "")
+
+            # Delayed re-fetch: schedule a second tier refresh 4 minutes after freeze.
+            # By then alt-agi will have imported the CANDIDATES snapshot and completed
+            # the opportunity-ranking pipeline (~2-3 min total). The re-fetch updates
+            # _intel_tier so the intelligence gate is active for the rest of the session.
+            async def _delayed_tier_refresh(candidates, snap_id):
+                await asyncio.sleep(240)  # 4 minutes
+                if _new_entries_open and snap_id:
+                    logger.info("intel_tier_refresh: re-fetching tiers (pipeline should be done by now)")
+                    await _fetch_intel_tiers_at_freeze(candidates, snap_id)
+
+            if _cand_snap_id:
+                asyncio.create_task(
+                    _delayed_tier_refresh(list(_candidates), _cand_snap_id),
+                    name="intel-tier-refresh",
+                )
 
         # Start trade-update listener and periodic REST reconciliation alongside stream
         trade_task = asyncio.create_task(
