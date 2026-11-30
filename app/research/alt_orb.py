@@ -451,7 +451,8 @@ def compute_vwap_or(or_high: Decimal, or_low: Decimal, or_close: Decimal) -> Dec
 
     VWAP = (high + low + close) / 3 — standard OHLC typical price.
     Accurate for a single-bar OR period where per-tick volume isn't tracked.
-    Used as the intraday reference level: long entries only above this.
+    Stored in the candidate dict for analytics and logging. No entry gate uses it
+    (entry_limit = OR_high + 0.025*ATR always exceeds this value for any valid OR).
 
     Raises ValueError for non-positive inputs.
     """

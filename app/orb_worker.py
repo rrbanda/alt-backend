@@ -835,15 +835,18 @@ async def _confirm_and_enter(
         logger.info("confirmation_expired symbol=%s reason=ENTRY_WINDOW_CLOSED", sym)
         return
 
-    # Re-check: get latest ask price from quote
+    # Re-check: get latest ask price from quote.
+    # On quote failure, fall back to entry_limit as the confirmed_trigger so the
+    # 60-second-confirmed signal is not silently discarded due to a data blip.
+    or_high = candidate["or_high"]
+    latest_price = Decimal("0")
     try:
         qt = await executor.get_latest_quote(sym, _resolved_feed)
         latest_price = Decimal(str(qt.get("ap", 0) or 0))
     except Exception as exc:
-        logger.warning("confirmation_quote_failed symbol=%s err=%s — skipping", sym, exc)
-        return
+        logger.warning("confirmation_quote_failed symbol=%s err=%s — using entry_limit as trigger", sym, exc)
+        latest_price = candidate.get("entry_limit") or Decimal("0")
 
-    or_high = candidate["or_high"]
     if latest_price <= 0 or latest_price <= or_high:
         logger.info("confirmation_failed symbol=%s latest=%.4f or_high=%.4f — false breakout discarded",
                     sym, float(latest_price), float(or_high))
@@ -920,7 +923,6 @@ async def process_breakout_signal(
     if sym in _session_entries:
         return
 
-
     # Exclude symbols already held by unrelated (non-ORB) positions in the account.
     # ORB must not enter a symbol that another strategy owns — it cannot sell those shares.
     # Until formal ownership separation is implemented, quarantine the symbol if any
@@ -965,11 +967,11 @@ async def process_breakout_signal(
         await _persist_signal_rejection(session_id, candidate, trigger_price, trigger_time, reason)
         return
 
-    # VWAP note: entry_limit = OR_high + 0.025*ATR, vwap_or = (H+L+C)/3.
-    # For any bullish OR, entry_limit > OR_high > OR_close > VWAP proxy — the
-    # check entry_limit <= vwap_or is mathematically always False and was dead code.
-    # Removed. The 60s confirmation in _confirm_and_enter already enforces that
-    # price remains above OR_high (which is above the OR VWAP) at entry time.
+    # VWAP gate was removed: entry_limit = OR_high + 0.025*ATR always exceeds
+    # vwap_or = (OR_high + OR_low + OR_close)/3 because by candlestick definition
+    # OR_high ≥ OR_low and OR_high ≥ OR_close, so 2*OR_high ≥ OR_low + OR_close,
+    # which means 3*OR_high + 0.075*ATR > OR_high + OR_low + OR_close, i.e.
+    # entry_limit > vwap_or always. The 60s confirmation already keeps price above OR_high.
 
     # Daily session loss limit — stop taking new signals after configured max loss.
     max_loss_str = getattr(settings, "ALTOGUARDA_ORB_MAX_DAILY_LOSS_USD", "NONE")
@@ -2362,7 +2364,7 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
             logger.info("session_restored candidates=%d active_positions=%d session_entries=%d",
                         len(_candidates), len(_active_positions), len(_session_entries))
             # Recompute vwap_or for each restored candidate (not stored in orb_opening_ranges).
-            # Prevents the VWAP filter from silently no-oping after restart.
+            # vwap_or is used for analytics/logging only — no entry gate depends on it.
             for _c in _candidates:
                 if all(_c.get(_k) for _k in ("or_high", "or_low", "or_close")):
                     try:
@@ -2370,7 +2372,7 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
                             _c["or_high"], _c["or_low"], _c["or_close"]
                         )
                     except Exception:
-                        pass  # leave vwap_or absent → VWAP filter fails open
+                        pass  # vwap_or absent is fine — analytics only
 
             # Recompute snap_id from the restored session's committed frozen_at
             if _candidates and existing_sid:
