@@ -41,7 +41,8 @@ def test_or_range_min_pct():
 
 
 def test_or_range_max_pct():
-    assert RULE_MANIFEST["or_range_max_pct"][0] == D("0.080")
+    # Raised from 8% to 15%: FDA approvals and earnings gaps routinely have 10-12% ORs
+    assert RULE_MANIFEST["or_range_max_pct"][0] == D("0.150")
 
 
 def test_spy_sma_period():
@@ -109,15 +110,23 @@ def test_is_range_valid_too_narrow():
 
 
 def test_is_range_valid_too_wide():
-    # 10% range: 55.00 high, 50.00 low → range = 5/50 = 10% > 8%
-    ok, reason = is_range_valid(D("55.00"), D("50.00"))
+    # >15% range: 57.50 high, 50.00 low → range = 7.5/50 = 15% — valid
+    # 60.00 high, 50.00 low → range = 10/50 = 20% > 15% → too wide
+    ok, reason = is_range_valid(D("60.00"), D("50.00"))
     assert ok is False
     assert reason == "RANGE_TOO_WIDE"
 
 
 def test_is_range_valid_exactly_at_max():
-    # 8% range: 54.00 high, 50.00 low → range = 4/50 = 8.0% — valid (not strictly greater)
-    ok, reason = is_range_valid(D("54.00"), D("50.00"))
+    # 15% range: 57.50 high, 50.00 low → range = 7.5/50 = 15.0% — valid (not strictly greater)
+    ok, reason = is_range_valid(D("57.50"), D("50.00"))
+    assert ok is True
+    assert reason == "VALID"
+
+
+def test_is_range_valid_catalyst_stock_10pct_or():
+    # FDA approval stocks can have 10% ORs — was blocked at 8%, now valid at 15%
+    ok, reason = is_range_valid(D("55.00"), D("50.00"))  # 10% range
     assert ok is True
     assert reason == "VALID"
 

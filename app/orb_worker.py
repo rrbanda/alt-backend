@@ -855,8 +855,12 @@ async def _confirm_and_enter(
         )
         return
 
-    # Relative strength vs SPY: stock must outperform SPY from prior close.
-    # If the stock is lagging the market, the OR breakout has lower probability.
+    # Relative strength vs SPY: stock must not lag SPY by more than 0.5% from prior close.
+    # Both stock_move and spy_move are measured from yesterday's close (prior-close baseline).
+    # On broad gap-up mornings SPY itself is already up 1-2%, so a strict `stock_move <= spy_move`
+    # check would reject many legitimate catalyst stocks that are up 1.4% while SPY is +1.5%.
+    # The 0.5% tolerance prevents this: only reject if the stock is clearly underperforming SPY.
+    _RS_TOLERANCE = Decimal("0.005")  # 0.5% slack
     if _spy_prior_close and _spy_prior_close > 0:
         try:
             spy_qt  = await executor.get_latest_quote("SPY", _resolved_feed)
@@ -865,10 +869,10 @@ async def _confirm_and_enter(
             if spy_ask > 0 and stock_prior and Decimal(str(stock_prior)) > 0:
                 stock_move = (latest_price - Decimal(str(stock_prior))) / Decimal(str(stock_prior))
                 spy_move   = (spy_ask - _spy_prior_close) / _spy_prior_close
-                if stock_move <= spy_move:
+                if stock_move < spy_move - _RS_TOLERANCE:
                     logger.info("confirmation_rejected symbol=%s reason=RELATIVE_WEAKNESS "
-                                "stock_move=%.4f spy_move=%.4f",
-                                sym, float(stock_move), float(spy_move))
+                                "stock_move=%.4f spy_move=%.4f tolerance=%.4f",
+                                sym, float(stock_move), float(spy_move), float(_RS_TOLERANCE))
                     await _persist_signal_rejection(
                         session_id, candidate, trigger_price, trigger_time, "RELATIVE_WEAKNESS"
                     )
@@ -956,7 +960,11 @@ async def process_breakout_signal(
 
     entry_limit = candidate.get("entry_limit")
     if not entry_limit:
-        logger.info("signal_rejected symbol=%s reason=NO_ENTRY_LIMIT", sym)
+        # entry_limit is None when ATR is so small the chase buffer rounds to zero.
+        # Should not happen for stocks passing the atr14 >= $0.30 filter, but log for diagnostics.
+        logger.warning("signal_rejected symbol=%s reason=NO_ENTRY_LIMIT atr=%s or_high=%s "
+                       "(ATR too small for a tradable entry limit above OR high)",
+                       sym, candidate.get("atr14"), candidate.get("or_high"))
         await _persist_signal_rejection(session_id, candidate, trigger_price, trigger_time, "NO_ENTRY_LIMIT")
         return
 
