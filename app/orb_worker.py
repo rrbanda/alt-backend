@@ -1521,8 +1521,16 @@ async def reconcile_position(position_id: str, executor: Executor) -> None:
         # protection while EOD is cancelling orders and submitting a market exit.
         # Competing stop placement during EOD cancel causes the market exit to
         # get 403 (Alpaca rejects sell when pending stop still covers the shares).
+        #
+        # Two guards for durability:
+        # 1. In-memory flag (fast path — set before EOD starts cancelling).
+        # 2. DB state='EXITING' (durable — survives a restart mid-EOD even if
+        #    the EXIT command insert failed before orb_commands was written).
         if _active_positions.get(position_id, {}).get("eod_exit_attempted"):
             logger.debug("reconcile_skip_protection pos=%s — eod_exit_attempted", position_id[:8])
+            return
+        if pos_row.get("state") == "EXITING":
+            logger.debug("reconcile_skip_protection pos=%s — state=EXITING in DB", position_id[:8])
             return
 
         # Own shares but no active protection — compute and submit stop.
@@ -2190,14 +2198,19 @@ async def _close_prior_session_residuals(executor: Executor, today: "date") -> N
 
     Safety:
     - Only touches positions from PRIOR sessions (session_date < today).
-    - Verifies broker actually holds the shares before submitting a sell.
-    - Idempotent: client_order_id = sha256("residual-close:{position_id}")
-      so a repeated call after a restart submits no duplicate orders.
+    - Checks for a pending EXIT command first — if one already exists (from a
+      failed EOD attempt), reuses its client_order_id so Alpaca's idempotency
+      layer deduplicates it. This prevents two simultaneous sell orders for the
+      same shares (which would create a short position or 403).
+    - Cancels any open STOP/TARGET orders before placing the EXIT so Alpaca
+      does not reject the sell due to over-selling the position.
+    - Verifies broker actually holds shares before submitting.
     - Non-blocking on fill: logs and continues; fill will reconcile normally.
     """
     async with _sessions() as db:
         rows = (await db.execute(
-            text("""SELECT p.id, p.symbol, p.actual_quantity, p.planned_quantity, s.session
+            text("""SELECT p.id, p.symbol, p.actual_quantity, p.planned_quantity,
+                           p.stop_order_id, p.state, s.session
                     FROM   orb_positions p
                     JOIN   orb_sessions s ON s.id = p.session_id
                     WHERE  s.session < :today
@@ -2216,6 +2229,39 @@ async def _close_prior_session_residuals(executor: Executor, today: "date") -> N
         session_date = p["session"]
         qty = int(p["actual_quantity"] or p["planned_quantity"] or 0)
 
+        # Step 1: check if a prior EXIT or residual-close command already exists.
+        # Reuse its client_order_id so Alpaca deduplicates — prevents double-sell.
+        async with _sessions() as db:
+            existing_exit = await db.scalar(
+                text("""SELECT id FROM orb_commands
+                        WHERE position_id=:pid
+                          AND command_type IN ('EXIT', 'EMERGENCY_EXIT')
+                        ORDER BY submitted_at DESC LIMIT 1"""),
+                {"pid": position_id},
+            )
+            # Also fetch open STOP/TARGET commands for cancellation
+            sell_cmds = (await db.execute(
+                text("""SELECT id, command_type FROM orb_commands
+                        WHERE position_id=:pid
+                          AND command_type IN ('STOP', 'TARGET')"""),
+                {"pid": position_id},
+            )).mappings().all()
+
+        # Step 2: cancel any open STOP and TARGET orders so the EXIT isn't
+        # rejected by Alpaca for over-selling the position.
+        for cmd in sell_cmds:
+            try:
+                st = await executor.get_order_state(cmd["id"])
+                if st and st.status not in ("canceled", "expired", "rejected", "filled"):
+                    await executor.cancel_order(st.broker_order_id)
+                    logger.info("residual_cancel_%s symbol=%s", cmd["command_type"].lower(), sym)
+            except Exception as exc:
+                logger.debug("residual_cancel_failed symbol=%s type=%s err=%s",
+                             sym, cmd["command_type"], exc)
+        if sell_cmds:
+            await asyncio.sleep(2)  # let Alpaca settle cancellations
+
+        # Step 3: verify broker actually holds the shares.
         try:
             held = await executor.get_symbol_holding(sym)
             if not held or held <= 0:
@@ -2231,7 +2277,11 @@ async def _close_prior_session_residuals(executor: Executor, today: "date") -> N
             logger.warning("residual_holding_check_failed symbol=%s err=%s — skipping", sym, exc)
             continue
 
-        exit_id = hashlib.sha256(f"residual-close:{position_id}".encode()).hexdigest()[:32]
+        # Step 4: submit EXIT — reuse existing command ID if one already exists
+        # (idempotency: Alpaca deduplicates by client_order_id).
+        exit_id = existing_exit or hashlib.sha256(
+            f"residual-close:{position_id}".encode()
+        ).hexdigest()[:32]
         try:
             async with _sessions.begin() as db:
                 await db.execute(
@@ -2239,14 +2289,16 @@ async def _close_prior_session_residuals(executor: Executor, today: "date") -> N
                             VALUES (:id, :pid, 'EXIT', :payload, now())
                             ON CONFLICT (id) DO NOTHING"""),
                     dict(id=exit_id, pid=position_id,
-                         payload=json.dumps({"symbol": sym, "qty": qty, "type": "market", "reason": "residual_close"})),
+                         payload=json.dumps({"symbol": sym, "qty": qty, "type": "market",
+                                             "reason": "residual_close"})),
                 )
                 await db.execute(
                     text("UPDATE orb_positions SET state='EXITING' WHERE id=:pid AND state NOT IN ('EXITING','CLOSED')"),
                     {"pid": position_id},
                 )
             await executor.submit_exit(ExitIntent(symbol=sym, quantity=qty, client_order_id=exit_id))
-            logger.info("residual_closed symbol=%s qty=%d session=%s", sym, qty, session_date)
+            logger.info("residual_closed symbol=%s qty=%d session=%s exit_id=%s",
+                        sym, qty, session_date, exit_id[:8])
         except Exception as exc:
             logger.error("residual_close_failed symbol=%s err=%s", sym, exc)
 
@@ -2502,6 +2554,25 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
                             "stop_order_id":        p["stop_order_id"],
                             "atr14":                0.0,  # fetched on demand
                         }
+            # Restore session stats from DB so the session summary is accurate
+            # even when entries happened before this restart.
+            stat_rows = (await db.execute(
+                text("""SELECT state, realized_pnl_usd FROM orb_positions
+                        WHERE session_id=:sid AND state NOT IN ('CANDIDATE')"""),
+                {"sid": existing_sid},
+            )).mappings().all()
+            for sr in stat_rows:
+                _session_stats["attempted"] += 1
+                if sr["state"] in ("PROTECTED", "EXITING", "CLOSED"):
+                    _session_stats["filled"] += 1
+                if sr["state"] == "CLOSED" and sr.get("realized_pnl_usd") is not None:
+                    pnl = Decimal(str(sr["realized_pnl_usd"]))
+                    _session_stats["gross_pnl"] += pnl
+                    if pnl < 0:
+                        _session_stats["stopped"] += 1
+                    elif pnl > 0:
+                        _session_stats["target_hit"] += 1
+
             logger.info("session_restored candidates=%d active_positions=%d session_entries=%d",
                         len(_candidates), len(_active_positions), len(_session_entries))
             # Recompute vwap_or for each restored candidate (not stored in orb_opening_ranges).
