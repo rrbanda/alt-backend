@@ -581,7 +581,7 @@ async def finalize_candidates(
     threshold = alt_orb.RULE_MANIFEST["rvol_threshold"][0]
 
     for sym, snap in or_snapshots.items():
-        if sym not in baseline or sym not in universe_by_sym:
+        if sym not in universe_by_sym:
             continue
         u   = universe_by_sym[sym]
         atr = u["atr14"]
@@ -589,7 +589,9 @@ async def finalize_candidates(
         # IEX RVOL: computed from OR volume vs 14-day IEX baseline at the same time.
         # Accurate within the IEX universe but represents only ~5% of the consolidated
         # tape — systematically understates real RVOL, especially for large-cap stocks.
-        iex_rv = alt_orb.rvol(snap["or_volume"], baseline[sym])
+        # For symbols without 14-day IEX history (recently listed or low IEX coverage),
+        # iex_rv is None — TV RVOL carries the candidate if it qualifies.
+        iex_rv = alt_orb.rvol(snap["or_volume"], baseline[sym]) if sym in baseline else None
 
         # TV RVOL: TradingView pre-market relative_volume_10d_calc (full consolidated
         # tape, SIP-equivalent). Present only for candidates from the pre-market scan.
@@ -2769,8 +2771,16 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
 
             symbols = [u["symbol"] for u in universe]
             baseline = await fetch_or_baseline(symbols, session_date, executor, feed=_resolved_feed)
+            # symbols_with_baseline: used for WebSocket stream tracking and stream finalization.
+            # TV RVOL candidates without IEX baseline are still included in OR collection
+            # via the REST batch fetch (which covers the full universe, not just baseline symbols).
+            # They are excluded from WebSocket tracking only — their OR data comes from REST batch.
             symbols_with_baseline = [s for s in symbols if s in baseline]
-            logger.info("universe=%d symbols_with_baseline=%d", len(symbols), len(symbols_with_baseline))
+            # All universe symbols are eligible for OR data collection via REST batch.
+            # Symbols without 14-day IEX baseline use TV RVOL as their qualifying signal.
+            symbols_for_or = symbols
+            logger.info("universe=%d symbols_with_baseline=%d symbols_for_or=%d",
+                        len(symbols), len(symbols_with_baseline), len(symbols_for_or))
 
             # Persist session to DB
             async with _sessions.begin() as db:
