@@ -2177,6 +2177,81 @@ async def eod_liquidation(session_id: str, executor: Executor) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Prior-session residual close — runs at the top of every new session
+# ---------------------------------------------------------------------------
+
+async def _close_prior_session_residuals(executor: Executor, today: "date") -> None:
+    """Market-sell any ORB positions from prior sessions that are still open.
+
+    Called once per session startup, before OR collection begins. Handles the
+    case where EOD liquidation failed (crash, restart, broker 403) and the
+    position carried over. Without this, residuals accumulate forever and are
+    never closed by the system.
+
+    Safety:
+    - Only touches positions from PRIOR sessions (session_date < today).
+    - Verifies broker actually holds the shares before submitting a sell.
+    - Idempotent: client_order_id = sha256("residual-close:{position_id}")
+      so a repeated call after a restart submits no duplicate orders.
+    - Non-blocking on fill: logs and continues; fill will reconcile normally.
+    """
+    async with _sessions() as db:
+        rows = (await db.execute(
+            text("""SELECT p.id, p.symbol, p.actual_quantity, p.planned_quantity, s.session
+                    FROM   orb_positions p
+                    JOIN   orb_sessions s ON s.id = p.session_id
+                    WHERE  s.session < :today
+                      AND  s.scope  = :scope
+                      AND  p.state NOT IN ('CLOSED', 'CANCELED', 'REJECTED')"""),
+            {"today": today, "scope": settings.gate_scope},
+        )).mappings().all()
+
+    if not rows:
+        return
+
+    logger.warning("prior_session_residuals found=%d — closing", len(rows))
+    for p in rows:
+        sym          = p["symbol"]
+        position_id  = p["id"]
+        session_date = p["session"]
+        qty = int(p["actual_quantity"] or p["planned_quantity"] or 0)
+
+        try:
+            held = await executor.get_symbol_holding(sym)
+            if not held or held <= 0:
+                logger.info("residual_skip symbol=%s session=%s — no broker position", sym, session_date)
+                async with _sessions.begin() as db:
+                    await db.execute(
+                        text("UPDATE orb_positions SET state='CLOSED', closed_at=coalesce(closed_at,now()) WHERE id=:pid"),
+                        {"pid": position_id},
+                    )
+                continue
+            qty = min(qty, held) if qty > 0 else held
+        except Exception as exc:
+            logger.warning("residual_holding_check_failed symbol=%s err=%s — skipping", sym, exc)
+            continue
+
+        exit_id = hashlib.sha256(f"residual-close:{position_id}".encode()).hexdigest()[:32]
+        try:
+            async with _sessions.begin() as db:
+                await db.execute(
+                    text("""INSERT INTO orb_commands (id, position_id, command_type, payload, submitted_at)
+                            VALUES (:id, :pid, 'EXIT', :payload, now())
+                            ON CONFLICT (id) DO NOTHING"""),
+                    dict(id=exit_id, pid=position_id,
+                         payload=json.dumps({"symbol": sym, "qty": qty, "type": "market", "reason": "residual_close"})),
+                )
+                await db.execute(
+                    text("UPDATE orb_positions SET state='EXITING' WHERE id=:pid AND state NOT IN ('EXITING','CLOSED')"),
+                    {"pid": position_id},
+                )
+            await executor.submit_exit(ExitIntent(symbol=sym, quantity=qty, client_order_id=exit_id))
+            logger.info("residual_closed symbol=%s qty=%d session=%s", sym, qty, session_date)
+        except Exception as exc:
+            logger.error("residual_close_failed symbol=%s err=%s", sym, exc)
+
+
+# ---------------------------------------------------------------------------
 # Broker reconciliation (called on restart to sync DB with live broker state)
 # ---------------------------------------------------------------------------
 
@@ -2360,6 +2435,10 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
             logger.error("ACCOUNT_IDENTITY_MISMATCH expected=%s got=%s",
                          expected[:8], str(account.id)[:8])
             return
+
+        # Close any positions from prior sessions that failed to exit (crash, EOD 403, etc.).
+        # Runs before OR collection so the account is clean before today's session begins.
+        await _close_prior_session_residuals(executor, session_date)
 
         # Fetch SPY prior close for relative-strength check + log SMA200 context.
         # Does NOT block entries — RVOL and catalyst filters handle directionless days.
