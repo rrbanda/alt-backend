@@ -2684,11 +2684,8 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
             async def _on_breakout(event) -> None:  # type: ignore[misc]
                 if not _new_entries_open or finalized_at is None:
                     return
-                # Dead zone: 10:00–10:30 ET has lowest ORB success rates
-                _now_et_time = datetime.now(ET).time()
-                if time(10, 0) <= _now_et_time <= time(10, 30):
-                    logger.debug("breakout_dead_zone symbol=%s time=%s — skipping", event.symbol, _now_et_time)
-                    return
+                # No time-of-day blackout applied. Zarattini et al. (2024) finds no
+                # statistically significant dead zone in the 09:35–15:30 entry window.
                 cand = next((c for c in _candidates if c["symbol"] == event.symbol), None)
                 if not cand:
                     return
@@ -2803,11 +2800,8 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
             async def _on_breakout(event) -> None:
                 if not _new_entries_open or finalized_at is None:
                     return
-                # Dead zone: 10:00–10:30 ET has lowest ORB success rates
-                _now_et_time = datetime.now(ET).time()
-                if time(10, 0) <= _now_et_time <= time(10, 30):
-                    logger.debug("breakout_dead_zone symbol=%s time=%s — skipping", event.symbol, _now_et_time)
-                    return
+                # No time-of-day blackout applied. Zarattini et al. (2024) finds no
+                # statistically significant dead zone in the 09:35–15:30 entry window.
                 cand = next((c for c in _candidates if c["symbol"] == event.symbol), None)
                 if not cand:
                     return
