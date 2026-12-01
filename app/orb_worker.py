@@ -2590,24 +2590,23 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
                             "stop_order_id":        p["stop_order_id"],
                             "atr14":                0.0,  # fetched on demand
                         }
-            # Restore session stats from DB so the session summary is accurate
-            # even when entries happened before this restart.
-            stat_rows = (await db.execute(
-                text("""SELECT state, realized_pnl_usd FROM orb_positions
-                        WHERE session_id=:sid AND state NOT IN ('CANDIDATE')"""),
-                {"sid": existing_sid},
-            )).mappings().all()
-            for sr in stat_rows:
-                _session_stats["attempted"] += 1
-                if sr["state"] in ("PROTECTED", "EXITING", "CLOSED"):
-                    _session_stats["filled"] += 1
-                if sr["state"] == "CLOSED" and sr.get("realized_pnl_usd") is not None:
-                    pnl = Decimal(str(sr["realized_pnl_usd"]))
-                    _session_stats["gross_pnl"] += pnl
-                    if pnl < 0:
-                        _session_stats["stopped"] += 1
-                    elif pnl > 0:
-                        _session_stats["target_hit"] += 1
+                # Restore session stats from DB — inside the same session so db is not closed.
+                stat_rows = (await db.execute(
+                    text("""SELECT state, realized_pnl_usd FROM orb_positions
+                            WHERE session_id=:sid AND state NOT IN ('CANDIDATE')"""),
+                    {"sid": existing_sid},
+                )).mappings().all()
+                for sr in stat_rows:
+                    _session_stats["attempted"] += 1
+                    if sr["state"] in ("PROTECTED", "EXITING", "CLOSED"):
+                        _session_stats["filled"] += 1
+                    if sr["state"] == "CLOSED" and sr.get("realized_pnl_usd") is not None:
+                        pnl = Decimal(str(sr["realized_pnl_usd"]))
+                        _session_stats["gross_pnl"] += pnl
+                        if pnl < 0:
+                            _session_stats["stopped"] += 1
+                        elif pnl > 0:
+                            _session_stats["target_hit"] += 1
 
             logger.info("session_restored candidates=%d active_positions=%d session_entries=%d",
                         len(_candidates), len(_active_positions), len(_session_entries))

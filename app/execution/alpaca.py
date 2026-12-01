@@ -134,7 +134,7 @@ class AlpacaExecutor(Executor):
         }
         if intent.oca_group:
             body["oca_group"] = intent.oca_group
-            body["oca_type"]  = "REDUCE_ONLY"
+            body["oca_type"]  = "CANCEL_ON_FILL"
         r = await self._client.post(f"{self._base}/v2/orders", json=body)
         if r.status_code == 422:
             # Idempotent: order may already exist — verify before treating as failure
@@ -198,7 +198,7 @@ class AlpacaExecutor(Executor):
         }
         if intent.oca_group:
             body["oca_group"] = intent.oca_group
-            body["oca_type"]  = "REDUCE_ONLY"
+            body["oca_type"]  = "CANCEL_ON_FILL"
         r = await self._client.post(f"{self._base}/v2/orders", json=body)
         if r.status_code == 422:
             vr = await self._client.get(
