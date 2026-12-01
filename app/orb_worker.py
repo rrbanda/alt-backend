@@ -201,6 +201,12 @@ async def build_universe_from_premarket_scan(
                 continue
 
             scan_data = scan_by_symbol.get(sym, {})
+            # TradingView's relative_volume uses the full consolidated tape (SIP-equivalent),
+            # not the ~5% IEX sample. For catalyst candidates this is the authoritative RVOL
+            # signal. Stored as tv_rvol so finalize_candidates can use it to override the
+            # IEX-computed RVOL when qualifying candidates.
+            tv_rvol_raw = scan_data.get("relative_volume")
+            tv_rvol = Decimal(str(tv_rvol_raw)) if tv_rvol_raw is not None else None
             universe.append({
                 "symbol":      sym,
                 "asset_id":    sym,          # placeholder — ORB flow uses symbol strings
@@ -212,6 +218,7 @@ async def build_universe_from_premarket_scan(
                 # Divide by 100 to convert to fraction matching the rest of the codebase
                 # (gap_min threshold is Decimal("0.02") = 2%).
                 "gap_pct":     Decimal(str(scan_data.get("gap_pct") or 0)) / Decimal("100"),
+                "tv_rvol":     tv_rvol,      # full-tape RVOL from TradingView; None for ADV stocks
                 "from_scan":   True,
             })
         except Exception as exc:
@@ -571,15 +578,44 @@ async def finalize_candidates(
     universe_by_sym = {u["symbol"]: u for u in universe}
     candidates_raw: list[dict] = []
 
+    threshold = alt_orb.RULE_MANIFEST["rvol_threshold"][0]
+
     for sym, snap in or_snapshots.items():
         if sym not in baseline or sym not in universe_by_sym:
             continue
-        rv = alt_orb.rvol(snap["or_volume"], baseline[sym])
-        threshold = alt_orb.RULE_MANIFEST["rvol_threshold"][0]
-        if rv is None or rv < threshold:
+        u   = universe_by_sym[sym]
+        atr = u["atr14"]
+
+        # IEX RVOL: computed from OR volume vs 14-day IEX baseline at the same time.
+        # Accurate within the IEX universe but represents only ~5% of the consolidated
+        # tape — systematically understates real RVOL, especially for large-cap stocks.
+        iex_rv = alt_orb.rvol(snap["or_volume"], baseline[sym])
+
+        # TV RVOL: TradingView pre-market relative_volume_10d_calc (full consolidated
+        # tape, SIP-equivalent). Present only for candidates from the pre-market scan.
+        # Pre-market RVOL is the leading indicator that creates the opening range spike
+        # the ORB strategy is designed to trade — research confirms strong correlation
+        # (>0.75) between pre-market RVOL and 09:30-09:35 opening RVOL for gap stocks.
+        tv_rv: Decimal | None = u.get("tv_rvol")
+
+        # Effective RVOL: take the higher of the two data sources.
+        # For catalyst-first candidates: TV RVOL is authoritative (full tape).
+        # For ADV fallback candidates: IEX RVOL only (tv_rv is None).
+        # Using max() means a stock that qualifies on either source is included —
+        # never exclude a catalyst stock because IEX underrepresented its OR volume.
+        if tv_rv is not None and tv_rv > 0:
+            effective_rv = max(iex_rv or Decimal("0"), tv_rv)
+            rvol_source  = "tv" if tv_rv >= (iex_rv or Decimal("0")) else "iex"
+        else:
+            effective_rv = iex_rv
+            rvol_source  = "iex"
+
+        if effective_rv is None or effective_rv < threshold:
+            logger.debug("candidate_filtered symbol=%s reason=RVOL_BELOW_THRESHOLD "
+                         "effective_rvol=%s iex_rvol=%s tv_rvol=%s source=%s",
+                         sym, effective_rv, iex_rv, tv_rv, rvol_source)
             continue
-        u         = universe_by_sym[sym]
-        atr       = u["atr14"]
+
         # OR range validity filter — ATR-scaled max (research-confirmed superior to price %)
         range_ok, range_reason = alt_orb.is_range_valid(snap["or_high"], snap["or_low"], atr=atr)
         if not range_ok:
@@ -599,7 +635,7 @@ async def finalize_candidates(
             "or_low":         snap["or_low"],
             "or_close":       snap["or_close"],
             "or_volume":      snap["or_volume"],
-            "rvol":           rv,
+            "rvol":           effective_rv,   # best available RVOL; used for ranking
             "is_bullish":     snap["is_bullish"],
             "atr14":          atr,
             "entry_limit":    entry_lim,
@@ -607,6 +643,8 @@ async def finalize_candidates(
             "prior_close":    u["prior_close"],
             "vwap_or":        vwap_or,
         })
+        logger.debug("candidate_qualified symbol=%s effective_rvol=%s source=%s iex=%s tv=%s",
+                     sym, effective_rv, rvol_source, iex_rv, tv_rv)
 
     candidates_raw.sort(key=lambda x: (-x["rvol"], x["symbol"]))
     top20 = candidates_raw[:20]
