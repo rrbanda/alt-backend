@@ -578,13 +578,13 @@ async def finalize_candidates(
         threshold = alt_orb.RULE_MANIFEST["rvol_threshold"][0]
         if rv is None or rv < threshold:
             continue
-        # OR range validity filter
-        range_ok, range_reason = alt_orb.is_range_valid(snap["or_high"], snap["or_low"])
+        u         = universe_by_sym[sym]
+        atr       = u["atr14"]
+        # OR range validity filter — ATR-scaled max (research-confirmed superior to price %)
+        range_ok, range_reason = alt_orb.is_range_valid(snap["or_high"], snap["or_low"], atr=atr)
         if not range_ok:
             logger.debug("candidate_filtered symbol=%s reason=%s", sym, range_reason)
             continue
-        u         = universe_by_sym[sym]
-        atr       = u["atr14"]
         or_high   = snap["or_high"]
         entry_lim = alt_orb.entry_limit_price(or_high, atr)
         # Use OR low as stop (structural invalidation level) instead of 0.10×ATR
@@ -2301,6 +2301,42 @@ async def _close_prior_session_residuals(executor: Executor, today: "date") -> N
                         sym, qty, session_date, exit_id[:8])
         except Exception as exc:
             logger.error("residual_close_failed symbol=%s err=%s", sym, exc)
+
+    # Close broker positions with no DB record at all (true orphans).
+    # These arise when the entry filled but the DB insert failed, leaving a
+    # position in the broker account that the system can never auto-track.
+    # On a dedicated single-strategy paper account, any position absent from
+    # orb_positions is an orphan that must be closed before the new session.
+    try:
+        broker_positions = await executor.get_all_positions()
+        if broker_positions:
+            async with _sessions() as db:
+                tracked = set((await db.execute(
+                    text("""SELECT DISTINCT p.symbol
+                            FROM orb_positions p
+                            JOIN orb_sessions s ON s.id = p.session_id
+                            WHERE s.scope = :scope"""),
+                    {"scope": settings.gate_scope},
+                )).scalars().all())
+            for bp in broker_positions:
+                sym = bp.get("symbol")
+                if not sym or sym in tracked:
+                    continue
+                qty = int(float(bp.get("qty", 0) or 0))
+                if qty <= 0:
+                    continue
+                orphan_id = hashlib.sha256(
+                    f"orphan-close:{sym}:{today}".encode()
+                ).hexdigest()[:32]
+                try:
+                    await executor.submit_exit(
+                        ExitIntent(symbol=sym, quantity=qty, client_order_id=orphan_id)
+                    )
+                    logger.warning("orphan_position_closed symbol=%s qty=%d", sym, qty)
+                except Exception as exc:
+                    logger.error("orphan_position_close_failed symbol=%s err=%s", sym, exc)
+    except Exception as exc:
+        logger.warning("orphan_position_check_failed err=%s", exc)
 
 
 # ---------------------------------------------------------------------------

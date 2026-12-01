@@ -53,8 +53,14 @@ RULE_MANIFEST: dict[str, tuple] = {
     "atr_lookback_sessions": (14, PUBLISHED_RULE),
     "entry_ttl_seconds": (60, ALT_ADAPTATION, "extended from 10s — allows slower breakouts to fill"),
     "premarket_gap_min_pct": (Decimal("0.02"), ALT_ADAPTATION, "2% gap from prior close → catalyst proxy for universe slot priority"),
-    "or_range_min_pct":      (Decimal("0.001"), ALT_ADAPTATION, "exclude sub-0.1% OR ranges — spread noise"),
-    "or_range_max_pct":      (Decimal("0.150"), ALT_ADAPTATION, "exclude >15% OR ranges — extreme gap-and-trap risk (was 8%, too tight for high-catalyst stocks like FDA approvals and earnings gaps which routinely have 10-12% ORs)"),
+    "or_range_min_pct":          (Decimal("0.001"), ALT_ADAPTATION, "exclude sub-0.1% OR ranges — spread noise, expressed as fraction of price"),
+    "or_range_max_atr_multiple": (Decimal("3.0"),   ALT_ADAPTATION,
+        "exclude OR ranges > 3×ATR14 — gap-and-trap filter expressed in ATR units so the "
+        "threshold scales correctly with instrument volatility. Research confirms ATR-relative "
+        "max is correct; 3×ATR allows FDA approvals and earnings gaps (which have 2-2.5×ATR ORs) "
+        "while still excluding extreme gap-and-traps (>3×ATR). Replaces the former 15%-of-price "
+        "filter, which was too permissive for large-cap stocks and incorrectly strict for "
+        "low-priced high-ATR names."),
     "spy_sma_period":        (200, ALT_ADAPTATION, "SPY SMA200 logged for context only — not used as an entry gate (day traders trade catalysts regardless of SMA200)"),
     "candle_confirm_seconds":(60, ALT_ADAPTATION, "require price above OR high for 60s before submitting entry"),
     "profit_target_r":       (Decimal("2.0"), ALT_ADAPTATION, "2R limit sell target placed immediately after entry fill"),
@@ -423,12 +429,19 @@ def stop_at_or_low(or_low: Decimal) -> Decimal:
     return tick_round_down(or_low)
 
 
-def is_range_valid(or_high: Decimal, or_low: Decimal) -> tuple[bool, str]:
+def is_range_valid(
+    or_high: Decimal,
+    or_low: Decimal,
+    atr: Decimal | None = None,
+) -> tuple[bool, str]:
     """Check whether the OR range width is in the tradeable zone.
 
     Excludes:
-    - Sub-0.1% range: spread noise dominates
-    - Over 8% range: gap-and-trap risk
+    - Sub-0.1% range (of price): spread noise dominates — instrument-agnostic floor.
+    - Over 3×ATR14: gap-and-trap risk, scaled to instrument volatility.
+      A $50 biotech with $2 ATR can have a 10% OR on FDA day (= 2.5×ATR — valid).
+      A $500 large-cap with $5 ATR rarely has a >3% OR without a trap.
+      ATR scaling is research-confirmed superior to a flat price-% ceiling.
 
     Returns (True, "VALID") or (False, rejection_reason).
     """
@@ -436,13 +449,15 @@ def is_range_valid(or_high: Decimal, or_low: Decimal) -> tuple[bool, str]:
         return False, "INVALID_OR_BOUNDARIES"
     with localcontext() as ctx:
         ctx.prec = 60
-        range_pct = (or_high - or_low) / or_low
+        or_range = or_high - or_low
+        range_pct = or_range / or_low
         min_pct = RULE_MANIFEST["or_range_min_pct"][0]
-        max_pct = RULE_MANIFEST["or_range_max_pct"][0]
         if range_pct < min_pct:
             return False, "RANGE_TOO_NARROW"
-        if range_pct > max_pct:
-            return False, "RANGE_TOO_WIDE"
+        if atr is not None and atr > 0:
+            max_multiple = RULE_MANIFEST["or_range_max_atr_multiple"][0]
+            if or_range > max_multiple * atr:
+                return False, "RANGE_TOO_WIDE"
     return True, "VALID"
 
 

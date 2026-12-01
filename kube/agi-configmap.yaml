@@ -18,6 +18,8 @@ data:
   # Backend reader — alt-agi imports CANDIDATES snapshots from reader on intelligence-bridge
   # alt-backend-reader pod is reachable at this address on the shared network
   ALT_AGI_BACKEND_BASE_URL: "http://alt-backend-reader:8000"
+  # BACKEND_READ_TOKEN must match AGENT_API_KEY on the reader — injected via secret at deploy time
+  # Set via altoguarda-agi-runtime-env secret (ALT_AGI_BACKEND_READ_TOKEN key)
 
   # Data retention
   ALT_AGI_INTEL_RETENTION_DAYS: "90"

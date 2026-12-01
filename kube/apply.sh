@@ -147,6 +147,7 @@ docs = [
      'stringData':{'PGPASSWORD':D['DB_ADMIN']}},
     {'apiVersion':'v1','kind':'Secret','metadata':{'name':'altoguarda-agi-runtime-env'},
      'stringData':{'ALT_AGI_API_TOKEN':D['AGENT_API_KEY'],
+                   'ALT_AGI_BACKEND_READ_TOKEN':D['AGENT_API_KEY'],
                    'MARKETAUX_API_TOKEN':os.environ.get('MARKETAUX_TOKEN',''),
                    'SEC_EDGAR_USER_AGENT':os.environ.get('SEC_EDGAR_USER_AGENT','altagi/1.0')}},
 ]
