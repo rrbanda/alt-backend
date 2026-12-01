@@ -40,9 +40,9 @@ def test_or_range_min_pct():
     assert RULE_MANIFEST["or_range_min_pct"][0] == D("0.001")
 
 
-def test_or_range_max_pct():
-    # Raised from 8% to 15%: FDA approvals and earnings gaps routinely have 10-12% ORs
-    assert RULE_MANIFEST["or_range_max_pct"][0] == D("0.150")
+def test_or_range_max_atr_multiple():
+    # ATR-multiple replaces price-% max: 3×ATR14 allows catalyst gaps while blocking gap-and-traps
+    assert RULE_MANIFEST["or_range_max_atr_multiple"][0] == D("3.0")
 
 
 def test_spy_sma_period():
@@ -110,23 +110,29 @@ def test_is_range_valid_too_narrow():
 
 
 def test_is_range_valid_too_wide():
-    # >15% range: 57.50 high, 50.00 low → range = 7.5/50 = 15% — valid
-    # 60.00 high, 50.00 low → range = 10/50 = 20% > 15% → too wide
-    ok, reason = is_range_valid(D("60.00"), D("50.00"))
+    # Range = 10.00, ATR = 2.00 → 10.00 > 3×2.00 = 6.00 → RANGE_TOO_WIDE
+    ok, reason = is_range_valid(D("60.00"), D("50.00"), atr=D("2.00"))
     assert ok is False
     assert reason == "RANGE_TOO_WIDE"
 
 
+def test_is_range_valid_too_wide_no_atr():
+    # Without ATR, the max check is skipped — range passes (ATR is required for max gate)
+    ok, reason = is_range_valid(D("60.00"), D("50.00"))
+    assert ok is True
+    assert reason == "VALID"
+
+
 def test_is_range_valid_exactly_at_max():
-    # 15% range: 57.50 high, 50.00 low → range = 7.5/50 = 15.0% — valid (not strictly greater)
-    ok, reason = is_range_valid(D("57.50"), D("50.00"))
+    # Range = 6.00 = exactly 3×ATR(2.00) — valid (not strictly greater)
+    ok, reason = is_range_valid(D("56.00"), D("50.00"), atr=D("2.00"))
     assert ok is True
     assert reason == "VALID"
 
 
 def test_is_range_valid_catalyst_stock_10pct_or():
-    # FDA approval stocks can have 10% ORs — was blocked at 8%, now valid at 15%
-    ok, reason = is_range_valid(D("55.00"), D("50.00"))  # 10% range
+    # FDA approval: 10% OR on $50 stock, ATR=$2 → range=$5 = 2.5×ATR < 3×ATR → valid
+    ok, reason = is_range_valid(D("55.00"), D("50.00"), atr=D("2.00"))
     assert ok is True
     assert reason == "VALID"
 
