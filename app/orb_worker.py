@@ -771,8 +771,16 @@ async def _query_live_exposure(
 # Signal processing and order submission  (F3: correct FK insert order)
 # ---------------------------------------------------------------------------
 
-def _position_id(session_id: str, symbol: str) -> str:
-    raw = json.dumps(["ORB", session_id, symbol], sort_keys=True)
+def _position_id(session_id: str, symbol: str, attempt: int = 0) -> str:
+    """Deterministic position ID, unique per session+symbol+attempt.
+
+    attempt=0 is the first try (default, backward-compatible).
+    attempt=1 is the first re-arm retry, etc.
+    Including the attempt count ensures that after a cancelled unfilled
+    entry (re-armed via rearm_allowed), the next signal gets a fresh DB
+    slot and is not blocked by the previous CLOSED/CANCELED position row.
+    """
+    raw = json.dumps(["ORB", session_id, symbol, attempt], sort_keys=True)
     return hashlib.sha256(raw.encode()).hexdigest()[:32]
 
 
@@ -1100,7 +1108,10 @@ async def process_breakout_signal(
     except Exception as exc:
         logger.warning("quote_fetch_failed symbol=%s err=%s — proceeding (fail open)", sym, exc)
 
-    position_id  = _position_id(session_id, sym)
+    # Use rearm attempt count so each retry gets a fresh DB slot.
+    # First entry: attempt=0 (default). Re-arm: attempt=1, etc.
+    _attempt     = _session_rearm_count.get(sym, 0)
+    position_id  = _position_id(session_id, sym, _attempt)
     stop_ref     = candidate["stop_reference"]
 
     async with _sessions.begin() as db:
