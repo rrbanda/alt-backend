@@ -2464,9 +2464,18 @@ async def _reconcile_broker_state(executor: Executor, session_id: str) -> None:
 # ---------------------------------------------------------------------------
 
 async def _wait_until(target: datetime) -> None:
-    now = datetime.now(UTC)
-    if target > now:
-        await asyncio.sleep((target - now).total_seconds())
+    """Wait until wall-clock target using 60-second chunks.
+
+    asyncio.sleep() with a large value uses CLOCK_MONOTONIC which freezes
+    when the Mac host suspends. Using datetime.now(UTC) on every wake-up
+    ensures we always check real wall-clock time, so a Mac sleep mid-session
+    never delays OR collection, entry cutoff, or EOD beyond its scheduled time.
+    """
+    while True:
+        remaining = (target - datetime.now(UTC)).total_seconds()
+        if remaining <= 0:
+            return
+        await asyncio.sleep(min(60.0, remaining))
 
 
 async def _sleep_until(target: datetime) -> None:
