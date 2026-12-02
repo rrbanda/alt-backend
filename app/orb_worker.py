@@ -171,58 +171,98 @@ async def build_universe_from_premarket_scan(
         await asyncio.sleep(0.12)
 
     scan_by_symbol = {c["symbol"]: c for c in scan_candidates if c.get("symbol")}
-    universe: list[dict] = []
 
-    class _ScanBar:
-        __slots__ = ("high", "low", "close", "volume")
-        def __init__(self, b: dict) -> None:
-            self.high   = Decimal(str(b["h"]))
-            self.low    = Decimal(str(b["l"]))
-            self.close  = Decimal(str(b["c"]))
-            self.volume = int(b["v"])
-
-    for sym, bars in bar_data.items():
-        if len(bars) < 15:
+    # ── Pass 1: filter using TradingView's own data (full-tape, already pre-filtered) ──
+    # TradingView already enforces price > min_price and volume > min_volume at scan time.
+    # We use TV's avg_volume_10d / atr / close directly rather than re-fetching Alpaca
+    # bars for all 200 candidates. The Alpaca bar fetch only had data for the small subset
+    # of symbols with IEX coverage, dropping most catalyst stocks (which skew small-cap
+    # and low-IEX) before they even reached the RVOL check.
+    # Precision Alpaca values are fetched in Pass 2 for the surviving top-30 only.
+    tv_filtered: list[dict] = []
+    for c in scan_candidates:
+        sym = c.get("symbol")
+        if not sym:
             continue
         try:
-            _Bar = _ScanBar  # local alias for readability
-
-            bar_objs    = [_Bar(b) for b in bars]
-            prior_close = bar_objs[-1].close
-            atr_val     = alt_orb.atr14(bar_objs)
-            lookback    = bar_objs[-20:]
-            adv_shares  = Decimal(sum(b.volume for b in lookback)) / Decimal(len(lookback))
-            adv_dollar  = Decimal(sum(b.close * b.volume for b in lookback)) / Decimal(len(lookback))
-
-            # Relaxed filters for scan results (wider ATR/ADV floor than ADV build_universe)
-            if (prior_close <= Decimal("5")
-                    or adv_shares < Decimal("500000")
-                    or atr_val    <= Decimal("0.30")):
+            close_raw   = c.get("close")
+            atr_raw     = c.get("atr")
+            adv_raw     = c.get("avg_volume_10d")
+            gap_raw     = c.get("gap_pct")
+            tv_rvol_raw = c.get("relative_volume")
+            if close_raw is None or atr_raw is None:
                 continue
-
-            scan_data = scan_by_symbol.get(sym, {})
-            # TradingView's relative_volume uses the full consolidated tape (SIP-equivalent),
-            # not the ~5% IEX sample. For catalyst candidates this is the authoritative RVOL
-            # signal. Stored as tv_rvol so finalize_candidates can use it to override the
-            # IEX-computed RVOL when qualifying candidates.
-            tv_rvol_raw = scan_data.get("relative_volume")
-            tv_rvol = Decimal(str(tv_rvol_raw)) if tv_rvol_raw is not None else None
-            universe.append({
+            prior_close = Decimal(str(close_raw))
+            atr_val     = Decimal(str(atr_raw))
+            adv_shares  = Decimal(str(adv_raw)) if adv_raw else Decimal("0")
+            adv_dollar  = adv_shares * prior_close
+            tv_rvol     = Decimal(str(tv_rvol_raw)) if tv_rvol_raw is not None else None
+            # Apply same quality filters as the Alpaca-bar path, slightly relaxed
+            # for scan results (ADV floor 300k not 500k — TV pre-screened for volume).
+            if (prior_close <= Decimal("5")
+                    or adv_shares < Decimal("300000")
+                    or atr_val    <= Decimal("0.10")):
+                continue
+            tv_filtered.append({
                 "symbol":      sym,
-                "asset_id":    sym,          # placeholder — ORB flow uses symbol strings
-                "atr14":       atr_val,
-                "adv20":       adv_dollar,
-                "adv_shares":  adv_shares,
                 "prior_close": prior_close,
-                # TradingView returns gap_pct as a percentage (e.g. 3.5 for 3.5%).
-                # Divide by 100 to convert to fraction matching the rest of the codebase
-                # (gap_min threshold is Decimal("0.02") = 2%).
-                "gap_pct":     Decimal(str(scan_data.get("gap_pct") or 0)) / Decimal("100"),
-                "tv_rvol":     tv_rvol,      # full-tape RVOL from TradingView; None for ADV stocks
-                "from_scan":   True,
+                "atr14":       atr_val,
+                "adv_shares":  adv_shares,
+                "adv20":       adv_dollar,
+                "gap_pct":     Decimal(str(gap_raw or 0)) / Decimal("100"),
+                "tv_rvol":     tv_rvol,
             })
         except Exception as exc:
-            logger.debug("universe_from_scan: skip symbol=%s err=%s", sym, exc)
+            logger.debug("universe_from_scan: skip_tv sym=%s err=%s", sym, exc)
+
+    logger.info("universe_from_scan: tv_pass1 survivors=%d from %d scan symbols",
+                len(tv_filtered), len(scan_candidates))
+
+    # ── Pass 2: targeted Alpaca bar fetch for survivors only (≤30 symbols) ──
+    # Refines ATR14 / ADV20 / prior_close with Alpaca's authoritative daily bars
+    # where available. Falls back to TradingView values when Alpaca has no history.
+    survivor_syms = [u["symbol"] for u in tv_filtered[:30]]
+    refined: dict[str, dict] = {}
+    if survivor_syms and bar_data:
+        class _ScanBar:
+            __slots__ = ("high", "low", "close", "volume")
+            def __init__(self, b: dict) -> None:
+                self.high   = Decimal(str(b["h"]))
+                self.low    = Decimal(str(b["l"]))
+                self.close  = Decimal(str(b["c"]))
+                self.volume = int(b["v"])
+
+        for sym in survivor_syms:
+            bars = bar_data.get(sym, [])
+            if len(bars) < 15:
+                continue
+            try:
+                bar_objs   = [_ScanBar(b) for b in bars]
+                lookback   = bar_objs[-20:]
+                refined[sym] = {
+                    "prior_close": bar_objs[-1].close,
+                    "atr14":       alt_orb.atr14(bar_objs),
+                    "adv_shares":  Decimal(sum(b.volume for b in lookback)) / Decimal(len(lookback)),
+                    "adv20":       Decimal(sum(b.close * b.volume for b in lookback)) / Decimal(len(lookback)),
+                }
+            except Exception:
+                pass
+
+    universe: list[dict] = []
+    for entry in tv_filtered[:30]:
+        sym = entry["symbol"]
+        r   = refined.get(sym, {})
+        universe.append({
+            "symbol":      sym,
+            "asset_id":    sym,
+            "atr14":       r.get("atr14",       entry["atr14"]),
+            "adv20":       r.get("adv20",        entry["adv20"]),
+            "adv_shares":  r.get("adv_shares",   entry["adv_shares"]),
+            "prior_close": r.get("prior_close",  entry["prior_close"]),
+            "gap_pct":     entry["gap_pct"],
+            "tv_rvol":     entry["tv_rvol"],
+            "from_scan":   True,
+        })
 
     # Catalyst-first allocation: gap stocks (≥ threshold) fill first 20 slots
     gap_min = alt_orb.RULE_MANIFEST["premarket_gap_min_pct"][0]
