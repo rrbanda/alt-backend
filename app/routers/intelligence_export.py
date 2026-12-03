@@ -508,14 +508,25 @@ async def executions_snapshot(
     if sess is None:
         raise HTTPException(404, f"Session {session_id!r} not found")
 
-    # Get positions with full lifecycle timestamps and stop price
+    # Get positions with full lifecycle timestamps, stop price, and order commands
     pos_q = await db.execute(
         text("""
             SELECT p.id, p.symbol, p.state, p.actual_quantity, p.actual_avg_entry,
                    p.actual_stop_price, p.actual_risk_usd, p.broker_order_id,
                    p.submitted_at, p.filled_at, p.protected_at, p.closed_at,
                    p.realized_pnl_usd, p.planned_quantity, p.planned_entry_price,
-                   p.planned_stop_price
+                   p.planned_stop_price,
+                   -- Aggregate stop/target orders as JSONB
+                   (SELECT json_agg(json_build_object(
+                       'type', c.command_type,
+                       'payload', c.payload,
+                       'terminal_state', c.terminal_state,
+                       'submitted_at', c.submitted_at
+                   ) ORDER BY c.submitted_at)
+                    FROM orb_commands c
+                    WHERE c.position_id = p.id
+                      AND c.command_type IN ('STOP','TARGET','EXIT')
+                   ) AS protection_orders
             FROM orb_positions p
             WHERE p.session_id = :sid
             ORDER BY p.submitted_at NULLS LAST
@@ -539,8 +550,9 @@ async def executions_snapshot(
                                 else str(p.planned_stop_price) if p.planned_stop_price else None,
             "submitted_at":     p.submitted_at.isoformat() if p.submitted_at else None,
             "filled_at":        p.filled_at.isoformat() if p.filled_at else None,
-            "protected_at":     p.protected_at.isoformat() if p.protected_at else None,
-            "closed_at":        p.closed_at.isoformat() if p.closed_at else None,
+            "protected_at":       p.protected_at.isoformat() if p.protected_at else None,
+            "closed_at":          p.closed_at.isoformat() if p.closed_at else None,
+            "protection_orders":  p.protection_orders or [],
             "cost_estimate": None,  # broker costs unavailable from this interface
         })
 
@@ -926,5 +938,239 @@ async def strategy_config() -> dict:
             for key, entry in alt_orb.RULE_MANIFEST.items()
             for val, prov, *rest in [entry]
             for note in [rest[0] if rest else None]
+        ],
+    }
+
+
+@router.get("/aggregate-performance", dependencies=[Depends(_require_reader)])
+async def aggregate_performance(
+    days: int = Query(30, ge=1, le=365, description="Lookback window in trading days"),
+    db: AsyncSession = Depends(_db_session),
+) -> dict:
+    """Cross-session aggregate performance metrics for the P&L chart and scorecard.
+
+    Returns win rate, profit factor, gross P&L, and per-session breakdown
+    over the requested lookback window. The UI can use this to build weekly/
+    monthly performance charts without parsing individual trade records.
+    """
+    rows = (await db.execute(
+        text("""
+            SELECT
+                s.session,
+                COUNT(p.id)                                           AS trades,
+                SUM(p.realized_pnl_usd)                              AS gross_pnl,
+                COUNT(CASE WHEN p.realized_pnl_usd > 0 THEN 1 END)  AS wins,
+                COUNT(CASE WHEN p.realized_pnl_usd <= 0 THEN 1 END) AS losses,
+                SUM(CASE WHEN p.realized_pnl_usd > 0 THEN p.realized_pnl_usd ELSE 0 END) AS gross_wins,
+                SUM(CASE WHEN p.realized_pnl_usd < 0 THEN ABS(p.realized_pnl_usd) ELSE 0 END) AS gross_losses
+            FROM orb_positions p
+            JOIN orb_sessions s ON s.id = p.session_id
+            WHERE p.closed_at IS NOT NULL
+              AND p.realized_pnl_usd IS NOT NULL
+              AND s.session >= CURRENT_DATE - INTERVAL '1 day' * :days
+            GROUP BY s.session
+            ORDER BY s.session DESC
+        """),
+        {"days": days},
+    )).fetchall()
+
+    sessions = []
+    total_trades = total_wins = 0
+    total_pnl = gross_wins = gross_losses = 0.0
+
+    for r in rows:
+        pnl = float(r.gross_pnl or 0)
+        gw  = float(r.gross_wins or 0)
+        gl  = float(r.gross_losses or 0)
+        sessions.append({
+            "session_date": str(r.session),
+            "trades":       r.trades,
+            "wins":         r.wins,
+            "losses":       r.losses,
+            "gross_pnl":    round(pnl, 2),
+            "win_rate":     round(r.wins / r.trades * 100, 1) if r.trades else 0,
+        })
+        total_trades += r.trades
+        total_wins   += r.wins
+        total_pnl    += pnl
+        gross_wins   += gw
+        gross_losses += gl
+
+    profit_factor = round(gross_wins / gross_losses, 2) if gross_losses > 0 else None
+
+    return {
+        "days":           days,
+        "total_trades":   total_trades,
+        "total_wins":     total_wins,
+        "total_losses":   total_trades - total_wins,
+        "win_rate_pct":   round(total_wins / total_trades * 100, 1) if total_trades else 0,
+        "gross_pnl":      round(total_pnl, 2),
+        "profit_factor":  profit_factor,
+        "sessions":       sessions,
+        "limitations":    ["Net P&L unavailable — broker commission data not stored"],
+    }
+
+
+@router.get("/candidate-heat", dependencies=[Depends(_require_reader)])
+async def candidate_heat(
+    session_id: str = Query(..., description="ORB session ID"),
+    db: AsyncSession = Depends(_db_session),
+) -> dict:
+    """OR quality heatmap — per-candidate grid for a session.
+
+    For each frozen candidate: OR width, direction, RVOL rank, signal outcome,
+    and realized P&L. Gives the full picture of which candidates had good setups,
+    which produced signals, and which actually filled and profited.
+    """
+    sess_q = await db.execute(
+        text("SELECT id, session, frozen_at FROM orb_sessions WHERE id=:sid"),
+        {"sid": session_id},
+    )
+    sess = sess_q.fetchone()
+    if sess is None:
+        raise HTTPException(404, f"Session {session_id!r} not found")
+
+    rows = (await db.execute(
+        text("""
+            SELECT
+                o.symbol,
+                o.or_high, o.or_low, o.or_open, o.or_close, o.or_volume,
+                o.rvol, o.rvol_rank, o.is_bullish,
+                o.entry_limit, o.stop_reference,
+                s.decision, s.rejection_reason,
+                s.trigger_price, s.trigger_time,
+                p.state          AS position_state,
+                p.actual_avg_entry,
+                p.actual_stop_price,
+                p.realized_pnl_usd,
+                p.closed_at
+            FROM orb_opening_ranges o
+            LEFT JOIN orb_signals s
+                   ON s.session_id = o.session_id AND s.symbol = o.symbol
+            LEFT JOIN orb_positions p
+                   ON p.session_id = o.session_id AND p.symbol = o.symbol
+                  AND p.state NOT IN ('REJECTED', 'CANDIDATE')
+            WHERE o.session_id = :sid
+            ORDER BY o.rvol_rank
+        """),
+        {"sid": session_id},
+    )).fetchall()
+
+    candidates = []
+    for r in rows:
+        or_range = float(r.or_high - r.or_low) if r.or_high and r.or_low else None
+        or_range_pct = round(or_range / float(r.or_low) * 100, 2) if or_range and r.or_low else None
+        candidates.append({
+            "symbol":          r.symbol,
+            "rvol_rank":       r.rvol_rank,
+            "rvol":            str(r.rvol) if r.rvol else None,
+            "or_range_pct":    or_range_pct,
+            "is_bullish":      r.is_bullish,
+            "or_volume":       r.or_volume,
+            "entry_limit":     str(r.entry_limit) if r.entry_limit else None,
+            "stop_reference":  str(r.stop_reference) if r.stop_reference else None,
+            "signal_decision": r.decision,
+            "rejection_reason":r.rejection_reason,
+            "trigger_price":   str(r.trigger_price) if r.trigger_price else None,
+            "trigger_time":    r.trigger_time.isoformat() if r.trigger_time else None,
+            "position_state":  r.position_state,
+            "fill_price":      str(r.actual_avg_entry) if r.actual_avg_entry else None,
+            "stop_price":      str(r.actual_stop_price) if r.actual_stop_price else None,
+            "realized_pnl":    str(r.realized_pnl_usd) if r.realized_pnl_usd else None,
+            "closed_at":       r.closed_at.isoformat() if r.closed_at else None,
+        })
+
+    return {
+        "session_id":   session_id,
+        "session_date": str(sess.session),
+        "candidates":   candidates,
+        "count":        len(candidates),
+    }
+
+
+@router.get("/rejection-stats", dependencies=[Depends(_require_reader)])
+async def rejection_stats(
+    days: int = Query(30, ge=1, le=365),
+    db: AsyncSession = Depends(_db_session),
+) -> dict:
+    """Rejection reason distribution — which parameter is the binding constraint?
+
+    Shows which rejection reasons dominate over the lookback window.
+    Use this to tune RVOL threshold, entry cutoff, and intelligence gate.
+    Example: if PRICE_EXCEEDS_LIMIT dominates, stocks are running too fast
+    before entries can fire — a market order or wider TTL would help.
+    """
+    rows = (await db.execute(
+        text("""
+            SELECT
+                COALESCE(rejection_reason, 'ELIGIBLE') AS reason,
+                COUNT(*)                                AS count
+            FROM orb_signals
+            WHERE created_at >= NOW() - INTERVAL '1 day' * :days
+            GROUP BY COALESCE(rejection_reason, 'ELIGIBLE')
+            ORDER BY count DESC
+        """),
+        {"days": days},
+    )).fetchall()
+
+    total = sum(r.count for r in rows)
+    return {
+        "days":    days,
+        "total_signals": total,
+        "breakdown": [
+            {
+                "reason":  r.reason,
+                "count":   r.count,
+                "pct":     round(r.count / total * 100, 1) if total else 0,
+            }
+            for r in rows
+        ],
+    }
+
+
+@router.get("/intelligence-accuracy", dependencies=[Depends(_require_reader)])
+async def intelligence_accuracy(
+    db: AsyncSession = Depends(_db_session),
+) -> dict:
+    """P&L by intelligence tier — does the AI gate actually add value?
+
+    Compares average realized P&L for trades where the AI rated the candidate
+    approved / doubtful / unranked. This is the primary feedback loop for
+    validating whether the intelligence pipeline improves trade selection.
+    """
+    rows = (await db.execute(
+        text("""
+            SELECT
+                COALESCE(d.intelligence_tier, 'unranked') AS tier,
+                COUNT(p.id)                               AS trades,
+                AVG(p.realized_pnl_usd)                  AS avg_pnl,
+                SUM(p.realized_pnl_usd)                  AS total_pnl,
+                COUNT(CASE WHEN p.realized_pnl_usd > 0 THEN 1 END) AS wins
+            FROM orb_positions p
+            JOIN orb_sessions s ON s.id = p.session_id
+            LEFT JOIN orb_decision_attribution d
+                   ON d.symbol = p.symbol AND d.session_id = p.session_id
+            WHERE p.closed_at IS NOT NULL
+              AND p.realized_pnl_usd IS NOT NULL
+            GROUP BY COALESCE(d.intelligence_tier, 'unranked')
+            ORDER BY avg_pnl DESC NULLS LAST
+        """),
+    )).fetchall()
+
+    return {
+        "by_tier": [
+            {
+                "tier":      r.tier,
+                "trades":    r.trades,
+                "wins":      r.wins,
+                "win_rate":  round(r.wins / r.trades * 100, 1) if r.trades else 0,
+                "avg_pnl":   round(float(r.avg_pnl), 2) if r.avg_pnl else None,
+                "total_pnl": round(float(r.total_pnl), 2) if r.total_pnl else None,
+            }
+            for r in rows
+        ],
+        "limitations": [
+            "JOIN is approximate — requires same session_id and symbol match",
+            "Meaningful only after 20+ completed trades per tier",
         ],
     }
