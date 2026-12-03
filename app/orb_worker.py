@@ -1102,7 +1102,13 @@ async def process_breakout_signal(
     # so it only fills at entry_limit or better regardless of the current ask.
     # We reject only if ask == 0 (bad quote data) — not if ask > entry_limit, because
     # the limit order itself is the price cap and will fill on a retest or expire per TTL.
-    _is_retest_entry = False   # default; set True below if ask > entry_limit
+    # Initialize order variables before the quote fetch so they're always bound.
+    # The quote fetch may update these; the DB payload at line 1281 and the
+    # order submission both depend on _submitted_limit being defined.
+    _is_retest_entry = False
+    _is_etf_floor = candidate.get("is_etf_floor", False)
+    _submitted_limit = entry_limit   # default: OR_high + buffer; may be adjusted below
+    _order_type = "market" if _is_etf_floor else "limit"
     try:
         qt  = await executor.get_latest_quote(sym, _resolved_feed)
         ask = Decimal(str(qt.get("ap", 0) or 0))
@@ -1327,35 +1333,19 @@ async def process_breakout_signal(
         "broker_order_id":      None,
     }
 
-    # Determine order type and submitted price based on candidate type and price location.
-    #
-    # ETF floor candidates (SPY/QQQ): use MARKET order after confirmation.
-    # These are the most liquid instruments ($0.01 spreads) — market orders have
-    # zero meaningful slippage. This matches the tncostatec/daytrade-orb-alpaca
-    # approach (the only working Alpaca ORB live bot found in research). Market
-    # orders on ETFs guarantee fills; limit orders often miss when SPY moves $0.50
-    # during the confirmation window.
-    #
-    # Individual stocks: use LIMIT at current ask + buffer (not original OR_high + buffer).
-    # Volatile stocks can run $10 above OR_high during confirmation; pricing at OR_high
-    # level misses those moves. Pricing at current ask fills immediately on breakout.
-    _is_etf_floor = candidate.get("is_etf_floor", False)
-    _submitted_limit = entry_limit
-    _order_type = "limit"
-
-    if _is_etf_floor:
-        # Market order for ETFs — guaranteed fill, negligible slippage
-        _order_type = "market"
-        logger.info("etf_market_order symbol=%s — market order (zero slippage risk on ETF)",
-                    sym)
-    elif _is_retest_entry:
-        # Limit at current ask + same buffer for fast-moving individual stocks
+    # Refine submitted price for retest entries (ask > entry_limit).
+    # _is_etf_floor, _submitted_limit, _order_type already initialized above.
+    if _is_retest_entry and not _is_etf_floor:
+        # Limit at current ask + same ATR buffer — fills at market, not at OR_high level
         _atr_buffer = entry_limit - candidate["or_high"]   # = 0.025 × ATR
         _submitted_limit = ask + _atr_buffer
         logger.info("retest_limit_adjusted symbol=%s ask=%s original_limit=%s retest_limit=%s",
                     sym, ask, entry_limit, _submitted_limit)
 
-    # Submit limit order via executor
+    if _is_etf_floor:
+        logger.info("etf_market_order symbol=%s — market order (zero slippage risk on ETF)", sym)
+
+    # Submit order via executor
     try:
         result = await executor.submit_entry(
             BuyIntent(
