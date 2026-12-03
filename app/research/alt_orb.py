@@ -13,10 +13,10 @@ Do NOT import broker, DB, HTTP, or I/O modules here.
 
 import hashlib
 import json
+from collections.abc import Sequence
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import ROUND_DOWN, Decimal, localcontext
 from typing import Any
-from collections.abc import Sequence
 
 import pytz
 
@@ -190,12 +190,12 @@ def atr14(bars: Sequence) -> Decimal:
         ctx.prec = 60
         ranges = []
         for a, b in zip(bars, bars[1:]):
-            h, l, pc = Decimal(str(b.high)), Decimal(str(b.low)), Decimal(str(a.close))
-            if h < l:
-                raise ValueError(f"bar high {h} < low {l}")
+            h, lo, pc = Decimal(str(b.high)), Decimal(str(b.low)), Decimal(str(a.close))
+            if h < lo:
+                raise ValueError(f"bar high {h} < low {lo}")
             if pc <= 0:
                 raise ValueError(f"prior close {pc} must be positive")
-            tr = max(h - l, abs(h - pc), abs(l - pc))
+            tr = max(h - lo, abs(h - pc), abs(lo - pc))
             ranges.append(tr)
 
         if len(ranges) < 14:

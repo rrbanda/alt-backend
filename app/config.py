@@ -8,7 +8,7 @@ grant fails closed (C10, be-settings).
 from __future__ import annotations
 
 from decimal import Decimal
-from enum import Enum
+from enum import StrEnum
 from typing import Literal
 
 from pydantic import Field, field_validator, model_validator
@@ -16,12 +16,12 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import URL
 
 
-class TradingMode(str, Enum):
+class TradingMode(StrEnum):
     PAPER = "PAPER"
     LIVE = "LIVE"
 
 
-class BotMode(str, Enum):
+class BotMode(StrEnum):
     DISABLED = "DISABLED"
     PAPER = "PAPER"
     LIVE = "LIVE"

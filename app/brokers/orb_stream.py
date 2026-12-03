@@ -7,10 +7,10 @@ must both use IEX opening volume — never mix feeds.
 import asyncio
 import json
 import logging
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time
 from decimal import Decimal, InvalidOperation
-from collections.abc import Awaitable, Callable
 from zoneinfo import ZoneInfo
 
 import httpx

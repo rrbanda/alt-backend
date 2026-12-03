@@ -13,23 +13,25 @@ from __future__ import annotations
 
 import hashlib
 import json
-import structlog
 import secrets
-from datetime import datetime, timezone, UTC
-from decimal import Decimal
-from typing import Any, Optional
 from collections.abc import AsyncGenerator
+from datetime import UTC, datetime
+from decimal import Decimal
+from typing import Any
 
+import structlog
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.database import async_session_factory
 from app.config import settings
+from app.database import async_session_factory
+from app.services.orb_snapshot import (
+    candidate_content_digest as _canon_digest,
+)
 from app.services.orb_snapshot import (
     candidate_snap_id as _canon_snap_id,
-    candidate_content_digest as _canon_digest,
 )
 
 logger = structlog.get_logger(__name__)

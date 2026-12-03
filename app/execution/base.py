@@ -6,8 +6,8 @@ Swap AlpacaExecutor for SimulatedExecutor for testing without changing strategy 
 
 from __future__ import annotations
 
-from datetime import date, datetime
 from collections.abc import Awaitable, Callable
+from datetime import date, datetime
 
 from app.execution.intents import (
     AccountState,
