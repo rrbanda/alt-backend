@@ -1,0 +1,687 @@
+openapi: 3.1.0
+
+info:
+  title: Altoguarda Session Lifecycle Dashboard API
+  version: 1.0.0
+  description: |
+    Unified API surface for the trading session lifecycle dashboard.
+
+    Shows the full day — from 8 AM pre-market scan through EOD — using
+    data from two services:
+
+    - **Reader** (`alt-backend-reader`, port 18851): execution data — OR
+      candidates, breakout signals, position lifecycle, P&L, AI gate decisions.
+      Read-only view into the PostgreSQL trading database.
+
+    - **Intelligence** (`alt-agi`, port 8090): intelligence data — market
+      regime, catalyst research, candidate ranking with tiers, real-time
+      pipeline stream.
+
+    ## Dashboard rendering order
+
+    ```
+    1. GET /intelligence/session/today         → market regime + catalyst + ranking
+    2. GET /reader/premarket-scan              → 8 AM gap candidates (starting universe)
+    3. GET /reader/snapshots                   → OR candidates frozen at 09:35
+    4. GET /reader/signals                     → breakout signals detected + decisions
+    5. GET /reader/executions                  → position lifecycle with timestamps
+    6. GET /reader/performance                 → realized P&L per trade
+    7. GET /reader/decisions                   → AI gate decision per candidate
+    ```
+
+    ## Authentication
+
+    Both services use the same API key (`AGENT_API_KEY`).
+    - Reader: `X-API-Key: <key>` header
+    - Intelligence: `Authorization: Bearer <key>` header
+
+servers:
+  - url: http://localhost:18851
+    description: Reader service (execution data)
+    x-service: reader
+  - url: http://localhost:8090
+    description: Intelligence service (alt-agi)
+    x-service: intelligence
+
+security:
+  - ReaderKey: []
+
+tags:
+  - name: Intelligence
+    description: Market regime, catalyst research, opportunity ranking — from alt-agi
+  - name: Session
+    description: Session metadata and OR candidate snapshots
+  - name: Signals
+    description: Breakout signals detected during the entry window
+  - name: Execution
+    description: Position lifecycle and order management
+  - name: Performance
+    description: Realized P&L and trade outcomes
+  - name: Gate
+    description: AI intelligence gate decisions per candidate
+
+# ---------------------------------------------------------------------------
+# Intelligence service endpoints (alt-agi, port 8090)
+# ---------------------------------------------------------------------------
+
+paths:
+
+  /v1/session/today:
+    get:
+      operationId: getSessionToday
+      summary: Full intelligence snapshot for today
+      description: |
+        Single call that returns all intelligence records for today's session:
+        market regime assessment, catalyst research per symbol, opportunity
+        ranking with approved/doubtful tiers, pipeline status, and candidate
+        snapshot summary. Use this as the primary intelligence data source for
+        a live dashboard.
+      tags: [Intelligence]
+      servers:
+        - url: http://localhost:8090
+          description: Intelligence service
+      security:
+        - IntelligenceBearer: []
+      parameters:
+        - name: strategy_id
+          in: query
+          required: true
+          schema:
+            type: string
+            example: ALT-ORB-01
+          description: Strategy identifier
+        - name: environment
+          in: query
+          schema:
+            type: string
+            default: paper
+            enum: [paper, live]
+        - name: include_evidence
+          in: query
+          schema:
+            type: boolean
+            default: false
+          description: Include full evidence chain (use for drill-down views)
+        - name: include_metrics
+          in: query
+          schema:
+            type: boolean
+            default: true
+      responses:
+        "200":
+          description: Session intelligence snapshot
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SessionSnapshot"
+              example:
+                session_date: "2026-12-02"
+                strategy_id: ALT-ORB-01
+                environment: paper
+                as_of: "2026-12-02T14:52:00Z"
+                readiness:
+                  ranking_ready: true
+                  complete_skills: [market-regime, catalyst-research, opportunity-ranking]
+                  missing_skills: []
+                  skills_complete: 3
+                  skills_total: 8
+                candidates:
+                  available: true
+                  candidate_count: 1
+                  top_symbols: [CBRS]
+                skills:
+                  opportunity-ranking:
+                    has_record: true
+                    status: COMPLETE
+                    typed_output:
+                      rankings:
+                        - symbol: CBRS
+                          contextual_rank: 1
+                          tier: approved
+                          feature_contributions:
+                            relative_volume: "2.1"
+                            catalyst_boost: "0.2"
+                pipeline:
+                  enabled: true
+                  running: false
+                  last_run_result: complete
+
+  /v1/session/history:
+    get:
+      operationId: getSessionHistory
+      summary: Intelligence snapshot for a past session date
+      description: |
+        Same response shape as `/v1/session/today` but for any past trading date.
+        Use this for a date picker that lets users browse historical sessions.
+        Returns records with `exclude_expired=false` so past-day records remain
+        visible even after their `valid_until` timestamp.
+      tags: [Intelligence]
+      servers:
+        - url: http://localhost:8090
+          description: Intelligence service
+      security:
+        - IntelligenceBearer: []
+      parameters:
+        - name: session_date
+          in: query
+          required: true
+          schema:
+            type: string
+            format: date
+            example: "2026-12-02"
+        - name: strategy_id
+          in: query
+          required: true
+          schema:
+            type: string
+            example: ALT-ORB-01
+        - name: environment
+          in: query
+          schema:
+            type: string
+            default: paper
+            enum: [paper, live]
+        - name: include_evidence
+          in: query
+          schema:
+            type: boolean
+            default: false
+        - name: include_metrics
+          in: query
+          schema:
+            type: boolean
+            default: true
+      responses:
+        "200":
+          description: Historical session intelligence snapshot
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SessionSnapshot"
+
+  /v1/session/stream:
+    get:
+      operationId: streamSessionEvents
+      summary: Real-time SSE stream of pipeline and intelligence events
+      description: |
+        Server-Sent Events stream. Subscribe during the 09:35–09:40 ET window
+        to watch the intelligence pipeline execute in real time:
+        `pipeline_started` → `pipeline_step_complete` → `pipeline_complete`.
+
+        Reconnect with `Last-Event-ID` header to replay missed events.
+        Heartbeat sent every 15 seconds to keep the connection alive.
+      tags: [Intelligence]
+      servers:
+        - url: http://localhost:8090
+          description: Intelligence service
+      security:
+        - IntelligenceBearer: []
+      parameters:
+        - name: strategy_id
+          in: query
+          required: true
+          schema:
+            type: string
+            example: ALT-ORB-01
+        - name: Last-Event-ID
+          in: header
+          schema:
+            type: string
+          description: Resume from this event ID (reconnect support)
+      responses:
+        "200":
+          description: SSE event stream
+          content:
+            text/event-stream:
+              schema:
+                type: string
+                description: |
+                  Each event: `id: <n>\nevent: <type>\ndata: <json>\n\n`
+
+                  Event types:
+                  - `pipeline_started` — `{snapshot_id, symbol_count}`
+                  - `pipeline_step_started` — `{step}` (market-regime|catalyst-research|opportunity-ranking)
+                  - `pipeline_step_complete` — `{step, status}`
+                  - `pipeline_complete` — `{snapshot_id, elapsed_seconds, steps}`
+                  - `intelligence_published` — `{intelligence_id, skill_name, typed_output_type}`
+                  - `pipeline_error` — `{snapshot_id, error}`
+                  - `heartbeat` — sent every 15s
+
+# ---------------------------------------------------------------------------
+# Reader service endpoints (alt-backend-reader, port 18851)
+# ---------------------------------------------------------------------------
+
+  /api/v1/intelligence-export/sessions/current:
+    get:
+      operationId: getCurrentSession
+      summary: Today's session metadata
+      description: |
+        Returns the most recent frozen session for today, including session_id,
+        universe_count, candidate_count, frozen_at timestamp, and session_stats
+        (entries attempted, filled, P&L) written at session end.
+      tags: [Session]
+      parameters:
+        - $ref: "#/components/parameters/ReaderApiKey"
+      responses:
+        "200":
+          description: Current session metadata snapshot
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SnapshotEnvelope"
+              example:
+                snapshot_type: SESSION
+                quality: COMPLETE
+                payload:
+                  session_date: "2026-12-02"
+                  session_id: dc5ce0b0111a261c
+                  universe_count: 1
+                  candidate_count: 1
+                  frozen_at: "2026-12-02T14:48:40Z"
+                  session_stats:
+                    attempted: 1
+                    filled: 0
+                    stopped: 0
+                    target_hit: 0
+                    gross_pnl: "0"
+
+  /api/v1/intelligence-export/snapshots:
+    get:
+      operationId: getCandidateSnapshots
+      summary: OR candidates frozen at 09:35 ET
+      description: |
+        Returns the CANDIDATES snapshot for a session date — the set of stocks
+        that passed RVOL and ATR filters after the opening range collection
+        (09:30–09:35 ET). Each candidate has OR high/low, entry limit price,
+        stop reference, and RVOL rank.
+      tags: [Session]
+      parameters:
+        - $ref: "#/components/parameters/ReaderApiKey"
+        - name: snapshot_type
+          in: query
+          schema:
+            type: string
+            default: CANDIDATES
+        - name: session_date
+          in: query
+          required: true
+          schema:
+            type: string
+            format: date
+            example: "2026-12-02"
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 1
+      responses:
+        "200":
+          description: CANDIDATES snapshot list
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/SnapshotEnvelope"
+
+  /api/v1/intelligence-export/premarket-scan:
+    get:
+      operationId: getPremarketScan
+      summary: 8 AM pre-market gap scan candidates
+      description: |
+        Returns the raw TradingView gap movers fetched before market open
+        (08:00–09:28 ET), before any ATR/ADV/RVOL filtering. This is the
+        full starting universe — typically 10–200 symbols — that feeds the
+        OR collection process.
+      tags: [Session]
+      parameters:
+        - $ref: "#/components/parameters/ReaderApiKey"
+        - name: session_id
+          in: query
+          required: true
+          schema:
+            type: string
+            example: dc5ce0b0111a261c
+      responses:
+        "200":
+          description: Pre-market scan snapshot
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SnapshotEnvelope"
+              example:
+                snapshot_type: PREMARKET_SCAN
+                quality: COMPLETE
+                payload:
+                  source: tradingview
+                  scanned_at: "2026-12-02T13:00:00Z"
+                  total_returned: 200
+                  candidates:
+                    - symbol: CBRS
+                      gap_pct: 3.5
+                      relative_volume: 4.2
+                      close: 115.5
+                      atr: 11.88
+                      avg_volume_10d: 450000
+
+  /api/v1/intelligence-export/signals:
+    get:
+      operationId: getSignals
+      summary: All breakout signals detected during the entry window
+      description: |
+        Returns every time a stock's price crossed above its OR high with
+        60-second confirmation, including both accepted entries and rejected
+        signals with the exact rejection reason.
+
+        Key rejection reasons:
+        - `PRICE_EXCEEDS_LIMIT`: stock ran too fast — limit order placed but
+          expected to wait for retest
+        - `RVOL_BELOW_THRESHOLD`: insufficient relative volume at breakout time
+        - `INTEL_GATE_BLOCKED`: intelligence pipeline rated stock as doubtful
+        - `DAILY_LOSS_LIMIT_REACHED`: session loss limit hit, no new entries
+        - `signal_duplicate`: re-arm cycle blocked (position already in progress)
+      tags: [Signals]
+      parameters:
+        - $ref: "#/components/parameters/ReaderApiKey"
+        - name: session_id
+          in: query
+          required: true
+          schema:
+            type: string
+            example: dc5ce0b0111a261c
+      responses:
+        "200":
+          description: Signals snapshot
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SnapshotEnvelope"
+              example:
+                snapshot_type: SIGNALS
+                quality: COMPLETE
+                payload:
+                  total: 1
+                  submitted: 1
+                  rejected: 0
+                  signals:
+                    - signal_id: 49821044f67afc39
+                      symbol: CBRS
+                      signal_type: BREAKOUT_LONG
+                      or_high: "118.19"
+                      trigger_price: "118.48"
+                      trigger_time: "2026-12-02T15:02:13Z"
+                      observed_at: "2026-12-02T15:03:14Z"
+                      ask: "119.42"
+                      quantity: 48
+                      decision: ELIGIBLE
+                      rejection_reason: null
+
+  /api/v1/intelligence-export/executions:
+    get:
+      operationId: getExecutions
+      summary: Position lifecycle with all state transitions
+      description: |
+        Returns each position that was entered this session with its full
+        lifecycle: submitted_at, filled_at, state progression
+        (SUBMITTED → PROTECTED → EXITING → CLOSED).
+      tags: [Execution]
+      parameters:
+        - $ref: "#/components/parameters/ReaderApiKey"
+        - name: session_id
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Executions snapshot
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SnapshotEnvelope"
+              example:
+                snapshot_type: EXECUTIONS
+                quality: PARTIAL
+                payload:
+                  orders:
+                    - symbol: CBRS
+                      status: CLOSED
+                      filled_qty: "71"
+                      fill_price: "138.73"
+                      submitted_at: "2026-11-30T16:14:57Z"
+                      filled_at: "2026-11-30T16:14:58Z"
+
+  /api/v1/intelligence-export/performance:
+    get:
+      operationId: getPerformance
+      summary: Realized P&L per trade and session total
+      description: |
+        Returns closed trades with gross realized P&L. Net P&L (after
+        commissions) is not available from the read-only interface.
+      tags: [Performance]
+      parameters:
+        - $ref: "#/components/parameters/ReaderApiKey"
+        - name: session_id
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Performance snapshot
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SnapshotEnvelope"
+              example:
+                snapshot_type: PERFORMANCE
+                quality: PARTIAL
+                payload:
+                  trades:
+                    - symbol: CBRS
+                      fill_price: "138.73"
+                      exit_price: "139.50"
+                      quantity: 71
+                      gross_pnl: "54.67"
+                      pnl_r: "0.44"
+                  session_gross_pnl: "54.67"
+
+  /api/v1/intelligence-export/decisions:
+    get:
+      operationId: getDecisions
+      summary: AI intelligence gate decision per candidate
+      description: |
+        Returns the intelligence gate decision for each candidate — which tier
+        (approved/doubtful/unranked) the AI assigned and whether the stock was
+        included in the watchlist for breakout monitoring.
+
+        In `active_paper` mode, doubtful candidates are excluded from the
+        entry window even if they produce a valid breakout signal.
+      tags: [Gate]
+      parameters:
+        - $ref: "#/components/parameters/ReaderApiKey"
+        - name: session_id
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Decision attribution snapshot
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SnapshotEnvelope"
+              example:
+                snapshot_type: DECISION
+                quality: COMPLETE
+                payload:
+                  decisions:
+                    - symbol: CBRS
+                      intelligence_tier: unranked
+                      watchlist_included: true
+                      consumption_result: GATE_UNRANKED
+                      baseline_quantity: 48
+                      actual_quantity: 48
+
+# ---------------------------------------------------------------------------
+# Components
+# ---------------------------------------------------------------------------
+
+components:
+
+  securitySchemes:
+    ReaderKey:
+      type: apiKey
+      in: header
+      name: X-API-Key
+      description: AGENT_API_KEY value — same key for both services
+    IntelligenceBearer:
+      type: http
+      scheme: bearer
+      description: Same AGENT_API_KEY value passed as Bearer token
+
+  parameters:
+    ReaderApiKey:
+      name: X-API-Key
+      in: header
+      required: true
+      schema:
+        type: string
+      description: AGENT_API_KEY
+
+  schemas:
+
+    SessionContext:
+      type: object
+      description: Deployment context attached to every snapshot
+      properties:
+        installation_id:   { type: string, example: local-strategy-shadow }
+        environment:       { type: string, enum: [paper, live] }
+        account_ref:       { type: string, example: PA3OGNLCU }
+        strategy_id:       { type: string, example: ALT-ORB-01 }
+        strategy_version:  { type: string, example: ALT-ORB-01.1.0.0 }
+        session_id:        { type: string }
+        session_date:      { type: string, format: date }
+        data_feed:         { type: string, enum: [iex, sip] }
+        source_type:       { type: string, example: PAPER_ACTUAL }
+
+    SnapshotEnvelope:
+      type: object
+      description: |
+        Common wrapper returned by all reader service endpoints.
+        The `payload` shape varies by `snapshot_type`.
+      required: [snapshot_type, quality, payload]
+      properties:
+        snapshot_id:    { type: string }
+        snapshot_type:
+          type: string
+          enum: [SESSION, CANDIDATES, PREMARKET_SCAN, SIGNALS, EXECUTIONS,
+                 PERFORMANCE, DECISION]
+        context:        { $ref: "#/components/schemas/SessionContext" }
+        source_ref:     { type: string }
+        content_digest: { type: string }
+        observed_at:    { type: string, format: date-time }
+        available_at:   { type: string, format: date-time }
+        quality:
+          type: string
+          enum: [COMPLETE, PARTIAL, UNAVAILABLE]
+        payload:
+          type: object
+          description: Varies by snapshot_type — see individual endpoint examples
+        limitations:
+          type: array
+          items: { type: string }
+
+    SessionReadiness:
+      type: object
+      properties:
+        ranking_ready:   { type: boolean }
+        complete_skills: { type: array, items: { type: string } }
+        missing_skills:  { type: array, items: { type: string } }
+        skills_complete: { type: integer }
+        skills_total:    { type: integer }
+
+    SkillRecord:
+      type: object
+      description: One intelligence skill's latest record for the session
+      properties:
+        has_record:         { type: boolean }
+        status:             { type: string, enum: [COMPLETE, PARTIAL, INSUFFICIENT_DATA] }
+        model_id:           { type: string, example: deterministic }
+        as_of:              { type: string, format: date-time }
+        summary:            { type: string }
+        typed_output_type:  { type: string }
+        typed_output:       { type: object, description: Varies by skill }
+        metrics:            { type: object }
+        limitations:        { type: array, items: { type: string } }
+
+    CandidateRankingEntry:
+      type: object
+      description: One candidate in the opportunity-ranking typed_output.rankings list
+      properties:
+        symbol:
+          type: string
+          example: CBRS
+        contextual_rank:
+          type: integer
+          description: 1 = best; lower is better
+          example: 1
+        tier:
+          type: string
+          enum: [approved, doubtful]
+          description: |
+            Gate decision for this candidate. Top 50% by contextual_rank = approved;
+            bottom 50% = doubtful. In active_paper mode, doubtful candidates do not
+            receive entry orders even on a valid breakout signal.
+          example: approved
+        baseline_rank:
+          type: integer
+          example: 1
+        feature_contributions:
+          type: object
+          description: Weighted score components (relative_volume, or_volume, atr_inverted, catalyst_boost)
+
+    SessionSnapshot:
+      type: object
+      description: Full intelligence snapshot — same shape for /today and /history
+      properties:
+        session_date:  { type: string, format: date }
+        strategy_id:   { type: string }
+        environment:   { type: string }
+        as_of:         { type: string, format: date-time }
+        readiness:     { $ref: "#/components/schemas/SessionReadiness" }
+        candidates:
+          type: object
+          properties:
+            available:        { type: boolean }
+            snapshot_id:      { type: string }
+            candidate_count:  { type: integer }
+            top_symbols:      { type: array, items: { type: string } }
+        skills:
+          type: object
+          description: Keyed by skill name
+          additionalProperties:
+            $ref: "#/components/schemas/SkillRecord"
+        pipeline:
+          type: object
+          properties:
+            enabled:          { type: boolean }
+            running:          { type: boolean }
+            last_run_session: { type: string, format: date }
+            last_run_result:  { type: string, enum: [complete, error, timeout] }
+            last_error:       { type: string, nullable: true }
+            total_runs:       { type: integer }
+            total_errors:     { type: integer }
+        generating:
+          type: object
+          description: Active generation registry — what's being produced right now
+        db:
+          type: object
+          properties:
+            intelligence_records: { type: integer }
+            snapshot_records:     { type: integer }
+            file_size_mb:         { type: number }
