@@ -57,6 +57,9 @@ class SubmittedOrder:
     broker_order_id: str
     client_order_id: str
     status: str            # "new", "accepted", etc.
+    # Bracket order leg IDs — set when entry was submitted with order_class=bracket
+    stop_broker_id: str = ""
+    target_broker_id: str = ""
 
 
 @dataclass(frozen=True)

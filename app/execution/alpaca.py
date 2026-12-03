@@ -143,9 +143,19 @@ class AlpacaExecutor(Executor):
                 )
         r.raise_for_status()
         d = r.json()
+        # Extract bracket leg IDs if this was a bracket order
+        stop_bid = target_bid = ""
+        if is_bracket:
+            for leg in d.get("legs") or []:
+                if leg.get("type") == "stop":
+                    stop_bid = leg.get("id", "")
+                elif leg.get("type") == "limit" and leg.get("side") == "sell":
+                    target_bid = leg.get("id", "")
         return SubmittedOrder(
             broker_order_id=d.get("id", ""),
             client_order_id=d.get("client_order_id", intent.client_order_id),
+            stop_broker_id=stop_bid,
+            target_broker_id=target_bid,
             status=d.get("status", "new"),
         )
 

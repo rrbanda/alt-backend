@@ -1372,21 +1372,61 @@ async def process_breakout_signal(
                 take_profit_price=_target_price,
             )
         )
-        broker_order_id = result.broker_order_id
+        broker_order_id  = result.broker_order_id
+        stop_broker_id   = getattr(result, "stop_broker_id", "")
+        target_broker_id = getattr(result, "target_broker_id", "")
+        is_bracket_order = bool(stop_broker_id and target_broker_id)
 
         async with _sessions.begin() as db:
+            # Mark entry as submitted
             await db.execute(
                 text("""UPDATE orb_positions
                         SET state='SUBMITTED', broker_order_id=:oid, submitted_at=now()
                         WHERE id=:pid"""),
                 {"oid": broker_order_id, "pid": position_id},
             )
+            # For bracket orders: immediately record stop+target leg commands so
+            # reconcile_position sees them as active and does not try to re-place them.
+            if is_bracket_order and _target_price:
+                stop_cid   = hashlib.sha256(f"stop:{position_id}:{alloc.quantity}".encode()).hexdigest()[:32]
+                target_cid = hashlib.sha256(f"target:{position_id}:{alloc.quantity}".encode()).hexdigest()[:32]
+                for cid, ctype, bid, price_field, price_val in [
+                    (stop_cid,   "STOP",   stop_broker_id,   "stop_price",   str(stop_ref)),
+                    (target_cid, "TARGET", target_broker_id, "limit_price",  str(_target_price)),
+                ]:
+                    await db.execute(
+                        text("""INSERT INTO orb_commands
+                                    (id, position_id, command_type, payload, submitted_at)
+                                VALUES (:id, :pid, :ctype, :payload, now())
+                                ON CONFLICT (id) DO NOTHING"""),
+                        dict(id=cid, pid=position_id, ctype=ctype,
+                             payload=json.dumps({
+                                 "symbol": sym, "qty": alloc.quantity,
+                                 price_field: price_val,
+                                 "broker_order_id": bid,
+                             })),
+                    )
+                # Update position to PROTECTED immediately — stop is already live
+                # as a bracket leg; reconcile_position should not place another.
+                await db.execute(
+                    text("""UPDATE orb_positions
+                               SET state='PROTECTED', stop_order_id=:soid,
+                                   actual_stop_price=:stop, protected_at=now()
+                             WHERE id=:pid AND state='SUBMITTED'"""),
+                    {"soid": stop_broker_id, "stop": str(stop_ref), "pid": position_id},
+                )
+                _active_positions[position_id]["state"]         = "PROTECTED"
+                _active_positions[position_id]["stop_order_id"] = stop_broker_id
+                logger.info("bracket_legs_recorded symbol=%s stop=%s target=%s",
+                            sym, stop_broker_id[:8], target_broker_id[:8])
 
         _active_positions[position_id]["broker_order_id"] = broker_order_id
-        _active_positions[position_id]["state"]           = "SUBMITTED"
-        logger.info("order_submitted symbol=%s qty=%d limit=%s broker_id=%s",
+        if not is_bracket_order:
+            _active_positions[position_id]["state"] = "SUBMITTED"
+        logger.info("order_submitted symbol=%s qty=%d limit=%s broker_id=%s%s",
                     sym, alloc.quantity, entry_limit,
-                    broker_order_id[:8] if broker_order_id else "?")
+                    broker_order_id[:8] if broker_order_id else "?",
+                    " [bracket]" if is_bracket_order else "")
 
         # Retest entries need more time to pull back to OR_high level.
         # Initial breakouts (price at OR_high) use 60s TTL.
