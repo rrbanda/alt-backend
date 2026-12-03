@@ -87,7 +87,7 @@ def _client(origin, version):
 
 def _get(client, path, params):
     from alpaca.common.exceptions import APIError
-    from requests import ConnectionError, Timeout, RequestException
+    from requests import ConnectionError, RequestException, Timeout
 
     try:
         return client.get(path, params)

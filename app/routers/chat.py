@@ -1,11 +1,13 @@
 from typing import Annotated
+
 from fastapi import APIRouter, Depends
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+
 from app.auth import User, require_auth
 from app.database import get_db
-from app.models.chat import ChatThread, ChatMessage
-from app.schemas.chat import AskIn, CreateThreadIn, ThreadOut, MessageOut, ThreadPage, MessagePage
+from app.models.chat import ChatMessage, ChatThread
+from app.schemas.chat import AskIn, CreateThreadIn, MessageOut, MessagePage, ThreadOut, ThreadPage
 from app.services import chat_service as service
 from app.services.desk_commands import IntentKey, run_command
 

@@ -5,22 +5,28 @@ Inject via: orb_worker.run_session(session_date, executor=SimulatedExecutor())
 
 No network calls. All order state is managed in-process dictionaries.
 """
+
 from __future__ import annotations
 
 import asyncio
 import logging
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
-from typing import Callable, Awaitable, Optional
+from collections.abc import Callable
 
 from app.execution.base import Executor
 from app.execution.intents import (
-    BuyIntent, StopIntent, ExitIntent,
-    SubmittedOrder, OrderState, AccountState, SessionSchedule,
+    AccountState,
+    BuyIntent,
+    ExitIntent,
+    OrderState,
+    SessionSchedule,
+    StopIntent,
+    SubmittedOrder,
 )
 
 ET_ZONE = __import__("zoneinfo").ZoneInfo("America/New_York")
-logger  = logging.getLogger(__name__)
+logger = logging.getLogger(__name__)
 
 
 class SimulatedExecutor(Executor):
@@ -32,18 +38,18 @@ class SimulatedExecutor(Executor):
 
     def __init__(
         self,
-        equity:     Decimal = Decimal("25000"),
-        account_id: str     = "test-sim-account",
+        equity: Decimal = Decimal("25000"),
+        account_id: str = "test-sim-account",
     ) -> None:
-        self.equity     = equity
+        self.equity = equity
         self.account_id = account_id
         # Both dicts point to the SAME order dict — indexed by two keys
-        self.orders:        dict[str, dict] = {}  # client_order_id → order state
+        self.orders: dict[str, dict] = {}  # client_order_id → order state
         self.broker_orders: dict[str, dict] = {}  # broker_order_id → same dict
-        self.submissions:      list[dict]   = []  # all submitted payloads
-        self.deleted_order_ids: list[str]   = []
-        self._counter  = 0
-        self._fill_callbacks:     list[Callable] = []
+        self.submissions: list[dict] = []  # all submitted payloads
+        self.deleted_order_ids: list[str] = []
+        self._counter = 0
+        self._fill_callbacks: list[Callable] = []
         self._terminal_callbacks: list[Callable] = []
 
     def _new_broker_id(self) -> str:
@@ -51,14 +57,17 @@ class SimulatedExecutor(Executor):
         return f"sim-broker-{self._counter:04d}"
 
     def _register(self, intent_cid: str, payload: dict) -> SubmittedOrder:
-        bid   = self._new_broker_id()
+        bid = self._new_broker_id()
         order = {
-            "id": bid, "client_order_id": intent_cid,
-            "status": "new", "filled_qty": 0, "filled_avg_price": None,
+            "id": bid,
+            "client_order_id": intent_cid,
+            "status": "new",
+            "filled_qty": 0,
+            "filled_avg_price": None,
             **payload,
         }
-        self.orders[intent_cid]   = order
-        self.broker_orders[bid]   = order
+        self.orders[intent_cid] = order
+        self.broker_orders[bid] = order
         self.submissions.append(payload)
         return SubmittedOrder(broker_order_id=bid, client_order_id=intent_cid, status="new")
 
@@ -66,16 +75,19 @@ class SimulatedExecutor(Executor):
 
     async def get_account(self) -> AccountState:
         return AccountState(
-            id=self.account_id, account_number="SIM001",
-            equity=self.equity, cash=self.equity, buying_power=self.equity * 2,
+            id=self.account_id,
+            account_number="SIM001",
+            equity=self.equity,
+            cash=self.equity,
+            buying_power=self.equity * 2,
         )
 
     # ── Calendar ───────────────────────────────────────────────────────────
 
-    async def get_session_schedule(self, session_date: date) -> Optional[SessionSchedule]:
+    async def get_session_schedule(self, session_date: date) -> SessionSchedule | None:
         if datetime.combine(session_date, time(), ET_ZONE).weekday() >= 5:
             return None
-        open_dt  = datetime.combine(session_date, time(9, 30), ET_ZONE).astimezone(UTC)
+        open_dt = datetime.combine(session_date, time(9, 30), ET_ZONE).astimezone(UTC)
         close_dt = datetime.combine(session_date, time(16, 0), ET_ZONE).astimezone(UTC)
         return SessionSchedule(session_date=session_date, open_utc=open_dt, close_utc=close_dt)
 
@@ -90,22 +102,39 @@ class SimulatedExecutor(Executor):
     # ── Orders ─────────────────────────────────────────────────────────────
 
     async def submit_entry(self, intent: BuyIntent) -> SubmittedOrder:
-        return self._register(intent.client_order_id, {
-            "symbol": intent.symbol, "qty": str(intent.quantity),
-            "side": "buy", "type": "limit", "limit_price": str(intent.limit_price),
-        })
+        return self._register(
+            intent.client_order_id,
+            {
+                "symbol": intent.symbol,
+                "qty": str(intent.quantity),
+                "side": "buy",
+                "type": "limit",
+                "limit_price": str(intent.limit_price),
+            },
+        )
 
     async def submit_stop(self, intent: StopIntent) -> SubmittedOrder:
-        return self._register(intent.client_order_id, {
-            "symbol": intent.symbol, "qty": str(intent.quantity),
-            "side": "sell", "type": "stop", "stop_price": str(intent.stop_price),
-        })
+        return self._register(
+            intent.client_order_id,
+            {
+                "symbol": intent.symbol,
+                "qty": str(intent.quantity),
+                "side": "sell",
+                "type": "stop",
+                "stop_price": str(intent.stop_price),
+            },
+        )
 
     async def submit_exit(self, intent: ExitIntent) -> SubmittedOrder:
-        return self._register(intent.client_order_id, {
-            "symbol": intent.symbol, "qty": str(intent.quantity),
-            "side": "sell", "type": "market",
-        })
+        return self._register(
+            intent.client_order_id,
+            {
+                "symbol": intent.symbol,
+                "qty": str(intent.quantity),
+                "side": "sell",
+                "type": "market",
+            },
+        )
 
     async def cancel_order(self, broker_order_id: str) -> bool:
         self.deleted_order_ids.append(broker_order_id)
@@ -117,13 +146,13 @@ class SimulatedExecutor(Executor):
 
     # ── State queries ───────────────────────────────────────────────────────
 
-    async def get_order_state(self, client_order_id: str) -> Optional[OrderState]:
+    async def get_order_state(self, client_order_id: str) -> OrderState | None:
         order = self.orders.get(client_order_id)
         if not order:
             return None
         return self._to_order_state(order, client_order_id)
 
-    async def get_order_state_by_broker_id(self, broker_order_id: str) -> Optional[OrderState]:
+    async def get_order_state_by_broker_id(self, broker_order_id: str) -> OrderState | None:
         order = self.broker_orders.get(broker_order_id)
         if not order:
             return None
@@ -142,7 +171,7 @@ class SimulatedExecutor(Executor):
             planned_qty=int(float(raw_qty)) if raw_qty else 0,
         )
 
-    async def get_symbol_holding(self, symbol: str) -> Optional[int]:
+    async def get_symbol_holding(self, symbol: str) -> int | None:
         return None  # simulated: no unrelated holdings
 
     async def get_all_positions(self) -> list[dict]:
@@ -187,7 +216,7 @@ class SimulatedExecutor(Executor):
     def simulate_fill(self, client_order_id: str, qty: int, avg_price: Decimal) -> None:
         """Mark an order as filled with cumulative qty and avg_price."""
         order = self.orders.get(client_order_id, {})
-        order["filled_qty"]       = qty
+        order["filled_qty"] = qty
         order["filled_avg_price"] = str(avg_price)
         planned = int(float(order.get("qty", qty) or qty))
         order["status"] = "filled" if qty >= planned else "partially_filled"
@@ -207,19 +236,20 @@ class SimulatedExecutor(Executor):
         """Simulate a stop-market order triggering and filling."""
         order = self.orders.get(client_order_id, {})
         if order and order.get("type") == "stop":
-            order["filled_qty"]       = int(float(order.get("qty", 0) or 0))
+            order["filled_qty"] = int(float(order.get("qty", 0) or 0))
             order["filled_avg_price"] = str(fill_price)
-            order["status"]           = "filled"
+            order["status"] = "filled"
 
     def find_submissions_for(
         self,
         symbol: str,
-        side:   str | None = None,
-        type_:  str | None = None,
+        side: str | None = None,
+        type_: str | None = None,
     ) -> list[dict]:
         return [
-            s for s in self.submissions
+            s
+            for s in self.submissions
             if s.get("symbol") == symbol
-            and (side  is None or s.get("side")  == side)
-            and (type_ is None or s.get("type")  == type_)
+            and (side is None or s.get("side") == side)
+            and (type_ is None or s.get("type") == type_)
         ]

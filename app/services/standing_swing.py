@@ -343,7 +343,11 @@ async def risk_mark(db, desk, native, now, receipt):
             or recorded < peak
             or session_starts.setdefault(day, start) != start
             or (not latch_recover and v["drawdownLatched"] is not False)
-            or (not latch_recover and m.entry_pause(equity, start, recorded, False) == "DRAWDOWN_REAUTHORIZATION_REQUIRED")
+            or (
+                not latch_recover
+                and m.entry_pause(equity, start, recorded, False)
+                == "DRAWDOWN_REAUTHORIZATION_REQUIRED"
+            )
             or (
                 day == now.astimezone(m.ET).date()
                 and (v["dailyLossPaused"] is not False or equity <= start * D(".98"))
@@ -368,12 +372,14 @@ async def commitments(db, desk, native, mark, now, opening=None):
           (not t.revoked and t.expires>:at)))"""),
         dict(n=native, at=now),
     )
-    if settings.PAPER_RANKED_PILOT_WORKER and await db.scalar(text("""select exists(
+    if settings.PAPER_RANKED_PILOT_WORKER and await db.scalar(
+        text("""select exists(
         select from validation_once_consents c join validation_once_reviews r using(ref,native)
         where c.native=:n and r.desk=:d and r.scope=:s and r.body->>'image'=:image
         and cast(r.body->>'untilET' as timestamptz)>:t and not exists(
         select from momentum_run_positions p where p.id=c.ref and p.state in ('CLOSED','ENTRY_SKIPPED')))"""),
-        dict(n=native,d=desk,s=settings.gate_scope,image=settings.PAPER_EXECUTOR_IMAGE,t=now)):
+        dict(n=native, d=desk, s=settings.gate_scope, image=settings.PAPER_EXECUTOR_IMAGE, t=now),
+    ):
         raise ValueError("SLOT_RESERVED_FOR_OWNER_EXECUTION_VALIDATION")
     positions = (
         await db.scalars(
@@ -384,11 +390,15 @@ async def commitments(db, desk, native, mark, now, opening=None):
     ).all()
     previous = []
     held = set()
-    _registered_brackets = frozenset(v["bracket_profile"] for v in catalog.execution_registry().values())
+    _registered_brackets = frozenset(
+        v["bracket_profile"] for v in catalog.execution_registry().values()
+    )
     for x in positions:
         if opening and x.terms.get("standingOpening") == opening:
             continue
-        if x.terms["plan"]["groupMode"] not in _registered_brackets | {"OWNER_ONCE_PAPER_BRACKET_VALIDATION_V1"}:
+        if x.terms["plan"]["groupMode"] not in _registered_brackets | {
+            "OWNER_ONCE_PAPER_BRACKET_VALIDATION_V1"
+        }:
             if x.state not in {"CLOSED", "ENTRY_SKIPPED"}:
                 raise ValueError("COMPETING_MOMENTUM_POSITION")
             continue
@@ -548,7 +558,10 @@ async def opening(
             proof2 != proof
             or lineage
             != (a.id, a.revision, run.id, published.id, md.revision, digest(md.desk_terms))
-            or b != compile_rank(batch, published, md, g2["policy"], terms_at, evidence, scan_fn=_scan_fn)
+            or b
+            != compile_rank(
+                batch, published, md, g2["policy"], terms_at, evidence, scan_fn=_scan_fn
+            )
         ):
             raise ValueError("OPENING_SOURCE_CHANGED")
         if await db.scalar(
@@ -644,8 +657,16 @@ async def opening(
                 for q in qs
                 if not any(q.assetId == r["asset"] and r.get("termsSkip") for r in b["ranked"])
             ]
-        rows = morning.bounded(b, batch, qs, book, now, charge_fees_to_risk=True,
-                               scan_fn=_scan_fn, allocate_fn=_allocate_fn)
+        rows = morning.bounded(
+            b,
+            batch,
+            qs,
+            book,
+            now,
+            charge_fees_to_risk=True,
+            scan_fn=_scan_fn,
+            allocate_fn=_allocate_fn,
+        )
         if free:
             free_paper.check_batch(book, rows)
         gid = digest([_exec_bracket, scope, desk, str(local.date()), g["id"]])
@@ -750,8 +771,10 @@ async def opening(
                         for asset in mark["occupiedTerms"]
                     ]
                 ).isoformat(),
-                cancelAt=at.replace(hour=_exec_reg.get("cancel_window", (10, 0))[0],
-                                     minute=_exec_reg.get("cancel_window", (10, 0))[1]).isoformat(),
+                cancelAt=at.replace(
+                    hour=_exec_reg.get("cancel_window", (10, 0))[0],
+                    minute=_exec_reg.get("cancel_window", (10, 0))[1],
+                ).isoformat(),
                 cashReserveUsd=str(reserve),
                 otherReservedUsd=str(
                     D(mark["reservedAccountCash"])
@@ -821,7 +844,8 @@ async def permitted(db, row, kind, now, *, snap=None):
         or g.id != p["authorizationId"]
         or digest(g.body) != p["authorizationDigest"]
         or g.body["profile"] != p["groupMode"]
-        or p["groupMode"] not in {v["bracket_profile"] for v in catalog.execution_registry().values()}
+        or p["groupMode"]
+        not in {v["bracket_profile"] for v in catalog.execution_registry().values()}
         or g.body["standingGrant"] != p["standingGrant"]
         or g.body[proof_key] != p[proof_key]
         or (entry and p[proof_key] != proof)
@@ -846,7 +870,8 @@ async def permitted(db, row, kind, now, *, snap=None):
             )
         ]
         or row.id != p["id"]
-        or row.id != digest([row.scope, row.account_id, p.get("version", ranked.VERSION), p["signal"]])
+        or row.id
+        != digest([row.scope, row.account_id, p.get("version", ranked.VERSION), p["signal"]])
     ):
         return False
     if not entry:
@@ -973,9 +998,9 @@ async def tick(desk, native, *, sessions=async_session_factory, clock=lambda: da
                         Position.scope == settings.gate_scope,
                         Position.account_id == desk,
                         Position.state == "CLOSED",
-                        Position.terms["plan"]["groupMode"].as_string().in_(
-                            [v["bracket_profile"] for v in catalog.execution_registry().values()]
-                        ),
+                        Position.terms["plan"]["groupMode"]
+                        .as_string()
+                        .in_([v["bracket_profile"] for v in catalog.execution_registry().values()]),
                         Position.observation["realizedNetUsd"].as_string().is_(None),
                     )
                     .with_for_update(skip_locked=True)
@@ -993,7 +1018,8 @@ async def tick(desk, native, *, sessions=async_session_factory, clock=lambda: da
                 and pos.state == "CLOSED"
                 and pos.scope == scope
                 and pos.account_id == desk
-                and pos.terms["plan"]["groupMode"] in {v["bracket_profile"] for v in catalog.execution_registry().values()}
+                and pos.terms["plan"]["groupMode"]
+                in {v["bracket_profile"] for v in catalog.execution_registry().values()}
                 and (pos.observation or {}).get("realizedNetUsd") is None
             )
         if due:
@@ -1009,10 +1035,19 @@ async def tick(desk, native, *, sessions=async_session_factory, clock=lambda: da
                         Position.scope == settings.gate_scope,
                         Position.account_id == desk,
                         (
-                            Position.terms["plan"]["groupMode"].as_string().in_(
-                                [v["bracket_profile"] for v in catalog.execution_registry().values()]
+                            Position.terms["plan"]["groupMode"]
+                            .as_string()
+                            .in_(
+                                [
+                                    v["bracket_profile"]
+                                    for v in catalog.execution_registry().values()
+                                ]
                             )
-                            & (kind == pilot.VERSION if settings.PAPER_RANKED_PILOT_WORKER else kind.is_(None))
+                            & (
+                                kind == pilot.VERSION
+                                if settings.PAPER_RANKED_PILOT_WORKER
+                                else kind.is_(None)
+                            )
                         )
                         | (
                             (Position.terms["plan"]["groupMode"].as_string() == validation.PROFILE)

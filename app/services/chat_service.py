@@ -1,11 +1,12 @@
 from uuid import uuid4
+
 from fastapi import HTTPException
 from sqlalchemy import select, tuple_
 
 from app.config import settings
-from app.models.chat import ChatThread, ChatMessage
+from app.models.chat import ChatMessage, ChatThread
 from app.models.replay import DecisionReplay
-from app.schemas.chat import ThreadOut, MessageOut
+from app.schemas.chat import MessageOut, ThreadOut
 
 
 def threads(user):

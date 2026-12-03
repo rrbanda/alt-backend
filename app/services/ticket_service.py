@@ -188,12 +188,6 @@ async def locked_gate(db: AsyncSession, scope: str, *, momentum_self=None) -> st
     return state
 
 
-
-
-
-
-
-
 async def verify_signer(
     db: AsyncSession,
     actor: str,
@@ -221,8 +215,6 @@ async def verify_signer(
         )
     except (ValueError, InvalidSignature):
         deny("INVALID_SIGNATURE", 403)
-
-
 
 
 async def transition(

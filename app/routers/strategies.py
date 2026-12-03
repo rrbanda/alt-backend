@@ -6,8 +6,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.auth import User, require_auth
 from app.database import get_db
 from app.models.backtest import ResearchTrial
-from app.services import strategy_catalog
 from app.services import historical_trials as trials
+from app.services import strategy_catalog
 
 router = APIRouter(tags=["strategies"])
 Owner = Annotated[User, Depends(require_auth)]

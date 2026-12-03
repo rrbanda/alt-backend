@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -33,7 +33,7 @@ async def enroll_account(
         name=name,
         broker_account_ref=broker_account_ref,
         sync_status="PENDING",
-        connected_at=datetime.now(timezone.utc),
+        connected_at=datetime.now(UTC),
     )
     session.add(account)
     await session.flush()
@@ -42,7 +42,10 @@ async def enroll_account(
 
 async def require_account(session: AsyncSession, account_id: str, scope: str) -> Account:
     from fastapi import HTTPException
-    result = await session.execute(select(Account).where(Account.id == account_id, Account.scope == scope))
+
+    result = await session.execute(
+        select(Account).where(Account.id == account_id, Account.scope == scope)
+    )
     account = result.scalar_one_or_none()
     if not account:
         raise HTTPException(404, {"error": "ACCOUNT_NOT_FOUND"})
@@ -52,7 +55,7 @@ async def require_account(session: AsyncSession, account_id: str, scope: str) ->
 async def disconnect_account(session: AsyncSession, account_id: str, scope: str) -> Account:
     account = await require_account(session, account_id, scope)
     account.sync_status = "DISCONNECTED"
-    account.disconnected_at = datetime.now(timezone.utc)
+    account.disconnected_at = datetime.now(UTC)
     await session.flush()
     return account
 
@@ -69,8 +72,6 @@ async def list_tax_lots(session: AsyncSession, account_id: str, scope: str) -> l
 
 async def list_equity_history(session: AsyncSession, account_id: str) -> list[Holding]:
     result = await session.execute(
-        select(Holding)
-        .where(Holding.account_id == account_id)
-        .order_by(Holding.as_of_utc.desc())
+        select(Holding).where(Holding.account_id == account_id).order_by(Holding.as_of_utc.desc())
     )
     return list(result.scalars().all())

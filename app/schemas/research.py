@@ -6,11 +6,14 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
 
-
 StrategyStatus = Literal["RESEARCH_ONLY", "PAPER_ELIGIBLE", "LIVE_ELIGIBLE"]
 SignalEligibility = Literal[
-    "ELIGIBLE", "INELIGIBLE", "ENTRY_GAP_EXCEEDED", "DATA_UNAVAILABLE",
-    "INSUFFICIENT_HISTORY", "PRE_ANNOUNCEMENT",
+    "ELIGIBLE",
+    "INELIGIBLE",
+    "ENTRY_GAP_EXCEEDED",
+    "DATA_UNAVAILABLE",
+    "INSUFFICIENT_HISTORY",
+    "PRE_ANNOUNCEMENT",
 ]
 ScanStatus = Literal["RUNNING", "COMPLETED", "FAILED", "STALE"]
 BacktestStatus = Literal["PENDING", "RUNNING", "COMPLETED", "FAILED"]

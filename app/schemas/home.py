@@ -5,10 +5,13 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
 
-
 NextMoveCategory = Literal[
-    "UNPROTECTED_POSITION", "UNRESOLVED_OUTCOME", "DATA_GAP",
-    "ACTIONABLE_PLAN", "ACTIONABLE_TRADE", "NO_ACTION",
+    "UNPROTECTED_POSITION",
+    "UNRESOLVED_OUTCOME",
+    "DATA_GAP",
+    "ACTIONABLE_PLAN",
+    "ACTIONABLE_TRADE",
+    "NO_ACTION",
 ]
 EffectiveMode = Literal["PAPER", "LIVE", "DISABLED"]
 

@@ -11,16 +11,16 @@ from app.brokers import alpaca_paper as paper
 from app.config import settings
 from app.database import async_session_factory
 from app.models.account import Account
-from app.models.gate import TradingGate
 from app.models.alert import Alert
-from app.models.momentum_worker import MomentumRunPosition
+from app.models.gate import TradingGate
 from app.models.momentum_risk import MomentumRiskRead
+from app.models.momentum_worker import MomentumRunPosition
 from app.models.native_ledger import NativeMinute, NativeOpening
 from app.models.risk import RiskSnapshot
 from app.research import alt_mom as m
 from app.research.decisions import digest
-from app.services.paper_inventory import observe
 from app.services.momentum_risk import flows_and_inventory, money, position_marks
+from app.services.paper_inventory import observe
 from scripts.paper_funding_history import activities
 
 POLICY = "DEDICATED_ALPACA_PAPER_LEDGER_V1"

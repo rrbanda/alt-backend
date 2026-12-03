@@ -91,17 +91,17 @@ def orb_registry() -> dict:
     return {
         "version": session_scan.ORB,
         "bracket_profile": ORB_INTRADAY_BRACKET,
-        "proof_mechanism": None,          # env-based authorization, no AAPL proof
+        "proof_mechanism": None,  # env-based authorization, no AAPL proof
         "scan_fn": _alt_orb.rank_candidates,
         "allocate_fn": _orb_portfolio.allocate,
         "opening_range_minutes": 5,
-        "or_start_time": "09:30:00",      # ET
-        "or_finalize_target": "09:35:30", # ET (30s after OR ends)
-        "or_finalize_deadline": "09:36:00",# ET (REST recovery window)
-        "entry_cutoff_min": 30,           # minutes before close
-        "eod_liquidation_min": 15,        # minutes before close
-        "universe_iex_max": 30,           # IEX WebSocket symbol limit
-        "candidate_count": 20,            # top N by RVOL
+        "or_start_time": "09:30:00",  # ET
+        "or_finalize_target": "09:35:30",  # ET (30s after OR ends)
+        "or_finalize_deadline": "09:36:00",  # ET (REST recovery window)
+        "entry_cutoff_min": 30,  # minutes before close
+        "eod_liquidation_min": 15,  # minutes before close
+        "universe_iex_max": 30,  # IEX WebSocket symbol limit
+        "candidate_count": 20,  # top N by RVOL
     }
 
 
@@ -125,16 +125,16 @@ def execution_registry() -> dict[str, dict]:
     """
     return {
         session_scan.MOMENTUM: {
-            "bracket_profile": _STANDING_BRACKET,       # "ALT_MOM_STANDING_RANKED_BRACKET_V1"
-            "grant_version": session_scan.MOMENTUM,     # "ALT-MOM-01.1.0.0"
-            "proof_mechanism": _PROOF_AAPL_ONE_SHARE,   # "AAPL_ONE_SHARE_PRIOR_CLOSE_ATR_V1"
-            "execution_policy": _execution_policy,      # bounded_entry, size_limits, decide_exit
-            "scan_fn": _alt_mom.scan,                   # re-runs scan for execution verification
-            "allocate_fn": _alt_mom.allocate,           # computes position allocations from quotes
-            "archive_fn": _ranked.archive,              # loads the dated scan archive for this strategy
-            "cancel_window": (10, 0),                   # (hour, minute) ET to cancel unfilled entry
-            "lifecycle_fn": _next_step,                 # position state machine (ENTRY→OCO→CLOSED)
-            "opening_profile": _ranked.PROFILE,         # canonical signing namespace for RankedOpenings
+            "bracket_profile": _STANDING_BRACKET,  # "ALT_MOM_STANDING_RANKED_BRACKET_V1"
+            "grant_version": session_scan.MOMENTUM,  # "ALT-MOM-01.1.0.0"
+            "proof_mechanism": _PROOF_AAPL_ONE_SHARE,  # "AAPL_ONE_SHARE_PRIOR_CLOSE_ATR_V1"
+            "execution_policy": _execution_policy,  # bounded_entry, size_limits, decide_exit
+            "scan_fn": _alt_mom.scan,  # re-runs scan for execution verification
+            "allocate_fn": _alt_mom.allocate,  # computes position allocations from quotes
+            "archive_fn": _ranked.archive,  # loads the dated scan archive for this strategy
+            "cancel_window": (10, 0),  # (hour, minute) ET to cancel unfilled entry
+            "lifecycle_fn": _next_step,  # position state machine (ENTRY→OCO→CLOSED)
+            "opening_profile": _ranked.PROFILE,  # canonical signing namespace for RankedOpenings
         },
     }
 

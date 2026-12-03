@@ -36,14 +36,18 @@ async def get_ticket(ticket_id: str, user: Owner, db: Database) -> TicketRespons
     return _respond(t, await service.get_ticket_legs(db, t.id, user.scope))
 
 
-
-
-
-
 @router.post("/{ticket_id}/decline", response_model=TicketResponse)
-async def decline_ticket(ticket_id: str, body: DeclineIn, user: Owner, db: Database) -> TicketResponse:
+async def decline_ticket(
+    ticket_id: str, body: DeclineIn, user: Owner, db: Database
+) -> TicketResponse:
     result = await service.transition(
-        db, ticket_id, user.scope, user.id, body.expected_revision, "DECLINED", {"reason": body.reason}
+        db,
+        ticket_id,
+        user.scope,
+        user.id,
+        body.expected_revision,
+        "DECLINED",
+        {"reason": body.reason},
     )
     return TicketResponse.from_ticket(result)
 
@@ -53,17 +57,31 @@ async def record_manual_obs(
     ticket_id: str, body: ManualObsIn, user: Owner, db: Database
 ) -> TicketResponse:
     result = await service.transition(
-        db, ticket_id, user.scope, user.id, body.expected_revision, "MANUAL_OBSERVATION", body.model_dump()
+        db,
+        ticket_id,
+        user.scope,
+        user.id,
+        body.expected_revision,
+        "MANUAL_OBSERVATION",
+        body.model_dump(),
     )
     return TicketResponse.from_ticket(result)
 
 
-@router.post("/{ticket_id}/request-manual-clearance", response_model=TicketResponse, status_code=202)
+@router.post(
+    "/{ticket_id}/request-manual-clearance", response_model=TicketResponse, status_code=202
+)
 async def request_clearance(
     ticket_id: str, body: RequestClearanceIn, user: Owner, db: Database
 ) -> TicketResponse:
     result = await service.transition(
-        db, ticket_id, user.scope, user.id, body.expected_revision, "PENDING_CLEARANCE", {"reason": body.reason}
+        db,
+        ticket_id,
+        user.scope,
+        user.id,
+        body.expected_revision,
+        "PENDING_CLEARANCE",
+        {"reason": body.reason},
     )
     return TicketResponse.from_ticket(result)
 
@@ -71,4 +89,5 @@ async def request_clearance(
 @router.get("/{ticket_id}/receipt", operation_id="getTradeReceipt")
 async def get_receipt(ticket_id: str, user: Owner, db: Database) -> dict:
     from app.services.trade_receipts import receipt
+
     return await receipt(db, user, ticket_id)

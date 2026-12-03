@@ -16,9 +16,7 @@ router = APIRouter(prefix="/household", tags=["household"])
 
 
 @router.get("/mandate", operation_id="getMandate")
-async def get_mandate(
-    user: User = Depends(require_auth), db: AsyncSession = Depends(get_db)
-):
+async def get_mandate(user: User = Depends(require_auth), db: AsyncSession = Depends(get_db)):
     mandate = await plan_service.get_latest_mandate(db, user.scope)
     if not mandate:
         raise HTTPException(404, {"error": "MANDATE_NOT_FOUND"})
@@ -26,10 +24,21 @@ async def get_mandate(
 
 
 @router.post("/mandates", operation_id="saveMandate", status_code=201)
-async def save_mandate(body: desk_household.Terms, key: IntentKey, user: User = Depends(require_auth),
-                       db: AsyncSession = Depends(get_db)):
-    return await run_command(db, user, "saveMandate", "", key, body.model_dump(),
-                             lambda: desk_household.save(db, user, body))
+async def save_mandate(
+    body: desk_household.Terms,
+    key: IntentKey,
+    user: User = Depends(require_auth),
+    db: AsyncSession = Depends(get_db),
+):
+    return await run_command(
+        db,
+        user,
+        "saveMandate",
+        "",
+        key,
+        body.model_dump(),
+        lambda: desk_household.save(db, user, body),
+    )
 
 
 @router.get("", operation_id="getHousehold")
@@ -43,9 +52,21 @@ async def list_allocations(user: User = Depends(require_auth)) -> None:
 
 
 @router.post("/plans", operation_id="proposeRebalance", status_code=201)
-async def propose_rebalance(body:wealth.Request,key:IntentKey,user:User=Depends(require_auth),db:AsyncSession=Depends(get_db)):
-    return await run_command(db,user,"proposeRebalance",body.mandateId,key,body.model_dump(),
-                             lambda:wealth.compare(db,user,body))
+async def propose_rebalance(
+    body: wealth.Request,
+    key: IntentKey,
+    user: User = Depends(require_auth),
+    db: AsyncSession = Depends(get_db),
+):
+    return await run_command(
+        db,
+        user,
+        "proposeRebalance",
+        body.mandateId,
+        key,
+        body.model_dump(),
+        lambda: wealth.compare(db, user, body),
+    )
 
 
 async def _plan_out(db: AsyncSession, plan: RebalancePlan) -> RebalancePlanOut:
@@ -68,22 +89,27 @@ async def _plan_out(db: AsyncSession, plan: RebalancePlan) -> RebalancePlanOut:
 
 @router.get("/plans", operation_id="listRebalancePlans")
 async def list_rebalance_plans(
-    user:User=Depends(require_auth), db:AsyncSession=Depends(get_db),cursor:str|None=None
+    user: User = Depends(require_auth),
+    db: AsyncSession = Depends(get_db),
+    cursor: str | None = None,
 ):
-    q=wealth.scoped(user)
+    q = wealth.scoped(user)
     if cursor is not None:
-        if not await db.scalar(q.where(WealthDecision.id==cursor)):
-            raise HTTPException(400,{"error":"INVALID_CURSOR"})
-        q=q.where(WealthDecision.id>cursor)
-    rows=(await db.scalars(q.order_by(WealthDecision.id).limit(101))).all()
-    return dict(items=[r.record["plan"] for r in rows[:100]],nextCursor=rows[99].id if len(rows)>100 else None)
+        if not await db.scalar(q.where(WealthDecision.id == cursor)):
+            raise HTTPException(400, {"error": "INVALID_CURSOR"})
+        q = q.where(WealthDecision.id > cursor)
+    rows = (await db.scalars(q.order_by(WealthDecision.id).limit(101))).all()
+    return dict(
+        items=[r.record["plan"] for r in rows[:100]],
+        nextCursor=rows[99].id if len(rows) > 100 else None,
+    )
 
 
 @router.get("/plans/{plan_id}", operation_id="getRebalancePlan")
 async def get_rebalance_plan(
     plan_id: str, user: User = Depends(require_auth), db: AsyncSession = Depends(get_db)
 ):
-    return (await wealth.get(db,user,plan_id))["plan"]
+    return (await wealth.get(db, user, plan_id))["plan"]
 
 
 @router.post("/plans/{plan_id}/authorize", response_model=dict)

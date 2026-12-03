@@ -19,12 +19,12 @@ Architecture:
   Fail-open: if intelligence is unavailable at freeze time, all candidates proceed
   with tier='unranked'. No trade is missed due to intelligence unavailability.
 """
+
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 import httpx
@@ -42,7 +42,7 @@ _CACHE_TTL_SECONDS = 300
 
 
 def _now_utc() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def _is_operational(record: dict) -> bool:
@@ -154,17 +154,20 @@ class IntelligenceConsumer:
             # Pass environment and account_ref so alt-agi enforces source-type isolation:
             # PAPER_ACTUAL is only consumable when environment=paper (never environment=live).
             # This matches the strict isolation rules added in alt-agi's generalized framework.
-            result = await self._get("/v1/intelligence", {
-                "typed_output_type": "CandidateRanking",
-                "strategy_id": strategy_id or self._strategy_id,
-                "session_date": session_date,
-                "environment": str(getattr(settings, "ENVIRONMENT", "paper")),
-                "account_ref": str(getattr(settings, "ALTOGUARDA_PAPER_ACCOUNT_ID", "")),
-                "exclude_expired": "true",
-                "exclude_fixtures": "true",
-                "exclude_superseded": "true",
-                "limit": 20,
-            })
+            result = await self._get(
+                "/v1/intelligence",
+                {
+                    "typed_output_type": "CandidateRanking",
+                    "strategy_id": strategy_id or self._strategy_id,
+                    "session_date": session_date,
+                    "environment": str(getattr(settings, "ENVIRONMENT", "paper")),
+                    "account_ref": str(getattr(settings, "ALTOGUARDA_PAPER_ACCOUNT_ID", "")),
+                    "exclude_expired": "true",
+                    "exclude_fixtures": "true",
+                    "exclude_superseded": "true",
+                    "limit": 20,
+                },
+            )
         except (httpx.HTTPError, Exception) as exc:
             logger.debug("Intelligence unavailable: %s", exc)
             return None
@@ -277,6 +280,7 @@ async def record_attribution(
 ) -> bool:
     """Persist decision attribution to PostgreSQL. Never raises into caller."""
     import uuid
+
     from sqlalchemy import text
 
     try:
@@ -341,7 +345,9 @@ def build_consumer_from_settings() -> IntelligenceConsumer:
         mode = "disabled"
 
     if not base_url or mode == "disabled":
-        logger.info("Intelligence consumer: disabled (ALT_AGI_API_URL not configured or mode=disabled)")
+        logger.info(
+            "Intelligence consumer: disabled (ALT_AGI_API_URL not configured or mode=disabled)"
+        )
         return IntelligenceConsumer(
             base_url=base_url or "http://localhost:8090",
             api_token=api_token,
@@ -352,7 +358,11 @@ def build_consumer_from_settings() -> IntelligenceConsumer:
     threshold = float(getattr(settings, "ALT_AGI_GATE_THRESHOLD", 0.5) or 0.5)
     logger.info(
         "Intelligence consumer: mode=%s url=%s gate_threshold=%.2f policy=%s/%s",
-        mode, base_url, threshold, POLICY_ID, POLICY_VERSION,
+        mode,
+        base_url,
+        threshold,
+        POLICY_ID,
+        POLICY_VERSION,
     )
 
     return IntelligenceConsumer(

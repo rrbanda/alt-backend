@@ -13,9 +13,10 @@ Do NOT import broker, DB, HTTP, or I/O modules here.
 
 import hashlib
 import json
-from datetime import date, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from decimal import ROUND_DOWN, Decimal, localcontext
-from typing import Any, Sequence
+from typing import Any
+from collections.abc import Sequence
 
 import pytz
 
@@ -34,13 +35,16 @@ UNVERIFIED = "UNVERIFIED"
 
 RULE_MANIFEST: dict[str, tuple] = {
     "opening_range_minutes": (5, PUBLISHED_RULE, "09:30-09:35 ET"),
-    "rvol_threshold": (Decimal("1.0"), PUBLISHED_RULE,
+    "rvol_threshold": (
+        Decimal("1.0"),
+        PUBLISHED_RULE,
         "restored to paper's 1.0 (Zarattini 2024, SSRN 4729284). The strategy uses "
         "rank-based top-20 selection — the threshold is a minimum floor, not a fixed "
         "gate. Candidates are sorted by effective RVOL; the top 20 are frozen. "
         "1.5× on IEX data (~3-5% of consolidated tape) was effectively requiring "
         "30-60× real RVOL on individual stocks, causing zero-candidate days "
-        "that have no basis in the research."),
+        "that have no basis in the research.",
+    ),
     "candidate_count": (20, PUBLISHED_RULE),
     "direction": ("long_only", ALT_ADAPTATION, "original paper includes shorts"),
     "stop_atr_multiple": (Decimal("0.10"), ALT_ADAPTATION),
@@ -48,7 +52,11 @@ RULE_MANIFEST: dict[str, tuple] = {
     "d_atr_fraction": (Decimal("0.10"), ALT_ADAPTATION),
     "risk_per_trade_pct": (Decimal("0.0025"), ALT_ADAPTATION, "original paper uses 1%"),
     "max_portfolio_risk_pct": (Decimal("0.02"), ALT_ADAPTATION),
-    "max_symbol_notional_pct": (Decimal("0.10"), ALT_ADAPTATION, "reduced from 0.20 — intraday concentration limit"),
+    "max_symbol_notional_pct": (
+        Decimal("0.10"),
+        ALT_ADAPTATION,
+        "reduced from 0.20 — intraday concentration limit",
+    ),
     "liquidity_cap_pct": (Decimal("0.01"), ALT_ADAPTATION, "1% of OR 5-min volume"),
     "entry_cutoff_min_before_close": (30, ALT_ADAPTATION),
     "eod_liquidation_min_before_close": (15, ALT_ADAPTATION),
@@ -57,32 +65,66 @@ RULE_MANIFEST: dict[str, tuple] = {
     "universe_atr_min": (Decimal("0.50"), PUBLISHED_RULE),
     "rvol_lookback_sessions": (14, PUBLISHED_RULE),
     "atr_lookback_sessions": (14, PUBLISHED_RULE),
-    "entry_ttl_seconds": (60, ALT_ADAPTATION, "extended from 10s — allows slower breakouts to fill"),
-    "entry_retest_ttl_seconds": (600, ALT_ADAPTATION,
+    "entry_ttl_seconds": (
+        60,
+        ALT_ADAPTATION,
+        "extended from 10s — allows slower breakouts to fill",
+    ),
+    "entry_retest_ttl_seconds": (
+        600,
+        ALT_ADAPTATION,
         "10-minute TTL for retest entries (price already above entry_limit at submission). "
         "When a stock has run above OR_high before the order is placed, the retest to "
         "OR_high level takes minutes, not seconds. 60s TTL was cancelling valid retest "
         "setups too quickly (CBRS Dec 2: ran 10% above OR, limit at OR_high + buffer "
-        "cancelled before it could retrace)."),
-    "premarket_gap_min_pct": (Decimal("0.02"), ALT_ADAPTATION, "2% gap from prior close → catalyst proxy for universe slot priority"),
-    "or_range_min_pct":          (Decimal("0.001"), ALT_ADAPTATION, "exclude sub-0.1% OR ranges — spread noise, expressed as fraction of price"),
-    "or_range_max_atr_multiple": (Decimal("3.0"),   ALT_ADAPTATION,
+        "cancelled before it could retrace).",
+    ),
+    "premarket_gap_min_pct": (
+        Decimal("0.02"),
+        ALT_ADAPTATION,
+        "2% gap from prior close → catalyst proxy for universe slot priority",
+    ),
+    "or_range_min_pct": (
+        Decimal("0.001"),
+        ALT_ADAPTATION,
+        "exclude sub-0.1% OR ranges — spread noise, expressed as fraction of price",
+    ),
+    "or_range_max_atr_multiple": (
+        Decimal("3.0"),
+        ALT_ADAPTATION,
         "exclude OR ranges > 3×ATR14 — gap-and-trap filter expressed in ATR units so the "
         "threshold scales correctly with instrument volatility. Research confirms ATR-relative "
         "max is correct; 3×ATR allows FDA approvals and earnings gaps (which have 2-2.5×ATR ORs) "
         "while still excluding extreme gap-and-traps (>3×ATR). Replaces the former 15%-of-price "
         "filter, which was too permissive for large-cap stocks and incorrectly strict for "
-        "low-priced high-ATR names."),
-    "spy_sma_period":        (200, ALT_ADAPTATION, "SPY SMA200 logged for context only — not used as an entry gate (day traders trade catalysts regardless of SMA200)"),
-    "candle_confirm_seconds":(60, ALT_ADAPTATION, "require price above OR high for 60s before submitting entry"),
-    "profit_target_r":       (Decimal("2.0"), ALT_ADAPTATION, "2R limit sell target placed immediately after entry fill"),
+        "low-priced high-ATR names.",
+    ),
+    "spy_sma_period": (
+        200,
+        ALT_ADAPTATION,
+        "SPY SMA200 logged for context only — not used as an entry gate (day traders trade catalysts regardless of SMA200)",
+    ),
+    "candle_confirm_seconds": (
+        60,
+        ALT_ADAPTATION,
+        "require price above OR high for 60s before submitting entry",
+    ),
+    "profit_target_r": (
+        Decimal("2.0"),
+        ALT_ADAPTATION,
+        "2R limit sell target placed immediately after entry fill",
+    ),
     "no_leverage": (True, ALT_ADAPTATION),
     "no_shorts": (True, ALT_ADAPTATION),
     # vwap_filter removed: entry_limit = OR_high + 0.025*ATR always exceeds OR VWAP proxy for
     # bullish ORs — the check was mathematically always False (dead code). The 60s confirmation
     # already ensures price remains above OR_high (above VWAP) at entry.
-    "dead_zone_start_et": ("10:00", ALT_ADAPTATION, "10AM dead zone start — lowest ORB win rate window"),
-    "dead_zone_end_et":   ("10:30", ALT_ADAPTATION, "10AM dead zone end"),
+    "dead_zone_start_et": (
+        "10:00",
+        ALT_ADAPTATION,
+        "10AM dead zone start — lowest ORB win rate window",
+    ),
+    "dead_zone_end_et": ("10:30", ALT_ADAPTATION, "10AM dead zone end"),
 }
 
 # Opening range window: [OR_START, OR_END)
@@ -497,9 +539,8 @@ def compute_vwap_or(or_high: Decimal, or_low: Decimal, or_close: Decimal) -> Dec
 
 if __name__ == "__main__":
     from types import SimpleNamespace
-    from datetime import timezone
 
-    UTC = timezone.utc
+    UTC = UTC
     failures = []
 
     def check(label: str, expr: bool) -> None:
@@ -541,12 +582,22 @@ if __name__ == "__main__":
 
     print("=== opening_range() ===")
     # Bar input
-    b1 = SimpleNamespace(open=Decimal("10"), high=Decimal("11"), low=Decimal("9"),
-                         close=Decimal("10.5"), volume=1000,
-                         timestamp=datetime(2024, 1, 2, 14, 30, 0, tzinfo=UTC))  # 09:30 ET
-    b2 = SimpleNamespace(open=Decimal("10.5"), high=Decimal("12"), low=Decimal("10"),
-                         close=Decimal("11"), volume=2000,
-                         timestamp=datetime(2024, 1, 2, 14, 31, 0, tzinfo=UTC))  # 09:31 ET
+    b1 = SimpleNamespace(
+        open=Decimal("10"),
+        high=Decimal("11"),
+        low=Decimal("9"),
+        close=Decimal("10.5"),
+        volume=1000,
+        timestamp=datetime(2024, 1, 2, 14, 30, 0, tzinfo=UTC),
+    )  # 09:30 ET
+    b2 = SimpleNamespace(
+        open=Decimal("10.5"),
+        high=Decimal("12"),
+        low=Decimal("10"),
+        close=Decimal("11"),
+        volume=2000,
+        timestamp=datetime(2024, 1, 2, 14, 31, 0, tzinfo=UTC),
+    )  # 09:31 ET
     or_snap = opening_range([b1, b2])
     check("or_open from first bar", or_snap["or_open"] == Decimal("10"))
     check("or_close from last bar", or_snap["or_close"] == Decimal("11"))
@@ -554,9 +605,14 @@ if __name__ == "__main__":
     check("or_volume sum", or_snap["or_volume"] == 3000)
     check("is_bullish True", or_snap["is_bullish"])
     # Bar outside window (09:35 ET = 14:35 UTC)
-    b_late = SimpleNamespace(open=Decimal("15"), high=Decimal("16"), low=Decimal("14"),
-                              close=Decimal("15"), volume=500,
-                              timestamp=datetime(2024, 1, 2, 14, 35, 0, tzinfo=UTC))
+    b_late = SimpleNamespace(
+        open=Decimal("15"),
+        high=Decimal("16"),
+        low=Decimal("14"),
+        close=Decimal("15"),
+        volume=500,
+        timestamp=datetime(2024, 1, 2, 14, 35, 0, tzinfo=UTC),
+    )
     check("bar outside window excluded", opening_range([b_late]) is None)
 
     print("=== rvol() ===")
@@ -598,38 +654,66 @@ if __name__ == "__main__":
     check("stop 5.00", sp2 == Decimal("5.00"))
 
     print("=== is_entry_eligible() ===")
-    close = datetime(2024, 1, 2, 21, 0, 0, tzinfo=UTC)   # 16:00 ET
-    fin   = datetime(2024, 1, 2, 14, 35, 30, tzinfo=UTC) # 09:35:30 ET
+    close = datetime(2024, 1, 2, 21, 0, 0, tzinfo=UTC)  # 16:00 ET
+    fin = datetime(2024, 1, 2, 14, 35, 30, tzinfo=UTC)  # 09:35:30 ET
     now_ok = datetime(2024, 1, 2, 18, 0, 0, tzinfo=UTC)  # 13:00 ET — in window
     or_bull = {"is_bullish": True}
     or_bear = {"is_bullish": False}
-    check("bullish in window eligible", is_entry_eligible(or_bull, now_ok, close, fin) == (True, "ELIGIBLE"))
-    check("bearish rejected", is_entry_eligible(or_bear, now_ok, close, fin)[1] == "BEARISH_OR_DOJI")
+    check(
+        "bullish in window eligible",
+        is_entry_eligible(or_bull, now_ok, close, fin) == (True, "ELIGIBLE"),
+    )
+    check(
+        "bearish rejected", is_entry_eligible(or_bear, now_ok, close, fin)[1] == "BEARISH_OR_DOJI"
+    )
     # 15:35 ET = 20:35 UTC → cutoff is 15:30 ET → rejected
     now_late = datetime(2024, 1, 2, 20, 35, 0, tzinfo=UTC)
-    check("past cutoff rejected", is_entry_eligible(or_bull, now_late, close, fin)[1] == "ENTRY_WINDOW_CLOSED")
+    check(
+        "past cutoff rejected",
+        is_entry_eligible(or_bull, now_late, close, fin)[1] == "ENTRY_WINDOW_CLOSED",
+    )
 
     print("=== is_breakout() ===")
     check("crosses above", is_breakout(Decimal("10.01"), Decimal("10.00"), Decimal("9.99")))
-    check("already above no cross", not is_breakout(Decimal("10.05"), Decimal("10.00"), Decimal("10.01")))
-    check("at or_high not breakout", not is_breakout(Decimal("10.00"), Decimal("10.00"), Decimal("9.90")))
-    check("first observation above is breakout", is_breakout(Decimal("10.01"), Decimal("10.00"), None))
+    check(
+        "already above no cross",
+        not is_breakout(Decimal("10.05"), Decimal("10.00"), Decimal("10.01")),
+    )
+    check(
+        "at or_high not breakout",
+        not is_breakout(Decimal("10.00"), Decimal("10.00"), Decimal("9.90")),
+    )
+    check(
+        "first observation above is breakout", is_breakout(Decimal("10.01"), Decimal("10.00"), None)
+    )
 
     print("=== signal_id() ===")
-    sid1 = signal_id(date(2024, 1, 2), "AAPL",
-                     datetime(2024, 1, 2, 14, 36, 0, tzinfo=UTC),
-                     Decimal("150.25"), FEED_IEX)
-    sid2 = signal_id(date(2024, 1, 2), "AAPL",
-                     datetime(2024, 1, 2, 14, 36, 0, tzinfo=UTC),
-                     Decimal("150.25"), FEED_IEX)
+    sid1 = signal_id(
+        date(2024, 1, 2),
+        "AAPL",
+        datetime(2024, 1, 2, 14, 36, 0, tzinfo=UTC),
+        Decimal("150.25"),
+        FEED_IEX,
+    )
+    sid2 = signal_id(
+        date(2024, 1, 2),
+        "AAPL",
+        datetime(2024, 1, 2, 14, 36, 0, tzinfo=UTC),
+        Decimal("150.25"),
+        FEED_IEX,
+    )
     check("signal_id deterministic", sid1 == sid2)
-    sid3 = signal_id(date(2024, 1, 2), "TSLA",
-                     datetime(2024, 1, 2, 14, 36, 0, tzinfo=UTC),
-                     Decimal("150.25"), FEED_IEX)
+    sid3 = signal_id(
+        date(2024, 1, 2),
+        "TSLA",
+        datetime(2024, 1, 2, 14, 36, 0, tzinfo=UTC),
+        Decimal("150.25"),
+        FEED_IEX,
+    )
     check("different symbol different id", sid1 != sid3)
 
     if failures:
         print(f"\n{len(failures)} test(s) FAILED: {failures}")
         raise SystemExit(1)
     else:
-        print(f"\nAll tests passed.")
+        print("\nAll tests passed.")

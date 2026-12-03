@@ -178,10 +178,6 @@ def household(p):
     )
 
 
-
-
-
-
 def evaluate(packet: Packet) -> dict:
     with localcontext() as ctx:
         ctx.prec = 80

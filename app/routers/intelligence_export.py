@@ -8,15 +8,17 @@ Correct column names (from migration 0066):
   orb_opening_ranges: atr14 (not atr_14), is_bullish (not static_eligible)
   Frozen candidates: WHERE finalized_at IS NOT NULL
 """
+
 from __future__ import annotations
 
 import hashlib
 import json
 import logging
 import secrets
-from datetime import datetime, timezone
+from datetime import datetime, timezone, UTC
 from decimal import Decimal
 from typing import Any, Optional
+from collections.abc import AsyncGenerator
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -37,20 +39,24 @@ _bearer = HTTPBearer(auto_error=False)
 
 
 def _require_reader(
-    key: Optional[str] = Header(None, alias="X-API-Key"),
-    credentials: Optional[HTTPAuthorizationCredentials] = Depends(_bearer),
+    key: str | None = Header(None, alias="X-API-Key"),
+    credentials: HTTPAuthorizationCredentials | None = Depends(_bearer),
 ) -> None:
     """Verify AGENT_API_KEY. Rejects missing or invalid credentials."""
     supplied = key or (credentials.credentials if credentials else "")
     agent_key = getattr(settings, "AGENT_API_KEY", "") or ""
     if not agent_key:
-        raise HTTPException(503, {"error": "EXPORT_NOT_CONFIGURED", "detail": "AGENT_API_KEY not set"})
+        raise HTTPException(
+            503, {"error": "EXPORT_NOT_CONFIGURED", "detail": "AGENT_API_KEY not set"}
+        )
     if not supplied or not secrets.compare_digest(supplied.encode(), agent_key.encode()):
-        raise HTTPException(401, {"error": "UNAUTHORIZED", "detail": "Valid AGENT_API_KEY required"})
+        raise HTTPException(
+            401, {"error": "UNAUTHORIZED", "detail": "Valid AGENT_API_KEY required"}
+        )
 
 
 def _now_utc() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(UTC).isoformat()
 
 
 def _snap_id(*parts: str) -> str:
@@ -66,7 +72,9 @@ def _context(row: Any, source_type: str = "PAPER_ACTUAL") -> dict:
     with just the strategy name extracted, or from ALTOGUARDA_PAPER_STRATEGY config.
     This supports alt-agi's generalized multi-strategy framework — no longer hardcoded.
     """
-    account_ref = getattr(settings, "ALTOGUARDA_PAPER_ACCOUNT_ID", "") or str(getattr(row, "scope", ""))
+    account_ref = getattr(settings, "ALTOGUARDA_PAPER_ACCOUNT_ID", "") or str(
+        getattr(row, "scope", "")
+    )
     # Derive strategy_id from the session row's strategy_version ("ALT-ORB-01.1.0.0" → "ALT-ORB-01")
     # or from ALTOGUARDA_PAPER_STRATEGY env var, with fallback for backward compat.
     row_strategy_version = str(getattr(row, "strategy_version", "") or "")
@@ -74,9 +82,7 @@ def _context(row: Any, source_type: str = "PAPER_ACTUAL") -> dict:
         # "ALT-ORB-01.1.0.0" → "ALT-ORB-01"
         strategy_id = row_strategy_version.rsplit(".", 3)[0]
     else:
-        strategy_id = (
-            str(getattr(settings, "ALTOGUARDA_PAPER_STRATEGY", "")) or "ALT-ORB-01"
-        )
+        strategy_id = str(getattr(settings, "ALTOGUARDA_PAPER_STRATEGY", "")) or "ALT-ORB-01"
     return {
         "installation_id": str(getattr(settings, "INSTALLATION_ID", "")),
         "environment": str(getattr(settings, "ENVIRONMENT", "paper")),
@@ -91,7 +97,7 @@ def _context(row: Any, source_type: str = "PAPER_ACTUAL") -> dict:
     }
 
 
-async def _db_session():
+async def _db_session() -> AsyncGenerator[AsyncSession, None]:
     async with async_session_factory() as db:
         yield db
 
@@ -112,9 +118,7 @@ async def capabilities(db: AsyncSession = Depends(_db_session)) -> dict:
     # Verify actual DB has real sessions
     real_sessions = 0
     try:
-        result = await db.execute(
-            text("SELECT COUNT(*) FROM orb_sessions WHERE scope IS NOT NULL")
-        )
+        result = await db.execute(text("SELECT COUNT(*) FROM orb_sessions WHERE scope IS NOT NULL"))
         real_sessions = result.scalar() or 0
     except Exception:
         pass
@@ -131,12 +135,32 @@ async def capabilities(db: AsyncSession = Depends(_db_session)) -> dict:
         "available_snapshot_types": [
             {"type": "SESSION", "status": "available"},
             {"type": "CANDIDATES", "status": "available", "note": "Only after candidate freeze"},
-            {"type": "EXECUTIONS", "status": "partial", "note": "Positions and orders; costs unavailable"},
+            {
+                "type": "EXECUTIONS",
+                "status": "partial",
+                "note": "Positions and orders; costs unavailable",
+            },
             {"type": "PERFORMANCE", "status": "partial", "note": "Gross P&L only; costs unknown"},
-            {"type": "PORTFOLIO", "status": "not_implemented", "note": "Account equity requires Alpaca API; not in this release"},
-            {"type": "MARKET", "status": "not_available", "note": "Use Alpaca market data APIs directly"},
-            {"type": "DECISION", "status": "partial", "note": "Available after attribution migration 0067"},
-            {"type": "TRADE_OUTCOME", "status": "partial", "note": "Available after attribution migration 0067"},
+            {
+                "type": "PORTFOLIO",
+                "status": "not_implemented",
+                "note": "Account equity requires Alpaca API; not in this release",
+            },
+            {
+                "type": "MARKET",
+                "status": "not_available",
+                "note": "Use Alpaca market data APIs directly",
+            },
+            {
+                "type": "DECISION",
+                "status": "partial",
+                "note": "Available after attribution migration 0067",
+            },
+            {
+                "type": "TRADE_OUTCOME",
+                "status": "partial",
+                "note": "Available after attribution migration 0067",
+            },
         ],
         "limitations": [
             "Account equity and cash require Alpaca API — not stored in PostgreSQL",
@@ -147,7 +171,8 @@ async def capabilities(db: AsyncSession = Depends(_db_session)) -> dict:
         "provenance_warning": (
             "TEST_DEPLOYMENT: installation_id is not a production installation. "
             "Data from this exporter must be classified as SYNTHETIC_FIXTURE, not PAPER_ACTUAL."
-            if is_test_deployment else None
+            if is_test_deployment
+            else None
         ),
     }
 
@@ -181,27 +206,29 @@ async def list_sessions(
     Returns up to `limit` sessions with key metadata. Each row has session_date,
     session_id, phase, frozen_at, candidate_count, and session_stats (if complete).
     """
-    rows = (await db.execute(
-        text("""
+    rows = (
+        await db.execute(
+            text("""
             SELECT id, session, frozen_at, universe_count, candidate_count,
                    session_stats, scope
             FROM orb_sessions
             ORDER BY session DESC, created_at DESC
             LIMIT :lim
         """),
-        {"lim": limit},
-    )).fetchall()
+            {"lim": limit},
+        )
+    ).fetchall()
 
     return {
         "sessions": [
             {
-                "session_id":      str(r.id),
-                "session_date":    str(r.session),
-                "phase":           _session_phase(r),
-                "frozen_at":       r.frozen_at.isoformat() if r.frozen_at else None,
-                "universe_count":  r.universe_count,
+                "session_id": str(r.id),
+                "session_date": str(r.session),
+                "phase": _session_phase(r),
+                "frozen_at": r.frozen_at.isoformat() if r.frozen_at else None,
+                "universe_count": r.universe_count,
                 "candidate_count": r.candidate_count,
-                "session_stats":   r.session_stats,
+                "session_stats": r.session_stats,
             }
             for r in rows
         ],
@@ -223,8 +250,7 @@ async def current_session(db: AsyncSession = Depends(_db_session)) -> dict:
     )
     row = result.fetchone()
     if row is None:
-        return {"session": None, "phase": "PRE_SESSION",
-                "limitations": ["No sessions found"]}
+        return {"session": None, "phase": "PRE_SESSION", "limitations": ["No sessions found"]}
 
     obs_at = row.frozen_at.isoformat() if row.frozen_at else _now_utc()
     snap_id = _snap_id("SESSION", str(row.id), str(row.session), str(row.config_digest))
@@ -238,19 +264,21 @@ async def current_session(db: AsyncSession = Depends(_db_session)) -> dict:
         "available_at": obs_at,
         "quality": "COMPLETE" if row.frozen_at else "PARTIAL",
         "payload": {
-            "session_id":      str(row.id),
-            "session_date":    str(row.session),
-            "phase":           _session_phase(row),
+            "session_id": str(row.id),
+            "session_date": str(row.session),
+            "phase": _session_phase(row),
             "strategy_version": str(row.strategy_version or ""),
-            "config_digest":   str(row.config_digest or ""),
-            "feed":            str(row.feed or "iex"),
-            "scope":           str(row.scope or ""),
-            "frozen_at":       row.frozen_at.isoformat() if row.frozen_at else None,
-            "universe_count":  row.universe_count,
+            "config_digest": str(row.config_digest or ""),
+            "feed": str(row.feed or "iex"),
+            "scope": str(row.scope or ""),
+            "frozen_at": row.frozen_at.isoformat() if row.frozen_at else None,
+            "universe_count": row.universe_count,
             "candidate_count": row.candidate_count,
-            "session_stats":   row.session_stats,
+            "session_stats": row.session_stats,
         },
-        "limitations": ["Session not yet frozen — candidates unavailable"] if not row.frozen_at else [],
+        "limitations": ["Session not yet frozen — candidates unavailable"]
+        if not row.frozen_at
+        else [],
     }
 
 
@@ -271,57 +299,61 @@ async def universe_snapshot(
     symbols → N frozen candidates → M breakout signals.
     """
     sess_q = await db.execute(
-        text("SELECT id, session, strategy_version, config_digest, feed, scope, frozen_at "
-             "FROM orb_sessions WHERE id=:sid"),
+        text(
+            "SELECT id, session, strategy_version, config_digest, feed, scope, frozen_at "
+            "FROM orb_sessions WHERE id=:sid"
+        ),
         {"sid": session_id},
     )
     sess = sess_q.fetchone()
     if sess is None:
         raise HTTPException(404, f"Session {session_id!r} not found")
 
-    rows = (await db.execute(
-        text("""
+    rows = (
+        await db.execute(
+            text("""
             SELECT symbol, asset_id, atr14, adv20, prior_close, rank,
                    COALESCE(source, 'scan') AS source, created_at
             FROM orb_universe
             WHERE session_id = :sid
             ORDER BY rank
         """),
-        {"sid": session_id},
-    )).fetchall()
+            {"sid": session_id},
+        )
+    ).fetchall()
 
     symbols = [
         {
-            "symbol":      r.symbol,
-            "asset_id":    r.asset_id,
-            "atr14":       str(r.atr14) if r.atr14 else None,
-            "adv20":       str(r.adv20) if r.adv20 else None,
+            "symbol": r.symbol,
+            "asset_id": r.asset_id,
+            "atr14": str(r.atr14) if r.atr14 else None,
+            "adv20": str(r.adv20) if r.adv20 else None,
             "prior_close": str(r.prior_close) if r.prior_close else None,
-            "rank":        r.rank,
-            "source":      r.source,
-            "added_at":    r.created_at.isoformat() if r.created_at else None,
+            "rank": r.rank,
+            "source": r.source,
+            "added_at": r.created_at.isoformat() if r.created_at else None,
         }
         for r in rows
     ]
 
-    obs_at = datetime.now(timezone.utc).isoformat()
+    obs_at = datetime.now(UTC).isoformat()
     snap_id = _snap_id("UNIVERSE", session_id, obs_at)
     return {
-        "snapshot_id":    snap_id,
-        "snapshot_type":  "UNIVERSE",
-        "context":        _context(sess, "PAPER_ACTUAL"),
-        "source_ref":     f"orb_sessions/{session_id}/universe",
+        "snapshot_id": snap_id,
+        "snapshot_type": "UNIVERSE",
+        "context": _context(sess, "PAPER_ACTUAL"),
+        "source_ref": f"orb_sessions/{session_id}/universe",
         "content_digest": snap_id,
-        "observed_at":    obs_at,
-        "available_at":   obs_at,
-        "quality":        "COMPLETE",
+        "observed_at": obs_at,
+        "available_at": obs_at,
+        "quality": "COMPLETE",
         "payload": {
-            "symbols":     symbols,
-            "total":       len(symbols),
+            "symbols": symbols,
+            "total": len(symbols),
             "by_source": {
-                "scan":         sum(1 for s in symbols if s["source"] == "scan"),
+                "scan": sum(1 for s in symbols if s["source"] == "scan"),
                 "adv_fallback": sum(1 for s in symbols if s["source"] == "adv_fallback"),
-                "etf_floor":    sum(1 for s in symbols if s["source"] == "etf_floor"),
+                "etf_floor": sum(1 for s in symbols if s["source"] == "etf_floor"),
             },
         },
         "limitations": [],
@@ -330,8 +362,8 @@ async def universe_snapshot(
 
 @router.get("/snapshots", dependencies=[Depends(_require_reader)])
 async def list_snapshots(
-    snapshot_type: Optional[str] = Query(None),
-    session_date: Optional[str] = Query(None),
+    snapshot_type: str | None = Query(None),
+    session_date: str | None = Query(None),
     limit: int = Query(20, ge=1, le=100),
     offset: int = Query(0, ge=0),
     db: AsyncSession = Depends(_db_session),
@@ -367,24 +399,28 @@ async def list_snapshots(
         if snapshot_type is None or snapshot_type == "SESSION":
             obs_at = row.frozen_at.isoformat() if row.frozen_at else _now_utc()
             snap_id = _snap_id("SESSION", str(row.id), str(row.session), str(row.config_digest))
-            items.append({
-                "snapshot_id": snap_id,
-                "snapshot_type": "SESSION",
-                "session_date": str(row.session),
-                "quality": "COMPLETE" if row.frozen_at else "PARTIAL",
-                "observed_at": obs_at,
-                "source_ref": f"orb_sessions/{row.id}",
-            })
+            items.append(
+                {
+                    "snapshot_id": snap_id,
+                    "snapshot_type": "SESSION",
+                    "session_date": str(row.session),
+                    "quality": "COMPLETE" if row.frozen_at else "PARTIAL",
+                    "observed_at": obs_at,
+                    "source_ref": f"orb_sessions/{row.id}",
+                }
+            )
         if (snapshot_type is None or snapshot_type == "CANDIDATES") and row.frozen_at:
             snap_id = _canon_snap_id(str(row.id), row.frozen_at, str(row.config_digest))
-            items.append({
-                "snapshot_id": snap_id,
-                "snapshot_type": "CANDIDATES",
-                "session_date": str(row.session),
-                "quality": "COMPLETE",
-                "observed_at": row.frozen_at.isoformat(),
-                "source_ref": f"orb_sessions/{row.id}/candidates",
-            })
+            items.append(
+                {
+                    "snapshot_id": snap_id,
+                    "snapshot_type": "CANDIDATES",
+                    "session_date": str(row.session),
+                    "quality": "COMPLETE",
+                    "observed_at": row.frozen_at.isoformat(),
+                    "source_ref": f"orb_sessions/{row.id}/candidates",
+                }
+            )
     return {"items": items, "count": len(items), "limit": limit, "offset": offset}
 
 
@@ -446,27 +482,33 @@ async def get_snapshot(snapshot_id: str, db: AsyncSession = Depends(_db_session)
                 candidates = []
                 for c in cands_q.fetchall():
                     cand_digest = _snap_id(
-                        "CAND", c.symbol, str(row.id),
+                        "CAND",
+                        c.symbol,
+                        str(row.id),
                         c.finalized_at.isoformat() if c.finalized_at else "",
                     )
-                    candidates.append({
-                        "symbol": c.symbol,
-                        "baseline_rank": c.rvol_rank,
-                        "or_open": str(c.or_open),
-                        "or_high": str(c.or_high),
-                        "or_low": str(c.or_low),
-                        "or_close": str(c.or_close),
-                        "or_volume": c.or_volume,
-                        "relative_volume": str(c.rvol),
-                        "atr": str(c.atr14),
-                        "is_bullish": bool(c.is_bullish),
-                        "static_eligible": True,  # all finalized rows are the frozen set
-                        "freeze_timestamp": (
-                            c.finalized_at.isoformat() if c.finalized_at else row.frozen_at.isoformat()
-                        ),
-                        "strategy_version": str(row.strategy_version or ""),
-                        "candidate_digest": cand_digest,
-                    })
+                    candidates.append(
+                        {
+                            "symbol": c.symbol,
+                            "baseline_rank": c.rvol_rank,
+                            "or_open": str(c.or_open),
+                            "or_high": str(c.or_high),
+                            "or_low": str(c.or_low),
+                            "or_close": str(c.or_close),
+                            "or_volume": c.or_volume,
+                            "relative_volume": str(c.rvol),
+                            "atr": str(c.atr14),
+                            "is_bullish": bool(c.is_bullish),
+                            "static_eligible": True,  # all finalized rows are the frozen set
+                            "freeze_timestamp": (
+                                c.finalized_at.isoformat()
+                                if c.finalized_at
+                                else row.frozen_at.isoformat()
+                            ),
+                            "strategy_version": str(row.strategy_version or ""),
+                            "candidate_digest": cand_digest,
+                        }
+                    )
                 # Use shared canonical digest (same function as orb_worker uses)
                 payload_digest = _canon_digest(candidates, str(row.id), str(row.config_digest))
                 return {
@@ -493,6 +535,7 @@ async def get_snapshot(snapshot_id: str, db: AsyncSession = Depends(_db_session)
 
 # ── Additional observation exports ────────────────────────────────────────────
 
+
 @router.get("/executions", dependencies=[Depends(_require_reader)])
 async def executions_snapshot(
     session_id: str = Query(..., description="ORB session ID"),
@@ -501,7 +544,9 @@ async def executions_snapshot(
     """Export EXECUTIONS snapshot for a session. Uses orb_commands and orb_positions."""
     # Get session context
     sess_q = await db.execute(
-        text("SELECT id, session, strategy_version, config_digest, feed, scope, frozen_at FROM orb_sessions WHERE id=:sid"),
+        text(
+            "SELECT id, session, strategy_version, config_digest, feed, scope, frozen_at FROM orb_sessions WHERE id=:sid"
+        ),
         {"sid": session_id},
     )
     sess = sess_q.fetchone()
@@ -537,26 +582,31 @@ async def executions_snapshot(
 
     orders = []
     for p in positions:
-        orders.append({
-            "order_id":         str(p.id),
-            "client_order_id":  p.broker_order_id,
-            "symbol":           p.symbol,
-            "side":             "buy",
-            "status":           p.state,
-            "requested_qty":    str(p.planned_quantity) if p.planned_quantity else None,
-            "filled_qty":       str(p.actual_quantity) if p.actual_quantity else "0",
-            "fill_price":       str(p.actual_avg_entry) if p.actual_avg_entry else None,
-            "stop_price":       str(p.actual_stop_price) if p.actual_stop_price
-                                else str(p.planned_stop_price) if p.planned_stop_price else None,
-            "submitted_at":     p.submitted_at.isoformat() if p.submitted_at else None,
-            "filled_at":        p.filled_at.isoformat() if p.filled_at else None,
-            "protected_at":       p.protected_at.isoformat() if p.protected_at else None,
-            "closed_at":          p.closed_at.isoformat() if p.closed_at else None,
-            "protection_orders":  p.protection_orders or [],
-            "cost_estimate": None,  # broker costs unavailable from this interface
-        })
+        orders.append(
+            {
+                "order_id": str(p.id),
+                "client_order_id": p.broker_order_id,
+                "symbol": p.symbol,
+                "side": "buy",
+                "status": p.state,
+                "requested_qty": str(p.planned_quantity) if p.planned_quantity else None,
+                "filled_qty": str(p.actual_quantity) if p.actual_quantity else "0",
+                "fill_price": str(p.actual_avg_entry) if p.actual_avg_entry else None,
+                "stop_price": str(p.actual_stop_price)
+                if p.actual_stop_price
+                else str(p.planned_stop_price)
+                if p.planned_stop_price
+                else None,
+                "submitted_at": p.submitted_at.isoformat() if p.submitted_at else None,
+                "filled_at": p.filled_at.isoformat() if p.filled_at else None,
+                "protected_at": p.protected_at.isoformat() if p.protected_at else None,
+                "closed_at": p.closed_at.isoformat() if p.closed_at else None,
+                "protection_orders": p.protection_orders or [],
+                "cost_estimate": None,  # broker costs unavailable from this interface
+            }
+        )
 
-    obs_at = datetime.now(timezone.utc).isoformat()
+    obs_at = datetime.now(UTC).isoformat()
     snap_id = _snap_id("EXECUTIONS", session_id, obs_at)
     return {
         "snapshot_id": snap_id,
@@ -586,7 +636,9 @@ async def performance_snapshot(
 ) -> dict:
     """Export PERFORMANCE snapshot. Gross P&L from closed positions only."""
     sess_q = await db.execute(
-        text("SELECT id, session, strategy_version, config_digest, feed, scope, frozen_at FROM orb_sessions WHERE id=:sid"),
+        text(
+            "SELECT id, session, strategy_version, config_digest, feed, scope, frozen_at FROM orb_sessions WHERE id=:sid"
+        ),
         {"sid": session_id},
     )
     sess = sess_q.fetchone()
@@ -621,20 +673,22 @@ async def performance_snapshot(
         if entry and qty > 0:
             exit_price = str((entry + pnl / Decimal(qty)).quantize(Decimal("0.0001")))
 
-        trades.append({
-            "trade_id": str(p.id),
-            "symbol": p.symbol,
-            "entry_price": str(entry) if entry else None,
-            "exit_price": exit_price,  # derived: entry + realized_pnl / qty
-            "quantity": str(qty),
-            "gross_pnl": str(pnl),
-            "net_pnl": None,  # costs unknown
-            "costs_known": False,
-            "entry_time": p.filled_at.isoformat() if p.filled_at else None,
-            "exit_time": p.closed_at.isoformat() if p.closed_at else None,
-        })
+        trades.append(
+            {
+                "trade_id": str(p.id),
+                "symbol": p.symbol,
+                "entry_price": str(entry) if entry else None,
+                "exit_price": exit_price,  # derived: entry + realized_pnl / qty
+                "quantity": str(qty),
+                "gross_pnl": str(pnl),
+                "net_pnl": None,  # costs unknown
+                "costs_known": False,
+                "entry_time": p.filled_at.isoformat() if p.filled_at else None,
+                "exit_time": p.closed_at.isoformat() if p.closed_at else None,
+            }
+        )
 
-    obs_at = datetime.now(timezone.utc).isoformat()
+    obs_at = datetime.now(UTC).isoformat()
     snap_id = _snap_id("PERFORMANCE", session_id, obs_at)
     return {
         "snapshot_id": snap_id,
@@ -670,7 +724,7 @@ async def decision_attribution_snapshot(
     db: AsyncSession = Depends(_db_session),
 ) -> dict:
     """Export DECISION snapshot from orb_decision_attribution.
-    
+
     Available after migration 0067 and shadow worker deployment.
     """
     # Check if attribution table exists
@@ -685,7 +739,9 @@ async def decision_attribution_snapshot(
         }
 
     sess_q = await db.execute(
-        text("SELECT id, session, strategy_version, config_digest, feed, scope, frozen_at FROM orb_sessions WHERE id=:sid"),
+        text(
+            "SELECT id, session, strategy_version, config_digest, feed, scope, frozen_at FROM orb_sessions WHERE id=:sid"
+        ),
         {"sid": session_id},
     )
     sess = sess_q.fetchone()
@@ -735,8 +791,12 @@ async def decision_attribution_snapshot(
             "symbol": a.symbol,
             "candidate_snapshot_id": a.candidate_snapshot_id,
             "intelligence_ids_considered": list(a.intelligence_ids_considered or []),
-            "intelligence_receipt_time": a.intelligence_receipt_time.isoformat() if a.intelligence_receipt_time else None,
-            "decision_timestamp": a.decision_timestamp.isoformat() if a.decision_timestamp else None,
+            "intelligence_receipt_time": a.intelligence_receipt_time.isoformat()
+            if a.intelligence_receipt_time
+            else None,
+            "decision_timestamp": a.decision_timestamp.isoformat()
+            if a.decision_timestamp
+            else None,
             "policy_id": a.policy_id,
             "policy_version": a.policy_version,
             "baseline_quantity": a.baseline_quantity,
@@ -745,12 +805,16 @@ async def decision_attribution_snapshot(
             "consumption_result": a.consumption_result,
             "reason_code": a.reason_code,
             # 0068 intelligence gate columns (None if schema predates migration)
-            "intelligence_tier": getattr(a, "intelligence_tier", None) if has_gate_columns else None,
-            "watchlist_included": getattr(a, "watchlist_included", None) if has_gate_columns else None,
+            "intelligence_tier": getattr(a, "intelligence_tier", None)
+            if has_gate_columns
+            else None,
+            "watchlist_included": getattr(a, "watchlist_included", None)
+            if has_gate_columns
+            else None,
         }
         decisions.append(d)
 
-    obs_at = datetime.now(timezone.utc).isoformat()
+    obs_at = datetime.now(UTC).isoformat()
     snap_id = _snap_id("DECISION", session_id, obs_at)
     return {
         "snapshot_id": snap_id,
@@ -785,16 +849,19 @@ async def signals_snapshot(
     which broke out, and why each signal was accepted or rejected.
     """
     sess_q = await db.execute(
-        text("SELECT id, session, strategy_version, config_digest, feed, scope, frozen_at "
-             "FROM orb_sessions WHERE id=:sid"),
+        text(
+            "SELECT id, session, strategy_version, config_digest, feed, scope, frozen_at "
+            "FROM orb_sessions WHERE id=:sid"
+        ),
         {"sid": session_id},
     )
     sess = sess_q.fetchone()
     if sess is None:
         raise HTTPException(404, f"Session {session_id!r} not found")
 
-    rows = (await db.execute(
-        text("""
+    rows = (
+        await db.execute(
+            text("""
             SELECT s.id, s.symbol, s.signal_type, s.or_high, s.trigger_price,
                    s.trigger_time, s.observed_at, s.bid, s.ask, s.spread,
                    s.quantity, s.decision, s.rejection_reason, s.created_at
@@ -802,44 +869,47 @@ async def signals_snapshot(
             WHERE s.session_id = :sid
             ORDER BY s.trigger_time
         """),
-        {"sid": session_id},
-    )).fetchall()
+            {"sid": session_id},
+        )
+    ).fetchall()
 
     signals = []
     for r in rows:
-        signals.append({
-            "signal_id":        r.id,
-            "symbol":           r.symbol,
-            "signal_type":      r.signal_type,
-            "or_high":          str(r.or_high) if r.or_high else None,
-            "trigger_price":    str(r.trigger_price) if r.trigger_price else None,
-            "trigger_time":     r.trigger_time.isoformat() if r.trigger_time else None,
-            "observed_at":      r.observed_at.isoformat() if r.observed_at else None,
-            "bid":              str(r.bid) if r.bid else None,
-            "ask":              str(r.ask) if r.ask else None,
-            "spread":           str(r.spread) if r.spread else None,
-            "quantity":         r.quantity,
-            "decision":         r.decision,     # "ENTRY_SUBMITTED" or "REJECTED"
-            "rejection_reason": r.rejection_reason,
-            "created_at":       r.created_at.isoformat() if r.created_at else None,
-        })
+        signals.append(
+            {
+                "signal_id": r.id,
+                "symbol": r.symbol,
+                "signal_type": r.signal_type,
+                "or_high": str(r.or_high) if r.or_high else None,
+                "trigger_price": str(r.trigger_price) if r.trigger_price else None,
+                "trigger_time": r.trigger_time.isoformat() if r.trigger_time else None,
+                "observed_at": r.observed_at.isoformat() if r.observed_at else None,
+                "bid": str(r.bid) if r.bid else None,
+                "ask": str(r.ask) if r.ask else None,
+                "spread": str(r.spread) if r.spread else None,
+                "quantity": r.quantity,
+                "decision": r.decision,  # "ENTRY_SUBMITTED" or "REJECTED"
+                "rejection_reason": r.rejection_reason,
+                "created_at": r.created_at.isoformat() if r.created_at else None,
+            }
+        )
 
-    obs_at = datetime.now(timezone.utc).isoformat()
+    obs_at = datetime.now(UTC).isoformat()
     snap_id = _snap_id("SIGNALS", session_id, obs_at)
     return {
-        "snapshot_id":    snap_id,
-        "snapshot_type":  "SIGNALS",
-        "context":        _context(sess, "PAPER_ACTUAL"),
-        "source_ref":     f"orb_sessions/{session_id}/signals",
+        "snapshot_id": snap_id,
+        "snapshot_type": "SIGNALS",
+        "context": _context(sess, "PAPER_ACTUAL"),
+        "source_ref": f"orb_sessions/{session_id}/signals",
         "content_digest": snap_id,
-        "observed_at":    obs_at,
-        "available_at":   obs_at,
-        "quality":        "COMPLETE",
+        "observed_at": obs_at,
+        "available_at": obs_at,
+        "quality": "COMPLETE",
         "payload": {
-            "signals":      signals,
-            "total":        len(signals),
-            "submitted":    sum(1 for s in signals if s["decision"] == "ENTRY_SUBMITTED"),
-            "rejected":     sum(1 for s in signals if s["decision"] == "REJECTED"),
+            "signals": signals,
+            "total": len(signals),
+            "submitted": sum(1 for s in signals if s["decision"] == "ENTRY_SUBMITTED"),
+            "rejected": sum(1 for s in signals if s["decision"] == "REJECTED"),
         },
         "limitations": [],
     }
@@ -858,8 +928,10 @@ async def premarket_scan_snapshot(
     scan → filter → OR collection → candidates frozen → entry.
     """
     sess_q = await db.execute(
-        text("SELECT id, session, strategy_version, config_digest, feed, scope, frozen_at "
-             "FROM orb_sessions WHERE id=:sid"),
+        text(
+            "SELECT id, session, strategy_version, config_digest, feed, scope, frozen_at "
+            "FROM orb_sessions WHERE id=:sid"
+        ),
         {"sid": session_id},
     )
     sess = sess_q.fetchone()
@@ -878,33 +950,33 @@ async def premarket_scan_snapshot(
     )
     scan = scan_q.fetchone()
 
-    obs_at = datetime.now(timezone.utc).isoformat()
+    obs_at = datetime.now(UTC).isoformat()
     snap_id = _snap_id("PREMARKET_SCAN", session_id, obs_at)
 
     if scan is None:
         return {
-            "snapshot_id":    snap_id,
-            "snapshot_type":  "PREMARKET_SCAN",
-            "context":        _context(sess, "PAPER_ACTUAL"),
-            "quality":        "UNAVAILABLE",
-            "payload":        {"candidates": [], "total_returned": 0},
-            "limitations":    ["No pre-market scan data for this session — requires migration 0069"],
+            "snapshot_id": snap_id,
+            "snapshot_type": "PREMARKET_SCAN",
+            "context": _context(sess, "PAPER_ACTUAL"),
+            "quality": "UNAVAILABLE",
+            "payload": {"candidates": [], "total_returned": 0},
+            "limitations": ["No pre-market scan data for this session — requires migration 0069"],
         }
 
     return {
-        "snapshot_id":    snap_id,
-        "snapshot_type":  "PREMARKET_SCAN",
-        "context":        _context(sess, "PAPER_ACTUAL"),
-        "source_ref":     f"orb_sessions/{session_id}/premarket-scan",
+        "snapshot_id": snap_id,
+        "snapshot_type": "PREMARKET_SCAN",
+        "context": _context(sess, "PAPER_ACTUAL"),
+        "source_ref": f"orb_sessions/{session_id}/premarket-scan",
         "content_digest": snap_id,
-        "observed_at":    obs_at,
-        "available_at":   obs_at,
-        "quality":        "COMPLETE",
+        "observed_at": obs_at,
+        "available_at": obs_at,
+        "quality": "COMPLETE",
         "payload": {
-            "source":          scan.source,
-            "scanned_at":      scan.scanned_at.isoformat() if scan.scanned_at else None,
-            "total_returned":  scan.total_returned,
-            "candidates":      scan.candidates,
+            "source": scan.source,
+            "scanned_at": scan.scanned_at.isoformat() if scan.scanned_at else None,
+            "total_returned": scan.total_returned,
+            "candidates": scan.candidates,
         },
         "limitations": [],
     }
@@ -923,17 +995,18 @@ async def strategy_config() -> dict:
       ALT_ADAPTATION = modified for this deployment (value may differ from paper)
     """
     from app.research import alt_orb
+
     cfg = alt_orb.config()
     return {
-        "strategy_id":      "ALT-ORB-01",
+        "strategy_id": "ALT-ORB-01",
         "strategy_version": f"{alt_orb.ID}.{alt_orb.VERSION}",
-        "config_digest":    cfg["digest"],
+        "config_digest": cfg["digest"],
         "rules": [
             {
-                "key":        key,
-                "value":      str(val) if not isinstance(val, (bool, int, str)) else val,
+                "key": key,
+                "value": str(val) if not isinstance(val, (bool, int, str)) else val,
                 "provenance": prov,
-                "note":       note if len(entry) > 2 else None,
+                "note": note if len(entry) > 2 else None,
             }
             for key, entry in alt_orb.RULE_MANIFEST.items()
             for val, prov, *rest in [entry]
@@ -953,8 +1026,9 @@ async def aggregate_performance(
     over the requested lookback window. The UI can use this to build weekly/
     monthly performance charts without parsing individual trade records.
     """
-    rows = (await db.execute(
-        text("""
+    rows = (
+        await db.execute(
+            text("""
             SELECT
                 s.session,
                 COUNT(p.id)                                           AS trades,
@@ -971,8 +1045,9 @@ async def aggregate_performance(
             GROUP BY s.session
             ORDER BY s.session DESC
         """),
-        {"days": days},
-    )).fetchall()
+            {"days": days},
+        )
+    ).fetchall()
 
     sessions = []
     total_trades = total_wins = 0
@@ -980,34 +1055,36 @@ async def aggregate_performance(
 
     for r in rows:
         pnl = float(r.gross_pnl or 0)
-        gw  = float(r.gross_wins or 0)
-        gl  = float(r.gross_losses or 0)
-        sessions.append({
-            "session_date": str(r.session),
-            "trades":       r.trades,
-            "wins":         r.wins,
-            "losses":       r.losses,
-            "gross_pnl":    round(pnl, 2),
-            "win_rate":     round(r.wins / r.trades * 100, 1) if r.trades else 0,
-        })
+        gw = float(r.gross_wins or 0)
+        gl = float(r.gross_losses or 0)
+        sessions.append(
+            {
+                "session_date": str(r.session),
+                "trades": r.trades,
+                "wins": r.wins,
+                "losses": r.losses,
+                "gross_pnl": round(pnl, 2),
+                "win_rate": round(r.wins / r.trades * 100, 1) if r.trades else 0,
+            }
+        )
         total_trades += r.trades
-        total_wins   += r.wins
-        total_pnl    += pnl
-        gross_wins   += gw
+        total_wins += r.wins
+        total_pnl += pnl
+        gross_wins += gw
         gross_losses += gl
 
     profit_factor = round(gross_wins / gross_losses, 2) if gross_losses > 0 else None
 
     return {
-        "days":           days,
-        "total_trades":   total_trades,
-        "total_wins":     total_wins,
-        "total_losses":   total_trades - total_wins,
-        "win_rate_pct":   round(total_wins / total_trades * 100, 1) if total_trades else 0,
-        "gross_pnl":      round(total_pnl, 2),
-        "profit_factor":  profit_factor,
-        "sessions":       sessions,
-        "limitations":    ["Net P&L unavailable — broker commission data not stored"],
+        "days": days,
+        "total_trades": total_trades,
+        "total_wins": total_wins,
+        "total_losses": total_trades - total_wins,
+        "win_rate_pct": round(total_wins / total_trades * 100, 1) if total_trades else 0,
+        "gross_pnl": round(total_pnl, 2),
+        "profit_factor": profit_factor,
+        "sessions": sessions,
+        "limitations": ["Net P&L unavailable — broker commission data not stored"],
     }
 
 
@@ -1030,8 +1107,9 @@ async def candidate_heat(
     if sess is None:
         raise HTTPException(404, f"Session {session_id!r} not found")
 
-    rows = (await db.execute(
-        text("""
+    rows = (
+        await db.execute(
+            text("""
             SELECT
                 o.symbol,
                 o.or_high, o.or_low, o.or_open, o.or_close, o.or_volume,
@@ -1053,38 +1131,41 @@ async def candidate_heat(
             WHERE o.session_id = :sid
             ORDER BY o.rvol_rank
         """),
-        {"sid": session_id},
-    )).fetchall()
+            {"sid": session_id},
+        )
+    ).fetchall()
 
     candidates = []
     for r in rows:
         or_range = float(r.or_high - r.or_low) if r.or_high and r.or_low else None
         or_range_pct = round(or_range / float(r.or_low) * 100, 2) if or_range and r.or_low else None
-        candidates.append({
-            "symbol":          r.symbol,
-            "rvol_rank":       r.rvol_rank,
-            "rvol":            str(r.rvol) if r.rvol else None,
-            "or_range_pct":    or_range_pct,
-            "is_bullish":      r.is_bullish,
-            "or_volume":       r.or_volume,
-            "entry_limit":     str(r.entry_limit) if r.entry_limit else None,
-            "stop_reference":  str(r.stop_reference) if r.stop_reference else None,
-            "signal_decision": r.decision,
-            "rejection_reason":r.rejection_reason,
-            "trigger_price":   str(r.trigger_price) if r.trigger_price else None,
-            "trigger_time":    r.trigger_time.isoformat() if r.trigger_time else None,
-            "position_state":  r.position_state,
-            "fill_price":      str(r.actual_avg_entry) if r.actual_avg_entry else None,
-            "stop_price":      str(r.actual_stop_price) if r.actual_stop_price else None,
-            "realized_pnl":    str(r.realized_pnl_usd) if r.realized_pnl_usd else None,
-            "closed_at":       r.closed_at.isoformat() if r.closed_at else None,
-        })
+        candidates.append(
+            {
+                "symbol": r.symbol,
+                "rvol_rank": r.rvol_rank,
+                "rvol": str(r.rvol) if r.rvol else None,
+                "or_range_pct": or_range_pct,
+                "is_bullish": r.is_bullish,
+                "or_volume": r.or_volume,
+                "entry_limit": str(r.entry_limit) if r.entry_limit else None,
+                "stop_reference": str(r.stop_reference) if r.stop_reference else None,
+                "signal_decision": r.decision,
+                "rejection_reason": r.rejection_reason,
+                "trigger_price": str(r.trigger_price) if r.trigger_price else None,
+                "trigger_time": r.trigger_time.isoformat() if r.trigger_time else None,
+                "position_state": r.position_state,
+                "fill_price": str(r.actual_avg_entry) if r.actual_avg_entry else None,
+                "stop_price": str(r.actual_stop_price) if r.actual_stop_price else None,
+                "realized_pnl": str(r.realized_pnl_usd) if r.realized_pnl_usd else None,
+                "closed_at": r.closed_at.isoformat() if r.closed_at else None,
+            }
+        )
 
     return {
-        "session_id":   session_id,
+        "session_id": session_id,
         "session_date": str(sess.session),
-        "candidates":   candidates,
-        "count":        len(candidates),
+        "candidates": candidates,
+        "count": len(candidates),
     }
 
 
@@ -1100,8 +1181,9 @@ async def rejection_stats(
     Example: if PRICE_EXCEEDS_LIMIT dominates, stocks are running too fast
     before entries can fire — a market order or wider TTL would help.
     """
-    rows = (await db.execute(
-        text("""
+    rows = (
+        await db.execute(
+            text("""
             SELECT
                 COALESCE(rejection_reason, 'ELIGIBLE') AS reason,
                 COUNT(*)                                AS count
@@ -1110,18 +1192,19 @@ async def rejection_stats(
             GROUP BY COALESCE(rejection_reason, 'ELIGIBLE')
             ORDER BY count DESC
         """),
-        {"days": days},
-    )).fetchall()
+            {"days": days},
+        )
+    ).fetchall()
 
     total = sum(r.count for r in rows)
     return {
-        "days":    days,
+        "days": days,
         "total_signals": total,
         "breakdown": [
             {
-                "reason":  r.reason,
-                "count":   r.count,
-                "pct":     round(r.count / total * 100, 1) if total else 0,
+                "reason": r.reason,
+                "count": r.count,
+                "pct": round(r.count / total * 100, 1) if total else 0,
             }
             for r in rows
         ],
@@ -1138,8 +1221,9 @@ async def intelligence_accuracy(
     approved / doubtful / unranked. This is the primary feedback loop for
     validating whether the intelligence pipeline improves trade selection.
     """
-    rows = (await db.execute(
-        text("""
+    rows = (
+        await db.execute(
+            text("""
             SELECT
                 COALESCE(d.intelligence_tier, 'unranked') AS tier,
                 COUNT(p.id)                               AS trades,
@@ -1155,16 +1239,17 @@ async def intelligence_accuracy(
             GROUP BY COALESCE(d.intelligence_tier, 'unranked')
             ORDER BY avg_pnl DESC NULLS LAST
         """),
-    )).fetchall()
+        )
+    ).fetchall()
 
     return {
         "by_tier": [
             {
-                "tier":      r.tier,
-                "trades":    r.trades,
-                "wins":      r.wins,
-                "win_rate":  round(r.wins / r.trades * 100, 1) if r.trades else 0,
-                "avg_pnl":   round(float(r.avg_pnl), 2) if r.avg_pnl else None,
+                "tier": r.tier,
+                "trades": r.trades,
+                "wins": r.wins,
+                "win_rate": round(r.wins / r.trades * 100, 1) if r.trades else 0,
+                "avg_pnl": round(float(r.avg_pnl), 2) if r.avg_pnl else None,
                 "total_pnl": round(float(r.total_pnl), 2) if r.total_pnl else None,
             }
             for r in rows

@@ -82,6 +82,7 @@ class TicketLegOut(BaseModel):
 
 class TicketOut(BaseModel):
     """Internal representation — used by ticket_service.view()."""
+
     model_config = ConfigDict(frozen=True)
     id: str
     scope: str
@@ -106,6 +107,7 @@ class TicketOut(BaseModel):
 
 class TicketResponse(BaseModel):
     """API-facing model matching the OpenAPI Ticket contract."""
+
     model_config = ConfigDict(frozen=True, populate_by_name=True)
 
     # Identity
@@ -147,10 +149,10 @@ class TicketResponse(BaseModel):
     @classmethod
     def from_ticket(
         cls,
-        t: "TicketOut",
+        t: TicketOut,
         *,
         account_id: str | None = None,
-    ) -> "TicketResponse":
+    ) -> TicketResponse:
         risk_per_share = t.bound_price - t.stop_price
         return cls(
             ticketId=t.id,
@@ -180,6 +182,7 @@ class TicketResponse(BaseModel):
 
 class PrepareTicketIn(BaseModel):
     """Request body for POST /trading/watchlist/{id}/tickets."""
+
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     account_id: str = Field(alias="accountId")
@@ -208,7 +211,9 @@ class RevisionIn(BaseModel):
 
 class AuthorizeIn(RevisionIn):
     # Sandbox profile only; never treat this signature as live authorization.
-    grant_kind: Literal["TEST_SIGNATURE", "LIVE_SIGNATURE","PAPER_SIGNATURE"] = Field(alias="grantKind")
+    grant_kind: Literal["TEST_SIGNATURE", "LIVE_SIGNATURE", "PAPER_SIGNATURE"] = Field(
+        alias="grantKind"
+    )
     manifest_digest: str = Field(alias="manifestDigest", pattern=r"^[0-9a-f]{64}$")
     enrolled_key_id: str = Field(alias="enrolledKeyId", min_length=1, max_length=128)
     signature_hex: str = Field(alias="signatureHex", pattern=r"^[0-9a-fA-F]{128}$")

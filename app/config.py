@@ -97,9 +97,11 @@ class Settings(BaseSettings):
     MOMENTUM_SWING_REFERENCE_STORE: str = ""
     PAPER_CLI_OWNER_VERIFIER: str = ""
     PAPER_CLI_UNTIL_DISABLED: bool = False
-    GRANT_FREE_PAPER: bool = False          # issue free_paper admin grant (bypasses cost statement requirement)
+    GRANT_FREE_PAPER: bool = (
+        False  # issue free_paper admin grant (bypasses cost statement requirement)
+    )
     PAPER_LATCH_AUTO_RECOVER: bool = False  # skip historical drawdown latch in paper mode
-    PAPER_AUTO_ACK_ALERTS: bool = False     # bypass unacknowledged CRITICAL alert gate in paper mode
+    PAPER_AUTO_ACK_ALERTS: bool = False  # bypass unacknowledged CRITICAL alert gate in paper mode
     MOMENTUM_EXCLUDED_ACCOUNT_ID: str = ""  # independently pinned legacy account
     MOMENTUM_UNDERWRITING_ORIGIN: str = ""  # trusted read-only HTTPS reference publisher
     MOMENTUM_UNDERWRITING_CA_FILE: str = ""  # optional CA pin for private reference origin only
@@ -124,29 +126,35 @@ class Settings(BaseSettings):
 
     # --- ALT-ORB-01 Paper authorization (§17) — env is the standing authorization source ---
     # Only deployment administrators can set these; no user API or strategy agent grants itself authority.
-    ALTOGUARDA_PAPER_AUTONOMOUS_APPROVED: bool = False  # true = owner-authorized simulated Paper writes
-    ALTOGUARDA_PAPER_ACCOUNT_ID: str = ""               # verified existing Alpaca Paper account ID
-    ALTOGUARDA_PAPER_STRATEGY: str = ""                 # active strategy version e.g. "ALT-ORB-01"
-    ALTOGUARDA_PAPER_MAX_ALLOCATED_CAPITAL_USD: str = "ACCOUNT_EQUITY"  # ceiling or "ACCOUNT_EQUITY"
-    ALTOGUARDA_ORB_MAX_DAILY_LOSS_USD: str = "NONE"  # "NONE" = unlimited; "500" = stop after $500 loss
+    ALTOGUARDA_PAPER_AUTONOMOUS_APPROVED: bool = (
+        False  # true = owner-authorized simulated Paper writes
+    )
+    ALTOGUARDA_PAPER_ACCOUNT_ID: str = ""  # verified existing Alpaca Paper account ID
+    ALTOGUARDA_PAPER_STRATEGY: str = ""  # active strategy version e.g. "ALT-ORB-01"
+    ALTOGUARDA_PAPER_MAX_ALLOCATED_CAPITAL_USD: str = (
+        "ACCOUNT_EQUITY"  # ceiling or "ACCOUNT_EQUITY"
+    )
+    ALTOGUARDA_ORB_MAX_DAILY_LOSS_USD: str = (
+        "NONE"  # "NONE" = unlimited; "500" = stop after $500 loss
+    )
     ALTOGUARDA_PAPER_MARKET_DATA_FEED: Literal["auto", "iex", "sip"] = "auto"
-    ALTOGUARDA_PAPER_SMOKE_TEST_ENABLED: bool = False   # operational smoke test; default false
-    ALTOGUARDA_LIVE_EXECUTION_ENABLED: bool = False     # never true from this release
-    ALTOGUARDA_LIVE_AUTONOMOUS_APPROVED: bool = False   # separate Live authorization (future)
+    ALTOGUARDA_PAPER_SMOKE_TEST_ENABLED: bool = False  # operational smoke test; default false
+    ALTOGUARDA_LIVE_EXECUTION_ENABLED: bool = False  # never true from this release
+    ALTOGUARDA_LIVE_AUTONOMOUS_APPROVED: bool = False  # separate Live authorization (future)
 
     # --- alt-agi intelligence consumer configuration ---
-    ALT_AGI_API_URL: str = ""             # e.g. http://alt-agi:8090; empty = disabled
-    ALT_AGI_API_TOKEN: str = ""           # bearer token for alt-agi API
+    ALT_AGI_API_URL: str = ""  # e.g. http://alt-agi:8090; empty = disabled
+    ALT_AGI_API_TOKEN: str = ""  # bearer token for alt-agi API
     ALT_AGI_PREMARKET_SCAN_ENABLED: bool = True  # fetch PREMARKET_SCAN for catalyst-first universe
     ALT_AGI_CONSUMER_MODE: str = "disabled"  # "disabled", "shadow", or "active_paper"
     ALT_AGI_REQUEST_TIMEOUT_SECONDS: float = 5.0
     ALT_AGI_CACHE_MAX_SECONDS: int = 300
-    ALT_AGI_GATE_THRESHOLD: float = 0.5  # top fraction approved; 0.0 = all pass (effectively disabled)
+    ALT_AGI_GATE_THRESHOLD: float = (
+        0.5  # top fraction approved; 0.0 = all pass (effectively disabled)
+    )
 
     # --- CONFIG.md parameters (exact fractions, do not alter units) ---
     AUTOPILOT_DRIFT_THRESHOLD_PCT: Decimal = Decimal("5.0")  # percentage points, not fraction
-
-
 
     @field_validator(
         "ALTOGUARDA_PAPER_AUTONOMOUS_APPROVED",
@@ -184,7 +192,9 @@ class Settings(BaseSettings):
         if self.BOT_MODE == BotMode.LIVE and self.TRADING_MODE != TradingMode.LIVE:
             raise ValueError("BOT_MODE=LIVE requires TRADING_MODE=LIVE")
         if self.ALTOGUARDA_LIVE_EXECUTION_ENABLED:
-            raise ValueError("ALTOGUARDA_LIVE_EXECUTION_ENABLED must remain false — not authorized in this release")
+            raise ValueError(
+                "ALTOGUARDA_LIVE_EXECUTION_ENABLED must remain false — not authorized in this release"
+            )
         return self
 
     @property

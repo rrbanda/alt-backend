@@ -10,12 +10,14 @@ from decimal import ROUND_DOWN, Decimal, localcontext
 from typing import NamedTuple
 
 # ── Strategy constants (ALT_ADAPTATION unless noted) ────────────────────────
-RISK_PER_TRADE = Decimal("0.0025")      # 0.25% of equity per trade
-MAX_PORTFOLIO_RISK = Decimal("0.02")    # 2.0% max aggregate planned stop-risk
-MAX_SYMBOL_NOTIONAL = Decimal("0.10")   # 10% of equity per symbol (reduced from 20% — intraday concentration limit)
-LIQUIDITY_CAP_PCT = Decimal("0.01")     # 1% of OR 5-min share volume
+RISK_PER_TRADE = Decimal("0.0025")  # 0.25% of equity per trade
+MAX_PORTFOLIO_RISK = Decimal("0.02")  # 2.0% max aggregate planned stop-risk
+MAX_SYMBOL_NOTIONAL = Decimal(
+    "0.10"
+)  # 10% of equity per symbol (reduced from 20% — intraday concentration limit)
+LIQUIDITY_CAP_PCT = Decimal("0.01")  # 1% of OR 5-min share volume
 COST_RESERVE_PER_SHARE = Decimal("0.01")  # conservative slippage/cost reserve
-FIXED_ENTRY_COST = Decimal("0.00")      # Alpaca paper: zero commission
+FIXED_ENTRY_COST = Decimal("0.00")  # Alpaca paper: zero commission
 
 
 class AllocationResult(NamedTuple):
@@ -33,7 +35,10 @@ class AllocationResult(NamedTuple):
 
 # ── Individual constraint functions ─────────────────────────────────────────
 
-def effective_equity(actual_equity: Decimal, capital_ceiling: str | Decimal | None = "ACCOUNT_EQUITY") -> Decimal:
+
+def effective_equity(
+    actual_equity: Decimal, capital_ceiling: str | Decimal | None = "ACCOUNT_EQUITY"
+) -> Decimal:
     """Return the equity to size against: min(actual, ceiling) or actual if ceiling is ACCOUNT_EQUITY."""
     with localcontext() as ctx:
         ctx.prec = 60
@@ -139,6 +144,7 @@ def q_liquidity(or_volume: int) -> int:
 
 # ── Top-level allocation ─────────────────────────────────────────────────────
 
+
 def allocate(
     *,
     equity: Decimal,
@@ -178,7 +184,11 @@ def allocate(
 
         # Apply multiplier only to per-trade budget; all other constraints are unchanged
         _mult = Decimal(risk_budget_multiplier)
-        qt = int((RISK_PER_TRADE * _mult * eff_eq / rshare).to_integral_value(rounding=ROUND_DOWN)) if _mult > 0 else 0
+        qt = (
+            int((RISK_PER_TRADE * _mult * eff_eq / rshare).to_integral_value(rounding=ROUND_DOWN))
+            if _mult > 0
+            else 0
+        )
         qp = q_portfolio(eff_eq, Decimal(open_risk_usd), rshare)
         qc = q_cash(Decimal(cash_free), Decimal(worst_entry_price))
         qs = q_symbol(eff_eq, Decimal(symbol_used_usd), Decimal(worst_entry_price))
@@ -238,9 +248,13 @@ if __name__ == "__main__":
 
     # 1. Normal case — q_symbol is binding at $25k equity, $50 entry
     r = allocate(
-        equity=D("25000"), cash_free=D("25000"), open_risk_usd=D("0"),
-        symbol_used_usd=D("0"), gross_used_usd=D("0"),
-        worst_entry_price=D("50.00"), stop_price=D("49.50"),
+        equity=D("25000"),
+        cash_free=D("25000"),
+        open_risk_usd=D("0"),
+        symbol_used_usd=D("0"),
+        gross_used_usd=D("0"),
+        worst_entry_price=D("50.00"),
+        stop_price=D("49.50"),
         or_volume=1_000_000,
     )
     # rshare = 50.00 - 49.50 + 0.01 = 0.51
@@ -252,9 +266,13 @@ if __name__ == "__main__":
 
     # 2. Portfolio risk exhausted — open_risk already at 2% of equity
     r2 = allocate(
-        equity=D("25000"), cash_free=D("25000"), open_risk_usd=D("500"),
-        symbol_used_usd=D("0"), gross_used_usd=D("0"),
-        worst_entry_price=D("50.00"), stop_price=D("49.50"),
+        equity=D("25000"),
+        cash_free=D("25000"),
+        open_risk_usd=D("500"),
+        symbol_used_usd=D("0"),
+        gross_used_usd=D("0"),
+        worst_entry_price=D("50.00"),
+        stop_price=D("49.50"),
         or_volume=1_000_000,
     )
     # q_portfolio = floor(max(0, 0.02*25000 - 500) / 0.51) = floor(0 / 0.51) = 0
@@ -263,9 +281,13 @@ if __name__ == "__main__":
 
     # 3. Cash exactly 0
     r3 = allocate(
-        equity=D("25000"), cash_free=D("0"), open_risk_usd=D("0"),
-        symbol_used_usd=D("0"), gross_used_usd=D("0"),
-        worst_entry_price=D("50.00"), stop_price=D("49.50"),
+        equity=D("25000"),
+        cash_free=D("0"),
+        open_risk_usd=D("0"),
+        symbol_used_usd=D("0"),
+        gross_used_usd=D("0"),
+        worst_entry_price=D("50.00"),
+        stop_price=D("49.50"),
         or_volume=1_000_000,
     )
     check("zero_cash/quantity", r3.quantity, 0)
@@ -273,10 +295,13 @@ if __name__ == "__main__":
 
     # 4. Symbol at 20% limit — already holds 20% of equity in this symbol
     r4 = allocate(
-        equity=D("25000"), cash_free=D("25000"), open_risk_usd=D("0"),
+        equity=D("25000"),
+        cash_free=D("25000"),
+        open_risk_usd=D("0"),
         symbol_used_usd=D("5000"),  # 20% of 25000
         gross_used_usd=D("0"),
-        worst_entry_price=D("50.00"), stop_price=D("49.50"),
+        worst_entry_price=D("50.00"),
+        stop_price=D("49.50"),
         or_volume=1_000_000,
     )
     check("symbol_at_cap/quantity", r4.quantity, 0)
@@ -284,9 +309,13 @@ if __name__ == "__main__":
 
     # 5. Liquidity cap binding — tiny OR volume
     r5 = allocate(
-        equity=D("100000"), cash_free=D("100000"), open_risk_usd=D("0"),
-        symbol_used_usd=D("0"), gross_used_usd=D("0"),
-        worst_entry_price=D("10.00"), stop_price=D("9.50"),
+        equity=D("100000"),
+        cash_free=D("100000"),
+        open_risk_usd=D("0"),
+        symbol_used_usd=D("0"),
+        gross_used_usd=D("0"),
+        worst_entry_price=D("10.00"),
+        stop_price=D("9.50"),
         or_volume=200,  # q_liquidity = floor(0.01 * 200) = 2
     )
     check("liquidity_binding/quantity", r5.quantity, 2)
@@ -294,19 +323,28 @@ if __name__ == "__main__":
 
     # 6. Broker max binding
     r6 = allocate(
-        equity=D("100000"), cash_free=D("100000"), open_risk_usd=D("0"),
-        symbol_used_usd=D("0"), gross_used_usd=D("0"),
-        worst_entry_price=D("10.00"), stop_price=D("9.00"),
-        or_volume=1_000_000, broker_max=5,
+        equity=D("100000"),
+        cash_free=D("100000"),
+        open_risk_usd=D("0"),
+        symbol_used_usd=D("0"),
+        gross_used_usd=D("0"),
+        worst_entry_price=D("10.00"),
+        stop_price=D("9.00"),
+        or_volume=1_000_000,
+        broker_max=5,
     )
     check("broker_max/quantity", r6.quantity, 5)
     check("broker_max/binding", r6.binding_constraint, "q_broker")
 
     # 7. $10k equity
     r7 = allocate(
-        equity=D("10000"), cash_free=D("10000"), open_risk_usd=D("0"),
-        symbol_used_usd=D("0"), gross_used_usd=D("0"),
-        worst_entry_price=D("20.00"), stop_price=D("19.00"),
+        equity=D("10000"),
+        cash_free=D("10000"),
+        open_risk_usd=D("0"),
+        symbol_used_usd=D("0"),
+        gross_used_usd=D("0"),
+        worst_entry_price=D("20.00"),
+        stop_price=D("19.00"),
         or_volume=500_000,
     )
     # rshare = 20 - 19 + 0.01 = 1.01
@@ -316,9 +354,13 @@ if __name__ == "__main__":
 
     # 8. $250k equity — gross notional binding when stock is expensive
     r8 = allocate(
-        equity=D("250000"), cash_free=D("250000"), open_risk_usd=D("0"),
-        symbol_used_usd=D("0"), gross_used_usd=D("240000"),
-        worst_entry_price=D("100.00"), stop_price=D("95.00"),
+        equity=D("250000"),
+        cash_free=D("250000"),
+        open_risk_usd=D("0"),
+        symbol_used_usd=D("0"),
+        gross_used_usd=D("240000"),
+        worst_entry_price=D("100.00"),
+        stop_price=D("95.00"),
         or_volume=1_000_000,
     )
     # q_gross = floor((250000 - 240000) / 100) = floor(100) = 100

@@ -21,9 +21,9 @@ from app.research import alt_mom as m
 from app.research.decisions import digest
 from app.services import bracket_certification as cert
 from app.services import strategy_catalog as catalog
-from app.services.strategy_catalog import EXECUTION_GATE_MODES
 from app.services.momentum_incident import latch
 from app.services.momentum_lifecycle import next_step
+from app.services.strategy_catalog import EXECUTION_GATE_MODES
 from app.services.ticket_service import locked_gate
 
 # Independent release of both the research study and actual native order procedure.
@@ -141,12 +141,8 @@ async def cycle(
 
             gen = updates.generation
             book = await transport.sample(p, claims, now)
-            if (
-                standing
-                or (
-                    transport is broker
-                    and p["groupMode"] in (cert.BRACKETS | _registered_brackets)
-                )
+            if standing or (
+                transport is broker and p["groupMode"] in (cert.BRACKETS | _registered_brackets)
             ):
                 if (
                     gen != updates.generation
@@ -163,9 +159,11 @@ async def cycle(
                     book["earningsDue"] = earnings_due(p["symbol"], now, entry=not claims)
                 except ValueError:
                     book["earningsUnknown"] = True
-            _lifecycle = catalog.execution_registry().get(
-                p.get("version"), {}
-            ).get("lifecycle_fn", next_step)
+            _lifecycle = (
+                catalog.execution_registry()
+                .get(p.get("version"), {})
+                .get("lifecycle_fn", next_step)
+            )
             return _lifecycle(p, book, claims, clock()), book
 
         (state, cmd), book = await inspect(seen)
@@ -414,9 +412,12 @@ async def cycle(
                 )
             ):
                 raise ValueError("PILOT_FRESH_HANDOFF_BOOK_REQUIRED")
-            if catalog.execution_registry().get(p.get("version"), {}).get(
-                "lifecycle_fn", next_step
-            )(p, fresh, seen, clock())[1] != cmd:
+            if (
+                catalog.execution_registry()
+                .get(p.get("version"), {})
+                .get("lifecycle_fn", next_step)(p, fresh, seen, clock())[1]
+                != cmd
+            ):
                 raise ValueError("MOM_WINDOW_ENDED")
             if "streamGeneration" in fresh:
                 from app.brokers.momentum_updates import updates

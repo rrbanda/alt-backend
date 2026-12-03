@@ -520,6 +520,7 @@ async def capture(
         if any(l["classification"] == "MANAGED_UNPROTECTED" for l in lines):
             problems.append("MANAGED_PROTECTION_UNCONFIRMED")
         from app.services.equity_candidate import reviewed_pages
+
         reviewed, ref = reviewed_pages(scope, desk, native, clock(), pages, rows)
         marks = loss_marks(reviewed, flows, money(obs["account"]["equity"]))
         if ref:

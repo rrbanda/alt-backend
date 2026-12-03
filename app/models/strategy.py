@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 
 from sqlalchemy import (
     JSON,
@@ -39,7 +39,7 @@ class Strategy(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
-        default=lambda: datetime.now(timezone.utc),
+        default=lambda: datetime.now(UTC),
     )
 
 
@@ -66,7 +66,10 @@ class ScanRun(Base):
 class Signal(Base):
     __tablename__ = "signals"
     __table_args__ = (
-        CheckConstraint("sue IS NOT NULL OR session_window='ORB_RANGE_STOP_15M_V1'",name="ck_sue_except_day_breakout"),
+        CheckConstraint(
+            "sue IS NOT NULL OR session_window='ORB_RANGE_STOP_15M_V1'",
+            name="ck_sue_except_day_breakout",
+        ),
         CheckConstraint(
             "eligibility_status IN ('ELIGIBLE','INELIGIBLE','ENTRY_GAP_EXCEEDED',"
             "'DATA_UNAVAILABLE','INSUFFICIENT_HISTORY','PRE_ANNOUNCEMENT')",
@@ -80,7 +83,9 @@ class Signal(Base):
     )
     instrument_id: Mapped[str] = mapped_column(String(128), nullable=False)
     display_ticker: Mapped[str] = mapped_column(String(32), nullable=False)
-    sue: Mapped[object | None] = mapped_column(_NUMERIC, nullable=True)  # std devs; not applicable to DAY ORB
+    sue: Mapped[object | None] = mapped_column(
+        _NUMERIC, nullable=True
+    )  # std devs; not applicable to DAY ORB
     entry_reference_price: Mapped[object] = mapped_column(
         _NUMERIC, nullable=False
     )  # unit: USD/share
@@ -128,7 +133,7 @@ class ActivationRun(Base):
     )
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     activation_id: Mapped[str] = mapped_column(ForeignKey("strategy_activations.id"), index=True)
-    version:Mapped[str]=mapped_column(String(128))
+    version: Mapped[str] = mapped_column(String(128))
     revision: Mapped[int] = mapped_column()
     session: Mapped[date] = mapped_column(Date)
     observed: Mapped[datetime] = mapped_column(DateTime(timezone=True))

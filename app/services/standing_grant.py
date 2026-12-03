@@ -17,9 +17,10 @@ from app.research.decisions import digest
 from app.services import dated_trial as dated
 from app.services import free_paper
 from app.services.audit import append_audit_event
+from app.services.session_scan import MOMENTUM as _STRATEGY_VERSION
 from app.services.standing_paper_window import entry_blockers
 from app.services.validation_gate import ACK, LIMITS, owner
-from app.services.session_scan import MOMENTUM as _STRATEGY_VERSION
+
 
 async def _trading_approved(db, scope: str) -> bool:
     """Read the API-controlled trading approval gate. Absent row = approved (default).
@@ -28,7 +29,8 @@ async def _trading_approved(db, scope: str) -> bool:
     is skipped so the grant authorization chain is not broken for callers that don't
     participate in the trading approval flow.
     """
-    from sqlalchemy.exc import ProgrammingError, OperationalError
+    from sqlalchemy.exc import OperationalError, ProgrammingError
+
     try:
         row = await db.scalar(
             select(TradingApproval.approved).where(TradingApproval.scope == scope)
@@ -375,7 +377,8 @@ async def active(db, scope, desk, native, now, *, for_entry=True, grant_id=None)
             signed_pilot=isolated,
             revoked=row["disabled_at"] is not None,
             trading_approved=await _trading_approved(db, scope),
-            incident_clear=s.PAPER_AUTO_ACK_ALERTS or not await db.scalar(
+            incident_clear=s.PAPER_AUTO_ACK_ALERTS
+            or not await db.scalar(
                 text("""select exists(select 1 from alerts
               where scope=:s and severity='CRITICAL'
               and (acknowledged_at is null or created_at>=:issued)

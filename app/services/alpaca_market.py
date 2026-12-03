@@ -72,7 +72,11 @@ async def quote(identifier):
                 observedAt=at,
                 source="ALPACA",
                 entitlement=feed.upper(),
-                coverage="PARTIAL" if not valid else "STALE" if not 0 <= age <= settings.DISPLAY_QUOTE_MAX_AGE_SECONDS else "COMPLETE",
+                coverage="PARTIAL"
+                if not valid
+                else "STALE"
+                if not 0 <= age <= settings.DISPLAY_QUOTE_MAX_AGE_SECONDS
+                else "COMPLETE",
             )
         ],
         nextCursor=None,

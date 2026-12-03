@@ -12,9 +12,7 @@ _NUMERIC = Numeric(38, 18)
 
 class Mandate(Base):
     __tablename__ = "mandates"
-    __table_args__ = (
-        UniqueConstraint("scope", "revision", name="uq_mandate_scope_revision"),
-    )
+    __table_args__ = (UniqueConstraint("scope", "revision", name="uq_mandate_scope_revision"),)
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     scope: Mapped[str] = mapped_column(String(256), nullable=False, index=True)

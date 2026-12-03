@@ -2,10 +2,11 @@
 
 No command routers, worker startup or desk credentials.
 """
+
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 
-from app.routers import paper_backend, intelligence_export
+from app.routers import intelligence_export, paper_backend
 
 app = FastAPI(title="ALT Paper reads + Intelligence Export", version="0.28.0")
 app.include_router(paper_backend.router, prefix="/api/v1")

@@ -212,6 +212,7 @@ async def replay(
         and (old_parent is not None or prior_lot and D(prior_lot["owned"]) > 0)
     ):
         from sqlalchemy.dialects.postgresql import insert
+
         from app.models.alert import Alert
 
         result["blockers"].append("ORIGINAL_PROTECTION_UNVERIFIED")

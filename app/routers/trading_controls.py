@@ -126,9 +126,7 @@ async def enable_trading(user: Owner, db: DB) -> dict:
             set_={"approved": True, "updated_at": now, "updated_by": user.id},
         )
     )
-    await append_audit_event(
-        db, scope=user.scope, actor=user.id, event_type="TRADING_ENABLED"
-    )
+    await append_audit_event(db, scope=user.scope, actor=user.id, event_type="TRADING_ENABLED")
     return await _status(db, user.scope)
 
 
@@ -148,7 +146,5 @@ async def disable_trading(user: Owner, db: DB) -> dict:
             set_={"approved": False, "updated_at": now, "updated_by": user.id},
         )
     )
-    await append_audit_event(
-        db, scope=user.scope, actor=user.id, event_type="TRADING_DISABLED"
-    )
+    await append_audit_event(db, scope=user.scope, actor=user.id, event_type="TRADING_DISABLED")
     return await _status(db, user.scope)

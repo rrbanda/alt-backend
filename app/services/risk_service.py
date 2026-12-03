@@ -13,14 +13,7 @@ Lock even when capacity is currently unused.
 
 from __future__ import annotations
 
-import math
 from decimal import Decimal
-
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
-
-from app.models.gate import TradingGate
-from app.models.risk import Reservation, RiskSnapshot
 
 
 def size_position(
@@ -46,7 +39,7 @@ def size_position(
 
 def check_sector_capacity(
     household_equity_usd: Decimal,
-    sector_cap_pct: Decimal,       # e.g. Decimal("0.25") for 25%
+    sector_cap_pct: Decimal,  # e.g. Decimal("0.25") for 25%
     existing_sector_usd: Decimal,
     pending_reserves_usd: Decimal,  # counted once (T2)
     bound_price: Decimal,

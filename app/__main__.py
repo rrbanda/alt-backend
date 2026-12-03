@@ -1,4 +1,5 @@
 """Native and container entry point: python -m app."""
+
 import uvicorn
 
 from app.config import settings
@@ -11,7 +12,7 @@ def main() -> None:
         port=settings.API_PORT,
         workers=settings.API_WORKERS,
         log_level=settings.API_LOG_LEVEL,
-        access_log=True,   # log every HTTP request with method, path, status, timing
+        access_log=True,  # log every HTTP request with method, path, status, timing
     )
 
 

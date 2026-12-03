@@ -350,6 +350,7 @@ async def _resolve(
         prior = None
     if store:
         from pathlib import Path
+
         from app.services.reference_publisher import lookup
 
         try:

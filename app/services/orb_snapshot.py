@@ -8,18 +8,20 @@ Snapshot ID input: session_id, frozen_at (from orb_sessions.frozen_at committed)
                    config_digest (from orb_sessions.config_digest)
 Content digest input: complete candidate data from orb_opening_ranges
 """
+
 from __future__ import annotations
+
 import hashlib
 import json
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 
 def _utc_iso(dt: datetime) -> str:
     """Normalize any datetime to UTC ISO 8601."""
     if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc).isoformat()
+        dt = dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC).isoformat()
 
 
 def candidate_snap_id(session_id: str, frozen_at: datetime, config_digest: str) -> str:
@@ -34,7 +36,9 @@ def candidate_snap_id(session_id: str, frozen_at: datetime, config_digest: str) 
     return hashlib.sha256(payload.encode()).hexdigest()
 
 
-def candidate_content_digest(candidates: list[dict[str, Any]], session_id: str, config_digest: str) -> str:
+def candidate_content_digest(
+    candidates: list[dict[str, Any]], session_id: str, config_digest: str
+) -> str:
     """Canonical content digest covering complete candidate payload."""
     canonical = sorted(
         [

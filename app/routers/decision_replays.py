@@ -7,8 +7,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.auth import User, require_auth
 from app.config import settings
 from app.database import get_db
-from app.models.replay import DecisionReplay
 from app.models.activity import ActivityEvent
+from app.models.replay import DecisionReplay
 from app.research.decisions import Household, evaluate
 from app.schemas.replays import ReplayDecision, ReplayExplanation, ReplayStored, ReplayVerification
 from app.services.desk_commands import IntentKey, run_command
@@ -16,7 +16,9 @@ from app.services.desk_commands import IntentKey, run_command
 router = APIRouter(prefix="/research/decision-replays", tags=["Research replay"])
 
 
-@router.post("", status_code=201, operation_id="evaluateResearchDecision", response_model=ReplayDecision)
+@router.post(
+    "", status_code=201, operation_id="evaluateResearchDecision", response_model=ReplayDecision
+)
 async def create(
     body: Household,
     key: IntentKey,
@@ -36,8 +38,15 @@ async def create(
             verdict=verdict,
         )
         db.add(record)
-        db.add(ActivityEvent(id=str(uuid4()),scope=user.scope,event_type="RESEARCH_REPLAY",
-                             reference_id=record.id,description=f"Research replay: {verdict['result']['outcome']}."))
+        db.add(
+            ActivityEvent(
+                id=str(uuid4()),
+                scope=user.scope,
+                event_type="RESEARCH_REPLAY",
+                reference_id=record.id,
+                description=f"Research replay: {verdict['result']['outcome']}.",
+            )
+        )
         return {"decisionId": record.id, **verdict}
 
     return await run_command(db, user, "evaluateResearchDecision", "", key, packet, persist)
@@ -60,20 +69,28 @@ async def retrieve(
     return dict(decisionId=row.id, packet=row.packet, **row.verdict)
 
 
-@router.get("/{decision_id}/verification", operation_id="verifyResearchDecision", response_model=ReplayVerification)
+@router.get(
+    "/{decision_id}/verification",
+    operation_id="verifyResearchDecision",
+    response_model=ReplayVerification,
+)
 async def verify(
     decision_id: str, user: User = Depends(require_auth), db: AsyncSession = Depends(get_db)
 ):
     stored = await retrieve(decision_id, user, db)
     raw = stored.pop("packet")
     if raw.get("kind") != "HOUSEHOLD":
-        raise HTTPException(410, {"error":"TRADING_REPLAY_RETIRED"})
+        raise HTTPException(410, {"error": "TRADING_REPLAY_RETIRED"})
     packet = Household.model_validate(raw)
     stored.pop("decisionId")
     return dict(decisionId=decision_id, matches=evaluate(packet) == stored)
 
 
-@router.get("/{decision_id}/explanation", operation_id="explainResearchDecision", response_model=ReplayExplanation)
+@router.get(
+    "/{decision_id}/explanation",
+    operation_id="explainResearchDecision",
+    response_model=ReplayExplanation,
+)
 async def explain(
     decision_id: str, user: User = Depends(require_auth), db: AsyncSession = Depends(get_db)
 ):

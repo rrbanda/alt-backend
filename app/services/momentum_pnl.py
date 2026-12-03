@@ -21,8 +21,9 @@ async def overrun(db, scope, desk, position, reserve, actual, source):
     """New standing entries check unacknowledged critical alerts. Never cancel exits."""
     if actual is None or not source or Decimal(actual) <= Decimal(reserve):
         return
-    from app.models.alert import Alert
     from sqlalchemy.dialects.postgresql import insert
+
+    from app.models.alert import Alert
 
     key = digest(["PAPER_FEE_RESERVE_EXCEEDED", scope, desk, position, str(actual), source])
     await db.execute(

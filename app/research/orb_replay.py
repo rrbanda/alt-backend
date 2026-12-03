@@ -14,15 +14,17 @@ import logging
 import sys
 from collections import defaultdict
 from dataclasses import dataclass, field
-from datetime import UTC, date, datetime, timedelta
-from decimal import ROUND_DOWN, Decimal, localcontext
+from datetime import date, datetime, timedelta
+from decimal import Decimal, localcontext
 from typing import Any
 from zoneinfo import ZoneInfo
 
 import httpx
 
 from app.research import alt_orb
-from app.research.alt_orb import entry_limit_price, rvol, rank_candidates, stop_reference_price, tick_round_down
+from app.research.alt_orb import (
+    tick_round_down,
+)
 from app.research.orb_portfolio import (
     COST_RESERVE_PER_SHARE,
     AllocationResult,
@@ -39,6 +41,7 @@ _ALPACA_DATA_BASE = "https://data.alpaca.markets/v2"
 
 # ── Data structures ──────────────────────────────────────────────────────────
 
+
 @dataclass
 class SimPosition:
     symbol: str
@@ -49,9 +52,9 @@ class SimPosition:
     entry_time: datetime
     exit_price: Decimal | None = None
     exit_time: datetime | None = None
-    exit_reason: str | None = None   # STOP | EOD | OPEN_AT_CLOSE | INSUFFICIENT_DATA
+    exit_reason: str | None = None  # STOP | EOD | OPEN_AT_CLOSE | INSUFFICIENT_DATA
     pnl_gross: Decimal | None = None
-    pnl_net: Decimal | None = None   # after cost estimates
+    pnl_net: Decimal | None = None  # after cost estimates
 
 
 @dataclass
@@ -73,6 +76,7 @@ class DayResult:
 
 
 # ── Alpaca REST helpers ───────────────────────────────────────────────────────
+
 
 def _auth_headers(api_key: str, api_secret: str) -> dict[str, str]:
     return {"APCA-API-KEY-ID": api_key, "APCA-API-SECRET-KEY": api_secret}
@@ -106,7 +110,9 @@ async def fetch_minute_bars(
             resp = await client.get(url, params=params, headers=_auth_headers(api_key, api_secret))
             if resp.status_code == 429:
                 await asyncio.sleep(1)
-                resp = await client.get(url, params=params, headers=_auth_headers(api_key, api_secret))
+                resp = await client.get(
+                    url, params=params, headers=_auth_headers(api_key, api_secret)
+                )
             if resp.status_code == 404:
                 return []
             resp.raise_for_status()
@@ -142,7 +148,9 @@ async def fetch_daily_bars(
             resp = await client.get(url, params=params, headers=_auth_headers(api_key, api_secret))
             if resp.status_code == 429:
                 await asyncio.sleep(1)
-                resp = await client.get(url, params=params, headers=_auth_headers(api_key, api_secret))
+                resp = await client.get(
+                    url, params=params, headers=_auth_headers(api_key, api_secret)
+                )
             if resp.status_code == 404:
                 return []
             resp.raise_for_status()
@@ -156,6 +164,7 @@ async def fetch_daily_bars(
 
 
 # ── Signal helpers ────────────────────────────────────────────────────────────
+
 
 def _bar_et_time(bar: dict) -> datetime:
     """Parse bar timestamp and return as ET-aware datetime."""
@@ -233,6 +242,7 @@ def _compute_atr14(daily_bars: list[dict]) -> Decimal | None:
 
 # ── Session simulation ────────────────────────────────────────────────────────
 
+
 def simulate_session_entries(
     candidates: list[dict],
     all_bars: dict[str, list[dict]],
@@ -249,9 +259,7 @@ def simulate_session_entries(
     Returns (new_positions, rejection_reasons, binding_constraints).
     """
     entry_cutoff = session_close - timedelta(minutes=30)
-    finalize_time_et = session_close.replace(
-        hour=9, minute=35, second=30, microsecond=0
-    )
+    finalize_time_et = session_close.replace(hour=9, minute=35, second=30, microsecond=0)
 
     # Shared state updated as positions are added
     open_risk_usd = sum(p.planned_risk_usd for p in open_positions)
@@ -321,7 +329,7 @@ def simulate_session_entries(
             continue
 
         next_open = Decimal(str(next_bar["o"]))
-        next_low  = Decimal(str(next_bar["l"]))
+        next_low = Decimal(str(next_bar["l"]))
 
         if next_open <= entry_limit:
             # Bar opened at or below limit — immediate fill at open
@@ -468,6 +476,7 @@ def simulate_exits(
 
 # ── Main replay loop ──────────────────────────────────────────────────────────
 
+
 async def replay_period(
     start_date: date,
     end_date: date,
@@ -502,7 +511,9 @@ async def replay_period(
     logger.info("Fetching daily bars for %d symbols…", len(symbols))
     daily_bars: dict[str, list[dict]] = {}
     for sym in symbols:
-        bars = await fetch_daily_bars(sym, daily_lookback_start, end_date, api_key, api_secret, feed)
+        bars = await fetch_daily_bars(
+            sym, daily_lookback_start, end_date, api_key, api_secret, feed
+        )
         daily_bars[sym] = bars
         await asyncio.sleep(0.05)  # basic rate-limit courtesy
 
@@ -512,18 +523,21 @@ async def replay_period(
         logger.info("Replaying session %s (equity=%.2f)", session_date, rolling_equity)
 
         # Session open/close in ET
-        session_open_et = datetime(session_date.year, session_date.month, session_date.day,
-                                   9, 30, 0, tzinfo=ET)
-        session_close_et = datetime(session_date.year, session_date.month, session_date.day,
-                                    16, 0, 0, tzinfo=ET)
+        session_open_et = datetime(
+            session_date.year, session_date.month, session_date.day, 9, 30, 0, tzinfo=ET
+        )
+        session_close_et = datetime(
+            session_date.year, session_date.month, session_date.day, 16, 0, 0, tzinfo=ET
+        )
 
         # --- Fetch intraday 1-min bars for this session ---
         intraday_start = session_open_et
         intraday_end = session_close_et
         intraday_bars: dict[str, list[dict]] = {}
         for sym in symbols:
-            bars = await fetch_minute_bars(sym, intraday_start, intraday_end,
-                                           api_key, api_secret, feed)
+            bars = await fetch_minute_bars(
+                sym, intraday_start, intraday_end, api_key, api_secret, feed
+            )
             intraday_bars[sym] = bars
             await asyncio.sleep(0.02)
 
@@ -534,8 +548,7 @@ async def replay_period(
 
         for sym in symbols:
             sym_daily = [
-                b for b in daily_bars.get(sym, [])
-                if date.fromisoformat(b["t"][:10]) < session_date
+                b for b in daily_bars.get(sym, []) if date.fromisoformat(b["t"][:10]) < session_date
             ]
             prior_daily[sym] = sym_daily
 
@@ -566,8 +579,9 @@ async def replay_period(
                 continue
 
             # ADV filter (approximate from daily bars)
-            adv = sum(Decimal(str(b["v"])) * Decimal(str(b["c"]))
-                      for b in sym_daily[-20:]) / Decimal("20")
+            adv = sum(
+                Decimal(str(b["v"])) * Decimal(str(b["c"])) for b in sym_daily[-20:]
+            ) / Decimal("20")
             if adv < Decimal("20000000"):
                 continue
 
@@ -582,29 +596,33 @@ async def replay_period(
             if rvol_val is None:
                 continue
 
-            candidates.append({
-                "symbol": sym,
-                "asset_id": sym,  # simplified; production uses actual asset ID
-                "rvol": rvol_val,
-                "or_snapshot": or_snap,
-                "atr14": atr14_val,
-                "prior_close": prior_close,
-            })
+            candidates.append(
+                {
+                    "symbol": sym,
+                    "asset_id": sym,  # simplified; production uses actual asset ID
+                    "rvol": rvol_val,
+                    "or_snapshot": or_snap,
+                    "atr14": atr14_val,
+                    "prior_close": prior_close,
+                }
+            )
 
         # Rank by RVOL, take top 20
         ranked = alt_orb.rank_candidates(candidates)
         candidate_count = len(ranked)
 
         if not ranked:
-            results.append(DayResult(
-                session=session_date,
-                universe_count=universe_count,
-                candidate_count=0,
-                signals_fired=0,
-                entries_accepted=0,
-                entries_rejected=0,
-                coverage_note="NO_CANDIDATES",
-            ))
+            results.append(
+                DayResult(
+                    session=session_date,
+                    universe_count=universe_count,
+                    candidate_count=0,
+                    signals_fired=0,
+                    entries_accepted=0,
+                    entries_rejected=0,
+                    coverage_note="NO_CANDIDATES",
+                )
+            )
             continue
 
         # Simulate entries then exits in two passes.
@@ -634,24 +652,27 @@ async def replay_period(
         max_concurrent = entries_accepted
         cap_used_pct = (
             sum(p.entry_price * p.quantity for p in new_positions) / rolling_equity
-            if rolling_equity > 0 else Decimal("0")
+            if rolling_equity > 0
+            else Decimal("0")
         )
 
-        results.append(DayResult(
-            session=session_date,
-            universe_count=universe_count,
-            candidate_count=candidate_count,
-            signals_fired=signals_fired,
-            entries_accepted=entries_accepted,
-            entries_rejected=entries_rejected,
-            rejection_reasons=rejection_reasons,
-            positions=new_positions,
-            gross_pnl=gross_pnl,
-            net_pnl=net_pnl,
-            max_concurrent=max_concurrent,
-            capital_utilized_pct=cap_used_pct,
-            binding_constraints=binding_constraints,
-        ))
+        results.append(
+            DayResult(
+                session=session_date,
+                universe_count=universe_count,
+                candidate_count=candidate_count,
+                signals_fired=signals_fired,
+                entries_accepted=entries_accepted,
+                entries_rejected=entries_rejected,
+                rejection_reasons=rejection_reasons,
+                positions=new_positions,
+                gross_pnl=gross_pnl,
+                net_pnl=net_pnl,
+                max_concurrent=max_concurrent,
+                capital_utilized_pct=cap_used_pct,
+                binding_constraints=binding_constraints,
+            )
+        )
 
         # Roll equity forward
         rolling_equity = rolling_equity + net_pnl
@@ -661,12 +682,13 @@ async def replay_period(
 
 # ── Reporting ─────────────────────────────────────────────────────────────────
 
+
 def print_summary(results: list[DayResult], initial_equity: Decimal) -> None:
     """Print strategy performance summary. Always prefixed with RESULTS_LABEL."""
     print(f"\nLABEL: {RESULTS_LABEL} — not actual broker fills")
-    print(f"WARNING: Bar-modeled fills use next-bar open as conservative fill proxy.")
-    print(f"         IEX volume baseline is approximated (3% of daily volume).")
-    print(f"         Results CANNOT establish Live qualification.\n")
+    print("WARNING: Bar-modeled fills use next-bar open as conservative fill proxy.")
+    print("         IEX volume baseline is approximated (3% of daily volume).")
+    print("         Results CANNOT establish Live qualification.\n")
 
     all_positions = [p for day in results for p in day.positions if p.pnl_net is not None]
     total_trades = len(all_positions)
@@ -677,13 +699,13 @@ def print_summary(results: list[DayResult], initial_equity: Decimal) -> None:
         return
 
     winners = [p for p in all_positions if (p.pnl_net or Decimal("0")) > 0]
-    losers  = [p for p in all_positions if (p.pnl_net or Decimal("0")) <= 0]
+    losers = [p for p in all_positions if (p.pnl_net or Decimal("0")) <= 0]
     win_rate = Decimal(len(winners)) / Decimal(total_trades) * 100
-    avg_win  = sum(p.pnl_net for p in winners) / len(winners) if winners else Decimal("0")
-    avg_loss = sum(p.pnl_net for p in losers)  / len(losers)  if losers  else Decimal("0")
+    avg_win = sum(p.pnl_net for p in winners) / len(winners) if winners else Decimal("0")
+    avg_loss = sum(p.pnl_net for p in losers) / len(losers) if losers else Decimal("0")
 
     gross_profit = sum(p.pnl_net for p in winners) if winners else Decimal("0")
-    gross_loss   = abs(sum(p.pnl_net for p in losers)) if losers else Decimal("0")
+    gross_loss = abs(sum(p.pnl_net for p in losers)) if losers else Decimal("0")
     profit_factor = gross_profit / gross_loss if gross_loss > 0 else Decimal("inf")
 
     # Expectancy in R
@@ -732,6 +754,7 @@ def print_summary(results: list[DayResult], initial_equity: Decimal) -> None:
 
 # ── CLI entrypoint ────────────────────────────────────────────────────────────
 
+
 async def main() -> None:
     """CLI entrypoint. Usage:
        python -m app.research.orb_replay START_DATE END_DATE API_KEY API_SECRET [EQUITY] [FEED]
@@ -745,17 +768,34 @@ async def main() -> None:
         sys.exit(1)
 
     start_date = date.fromisoformat(args[0])
-    end_date   = date.fromisoformat(args[1])
-    api_key    = args[2]
+    end_date = date.fromisoformat(args[1])
+    api_key = args[2]
     api_secret = args[3]
-    equity     = Decimal(args[4]) if len(args) > 4 else Decimal("25000")
-    feed       = args[5] if len(args) > 5 else "iex"
+    equity = Decimal(args[4]) if len(args) > 4 else Decimal("25000")
+    feed = args[5] if len(args) > 5 else "iex"
 
     # Small default symbol list for demonstration; replace with real universe
     symbols = [
-        "AAPL", "MSFT", "NVDA", "TSLA", "AMZN", "META", "GOOGL", "AMD",
-        "NFLX", "ORCL", "CRM", "SNOW", "SHOP", "UBER", "LYFT", "COIN",
-        "PLTR", "RBLX", "U", "DDOG",
+        "AAPL",
+        "MSFT",
+        "NVDA",
+        "TSLA",
+        "AMZN",
+        "META",
+        "GOOGL",
+        "AMD",
+        "NFLX",
+        "ORCL",
+        "CRM",
+        "SNOW",
+        "SHOP",
+        "UBER",
+        "LYFT",
+        "COIN",
+        "PLTR",
+        "RBLX",
+        "U",
+        "DDOG",
     ]
 
     print(f"LABEL: {RESULTS_LABEL}")

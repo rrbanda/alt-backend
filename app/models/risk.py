@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
-from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Numeric, String, Text, JSON
+from sqlalchemy import JSON, CheckConstraint, DateTime, ForeignKey, Numeric, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import Base
@@ -58,15 +58,18 @@ class Reservation(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
-        default=lambda: datetime.now(timezone.utc),
+        default=lambda: datetime.now(UTC),
     )
 
 
 class GrantCharge(Base):
     """Immutable gross spend; release of a reservation cannot recharge a grant."""
+
     __tablename__ = "strategy_grant_charges"
     ticket_id: Mapped[str] = mapped_column(ForeignKey("tickets.id"), primary_key=True)
-    event_key: Mapped[str] = mapped_column(String(64),nullable=False,unique=True)
-    activation_id: Mapped[str] = mapped_column(ForeignKey("strategy_activations.id"),nullable=False)
-    grant_digest: Mapped[str] = mapped_column(String(64),index=True)
-    charged_usd: Mapped[object] = mapped_column(_NUMERIC,nullable=False)
+    event_key: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    activation_id: Mapped[str] = mapped_column(
+        ForeignKey("strategy_activations.id"), nullable=False
+    )
+    grant_digest: Mapped[str] = mapped_column(String(64), index=True)
+    charged_usd: Mapped[object] = mapped_column(_NUMERIC, nullable=False)

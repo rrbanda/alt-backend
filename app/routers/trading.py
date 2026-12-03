@@ -8,11 +8,12 @@ from app.auth import User, require_auth
 from app.config import settings
 from app.database import get_db
 from app.models.strategy import DeskScan, ScanRun, Signal, Strategy
+from app.services import activations
+from app.services import ranked_opening as ranked
 from app.services import session_scan as scanner
-from app.services import activations, strategy_catalog as catalog
+from app.services import strategy_catalog as catalog
 from app.services.account_service import require_account
 from app.services.desk_commands import IntentKey, run_command
-from app.services import ranked_opening as ranked
 
 router = APIRouter(prefix="/trading", tags=["trading"])
 
@@ -21,8 +22,8 @@ router = APIRouter(prefix="/trading", tags=["trading"])
 async def read_ranked(
     account_id: str, user: User = Depends(require_auth), db: AsyncSession = Depends(get_db)
 ):
-    from app.models.ranked_opening import RankedOpening
     from app.models.momentum_worker import MomentumRunPosition as Pos
+    from app.models.ranked_opening import RankedOpening
 
     await require_account(db, account_id, user.scope)
     openings = (

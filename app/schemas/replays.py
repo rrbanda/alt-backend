@@ -1,4 +1,5 @@
 """AR-001/004/005/006: private evidence and the separate qualitative projection."""
+
 from typing import Annotated, Literal
 
 from pydantic import Field

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from sqlalchemy import JSON, Boolean, CheckConstraint, DateTime, ForeignKey, Numeric, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
@@ -12,6 +12,7 @@ _NUMERIC = Numeric(38, 18)
 
 class WealthDecision(Base):
     """Immutable, owner-scoped, nonbinding comparison from confirmed sources."""
+
     __tablename__ = "wealth_decisions"
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     scope: Mapped[str] = mapped_column(String(256))
@@ -38,8 +39,9 @@ class RebalancePlan(Base):
     config_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="DRAFT")
     created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), nullable=False,
-        default=lambda: datetime.now(timezone.utc),
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(UTC),
     )
     feasible: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     infeasibility_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -48,16 +50,12 @@ class RebalancePlan(Base):
 class RebalanceLeg(Base):
     __tablename__ = "rebalance_legs"
     __table_args__ = (
-        CheckConstraint(
-            "side IN ('BUY','SELL','EXCHANGE')", name="ck_leg_side"
-        ),
+        CheckConstraint("side IN ('BUY','SELL','EXCHANGE')", name="ck_leg_side"),
         CheckConstraint(
             "instruction_type IN ('ORDER','MANUAL_INSTRUCTION','EXCHANGE')",
             name="ck_leg_instruction_type",
         ),
-        CheckConstraint(
-            "tax_impact IN ('NONE','GAIN','LOSS','UNKNOWN')", name="ck_leg_tax_impact"
-        ),
+        CheckConstraint("tax_impact IN ('NONE','GAIN','LOSS','UNKNOWN')", name="ck_leg_tax_impact"),
     )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)

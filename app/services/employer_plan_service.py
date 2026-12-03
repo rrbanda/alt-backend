@@ -294,9 +294,13 @@ async def compare_plan_paths(
         terms = await session.get(ImportTerms, snapshot.id)
         if terms and not values:
             # Participant menu is context for a scenario, never an exchange permission.
-            menu = await session.scalar(select(SourceDocument.id).where(
-                SourceDocument.id == request.menuEvidenceRef, SourceDocument.kind == "MENU",
-                SourceDocument.account_id == plan.account_id))
+            menu = await session.scalar(
+                select(SourceDocument.id).where(
+                    SourceDocument.id == request.menuEvidenceRef,
+                    SourceDocument.kind == "MENU",
+                    SourceDocument.account_id == plan.account_id,
+                )
+            )
             if not menu:
                 raise EvidenceConflict("An account-scoped plan menu document is required.")
             for holding in terms.rows:
@@ -323,9 +327,16 @@ async def compare_plan_paths(
                 next_weight = (cumulative / total).quantize(Decimal("1e-18"))
                 projected[asset] = format(next_weight - last, "f")
                 last = next_weight
-            options.append(dict(option="KEEP", feasible=True, reasonCodes=["NO_CHANGE"],
-                                exchangeUsd="0", projectedWeights=projected,
-                                followUp="Keep existing holdings and elections."))
+            options.append(
+                dict(
+                    option="KEEP",
+                    feasible=True,
+                    reasonCodes=["NO_CHANGE"],
+                    exchangeUsd="0",
+                    projectedWeights=projected,
+                    followUp="Keep existing holdings and elections.",
+                )
+            )
     result = PlanComparisonOut(
         comparisonId=str(uuid4()),
         revision=1,

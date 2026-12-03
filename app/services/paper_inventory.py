@@ -1,4 +1,5 @@
-from datetime import datetime, timedelta, UTC
+from datetime import UTC, datetime, timedelta
+
 from app.brokers import alpaca_paper as paper
 
 

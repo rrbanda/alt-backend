@@ -100,7 +100,9 @@ def order_identity(rows):
     )
 
 
-def bounded(b, batch, quotes, book, now, *, charge_fees_to_risk=False, scan_fn=None, allocate_fn=None):
+def bounded(
+    b, batch, quotes, book, now, *, charge_fees_to_risk=False, scan_fn=None, allocate_fn=None
+):
     scan = (scan_fn or m.scan)(batch)
     if (
         scan["sourceDigest"] != b["source"]

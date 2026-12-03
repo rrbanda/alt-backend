@@ -12,16 +12,9 @@ from app.research import alt_mom as m
 from app.research.decisions import Frozen, digest
 from app.services import ticket_service as ts
 from app.services.momentum_archive import Archive
-from app.services.session_scan import MOMENTUM as VERSION
 
 PROFILE = "ALT_MOM_RANKED_OPENING_PAPER_V1"
 EXISTING_BRACKET = "ALT_MOM_EXISTING_ACCOUNT_BRACKET_V1"
-
-
-
-
-
-
 
 
 class Limits(Frozen):
@@ -52,8 +45,10 @@ def archive(day, *, complete=False):
         if len(raw) > 128 * 1024 * 1024:
             raise ValueError()
         a = Archive.model_validate_json(raw)
-        if a.batch.session != day or (complete and not a.universeComplete) or (
-            settings.ENVIRONMENT == "paper" and a.evidenceClass != "PROVIDER_ARCHIVE"
+        if (
+            a.batch.session != day
+            or (complete and not a.universeComplete)
+            or (settings.ENVIRONMENT == "paper" and a.evidenceClass != "PROVIDER_ARCHIVE")
         ):
             raise ValueError()
         return a.batch
@@ -66,8 +61,6 @@ def canonical(b):
     # Bodies created before this field existed fall back to PROFILE (same value
     # for ALT-MOM-01), so existing canonical bytes are unchanged.
     return rfc8785.dumps([b.get("opening_profile", PROFILE), b])
-
-
 
 
 def ranked_terms(scan, md, limits):

@@ -79,7 +79,9 @@ class AlpacaPaperOco:
 
     async def send(self, wire, account, prewrite):
         import httpx
-        from app.brokers import alpaca_paper as paper, postfill
+
+        from app.brokers import alpaca_paper as paper
+        from app.brokers import postfill
         from app.config import settings
 
         postfill.enabled()

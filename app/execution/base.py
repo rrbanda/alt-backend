@@ -3,13 +3,21 @@
 The strategy produces OrderIntents; the Executor processes them against a broker.
 Swap AlpacaExecutor for SimulatedExecutor for testing without changing strategy code.
 """
+
 from __future__ import annotations
+
 from datetime import date, datetime
-from typing import Optional, Callable, Awaitable
+from collections.abc import Awaitable, Callable
 
 from app.execution.intents import (
-    BuyIntent, StopIntent, ExitIntent, TargetIntent,
-    SubmittedOrder, OrderState, AccountState, SessionSchedule,
+    AccountState,
+    BuyIntent,
+    ExitIntent,
+    OrderState,
+    SessionSchedule,
+    StopIntent,
+    SubmittedOrder,
+    TargetIntent,
 )
 
 
@@ -25,7 +33,7 @@ class Executor:
         raise NotImplementedError
 
     # ── Calendar ───────────────────────────────────────────────────────────
-    async def get_session_schedule(self, session_date: date) -> Optional[SessionSchedule]:
+    async def get_session_schedule(self, session_date: date) -> SessionSchedule | None:
         """Return SessionSchedule for session_date, or None if market closed."""
         raise NotImplementedError
 
@@ -52,15 +60,15 @@ class Executor:
         raise NotImplementedError
 
     # ── State queries ───────────────────────────────────────────────────────
-    async def get_order_state(self, client_order_id: str) -> Optional[OrderState]:
+    async def get_order_state(self, client_order_id: str) -> OrderState | None:
         """Fetch current order state by client_order_id. Returns None if not found."""
         raise NotImplementedError
 
-    async def get_order_state_by_broker_id(self, broker_order_id: str) -> Optional[OrderState]:
+    async def get_order_state_by_broker_id(self, broker_order_id: str) -> OrderState | None:
         """Fetch current order state by broker order ID."""
         raise NotImplementedError
 
-    async def get_symbol_holding(self, symbol: str) -> Optional[int]:
+    async def get_symbol_holding(self, symbol: str) -> int | None:
         """Return broker position qty for symbol, or None if no position.
         Raises RuntimeError on HTTP errors (not 404)."""
         raise NotImplementedError
@@ -77,7 +85,7 @@ class Executor:
     async def subscribe_trade_updates(
         self,
         on_fill: Callable[[dict], Awaitable[None]],
-        on_terminal: Callable[[str, str, "Executor"], Awaitable[None]],
+        on_terminal: Callable[[str, str, Executor], Awaitable[None]],
     ) -> None:
         """Subscribe to broker trade-update stream.
         on_fill(event_dict): called on fill/partial_fill events
@@ -90,7 +98,7 @@ class Executor:
         raise NotImplementedError
 
     # ── Lifecycle ───────────────────────────────────────────────────────────
-    async def __aenter__(self) -> "Executor":
+    async def __aenter__(self) -> Executor:
         return self
 
     async def __aexit__(self, *args) -> None:

@@ -35,8 +35,7 @@ structlog.configure(
         structlog.stdlib.add_logger_name,
         structlog.stdlib.ExtraAdder(),
         structlog.processors.TimeStamper(fmt="iso"),
-        structlog.dev.ConsoleRenderer() if _IS_DEV
-        else structlog.processors.JSONRenderer(),
+        structlog.dev.ConsoleRenderer() if _IS_DEV else structlog.processors.JSONRenderer(),
     ],
     wrapper_class=structlog.stdlib.BoundLogger,
     context_class=dict,
@@ -50,24 +49,24 @@ from app.routers import (
     audit_api,
     chat,
     controls,
-    standing_controls,
-    trading_controls,
-    paper_backend,
-    decision_replays,
     decision_contexts,
+    decision_replays,
     employer_plans,
     health,
     home,
     household,
     intelligence_export,
+    live,
     market,
     ops,
     orders,
+    paper_backend,
     risk,
+    standing_controls,
     strategies,
     tickets,
     trading,
-    live,
+    trading_controls,
 )
 
 _V1 = "/api/v1"
@@ -117,16 +116,22 @@ def create_app() -> FastAPI:
     @app.exception_handler(HTTPException)
     async def safe_error(request: Request, exc: HTTPException) -> JSONResponse:
         detail = exc.detail if isinstance(exc.detail, dict) else {}
-        return JSONResponse(status_code=exc.status_code, headers=exc.headers, content={
-            "error": detail.get("error", "REQUEST_FAILED"),
-            "message": detail.get("message", "The request could not be completed."),
-        })
+        return JSONResponse(
+            status_code=exc.status_code,
+            headers=exc.headers,
+            content={
+                "error": detail.get("error", "REQUEST_FAILED"),
+                "message": detail.get("message", "The request could not be completed."),
+            },
+        )
 
     @app.exception_handler(RequestValidationError)
     async def invalid_request(request: Request, exc: RequestValidationError) -> JSONResponse:
         # Pydantic validation dumps can echo sensitive fields from the request.
-        return JSONResponse(status_code=400, content={
-            "error": "VALIDATION_ERROR", "message": "Invalid request fields."})
+        return JSONResponse(
+            status_code=400,
+            content={"error": "VALIDATION_ERROR", "message": "Invalid request fields."},
+        )
 
     # All authenticated routes under /api/v1
     for router in [

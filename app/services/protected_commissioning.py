@@ -294,7 +294,7 @@ async def account_partition(db, pin, hold, snap, reader, clock, *, own=None):
     live = 0
     for row in rows:
         p = row["terms"]["plan"]
-        from app.services.one_shot_validation import PROFILE, receipt, plan_bound
+        from app.services.one_shot_validation import PROFILE, plan_bound, receipt
 
         validation = p.get("groupMode") == PROFILE
         if validation:

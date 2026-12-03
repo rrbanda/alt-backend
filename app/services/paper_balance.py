@@ -1,6 +1,7 @@
 """AR-002: broker balances for one independently signed Alpaca Paper share only."""
 
-from decimal import Decimal as D, localcontext
+from decimal import Decimal as D
+from decimal import localcontext
 
 from app.brokers import alpaca_paper as paper
 
@@ -10,8 +11,8 @@ DAY_POLICY = "DAY_ALPACA_BALANCES_V1"
 
 def check_concentration(account, positions):
     """Paper position weights have no threshold; still require valid valuations."""
-    from app.services.ticket_service import deny
     from app.config import settings
+    from app.services.ticket_service import deny
 
     if settings.TRADING_MODE != "PAPER" or settings.ENVIRONMENT not in {"paper", "test"}:
         deny("PAPER_DEPLOYMENT_REQUIRED", 403)

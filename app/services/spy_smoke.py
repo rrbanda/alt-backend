@@ -3,22 +3,24 @@
 import asyncio
 import json
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal as D, ROUND_FLOOR, ROUND_CEILING
+from decimal import ROUND_CEILING, ROUND_FLOOR
+from decimal import Decimal as D
 from uuid import UUID
 
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import async_sessionmaker
 from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.brokers import alpaca_paper as p
 from app.brokers.mechanical_reader import ReceiptReader
 from app.config import settings as s
-from app.database import engine, async_session_factory as sessions
+from app.database import async_session_factory as sessions
+from app.database import engine
 from app.models.alert import Alert
 from app.research.alt_mom import ET
 from app.research.decisions import digest
-from app.services.mechanical_history import execution_book
 from app.services.mechanical_fence import fence
+from app.services.mechanical_history import execution_book
 from app.services.standing_grant import pinned, require_control_login
 from app.services.standing_worker_identity import verify
 from app.services.validation_book import account_sample, no_competing_reservations

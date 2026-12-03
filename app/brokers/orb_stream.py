@@ -7,17 +7,17 @@ must both use IEX opening volume — never mix feeds.
 import asyncio
 import json
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, time
 from decimal import Decimal, InvalidOperation
-from typing import Awaitable, Callable
+from collections.abc import Awaitable, Callable
 from zoneinfo import ZoneInfo
 
 import httpx
 
 ET = ZoneInfo("America/New_York")
 IEX_WS_URL = "wss://stream.data.alpaca.markets/v2/iex"
-SIP_WS_URL = "wss://stream.data.alpaca.markets/v2/sip"   # requires Algo Trader Plus + live account
+SIP_WS_URL = "wss://stream.data.alpaca.markets/v2/sip"  # requires Algo Trader Plus + live account
 DATA_REST = "https://data.alpaca.markets"
 _OR_START = time(9, 30, 0)
 _OR_END = time(9, 35, 0)  # exclusive
@@ -58,7 +58,7 @@ class OROpeningRange:
     or_close: Decimal
     or_volume: int
     observed_at: datetime
-    is_bullish: bool          # or_close > or_open
+    is_bullish: bool  # or_close > or_open
     trade_count: int
 
 
@@ -92,7 +92,7 @@ class ORBStream:
         on_breakout: Callable[[BreakoutEvent], Awaitable[None]],
         on_range_update: Callable[[str, "OROpeningRange"], Awaitable[None]] | None = None,
         ws_url: str = IEX_WS_URL,  # pass SIP_WS_URL for live trading with Algo Trader Plus
-        symbol_cap: int = 30,       # IEX: 30, SIP: unlimited
+        symbol_cap: int = 30,  # IEX: 30, SIP: unlimited
     ) -> None:
         if len(symbols) > symbol_cap:
             raise ValueError(f"SYMBOL_CAP_EXCEEDED: {len(symbols)} > {symbol_cap}")
@@ -104,14 +104,14 @@ class ORBStream:
         self._on_range_update = on_range_update
 
         # Per-session state — reset by reset_session()
-        self._accum: dict[str, dict] = {}          # live accumulator during OR window
+        self._accum: dict[str, dict] = {}  # live accumulator during OR window
         self._finalized: dict[str, OROpeningRange] = {}  # frozen after finalize
         self._prev_price: dict[str, Decimal | None] = {}
-        self._armed: dict[str, bool] = {}           # True = crossing detector active
-        self._session_entries: set[str] = set()     # symbols with accepted entries
+        self._armed: dict[str, bool] = {}  # True = crossing detector active
+        self._session_entries: set[str] = set()  # symbols with accepted entries
 
         self._connected: bool = False
-        self._ws = None                              # active websockets connection
+        self._ws = None  # active websockets connection
         self._stop_event = asyncio.Event()
 
     # ------------------------------------------------------------------
@@ -154,11 +154,15 @@ class ORBStream:
             self._ws = ws
 
             # Authenticate
-            await ws.send(json.dumps({
-                "action": "auth",
-                "key": self._api_key,
-                "secret": self._api_secret,
-            }))
+            await ws.send(
+                json.dumps(
+                    {
+                        "action": "auth",
+                        "key": self._api_key,
+                        "secret": self._api_secret,
+                    }
+                )
+            )
             auth_resp = json.loads(await ws.recv())
             if isinstance(auth_resp, list):
                 auth_resp = auth_resp[0]
@@ -166,10 +170,14 @@ class ORBStream:
                 raise ValueError(f"IEX_AUTH_FAILED: {auth_resp}")
 
             # Subscribe to trades for all symbols
-            await ws.send(json.dumps({
-                "action": "subscribe",
-                "trades": self._symbols,
-            }))
+            await ws.send(
+                json.dumps(
+                    {
+                        "action": "subscribe",
+                        "trades": self._symbols,
+                    }
+                )
+            )
             sub_resp = json.loads(await ws.recv())
             logger.info("ORBStream subscribed: %s symbols, resp=%s", len(self._symbols), sub_resp)
 
@@ -206,7 +214,11 @@ class ORBStream:
             price = Decimal(str(t["p"]))
             size = int(t["s"])
             ts_raw = t["t"]
-            ts = datetime.fromisoformat(ts_raw.replace("Z", "+00:00")) if isinstance(ts_raw, str) else ts_raw
+            ts = (
+                datetime.fromisoformat(ts_raw.replace("Z", "+00:00"))
+                if isinstance(ts_raw, str)
+                else ts_raw
+            )
             if ts.tzinfo is None:
                 ts = ts.replace(tzinfo=UTC)
         except (KeyError, InvalidOperation, ValueError) as exc:
@@ -217,11 +229,18 @@ class ORBStream:
 
         # --- Opening range accumulation ---
         if self._in_or_window(ts):
-            acc = self._accum.setdefault(symbol, {
-                "or_open": price, "or_high": price, "or_low": price,
-                "or_close": price, "or_volume": 0, "trade_count": 0,
-                "first_ts": ts,
-            })
+            acc = self._accum.setdefault(
+                symbol,
+                {
+                    "or_open": price,
+                    "or_high": price,
+                    "or_low": price,
+                    "or_close": price,
+                    "or_volume": 0,
+                    "trade_count": 0,
+                    "first_ts": ts,
+                },
+            )
             acc["or_high"] = max(acc["or_high"], price)
             acc["or_low"] = min(acc["or_low"], price)
             acc["or_close"] = price
@@ -231,9 +250,12 @@ class ORBStream:
             if self._on_range_update:
                 snap = OROpeningRange(
                     symbol=symbol,
-                    or_open=acc["or_open"], or_high=acc["or_high"],
-                    or_low=acc["or_low"], or_close=acc["or_close"],
-                    or_volume=acc["or_volume"], observed_at=ts,
+                    or_open=acc["or_open"],
+                    or_high=acc["or_high"],
+                    or_low=acc["or_low"],
+                    or_close=acc["or_close"],
+                    or_volume=acc["or_volume"],
+                    observed_at=ts,
                     is_bullish=acc["or_close"] > acc["or_open"],
                     trade_count=acc["trade_count"],
                 )
@@ -294,8 +316,10 @@ class ORBStream:
             acc = self._accum[symbol]
             self._finalized[symbol] = OROpeningRange(
                 symbol=symbol,
-                or_open=acc["or_open"], or_high=acc["or_high"],
-                or_low=acc["or_low"], or_close=acc["or_close"],
+                or_open=acc["or_open"],
+                or_high=acc["or_high"],
+                or_low=acc["or_low"],
+                or_close=acc["or_close"],
                 or_volume=acc["or_volume"],
                 observed_at=datetime.now(UTC),
                 is_bullish=acc["or_close"] > acc["or_open"],
@@ -357,11 +381,10 @@ async def fetch_rest_opening_range(
     Returns None if no bars are available for the interval.
     """
     from zoneinfo import ZoneInfo
+
     et = ZoneInfo("America/New_York")
-    start = datetime(session_date.year, session_date.month, session_date.day,
-                     9, 30, 0, tzinfo=et)
-    end = datetime(session_date.year, session_date.month, session_date.day,
-                   9, 35, 0, tzinfo=et)
+    start = datetime(session_date.year, session_date.month, session_date.day, 9, 30, 0, tzinfo=et)
+    end = datetime(session_date.year, session_date.month, session_date.day, 9, 35, 0, tzinfo=et)
 
     headers = {
         "APCA-API-KEY-ID": api_key,

@@ -12,7 +12,7 @@ from __future__ import annotations
 import hashlib
 import json
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 import rfc8785
@@ -24,7 +24,7 @@ from app.models.audit import AuditChainHead, AuditEvent
 
 
 def _now_utc() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def _build_envelope(
@@ -78,14 +78,18 @@ async def append_audit_event(
     """
     # SELECT FOR UPDATE cannot lock an absent first row. The unique index
     # serializes two first writers; do not race an ordinary INSERT.
-    await session.execute(insert(AuditChainHead).values(
-        scope=scope, latest_sequence=0, latest_hash="GENESIS",
-        updated_at=_now_utc(),
-    ).on_conflict_do_nothing(index_elements=["scope"]))
+    await session.execute(
+        insert(AuditChainHead)
+        .values(
+            scope=scope,
+            latest_sequence=0,
+            latest_hash="GENESIS",
+            updated_at=_now_utc(),
+        )
+        .on_conflict_do_nothing(index_elements=["scope"])
+    )
     result = await session.execute(
-        select(AuditChainHead)
-        .where(AuditChainHead.scope == scope)
-        .with_for_update()
+        select(AuditChainHead).where(AuditChainHead.scope == scope).with_for_update()
     )
     head = result.scalar_one()
 
@@ -161,13 +165,21 @@ async def verify_chain_range(
         return False, f"No events found in scope {scope!r} from seq {from_sequence}"
 
     head = await session.scalar(select(AuditChainHead).where(AuditChainHead.scope == scope))
-    if not head or from_sequence < 1 or events[-1].sequence != (
-        head.latest_sequence if to_sequence is None else to_sequence
+    if (
+        not head
+        or from_sequence < 1
+        or events[-1].sequence != (head.latest_sequence if to_sequence is None else to_sequence)
     ):
         return False, "Incomplete audit range"
-    expected_prev = "GENESIS" if from_sequence == 1 else await session.scalar(
-        select(AuditEvent.event_hash).where(AuditEvent.scope == scope,
-                                           AuditEvent.sequence == from_sequence - 1))
+    expected_prev = (
+        "GENESIS"
+        if from_sequence == 1
+        else await session.scalar(
+            select(AuditEvent.event_hash).where(
+                AuditEvent.scope == scope, AuditEvent.sequence == from_sequence - 1
+            )
+        )
+    )
     if not expected_prev:
         return False, "Missing previous event"
 

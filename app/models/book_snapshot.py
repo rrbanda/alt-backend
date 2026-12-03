@@ -13,9 +13,7 @@ _NUMERIC = Numeric(38, 18)
 class BookSnapshot(Base):
     __tablename__ = "book_snapshots"
     __table_args__ = (
-        CheckConstraint(
-            "snapshot_type IN ('FULL', 'DELTA')", name="ck_snapshot_type"
-        ),
+        CheckConstraint("snapshot_type IN ('FULL', 'DELTA')", name="ck_snapshot_type"),
     )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)

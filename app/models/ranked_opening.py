@@ -1,5 +1,6 @@
 from sqlalchemy import JSON, Boolean, Date, ForeignKey, String, UniqueConstraint
 from sqlalchemy.orm import mapped_column
+
 from app.database import Base
 
 

@@ -71,8 +71,8 @@ async def sample(db, ctx, proposal, baseline, now):
 
 
 async def tick(original, successor):
-    from app.validation_worker import enabled, request, EntryTrace
     from app.database import async_session_factory
+    from app.validation_worker import EntryTrace, enabled, request
 
     enabled()
 

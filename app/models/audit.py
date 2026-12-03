@@ -34,9 +34,7 @@ class AuditChainHead(Base):
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
     scope: Mapped[str] = mapped_column(String(256), nullable=False, unique=True)
     latest_sequence: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
-    latest_hash: Mapped[str] = mapped_column(
-        String(64), nullable=False, default="GENESIS"
-    )
+    latest_hash: Mapped[str] = mapped_column(String(64), nullable=False, default="GENESIS")
     latest_event_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 

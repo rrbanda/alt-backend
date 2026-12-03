@@ -6,7 +6,6 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
 
-
 InstructionType = Literal["ORDER", "MANUAL_INSTRUCTION", "EXCHANGE"]
 LegSide = Literal["BUY", "SELL", "EXCHANGE"]
 TaxImpact = Literal["NONE", "GAIN", "LOSS", "UNKNOWN"]

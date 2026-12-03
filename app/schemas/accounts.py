@@ -6,7 +6,6 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-
 AccountType = Literal["IRA_TRADITIONAL", "IRA_ROTH", "TAXABLE", "PLAN_401K", "OTHER"]
 SyncStatus = Literal["PENDING", "SYNCED", "STALE", "ERROR", "DISCONNECTED"]
 Classification = Literal["EQUITY", "BOND", "CASH", "REAL_ESTATE", "COMMODITY", "UNKNOWN"]

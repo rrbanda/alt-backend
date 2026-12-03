@@ -9,7 +9,8 @@ from uuid import UUID
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
-from app.brokers import alpaca_paper as p, momentum_updates as ws
+from app.brokers import alpaca_paper as p
+from app.brokers import momentum_updates as ws
 from app.brokers.mechanical_reader import ReceiptReader
 from app.config import settings
 from app.database import engine
@@ -19,8 +20,7 @@ from app.services.mechanical_fence import fence
 from app.services.standing_grant import pinned
 from app.services.standing_probe import ioc_price
 from app.services.standing_worker_identity import verify
-from app.services.validation_exit_recovery import action, exact
-from app.services.validation_exit_recovery import ref
+from app.services.validation_exit_recovery import action, exact, ref
 from app.services.validation_timed_exit import next_action
 
 
