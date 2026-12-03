@@ -619,3 +619,141 @@ async def decision_attribution_snapshot(
             "intelligence_ids_applied is empty in shadow mode",
         ],
     }
+
+
+@router.get("/signals", dependencies=[Depends(_require_reader)])
+async def signals_snapshot(
+    session_id: str = Query(..., description="ORB session ID"),
+    db: AsyncSession = Depends(_db_session),
+) -> dict:
+    """Export every breakout signal for a session — approved AND rejected.
+
+    orb_signals records each time a price crossed above OR high with 60-second
+    confirmation, including the exact rejection reason when no entry was submitted.
+    This is the primary source for understanding which stocks were candidates,
+    which broke out, and why each signal was accepted or rejected.
+    """
+    sess_q = await db.execute(
+        text("SELECT id, session, strategy_version, config_digest, feed, scope, frozen_at "
+             "FROM orb_sessions WHERE id=:sid"),
+        {"sid": session_id},
+    )
+    sess = sess_q.fetchone()
+    if sess is None:
+        raise HTTPException(404, f"Session {session_id!r} not found")
+
+    rows = (await db.execute(
+        text("""
+            SELECT s.id, s.symbol, s.signal_type, s.or_high, s.trigger_price,
+                   s.trigger_time, s.observed_at, s.bid, s.ask, s.spread,
+                   s.quantity, s.decision, s.rejection_reason, s.created_at
+            FROM orb_signals s
+            WHERE s.session_id = :sid
+            ORDER BY s.trigger_time
+        """),
+        {"sid": session_id},
+    )).fetchall()
+
+    signals = []
+    for r in rows:
+        signals.append({
+            "signal_id":        r.id,
+            "symbol":           r.symbol,
+            "signal_type":      r.signal_type,
+            "or_high":          str(r.or_high) if r.or_high else None,
+            "trigger_price":    str(r.trigger_price) if r.trigger_price else None,
+            "trigger_time":     r.trigger_time.isoformat() if r.trigger_time else None,
+            "observed_at":      r.observed_at.isoformat() if r.observed_at else None,
+            "bid":              str(r.bid) if r.bid else None,
+            "ask":              str(r.ask) if r.ask else None,
+            "spread":           str(r.spread) if r.spread else None,
+            "quantity":         r.quantity,
+            "decision":         r.decision,     # "ENTRY_SUBMITTED" or "REJECTED"
+            "rejection_reason": r.rejection_reason,
+            "created_at":       r.created_at.isoformat() if r.created_at else None,
+        })
+
+    obs_at = datetime.now(timezone.utc).isoformat()
+    snap_id = _snap_id("SIGNALS", session_id, obs_at)
+    return {
+        "snapshot_id":    snap_id,
+        "snapshot_type":  "SIGNALS",
+        "context":        _context(sess, "PAPER_ACTUAL"),
+        "source_ref":     f"orb_sessions/{session_id}/signals",
+        "content_digest": snap_id,
+        "observed_at":    obs_at,
+        "available_at":   obs_at,
+        "quality":        "COMPLETE",
+        "payload": {
+            "signals":      signals,
+            "total":        len(signals),
+            "submitted":    sum(1 for s in signals if s["decision"] == "ENTRY_SUBMITTED"),
+            "rejected":     sum(1 for s in signals if s["decision"] == "REJECTED"),
+        },
+        "limitations": [],
+    }
+
+
+@router.get("/premarket-scan", dependencies=[Depends(_require_reader)])
+async def premarket_scan_snapshot(
+    session_id: str = Query(..., description="ORB session ID"),
+    db: AsyncSession = Depends(_db_session),
+) -> dict:
+    """Export the raw pre-market scan candidates for a session.
+
+    Returns up to 200 TradingView gap movers fetched before market open,
+    before any ATR/ADV/RVOL filtering is applied. Shows the full 8 AM
+    starting universe so the dashboard can display the pipeline from
+    scan → filter → OR collection → candidates frozen → entry.
+    """
+    sess_q = await db.execute(
+        text("SELECT id, session, strategy_version, config_digest, feed, scope, frozen_at "
+             "FROM orb_sessions WHERE id=:sid"),
+        {"sid": session_id},
+    )
+    sess = sess_q.fetchone()
+    if sess is None:
+        raise HTTPException(404, f"Session {session_id!r} not found")
+
+    scan_q = await db.execute(
+        text("""
+            SELECT source, scanned_at, total_returned, candidates
+            FROM orb_premarket_scans
+            WHERE session_id = :sid
+            ORDER BY scanned_at
+            LIMIT 1
+        """),
+        {"sid": session_id},
+    )
+    scan = scan_q.fetchone()
+
+    obs_at = datetime.now(timezone.utc).isoformat()
+    snap_id = _snap_id("PREMARKET_SCAN", session_id, obs_at)
+
+    if scan is None:
+        return {
+            "snapshot_id":    snap_id,
+            "snapshot_type":  "PREMARKET_SCAN",
+            "context":        _context(sess, "PAPER_ACTUAL"),
+            "quality":        "UNAVAILABLE",
+            "payload":        {"candidates": [], "total_returned": 0},
+            "limitations":    ["No pre-market scan data for this session — requires migration 0069"],
+        }
+
+    return {
+        "snapshot_id":    snap_id,
+        "snapshot_type":  "PREMARKET_SCAN",
+        "context":        _context(sess, "PAPER_ACTUAL"),
+        "source_ref":     f"orb_sessions/{session_id}/premarket-scan",
+        "content_digest": snap_id,
+        "observed_at":    obs_at,
+        "available_at":   obs_at,
+        "quality":        "COMPLETE",
+        "payload": {
+            "source":          scan.source,
+            "scanned_at":      scan.scanned_at.isoformat() if scan.scanned_at else None,
+            "total_returned":  scan.total_returned,
+            "candidates":      scan.candidates,
+        },
+        "limitations": [],
+    }

@@ -2843,6 +2843,34 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
             async with _sessions.begin() as db:
                 _session_id = await persist_session(db, session_date, universe, _resolved_feed)
 
+            # Persist pre-market scan candidates (Gap 1 — dashboard data).
+            # Stored immediately after session creation so the UI can show the
+            # full 8 AM starting universe before any ATR/ADV/RVOL filtering.
+            if scan_candidates and _session_id:
+                try:
+                    scan_id = hashlib.sha256(
+                        f"premarket-scan:{_session_id}".encode()
+                    ).hexdigest()[:32]
+                    async with _sessions.begin() as db:
+                        await db.execute(
+                            text("""
+                                INSERT INTO orb_premarket_scans
+                                    (id, session_id, source, scanned_at, total_returned, candidates)
+                                VALUES (:id, :sid, 'tradingview', now(), :total, :cands)
+                                ON CONFLICT (id) DO NOTHING
+                            """),
+                            {
+                                "id": scan_id,
+                                "sid": _session_id,
+                                "total": len(scan_candidates),
+                                "cands": json.dumps(scan_candidates),
+                            },
+                        )
+                    logger.info("premarket_scan_persisted session_id=%s total=%d",
+                                _session_id[:16], len(scan_candidates))
+                except Exception as exc:
+                    logger.warning("premarket_scan_persist_failed err=%s", exc)
+
             # Determine OR window times
             or_start          = _et(session_date, time(9, 30))
             finalize_target   = _et(session_date, time(9, 35, 30))
@@ -3122,6 +3150,33 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
         session_date,
         _session_stats.get("attempted", 0),
     )
+
+    # Persist session stats to DB (Gap 3 — dashboard data).
+    # Writes the in-memory _session_stats dict to orb_sessions.session_stats
+    # so the UI can query session-level performance without parsing logs.
+    if _session_id and _session_stats:
+        try:
+            async with _sessions.begin() as db:
+                await db.execute(
+                    text("""
+                        UPDATE orb_sessions
+                        SET session_stats = :stats
+                        WHERE id = :sid
+                    """),
+                    {
+                        "sid": _session_id,
+                        "stats": json.dumps({
+                            k: str(v) if hasattr(v, "__class__") and v.__class__.__name__ == "Decimal"
+                            else v
+                            for k, v in _session_stats.items()
+                        }),
+                    },
+                )
+            logger.info("session_stats_persisted session_id=%s stats=%s",
+                        _session_id[:16], _session_stats)
+        except Exception as exc:
+            logger.warning("session_stats_persist_failed err=%s", exc)
+
     logger.info("orb_session_complete date=%s", session_date)
 
 
