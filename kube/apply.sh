@@ -148,8 +148,9 @@ docs = [
     {'apiVersion':'v1','kind':'Secret','metadata':{'name':'altoguarda-agi-runtime-env'},
      'stringData':{'ALT_AGI_API_TOKEN':D['AGENT_API_KEY'],
                    'ALT_AGI_BACKEND_READ_TOKEN':D['AGENT_API_KEY'],
-                   'MARKETAUX_API_TOKEN':os.environ.get('MARKETAUX_TOKEN',''),
-                   'SEC_EDGAR_USER_AGENT':os.environ.get('SEC_EDGAR_USER_AGENT','altagi/1.0')}},
+                   # alt-agi uses env_prefix="ALT_AGI_" — key must include prefix
+                   'ALT_AGI_MARKETAUX_API_TOKEN':os.environ.get('MARKETAUX_TOKEN',''),
+                   'ALT_AGI_SEC_EDGAR_USER_AGENT':os.environ.get('SEC_EDGAR_USER_AGENT','altagi/1.0 contact@altoguarda.com')}},
 ]
 with open(os.environ['SCRIPT_DIR']+'/secrets.yaml','w') as f:
     yaml.dump_all(docs,f,default_flow_style=False,allow_unicode=True)
