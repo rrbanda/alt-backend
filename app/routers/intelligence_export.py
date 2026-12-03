@@ -152,13 +152,70 @@ async def capabilities(db: AsyncSession = Depends(_db_session)) -> dict:
     }
 
 
+def _session_phase(row) -> str:
+    """Derive the current strategy lifecycle phase from DB state alone.
+
+    PRE_SESSION      — no session row for today yet (worker sleeping)
+    UNIVERSE_BUILDING — session created but OR window not yet frozen
+                        (covers 8:30 AM wake → 9:35 AM freeze)
+    ENTRY_WINDOW      — OR frozen, session stats not yet written
+                        (covers 9:35 AM candidates frozen → 4:05 PM session end)
+    SESSION_COMPLETE  — session_stats written at session end
+    """
+    if row is None:
+        return "PRE_SESSION"
+    if row.frozen_at is None:
+        return "UNIVERSE_BUILDING"
+    if getattr(row, "session_stats", None) is None:
+        return "ENTRY_WINDOW"
+    return "SESSION_COMPLETE"
+
+
+@router.get("/sessions", dependencies=[Depends(_require_reader)])
+async def list_sessions(
+    limit: int = Query(30, ge=1, le=90),
+    db: AsyncSession = Depends(_db_session),
+) -> dict:
+    """List past sessions ordered by date descending — use for a date picker.
+
+    Returns up to `limit` sessions with key metadata. Each row has session_date,
+    session_id, phase, frozen_at, candidate_count, and session_stats (if complete).
+    """
+    rows = (await db.execute(
+        text("""
+            SELECT id, session, frozen_at, universe_count, candidate_count,
+                   session_stats, scope
+            FROM orb_sessions
+            ORDER BY session DESC, created_at DESC
+            LIMIT :lim
+        """),
+        {"lim": limit},
+    )).fetchall()
+
+    return {
+        "sessions": [
+            {
+                "session_id":      str(r.id),
+                "session_date":    str(r.session),
+                "phase":           _session_phase(r),
+                "frozen_at":       r.frozen_at.isoformat() if r.frozen_at else None,
+                "universe_count":  r.universe_count,
+                "candidate_count": r.candidate_count,
+                "session_stats":   r.session_stats,
+            }
+            for r in rows
+        ],
+        "count": len(rows),
+    }
+
+
 @router.get("/sessions/current", dependencies=[Depends(_require_reader)])
 async def current_session(db: AsyncSession = Depends(_db_session)) -> dict:
-    """Return the most recent ORB session."""
+    """Return the most recent ORB session with lifecycle phase and session stats."""
     result = await db.execute(
         text("""
             SELECT id, session, strategy_version, config_digest, feed, scope,
-                   frozen_at, universe_count, candidate_count
+                   frozen_at, universe_count, candidate_count, session_stats
             FROM orb_sessions
             ORDER BY session DESC, created_at DESC
             LIMIT 1
@@ -166,7 +223,8 @@ async def current_session(db: AsyncSession = Depends(_db_session)) -> dict:
     )
     row = result.fetchone()
     if row is None:
-        return {"session": None, "limitations": ["No sessions found"]}
+        return {"session": None, "phase": "PRE_SESSION",
+                "limitations": ["No sessions found"]}
 
     obs_at = row.frozen_at.isoformat() if row.frozen_at else _now_utc()
     snap_id = _snap_id("SESSION", str(row.id), str(row.session), str(row.config_digest))
@@ -180,15 +238,17 @@ async def current_session(db: AsyncSession = Depends(_db_session)) -> dict:
         "available_at": obs_at,
         "quality": "COMPLETE" if row.frozen_at else "PARTIAL",
         "payload": {
-            "session_id": str(row.id),
-            "session_date": str(row.session),
+            "session_id":      str(row.id),
+            "session_date":    str(row.session),
+            "phase":           _session_phase(row),
             "strategy_version": str(row.strategy_version or ""),
-            "config_digest": str(row.config_digest or ""),
-            "feed": str(row.feed or "iex"),
-            "scope": str(row.scope or ""),
-            "frozen_at": row.frozen_at.isoformat() if row.frozen_at else None,
-            "universe_count": row.universe_count,
+            "config_digest":   str(row.config_digest or ""),
+            "feed":            str(row.feed or "iex"),
+            "scope":           str(row.scope or ""),
+            "frozen_at":       row.frozen_at.isoformat() if row.frozen_at else None,
+            "universe_count":  row.universe_count,
             "candidate_count": row.candidate_count,
+            "session_stats":   row.session_stats,
         },
         "limitations": ["Session not yet frozen — candidates unavailable"] if not row.frozen_at else [],
     }
@@ -374,13 +434,14 @@ async def executions_snapshot(
     if sess is None:
         raise HTTPException(404, f"Session {session_id!r} not found")
 
-    # Get positions (actual fills — not planned)
+    # Get positions with full lifecycle timestamps and stop price
     pos_q = await db.execute(
         text("""
             SELECT p.id, p.symbol, p.state, p.actual_quantity, p.actual_avg_entry,
                    p.actual_stop_price, p.actual_risk_usd, p.broker_order_id,
-                   p.submitted_at, p.filled_at, p.realized_pnl_usd,
-                   p.planned_quantity, p.planned_entry_price
+                   p.submitted_at, p.filled_at, p.protected_at, p.closed_at,
+                   p.realized_pnl_usd, p.planned_quantity, p.planned_entry_price,
+                   p.planned_stop_price
             FROM orb_positions p
             WHERE p.session_id = :sid
             ORDER BY p.submitted_at NULLS LAST
@@ -392,16 +453,20 @@ async def executions_snapshot(
     orders = []
     for p in positions:
         orders.append({
-            "order_id": str(p.id),
-            "client_order_id": p.broker_order_id,
-            "symbol": p.symbol,
-            "side": "buy",
-            "status": p.state,
-            "requested_qty": str(p.planned_quantity) if p.planned_quantity else None,
-            "filled_qty": str(p.actual_quantity) if p.actual_quantity else "0",
-            "fill_price": str(p.actual_avg_entry) if p.actual_avg_entry else None,
-            "submitted_at": p.submitted_at.isoformat() if p.submitted_at else None,
-            "filled_at": p.filled_at.isoformat() if p.filled_at else None,
+            "order_id":         str(p.id),
+            "client_order_id":  p.broker_order_id,
+            "symbol":           p.symbol,
+            "side":             "buy",
+            "status":           p.state,
+            "requested_qty":    str(p.planned_quantity) if p.planned_quantity else None,
+            "filled_qty":       str(p.actual_quantity) if p.actual_quantity else "0",
+            "fill_price":       str(p.actual_avg_entry) if p.actual_avg_entry else None,
+            "stop_price":       str(p.actual_stop_price) if p.actual_stop_price
+                                else str(p.planned_stop_price) if p.planned_stop_price else None,
+            "submitted_at":     p.submitted_at.isoformat() if p.submitted_at else None,
+            "filled_at":        p.filled_at.isoformat() if p.filled_at else None,
+            "protected_at":     p.protected_at.isoformat() if p.protected_at else None,
+            "closed_at":        p.closed_at.isoformat() if p.closed_at else None,
             "cost_estimate": None,  # broker costs unavailable from this interface
         })
 
@@ -756,4 +821,36 @@ async def premarket_scan_snapshot(
             "candidates":      scan.candidates,
         },
         "limitations": [],
+    }
+
+
+@router.get("/strategy-config", dependencies=[Depends(_require_reader)])
+async def strategy_config() -> dict:
+    """Return the active strategy rule manifest (parameter values and provenance).
+
+    Shows RVOL threshold, OR window duration, entry cutoff, risk per trade, and
+    all other parameters so a dashboard can explain WHY a stock was filtered or
+    HOW position sizes are calculated — no guessing required.
+
+    Provenance labels:
+      PUBLISHED_RULE = from the original Zarattini 2024 research paper
+      ALT_ADAPTATION = modified for this deployment (value may differ from paper)
+    """
+    from app.research import alt_orb
+    cfg = alt_orb.config()
+    return {
+        "strategy_id":      "ALT-ORB-01",
+        "strategy_version": f"{alt_orb.ID}.{alt_orb.VERSION}",
+        "config_digest":    cfg["digest"],
+        "rules": [
+            {
+                "key":        key,
+                "value":      str(val) if not isinstance(val, (bool, int, str)) else val,
+                "provenance": prov,
+                "note":       note if len(entry) > 2 else None,
+            }
+            for key, entry in alt_orb.RULE_MANIFEST.items()
+            for val, prov, *rest in [entry]
+            for note in [rest[0] if rest else None]
+        ],
     }

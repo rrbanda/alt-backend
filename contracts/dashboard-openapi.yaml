@@ -251,14 +251,112 @@ paths:
 # Reader service endpoints (alt-backend-reader, port 18851)
 # ---------------------------------------------------------------------------
 
+  /api/v1/intelligence-export/sessions:
+    get:
+      operationId: listSessions
+      summary: List past sessions — use for a date picker
+      description: |
+        Returns sessions ordered by date descending with computed `phase` and
+        `session_stats`. Use this to populate a date picker so users can browse
+        any past trading day without knowing valid session IDs in advance.
+      tags: [Session]
+      parameters:
+        - $ref: "#/components/parameters/ReaderApiKey"
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 30
+            maximum: 90
+      responses:
+        "200":
+          description: Session list
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  sessions:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/SessionListItem"
+                  count:
+                    type: integer
+              example:
+                count: 2
+                sessions:
+                  - session_date: "2026-12-02"
+                    phase: SESSION_COMPLETE
+                    candidate_count: 1
+                    session_stats: {attempted: 1, filled: 0, gross_pnl: "0"}
+                  - session_date: "2026-12-01"
+                    phase: SESSION_COMPLETE
+                    candidate_count: 0
+
+  /api/v1/intelligence-export/strategy-config:
+    get:
+      operationId: getStrategyConfig
+      summary: Active strategy rule manifest and parameter values
+      description: |
+        Returns every strategy parameter with its current value and provenance label.
+        Provenance:
+        - `PUBLISHED_RULE` — from Zarattini et al. 2024 ORB research paper
+        - `ALT_ADAPTATION` — modified for this deployment
+
+        Use this to explain rejections: "CBRS had OR RVOL 0.8× — below the
+        1.5× threshold (rvol_threshold, ALT_ADAPTATION)".
+      tags: [Session]
+      parameters:
+        - $ref: "#/components/parameters/ReaderApiKey"
+      responses:
+        "200":
+          description: Strategy configuration
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  strategy_id:      {type: string, example: ALT-ORB-01}
+                  strategy_version: {type: string, example: ALT-ORB-01.1.0.0}
+                  config_digest:    {type: string}
+                  rules:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        key:        {type: string, example: rvol_threshold}
+                        value:      {example: "1.5"}
+                        provenance: {type: string, enum: [PUBLISHED_RULE, ALT_ADAPTATION]}
+                        note:       {type: string, nullable: true}
+              example:
+                strategy_id: ALT-ORB-01
+                rules:
+                  - key: rvol_threshold
+                    value: "1.5"
+                    provenance: ALT_ADAPTATION
+                    note: "raised from paper's 1.0 — edge nonlinear above 1.5x"
+                  - key: opening_range_minutes
+                    value: 5
+                    provenance: PUBLISHED_RULE
+                    note: "09:30-09:35 ET"
+                  - key: risk_per_trade_pct
+                    value: "0.0025"
+                    provenance: ALT_ADAPTATION
+                    note: "0.25% account per trade"
+
   /api/v1/intelligence-export/sessions/current:
     get:
       operationId: getCurrentSession
-      summary: Today's session metadata
+      summary: Today's session metadata with lifecycle phase
       description: |
-        Returns the most recent frozen session for today, including session_id,
-        universe_count, candidate_count, frozen_at timestamp, and session_stats
-        (entries attempted, filled, P&L) written at session end.
+        Returns the most recent ORB session with lifecycle phase, universe counts,
+        and session_stats (entries attempted, filled, P&L) written at session end.
+
+        **Phase values:**
+        - `PRE_SESSION` — no session today yet (worker sleeping)
+        - `UNIVERSE_BUILDING` — session created, OR not yet frozen (8:30–9:35 AM)
+        - `ENTRY_WINDOW` — OR frozen, session not yet complete (9:35 AM – 4:05 PM)
+        - `SESSION_COMPLETE` — session stats written, sleeping until tomorrow
       tags: [Session]
       parameters:
         - $ref: "#/components/parameters/ReaderApiKey"
@@ -275,6 +373,7 @@ paths:
                 payload:
                   session_date: "2026-12-02"
                   session_id: dc5ce0b0111a261c
+                  phase: SESSION_COMPLETE
                   universe_count: 1
                   candidate_count: 1
                   frozen_at: "2026-12-02T14:48:40Z"
@@ -451,8 +550,11 @@ paths:
                       status: CLOSED
                       filled_qty: "71"
                       fill_price: "138.73"
+                      stop_price: "136.56"
                       submitted_at: "2026-11-30T16:14:57Z"
                       filled_at: "2026-11-30T16:14:58Z"
+                      protected_at: "2026-11-30T16:14:58Z"
+                      closed_at: "2026-11-30T21:05:00Z"
 
   /api/v1/intelligence-export/performance:
     get:
@@ -554,6 +656,30 @@ components:
       description: AGENT_API_KEY
 
   schemas:
+
+    SessionListItem:
+      type: object
+      description: One row in the GET /sessions list response
+      properties:
+        session_id:      {type: string}
+        session_date:    {type: string, format: date}
+        phase:
+          type: string
+          enum: [PRE_SESSION, UNIVERSE_BUILDING, ENTRY_WINDOW, SESSION_COMPLETE]
+        frozen_at:       {type: string, format: date-time, nullable: true}
+        universe_count:  {type: integer, nullable: true}
+        candidate_count: {type: integer, nullable: true}
+        session_stats:
+          type: object
+          nullable: true
+          description: Written at session end — null while session is in progress
+          properties:
+            attempted:   {type: integer}
+            filled:      {type: integer}
+            stopped:     {type: integer}
+            target_hit:  {type: integer}
+            eod:         {type: integer}
+            gross_pnl:   {type: string, description: Decimal string}
 
     SessionContext:
       type: object
