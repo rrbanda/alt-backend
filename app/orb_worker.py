@@ -25,15 +25,12 @@ Fixes applied vs v1:
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import hashlib
 import json
 import logging
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal, localcontext
-from zoneinfo import ZoneInfo
 
-import httpx
 from sqlalchemy import text
 
 from app.config import settings
@@ -47,14 +44,31 @@ from app.services.intelligence_consumer import (
 )
 from app.services.orb_snapshot import candidate_content_digest, candidate_snap_id
 
-ET = ZoneInfo("America/New_York")
+
+# ---------------------------------------------------------------------------
+# Extracted modules (functions moved out of this file)
+# ---------------------------------------------------------------------------
+from app.orb_utilities import (
+    ET,
+    _authorized,
+    _et,
+    _nullctx,
+    _position_id,
+    _resolve_feed,
+    _sleep_until,
+    _wait_until,
+)
+from app.orb_universe import (
+    _fetch_premarket_scan_symbols,
+    build_universe,
+    fetch_or_baseline,
+)
+from app.orb_cleanup import (
+    _cancel_residual_order,
+    _close_prior_session_residuals,
+)
+
 logger = logging.getLogger(__name__)
-
-
-@contextlib.asynccontextmanager
-async def _nullctx(obj):
-    """No-op async context manager — lets us write 'async with _nullctx(x)' when x is injected."""
-    yield obj
 
 
 # ---------------------------------------------------------------------------
@@ -90,45 +104,6 @@ _session_rearm_count: dict[str, int] = {}  # symbol → re-arm attempts this ses
 # ---------------------------------------------------------------------------
 # Catalyst-first universe: pre-market scan from alt-agi
 # ---------------------------------------------------------------------------
-
-
-async def _fetch_premarket_scan_symbols(session_date: str) -> list[dict]:
-    """Fetch pre-market scan candidates from alt-agi /v1/premarket-scan.
-
-    Returns list of candidate dicts (symbol, gap_pct, relative_volume, …)
-    or empty list if alt-agi is unavailable, not configured, or scan not ready.
-    Always fails open — empty list causes ADV fallback in build_universe.
-    """
-    if not getattr(settings, "ALT_AGI_PREMARKET_SCAN_ENABLED", True):
-        return []
-    agi_url = getattr(settings, "ALT_AGI_API_URL", "")
-    agi_token = getattr(settings, "ALT_AGI_API_TOKEN", "")
-    if not agi_url:
-        logger.debug("premarket_scan: ALT_AGI_API_URL not configured — using ADV fallback")
-        return []
-
-    url = f"{agi_url.rstrip('/')}/v1/premarket-scan"
-    try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            headers = {"Authorization": f"Bearer {agi_token}"} if agi_token else {}
-            resp = await client.get(url, params={"session_date": session_date}, headers=headers)
-        if resp.status_code != 200:
-            logger.debug(
-                "premarket_scan: alt-agi returned %d — using ADV fallback", resp.status_code
-            )
-            return []
-        data = resp.json()
-        if not data.get("available"):
-            logger.debug("premarket_scan: not available — using ADV fallback")
-            return []
-        candidates = data.get("candidates", [])
-        logger.info(
-            "premarket_scan: fetched %d candidates session=%s", len(candidates), session_date
-        )
-        return candidates
-    except Exception as exc:
-        logger.debug("premarket_scan: fetch failed err=%s — using ADV fallback", exc)
-        return []
 
 
 async def build_universe_from_premarket_scan(
@@ -310,37 +285,9 @@ async def build_universe_from_premarket_scan(
 # ---------------------------------------------------------------------------
 
 
-def _resolve_feed() -> str:
-    """Resolve 'auto' to the actual feed that will be used. Paper → IEX only."""
-    configured = settings.ALTOGUARDA_PAPER_MARKET_DATA_FEED
-    if configured in ("iex", "sip"):
-        return configured
-    # 'auto': paper accounts cannot access SIP (403); default to IEX
-    return "iex"
-
-
 # ---------------------------------------------------------------------------
 # Authorization
 # ---------------------------------------------------------------------------
-
-
-def _authorized() -> bool:
-    """Check all Paper authorization conditions per mandate §17 and §21."""
-    s = settings
-    checks = [
-        (s.ALTOGUARDA_PAPER_AUTONOMOUS_APPROVED, "AUTONOMOUS_APPROVED_FALSE"),
-        (s.ENVIRONMENT == "paper", "ENVIRONMENT_NOT_PAPER"),
-        (s.TRADING_MODE.value == "PAPER", "TRADING_MODE_NOT_PAPER"),
-        (bool(s.ALTOGUARDA_PAPER_ACCOUNT_ID), "PAPER_ACCOUNT_ID_MISSING"),
-        (bool(s.ALPACA_KEY_ID), "ALPACA_KEY_MISSING"),
-        (bool(s.ALPACA_SECRET_KEY), "ALPACA_SECRET_MISSING"),
-        (not s.ALTOGUARDA_LIVE_EXECUTION_ENABLED, "LIVE_EXECUTION_ENABLED"),
-    ]
-    for ok, reason in checks:
-        if not ok:
-            logger.warning("ORB_AUTHORIZATION_FAILED reason=%s", reason)
-            return False
-    return True
 
 
 # ---------------------------------------------------------------------------
@@ -396,218 +343,9 @@ async def _check_spy_regime(executor: Executor, session_date: date) -> None:
 # ---------------------------------------------------------------------------
 
 
-async def build_universe(
-    session_date: date,
-    executor: Executor,
-    feed: str = "iex",
-) -> list[dict]:
-    """Build premarket universe: top-30 US common stocks by ADV.
-
-    Filters: prior_close > $5, adv_shares >= 1_000_000, atr14 > $0.50.
-    Returns top-30 by dollar ADV (IEX WebSocket limit for paper).
-    ETFs, warrants, preferreds excluded via asset_class filter.
-    """
-    assets = await executor.get_assets(status="active", asset_class="us_equity")
-
-    # Alpaca's us_equity class includes ETFs — there is no reliable type-field filter.
-    # We exclude OTC and require tradable=true; ETF exclusion is UNVERIFIED per rule manifest.
-    # This limitation is disclosed in the strategy config and logged below.
-    common = [
-        a
-        for a in assets
-        if a.get("tradable")
-        and a.get("exchange") not in ("OTC",)
-        and a.get("status") == "active"
-        and a.get("class") == "us_equity"
-    ]
-    logger.info(
-        "universe_assets_fetched total=%d tradable_us_equity=%d "
-        "NOTE:ETF_EXCLUSION_UNVERIFIED_us_equity_includes_ETFs",
-        len(assets),
-        len(common),
-    )
-
-    # F7: process ALL common stocks, not capped at 500
-    syms = [a["symbol"] for a in common]
-    end_dt = session_date.isoformat()
-    start_dt = (session_date - timedelta(days=45)).isoformat()
-    bar_data: dict[str, list[dict]] = {}
-
-    batch_size = 100  # Alpaca allows up to 100 symbols per bars request
-    for i in range(0, len(syms), batch_size):
-        batch = syms[i : i + batch_size]
-        try:
-            bars = await executor.get_bars(
-                batch,
-                start_dt,
-                end_dt,
-                timeframe="1Day",
-                feed=feed,
-                limit=1000,
-            )
-            bar_data.update(bars)
-        except Exception as exc:
-            logger.warning("universe_bar_fetch_error batch_start=%d err=%s", i, exc)
-        await asyncio.sleep(0.12)  # ~8 req/s — stay within rate limits
-
-    asset_by_symbol = {a["symbol"]: a for a in common}
-    universe: list[dict] = []
-
-    for sym, bars in bar_data.items():
-        if len(bars) < 15:
-            continue
-        try:
-
-            class _Bar:
-                __slots__ = ("high", "low", "close", "volume")
-
-                def __init__(self, b: dict) -> None:
-                    self.high = Decimal(str(b["h"]))
-                    self.low = Decimal(str(b["l"]))
-                    self.close = Decimal(str(b["c"]))
-                    self.volume = int(b["v"])
-
-            bar_objs = [_Bar(b) for b in bars]
-            prior_close = bar_objs[-1].close
-            atr_val = alt_orb.atr14(bar_objs)
-            lookback = bar_objs[-20:]
-            adv_shares = Decimal(sum(b.volume for b in lookback)) / Decimal(len(lookback))
-            adv_dollar = Decimal(sum(b.close * b.volume for b in lookback)) / Decimal(len(lookback))
-
-            if (
-                prior_close <= Decimal("5")
-                or adv_shares < Decimal("1000000")
-                or atr_val <= Decimal("0.50")
-            ):
-                continue
-
-            a = asset_by_symbol.get(sym)
-            if not a:
-                continue
-
-            # Gap approximation: (last bar close - prior bar close) / prior bar close
-            gap_pct = (
-                (bar_objs[-1].close - bar_objs[-2].close) / bar_objs[-2].close
-                if len(bar_objs) >= 2
-                else Decimal("0")
-            )
-
-            universe.append(
-                {
-                    "symbol": sym,
-                    "asset_id": a["id"],
-                    "atr14": atr_val,
-                    "adv20": adv_dollar,
-                    "adv_shares": adv_shares,
-                    "prior_close": prior_close,
-                    "gap_pct": gap_pct,
-                }
-            )
-        except Exception as exc:
-            logger.debug("universe_filter_skip symbol=%s err=%s", sym, exc)
-
-    universe.sort(key=lambda x: x["adv20"], reverse=True)
-    universe = universe[:30]  # IEX cap: 30 WebSocket symbols
-
-    # Catalyst-first slot allocation: stocks with >= 2% gap from prior close get priority slots (top 20).
-    # Remaining 10 slots filled by ADV rank. Ensures high-catalyst names are watched
-    # even if they don't rank by historical ADV.
-    gap_min = alt_orb.RULE_MANIFEST["premarket_gap_min_pct"][0]
-    gap_stocks = sorted(
-        [u for u in universe if u.get("gap_pct", Decimal("0")) >= gap_min],
-        key=lambda x: x["gap_pct"],
-        reverse=True,
-    )[:20]
-    gap_syms = {u["symbol"] for u in gap_stocks}
-    adv_stocks = [u for u in universe if u["symbol"] not in gap_syms][:10]
-    universe = gap_stocks + adv_stocks
-    for i, item in enumerate(universe):
-        item["rank"] = i + 1
-
-    # Fetch actual pre-market bars to compute today's gap from prior close.
-    # Overwrites the prior-close proxy with real Alpaca pre-market data where available.
-    # Pre-market window: 04:00–09:28 ET. Falls back to proxy on any error.
-    try:
-        premarket_start = _et(session_date, time(4, 0)).isoformat()
-        premarket_end = _et(session_date, time(9, 28)).isoformat()
-        pm_bars = await executor.get_bars(
-            [u["symbol"] for u in universe],
-            premarket_start,
-            premarket_end,
-            timeframe="1Min",
-            feed=feed,
-            limit=200,
-        )
-        for item in universe:
-            bars_today = pm_bars.get(item["symbol"], [])
-            if bars_today:
-                pm_last = Decimal(str(bars_today[-1]["c"]))
-                pc = item["prior_close"]
-                if pc > 0:
-                    item["gap_pct"] = (pm_last - pc) / pc
-        logger.info(
-            "premarket_gaps_updated session=%s symbols_with_pm_data=%d",
-            session_date,
-            sum(1 for u in universe if pm_bars.get(u["symbol"])),
-        )
-    except Exception as exc:
-        logger.warning("premarket_bar_fetch_failed err=%s — using prior-close gap proxy", exc)
-
-    logger.info(
-        "universe_built session=%s eligible=%d selected=%d",
-        session_date,
-        len([s for s in bar_data if len(bar_data[s]) >= 15]),
-        len(universe),
-    )
-    return universe
-
-
 # ---------------------------------------------------------------------------
 # Opening range baseline (14 prior sessions)
 # ---------------------------------------------------------------------------
-
-
-async def fetch_or_baseline(
-    symbols: list[str],
-    session_date: date,
-    executor: Executor,
-    feed: str = "iex",
-) -> dict[str, list[int]]:
-    """Fetch 14 prior sessions of 09:30–09:35 opening volume per symbol."""
-    end_dt = session_date.isoformat()
-    start_dt = (session_date - timedelta(days=35)).isoformat()
-    result: dict[str, list[int]] = {}
-
-    batch_size = 10
-    for i in range(0, len(symbols), batch_size):
-        batch = symbols[i : i + batch_size]
-        try:
-            bars = await executor.get_bars(
-                batch,
-                _et(datetime.strptime(start_dt, "%Y-%m-%d").date(), time(9, 30)).isoformat(),
-                _et(datetime.strptime(end_dt, "%Y-%m-%d").date(), time(9, 35)).isoformat(),
-                timeframe="1Min",
-                feed=feed,
-                limit=500,
-            )
-            for sym, sym_bars in bars.items():
-                by_date: dict[date, int] = {}
-                for b in sym_bars:
-                    ts = datetime.fromisoformat(b["t"]).astimezone(ET)
-                    if time(9, 30) <= ts.time() < time(9, 35):
-                        d = ts.date()
-                        by_date[d] = by_date.get(d, 0) + int(b["v"])
-                dates = sorted(d for d in by_date if d < session_date)
-                if len(dates) >= 14:
-                    result[sym] = [by_date[d] for d in dates[-14:]]
-        except Exception as exc:
-            logger.warning("or_baseline_fetch_error batch=%s err=%s", batch, exc)
-        await asyncio.sleep(0.2)
-
-    logger.info(
-        "or_baseline_fetched session=%s symbols_with_baseline=%d", session_date, len(result)
-    )
-    return result
 
 
 # ---------------------------------------------------------------------------
@@ -883,19 +621,6 @@ async def _query_live_exposure(
 # ---------------------------------------------------------------------------
 # Signal processing and order submission  (F3: correct FK insert order)
 # ---------------------------------------------------------------------------
-
-
-def _position_id(session_id: str, symbol: str, attempt: int = 0) -> str:
-    """Deterministic position ID, unique per session+symbol+attempt.
-
-    attempt=0 is the first try (default, backward-compatible).
-    attempt=1 is the first re-arm retry, etc.
-    Including the attempt count ensures that after a cancelled unfilled
-    entry (re-armed via rearm_allowed), the next signal gets a fresh DB
-    slot and is not blocked by the previous CLOSED/CANCELED position row.
-    """
-    raw = json.dumps(["ORB", session_id, symbol, attempt], sort_keys=True)
-    return hashlib.sha256(raw.encode()).hexdigest()[:32]
 
 
 async def _persist_signal_rejection(
@@ -1780,22 +1505,6 @@ async def _cancel_if_unfilled(
     logger.warning(
         "cancel_unconfirmed symbol=%s — state left as SUBMITTED for REST reconciliation", sym
     )
-
-
-async def _cancel_residual_order(
-    broker_order_id: str, sym: str, label: str, executor: Executor
-) -> None:
-    """Best-effort cancel of a residual STOP or TARGET order after position closes.
-
-    DAY orders expire at EOD anyway; this eagerly frees buying power.
-    Failure is logged but never propagated — position is already CLOSED.
-    """
-    try:
-        await asyncio.sleep(1)  # give broker a moment after the closing fill settles
-        await executor.cancel_order(broker_order_id)
-        logger.info("residual_%s_cancelled symbol=%s broker_id=%s", label, sym, broker_order_id[:8])
-    except Exception as exc:
-        logger.debug("residual_%s_cancel_failed symbol=%s err=%s", label, sym, exc)
 
 
 # ---------------------------------------------------------------------------
@@ -2816,198 +2525,6 @@ async def eod_liquidation(session_id: str, executor: Executor) -> None:
 # ---------------------------------------------------------------------------
 
 
-async def _close_prior_session_residuals(executor: Executor, today: date) -> None:
-    """Market-sell any ORB positions from prior sessions that are still open.
-
-    Called once per session startup, before OR collection begins. Handles the
-    case where EOD liquidation failed (crash, restart, broker 403) and the
-    position carried over. Without this, residuals accumulate forever and are
-    never closed by the system.
-
-    Safety:
-    - Only touches positions from PRIOR sessions (session_date < today).
-    - Checks for a pending EXIT command first — if one already exists (from a
-      failed EOD attempt), reuses its client_order_id so Alpaca's idempotency
-      layer deduplicates it. This prevents two simultaneous sell orders for the
-      same shares (which would create a short position or 403).
-    - Cancels any open STOP/TARGET orders before placing the EXIT so Alpaca
-      does not reject the sell due to over-selling the position.
-    - Verifies broker actually holds shares before submitting.
-    - Non-blocking on fill: logs and continues; fill will reconcile normally.
-    """
-    async with _sessions() as db:
-        rows = (
-            (
-                await db.execute(
-                    text("""SELECT p.id, p.symbol, p.actual_quantity, p.planned_quantity,
-                           p.stop_order_id, p.state, s.session
-                    FROM   orb_positions p
-                    JOIN   orb_sessions s ON s.id = p.session_id
-                    WHERE  s.session < :today
-                      AND  s.scope  = :scope
-                      AND  p.state NOT IN ('CLOSED', 'CANCELED', 'REJECTED')"""),
-                    {"today": today, "scope": settings.gate_scope},
-                )
-            )
-            .mappings()
-            .all()
-        )
-
-    if not rows:
-        return
-
-    logger.warning("prior_session_residuals found=%d — closing", len(rows))
-    for p in rows:
-        sym = p["symbol"]
-        position_id = p["id"]
-        session_date = p["session"]
-        qty = int(p["actual_quantity"] or p["planned_quantity"] or 0)
-
-        # Step 1: check if a prior EXIT or residual-close command already exists.
-        # Reuse its client_order_id so Alpaca deduplicates — prevents double-sell.
-        async with _sessions() as db:
-            existing_exit = await db.scalar(
-                text("""SELECT id FROM orb_commands
-                        WHERE position_id=:pid
-                          AND command_type IN ('EXIT', 'EMERGENCY_EXIT')
-                        ORDER BY submitted_at DESC LIMIT 1"""),
-                {"pid": position_id},
-            )
-            # Also fetch open STOP/TARGET commands for cancellation
-            sell_cmds = (
-                (
-                    await db.execute(
-                        text("""SELECT id, command_type FROM orb_commands
-                        WHERE position_id=:pid
-                          AND command_type IN ('STOP', 'TARGET')"""),
-                        {"pid": position_id},
-                    )
-                )
-                .mappings()
-                .all()
-            )
-
-        # Step 2: cancel any open STOP and TARGET orders so the EXIT isn't
-        # rejected by Alpaca for over-selling the position.
-        for cmd in sell_cmds:
-            try:
-                st = await executor.get_order_state(cmd["id"])
-                if st and st.status not in ("canceled", "expired", "rejected", "filled"):
-                    await executor.cancel_order(st.broker_order_id)
-                    logger.info("residual_cancel_%s symbol=%s", cmd["command_type"].lower(), sym)
-            except Exception as exc:
-                logger.debug(
-                    "residual_cancel_failed symbol=%s type=%s err=%s", sym, cmd["command_type"], exc
-                )
-        if sell_cmds:
-            await asyncio.sleep(2)  # let Alpaca settle cancellations
-
-        # Step 3: verify broker actually holds the shares.
-        try:
-            held = await executor.get_symbol_holding(sym)
-            if not held or held <= 0:
-                logger.info(
-                    "residual_skip symbol=%s session=%s — no broker position", sym, session_date
-                )
-                async with _sessions.begin() as db:
-                    await db.execute(
-                        text(
-                            "UPDATE orb_positions SET state='CLOSED', closed_at=coalesce(closed_at,now()) WHERE id=:pid"
-                        ),
-                        {"pid": position_id},
-                    )
-                continue
-            qty = min(qty, held) if qty > 0 else held
-        except Exception as exc:
-            logger.warning("residual_holding_check_failed symbol=%s err=%s — skipping", sym, exc)
-            continue
-
-        # Step 4: submit EXIT — reuse existing command ID if one already exists
-        # (idempotency: Alpaca deduplicates by client_order_id).
-        exit_id = (
-            existing_exit
-            or hashlib.sha256(f"residual-close:{position_id}".encode()).hexdigest()[:32]
-        )
-        try:
-            async with _sessions.begin() as db:
-                await db.execute(
-                    text("""INSERT INTO orb_commands (id, position_id, command_type, payload, submitted_at)
-                            VALUES (:id, :pid, 'EXIT', :payload, now())
-                            ON CONFLICT (id) DO NOTHING"""),
-                    dict(
-                        id=exit_id,
-                        pid=position_id,
-                        payload=json.dumps(
-                            {
-                                "symbol": sym,
-                                "qty": qty,
-                                "type": "market",
-                                "reason": "residual_close",
-                            }
-                        ),
-                    ),
-                )
-                await db.execute(
-                    text(
-                        "UPDATE orb_positions SET state='EXITING' WHERE id=:pid AND state NOT IN ('EXITING','CLOSED')"
-                    ),
-                    {"pid": position_id},
-                )
-            await executor.submit_exit(
-                ExitIntent(symbol=sym, quantity=qty, client_order_id=exit_id)
-            )
-            logger.info(
-                "residual_closed symbol=%s qty=%d session=%s exit_id=%s",
-                sym,
-                qty,
-                session_date,
-                exit_id[:8],
-            )
-        except Exception as exc:
-            logger.error("residual_close_failed symbol=%s err=%s", sym, exc)
-
-    # Close broker positions with no DB record at all (true orphans).
-    # These arise when the entry filled but the DB insert failed, leaving a
-    # position in the broker account that the system can never auto-track.
-    # On a dedicated single-strategy paper account, any position absent from
-    # orb_positions is an orphan that must be closed before the new session.
-    try:
-        broker_positions = await executor.get_all_positions()
-        if broker_positions:
-            async with _sessions() as db:
-                tracked = set(
-                    (
-                        await db.execute(
-                            text("""SELECT DISTINCT p.symbol
-                            FROM orb_positions p
-                            JOIN orb_sessions s ON s.id = p.session_id
-                            WHERE s.scope = :scope
-                              AND p.state NOT IN ('CLOSED','CANCELED','REJECTED')"""),
-                            {"scope": settings.gate_scope},
-                        )
-                    )
-                    .scalars()
-                    .all()
-                )
-            for bp in broker_positions:
-                sym = bp.get("symbol")
-                if not sym or sym in tracked:
-                    continue
-                qty = int(float(bp.get("qty", 0) or 0))
-                if qty <= 0:
-                    continue
-                orphan_id = hashlib.sha256(f"orphan-close:{sym}:{today}".encode()).hexdigest()[:32]
-                try:
-                    await executor.submit_exit(
-                        ExitIntent(symbol=sym, quantity=qty, client_order_id=orphan_id)
-                    )
-                    logger.warning("orphan_position_closed symbol=%s qty=%d", sym, qty)
-                except Exception as exc:
-                    logger.error("orphan_position_close_failed symbol=%s err=%s", sym, exc)
-    except Exception as exc:
-        logger.warning("orphan_position_check_failed err=%s", exc)
-
-
 # ---------------------------------------------------------------------------
 # Broker reconciliation (called on restart to sync DB with live broker state)
 # ---------------------------------------------------------------------------
@@ -3061,43 +2578,6 @@ async def _reconcile_broker_state(executor: Executor, session_id: str) -> None:
 # ---------------------------------------------------------------------------
 # Session orchestrator  (all fixes applied)
 # ---------------------------------------------------------------------------
-
-
-async def _wait_until(target: datetime) -> None:
-    """Wait until wall-clock target using 60-second chunks.
-
-    asyncio.sleep() with a large value uses CLOCK_MONOTONIC which freezes
-    when the Mac host suspends. Using datetime.now(UTC) on every wake-up
-    ensures we always check real wall-clock time, so a Mac sleep mid-session
-    never delays OR collection, entry cutoff, or EOD beyond its scheduled time.
-    """
-    while True:
-        remaining = (target - datetime.now(UTC)).total_seconds()
-        if remaining <= 0:
-            return
-        await asyncio.sleep(min(60.0, remaining))
-
-
-async def _sleep_until(target: datetime) -> None:
-    """Wall-clock sleep in 60-second chunks.
-
-    asyncio.sleep() uses CLOCK_MONOTONIC which may freeze when the Mac host
-    suspends (the VM clock pauses). Polling with datetime.now(UTC) uses the
-    real-time clock, which is always correct after host wake.
-    """
-    while True:
-        remaining = (target - datetime.now(UTC)).total_seconds()
-        if remaining <= 0:
-            return
-        await asyncio.sleep(min(60.0, remaining))
-
-
-def _today_et() -> date:
-    return datetime.now(ET).date()
-
-
-def _et(d: date, t: time) -> datetime:
-    return datetime.combine(d, t, tzinfo=ET).astimezone(UTC)
 
 
 async def _fetch_intel_tiers_at_freeze(candidates: list[dict], cand_snap_id: str) -> dict[str, str]:
