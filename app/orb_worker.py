@@ -1278,9 +1278,10 @@ async def process_breakout_signal(
                 id=position_id, pid=position_id,
                 payload=json.dumps({
                     "symbol": sym, "qty": _actual_qty,
-                    "limit_price": str(entry_limit), "side": "buy",
+                    "limit_price": str(_submitted_limit), "side": "buy",
                     "type": "limit", "time_in_force": "day",
                     "client_order_id": position_id,
+                    "is_retest": _is_retest_entry,
                 }),
             ),
         )
@@ -1319,12 +1320,26 @@ async def process_breakout_signal(
         "asset_id":             candidate["asset_id"],
         "state":                "SUBMITTED",
         "planned_quantity":     _actual_qty,
-        "planned_entry_price":  float(entry_limit),
+        "planned_entry_price":  float(_submitted_limit),
         "planned_stop_price":   float(stop_ref),
         "planned_risk_usd":     float(planned_risk),
         "atr14":                float(candidate["atr14"]),
         "broker_order_id":      None,
     }
+
+    # For retest entries (price already above entry_limit), price the order at
+    # current market + same buffer — not at the original OR_high + buffer.
+    # Every working ORB implementation uses market/stop orders on breakout;
+    # the closest equivalent with a limit is to price it at current ask + buffer.
+    # This guarantees a fill when price is running rather than waiting for a
+    # pullback to the original OR_high level (which may never happen on fast moves).
+    _submitted_limit = entry_limit
+    if _is_retest_entry:
+        # Same buffer (0.025×ATR) but relative to current ask, not OR_high
+        _atr_buffer = entry_limit - candidate["or_high"]   # = 0.025 × ATR
+        _submitted_limit = ask + _atr_buffer
+        logger.info("retest_limit_adjusted symbol=%s ask=%s original_limit=%s retest_limit=%s",
+                    sym, ask, entry_limit, _submitted_limit)
 
     # Submit limit order via executor
     try:
@@ -1332,7 +1347,7 @@ async def process_breakout_signal(
             BuyIntent(
                 symbol=sym,
                 quantity=_actual_qty,
-                limit_price=entry_limit,
+                limit_price=_submitted_limit,
                 client_order_id=position_id,
             )
         )
