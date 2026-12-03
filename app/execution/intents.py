@@ -18,6 +18,9 @@ class BuyIntent:
     limit_price: Decimal          # used for limit orders; ignored for market orders
     client_order_id: str          # deterministic SHA256 ID, persisted before submit
     order_type: str = "limit"     # "limit" or "market"
+    # Bracket order legs — when both are set, submitted as bracket (entry+stop+target in one)
+    stop_price: Optional[Decimal] = None
+    take_profit_price: Optional[Decimal] = None
 
 
 @dataclass(frozen=True)

@@ -106,6 +106,10 @@ class AlpacaExecutor(Executor):
 
     async def submit_entry(self, intent: BuyIntent) -> SubmittedOrder:
         is_market = getattr(intent, "order_type", "limit") == "market"
+        stop_p   = getattr(intent, "stop_price", None)
+        target_p = getattr(intent, "take_profit_price", None)
+        is_bracket = stop_p is not None and target_p is not None
+
         body: dict = {
             "symbol":          intent.symbol,
             "qty":             str(intent.quantity),
@@ -116,6 +120,14 @@ class AlpacaExecutor(Executor):
         }
         if not is_market:
             body["limit_price"] = str(intent.limit_price)
+        if is_bracket:
+            # Bracket order: entry + stop-loss + take-profit in one request.
+            # Eliminates the OCA group problem — Alpaca natively handles the
+            # cancel-on-fill relationship between stop and target legs.
+            body["order_class"]  = "bracket"
+            body["take_profit"]  = {"limit_price": str(target_p)}
+            body["stop_loss"]    = {"stop_price":  str(stop_p)}
+
         r = await self._client.post(f"{self._base}/v2/orders", json=body)
         if r.status_code == 422 and not is_market:
             vr = await self._client.get(

@@ -1347,6 +1347,20 @@ async def process_breakout_signal(
 
     # Submit order via executor
     try:
+        # Bracket: include stop and take-profit in the entry order itself.
+        # This eliminates the OCA group 403 problem — Alpaca natively manages
+        # the cancel-on-fill between the stop and target legs. Stop at OR_low
+        # (structural support), target at 2R above entry_limit (approximation;
+        # actual fill price may differ slightly but OR_low stop is always correct).
+        _target_price: Decimal | None = None
+        if stop_ref and stop_ref > 0:
+            _risk_per_share = _submitted_limit - stop_ref
+            if _risk_per_share > 0:
+                target_r = alt_orb.RULE_MANIFEST["profit_target_r"][0]
+                _target_price = alt_orb.tick_round_down(
+                    _submitted_limit + target_r * _risk_per_share
+                )
+
         result = await executor.submit_entry(
             BuyIntent(
                 symbol=sym,
@@ -1354,6 +1368,8 @@ async def process_breakout_signal(
                 limit_price=_submitted_limit,
                 client_order_id=position_id,
                 order_type=_order_type,
+                stop_price=stop_ref if stop_ref and stop_ref > 0 else None,
+                take_profit_price=_target_price,
             )
         )
         broker_order_id = result.broker_order_id
@@ -2716,22 +2732,30 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
             # Restore candidates from DB
             async with _sessions() as db:
                 rows = (await db.execute(
-                    text("""SELECT symbol, asset_id, or_open, or_high, or_low, or_close,
-                                   or_volume, rvol, rvol_rank, is_bullish, atr14,
-                                   entry_limit, stop_reference
-                            FROM   orb_opening_ranges
-                            WHERE  session_id=:sid
-                            ORDER  BY rvol_rank"""),
+                    text("""SELECT o.symbol, o.asset_id, o.or_open, o.or_high, o.or_low,
+                                   o.or_close, o.or_volume, o.rvol, o.rvol_rank,
+                                   o.is_bullish, o.atr14, o.entry_limit, o.stop_reference,
+                                   COALESCE(u.source, 'scan') AS universe_source
+                            FROM   orb_opening_ranges o
+                            LEFT JOIN orb_universe u
+                                   ON u.session_id = o.session_id AND u.symbol = o.symbol
+                            WHERE  o.session_id=:sid
+                            ORDER  BY o.rvol_rank"""),
                     {"sid": existing_sid},
                 )).mappings().all()
                 for r in rows:
-                    _candidates.append({
+                    cand = {
                         k: (Decimal(str(v)) if k in
                             ("or_open","or_high","or_low","or_close","rvol","atr14",
                              "entry_limit","stop_reference") and v is not None
                             else v)
                         for k, v in r.items()
-                    })
+                        if k != "universe_source"
+                    }
+                    # Restore is_etf_floor from universe source so market orders
+                    # still fire correctly after a session restart.
+                    cand["is_etf_floor"] = r.get("universe_source") == "etf_floor"
+                    _candidates.append(cand)
                 # Restore session entries
                 pos_rows = (await db.execute(
                     text("""SELECT symbol, broker_order_id, state, planned_quantity,
