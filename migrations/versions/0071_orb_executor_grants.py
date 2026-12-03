@@ -15,14 +15,25 @@ depends_on = None
 
 
 def upgrade() -> None:
+    # Grant only when the role exists — in CI/test environments the role is absent.
     op.execute("""
-        GRANT SELECT, INSERT ON public.orb_premarket_scans TO alt_paper_executor
+        DO $$
+        BEGIN
+            IF EXISTS (SELECT FROM pg_roles WHERE rolname = 'alt_paper_executor') THEN
+                GRANT SELECT, INSERT ON public.orb_premarket_scans TO alt_paper_executor;
+            END IF;
+        END
+        $$
     """)
-    # orb_sessions.session_stats and orb_universe.source are columns on existing
-    # tables already writable by alt_paper_executor — no additional grants needed.
 
 
 def downgrade() -> None:
     op.execute("""
-        REVOKE INSERT ON public.orb_premarket_scans FROM alt_paper_executor
+        DO $$
+        BEGIN
+            IF EXISTS (SELECT FROM pg_roles WHERE rolname = 'alt_paper_executor') THEN
+                REVOKE INSERT ON public.orb_premarket_scans FROM alt_paper_executor;
+            END IF;
+        END
+        $$
     """)
