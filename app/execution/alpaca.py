@@ -15,6 +15,7 @@ import logging
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from collections.abc import Awaitable, Callable
+from typing import Any
 
 import httpx
 
@@ -58,7 +59,7 @@ class AlpacaExecutor(Executor):
     async def __aenter__(self) -> AlpacaExecutor:
         return self
 
-    async def __aexit__(self, *args) -> None:
+    async def __aexit__(self, *args: object) -> None:
         await self._client.aclose()
 
     # ── Account ────────────────────────────────────────────────────────────
@@ -117,7 +118,7 @@ class AlpacaExecutor(Executor):
         target_p = getattr(intent, "take_profit_price", None)
         is_bracket = stop_p is not None and target_p is not None
 
-        body: dict = {
+        body: dict[str, Any] = {
             "symbol": intent.symbol,
             "qty": str(intent.quantity),
             "side": "buy",
@@ -167,7 +168,7 @@ class AlpacaExecutor(Executor):
         )
 
     async def submit_stop(self, intent: StopIntent) -> SubmittedOrder:
-        body: dict = {
+        body: dict[str, Any] = {
             "symbol": intent.symbol,
             "qty": str(intent.quantity),
             "side": "sell",
@@ -234,7 +235,7 @@ class AlpacaExecutor(Executor):
         )
 
     async def submit_target(self, intent: TargetIntent) -> SubmittedOrder:
-        body: dict = {
+        body: dict[str, Any] = {
             "symbol": intent.symbol,
             "qty": str(intent.quantity),
             "side": "sell",
@@ -294,7 +295,7 @@ class AlpacaExecutor(Executor):
         return self._order_state_from_dict(d, client_order_id=d.get("client_order_id", ""))
 
     @staticmethod
-    def _order_state_from_dict(d: dict, client_order_id: str = "") -> OrderState:
+    def _order_state_from_dict(d: dict[str, Any], client_order_id: str = "") -> OrderState:
         avg_str = d.get("filled_avg_price")
         return OrderState(
             broker_order_id=d.get("id", ""),
@@ -313,19 +314,19 @@ class AlpacaExecutor(Executor):
             raise RuntimeError(f"positions/{symbol} returned HTTP {r.status_code}")
         return int(float(r.json().get("qty", 0) or 0))
 
-    async def get_all_positions(self) -> list[dict]:
+    async def get_all_positions(self) -> list[dict[str, Any]]:
         r = await self._client.get(f"{self._base}/v2/positions")
         r.raise_for_status()
-        return r.json()
+        return list(r.json())
 
-    async def get_all_orders(self, status: str = "all", limit: int = 100) -> list[dict]:
+    async def get_all_orders(self, status: str = "all", limit: int = 100) -> list[dict[str, Any]]:
         r = await self._client.get(
             f"{self._base}/v2/orders",
             params={"status": status, "limit": limit},
         )
         if r.status_code != 200:
             return []
-        return r.json()
+        return list(r.json())
 
     # ── Market data (bars) — still on AlpacaExecutor for universe building ──
 
@@ -337,10 +338,8 @@ class AlpacaExecutor(Executor):
         timeframe: str = "1Day",
         feed: str = "iex",
         limit: int = 50,
-    ) -> dict[str, list[dict]]:
+    ) -> dict[str, list[dict[str, Any]]]:
         """Fetch historical bars from Alpaca data API."""
-        from typing import Any
-
         params: dict[str, Any] = {
             "symbols": ",".join(symbols),
             "timeframe": timeframe,
@@ -350,7 +349,7 @@ class AlpacaExecutor(Executor):
             "limit": limit,
             "sort": "asc",
         }
-        result: dict[str, list[dict]] = {s: [] for s in symbols}
+        result: dict[str, list[dict[str, Any]]] = {s: [] for s in symbols}
         next_token: str | None = None
         while True:
             if next_token:
@@ -368,24 +367,24 @@ class AlpacaExecutor(Executor):
                 break
         return result
 
-    async def get_assets(self, **params) -> list[dict]:
+    async def get_assets(self, **params: Any) -> list[dict[str, Any]]:
         r = await self._client.get(f"{self._base}/v2/assets", params=params)
         r.raise_for_status()
-        return r.json()
+        return list(r.json())
 
-    async def get_latest_quote(self, symbol: str, feed: str = "iex") -> dict:
+    async def get_latest_quote(self, symbol: str, feed: str = "iex") -> dict[str, Any]:
         r = await self._client.get(
             f"{DATA_BASE}/v2/stocks/{symbol}/quotes/latest",
             params={"feed": feed},
         )
         r.raise_for_status()
-        return r.json().get("quote", {})
+        return dict(r.json().get("quote", {}))
 
     # ── Event subscriptions ─────────────────────────────────────────────────
 
     async def subscribe_trade_updates(
         self,
-        on_fill: Callable[[dict], Awaitable[None]],
+        on_fill: Callable[[dict[str, Any]], Awaitable[None]],
         on_terminal: Callable[[str, str, AlpacaExecutor], Awaitable[None]],
     ) -> None:
         """Long-running coroutine: connects to Alpaca trade-update WebSocket and blocks.
@@ -404,7 +403,7 @@ class AlpacaExecutor(Executor):
         is_paper = "paper-api" in self._base
         ts = TradingStream(settings.ALPACA_KEY_ID, settings.ALPACA_SECRET_KEY, paper=is_paper)
 
-        async def _handler(data) -> None:
+        async def _handler(data: Any) -> None:
             try:
                 event = getattr(data, "event", None)
                 if event in ("fill", "partial_fill"):

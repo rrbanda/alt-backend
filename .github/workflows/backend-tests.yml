@@ -26,6 +26,10 @@ jobs:
         with:
           python-version: "3.12"
       - run: python -m pip install -e '.[dev,research]'
+      - name: Lint (ruff)
+        run: python -m ruff check app/
+      - name: Type check (mypy)
+        run: python -m mypy app/execution/alpaca.py app/execution/intents.py app/routers/live.py --ignore-missing-imports
       - name: Run tests (exclude seeded-DB integration tests)
         # Integration tests in test_process_breakout_integration.py and
         # test_intelligence_export_integration.py need a seeded PostgreSQL

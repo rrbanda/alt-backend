@@ -15,6 +15,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 import httpx
+import structlog
 from fastapi import APIRouter, Depends, Header, HTTPException
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import bindparam, text
@@ -22,6 +23,7 @@ from sqlalchemy import bindparam, text
 from app.config import settings
 from app.database import async_session_factory
 
+logger = structlog.get_logger(__name__)
 router = APIRouter(prefix="/api/v1/live", tags=["live"])
 
 _bearer = HTTPBearer(auto_error=False)
@@ -123,7 +125,7 @@ async def get_live_positions() -> dict[str, Any]:
 
     # Enrich with ORB DB context (stop price, state, session date)
     symbols = [p.get("symbol") for p in broker_positions if p.get("symbol")]
-    orb_ctx: dict[str, dict] = {}
+    orb_ctx: dict[str, dict[str, Any]] = {}
     if symbols:
         scope = getattr(settings, "gate_scope", "paper")
         async with async_session_factory() as db:
@@ -281,7 +283,9 @@ async def get_worker_status() -> dict[str, Any]:
                 (
                     await db.execute(
                         text("""SELECT
-                           COUNT(*) FILTER (WHERE state NOT IN ('CLOSED','CANCELED','REJECTED')) AS open_cnt,
+                           COUNT(*) FILTER (
+                               WHERE state NOT IN ('CLOSED','CANCELED','REJECTED')
+                           ) AS open_cnt,
                            COUNT(*) AS total_cnt
                         FROM orb_positions WHERE session_id = :sid"""),
                         {"sid": session_id},
