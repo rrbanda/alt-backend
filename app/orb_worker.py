@@ -178,8 +178,6 @@ async def build_universe_from_premarket_scan(
             logger.warning("universe_from_scan: bar fetch failed batch_start=%d err=%s", i, exc)
         await asyncio.sleep(0.12)
 
-    scan_by_symbol = {c["symbol"]: c for c in scan_candidates if c.get("symbol")}
-
     # ── Pass 1: filter using TradingView's own data (full-tape, already pre-filtered) ──
     # TradingView already enforces price > min_price and volume > min_volume at scan time.
     # We use TV's avg_volume_10d / atr / close directly rather than re-fetching Alpaca
@@ -530,7 +528,6 @@ async def build_universe(
     # Overwrites the prior-close proxy with real Alpaca pre-market data where available.
     # Pre-market window: 04:00–09:28 ET. Falls back to proxy on any error.
     try:
-        session_str = session_date.isoformat()
         premarket_start = _et(session_date, time(4, 0)).isoformat()
         premarket_end = _et(session_date, time(9, 28)).isoformat()
         pm_bars = await executor.get_bars(
@@ -1846,19 +1843,10 @@ async def reconcile_position(position_id: str, executor: Executor) -> None:
             .one_or_none()
         )
 
-        # Fetch ATR from universe table
-        atr_row = None
-        if pos_row:
-            atr_row = await db.scalar(
-                text("SELECT atr14 FROM orb_universe WHERE session_id=:sid AND symbol=:sym"),
-                {"sid": pos_row["session_id"], "sym": pos_row["symbol"]},
-            )
-
     if not pos_row:
         return
 
     sym = pos_row["symbol"]
-    atr = Decimal(str(atr_row or 0))
 
     cum_buy_qty = 0
     cum_buy_cost = Decimal("0")
@@ -3236,7 +3224,6 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
         if schedule is None:
             logger.info("market_closed date=%s — skipping session", session_date)
             return
-        market_open = schedule.open_utc
         session_close = schedule.close_utc
 
         # Verify account identity

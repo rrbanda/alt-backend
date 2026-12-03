@@ -225,8 +225,6 @@ class ORBStream:
             logger.debug("ORBStream: bad trade for %s: %s", symbol, exc)
             return
 
-        trade = Trade(symbol=symbol, price=price, size=size, timestamp=ts)
-
         # --- Opening range accumulation ---
         if self._in_or_window(ts):
             acc = self._accum.setdefault(

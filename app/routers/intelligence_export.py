@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-import logging
+import structlog
 import secrets
 from datetime import datetime, timezone, UTC
 from decimal import Decimal
@@ -32,7 +32,7 @@ from app.services.orb_snapshot import (
     candidate_content_digest as _canon_digest,
 )
 
-logger = logging.getLogger(__name__)
+logger = structlog.get_logger(__name__)
 router = APIRouter(prefix="/api/v1/intelligence-export", tags=["intelligence-export"])
 
 _bearer = HTTPBearer(auto_error=False)
@@ -164,7 +164,11 @@ async def capabilities(db: AsyncSession = Depends(_db_session)) -> dict:
         ],
         "limitations": [
             "Account equity and cash require Alpaca API — not stored in PostgreSQL",
-            f"Source type: {'QUARANTINED — test deployment, not production' if is_test_deployment else 'PAPER_ACTUAL'}",
+            (
+                "Source type: QUARANTINED — test deployment, not production"
+                if is_test_deployment
+                else "Source type: PAPER_ACTUAL"
+            ),
             "Order cost/commission data unavailable from read-only interface",
             "orb_commands are order intents, not confirmed broker fills",
         ],
@@ -519,7 +523,8 @@ async def get_snapshot(snapshot_id: str, db: AsyncSession = Depends(_db_session)
                     "content_digest": payload_digest,
                     "observed_at": row.frozen_at.isoformat(),
                     "available_at": row.frozen_at.isoformat(),
-                    "quality": "COMPLETE",  # zero candidates = complete empty observation, not missing
+                    # zero candidates = complete empty observation, not missing
+                    "quality": "COMPLETE",
                     "payload": {
                         "session_date": str(row.session),
                         "freeze_timestamp": row.frozen_at.isoformat(),
@@ -545,7 +550,8 @@ async def executions_snapshot(
     # Get session context
     sess_q = await db.execute(
         text(
-            "SELECT id, session, strategy_version, config_digest, feed, scope, frozen_at FROM orb_sessions WHERE id=:sid"
+            "SELECT id, session, strategy_version, config_digest, feed, scope, frozen_at"
+            " FROM orb_sessions WHERE id=:sid"
         ),
         {"sid": session_id},
     )
@@ -637,7 +643,8 @@ async def performance_snapshot(
     """Export PERFORMANCE snapshot. Gross P&L from closed positions only."""
     sess_q = await db.execute(
         text(
-            "SELECT id, session, strategy_version, config_digest, feed, scope, frozen_at FROM orb_sessions WHERE id=:sid"
+            "SELECT id, session, strategy_version, config_digest, feed, scope, frozen_at"
+            " FROM orb_sessions WHERE id=:sid"
         ),
         {"sid": session_id},
     )
@@ -740,7 +747,8 @@ async def decision_attribution_snapshot(
 
     sess_q = await db.execute(
         text(
-            "SELECT id, session, strategy_version, config_digest, feed, scope, frozen_at FROM orb_sessions WHERE id=:sid"
+            "SELECT id, session, strategy_version, config_digest, feed, scope, frozen_at"
+            " FROM orb_sessions WHERE id=:sid"
         ),
         {"sid": session_id},
     )
@@ -1035,8 +1043,10 @@ async def aggregate_performance(
                 SUM(p.realized_pnl_usd)                              AS gross_pnl,
                 COUNT(CASE WHEN p.realized_pnl_usd > 0 THEN 1 END)  AS wins,
                 COUNT(CASE WHEN p.realized_pnl_usd <= 0 THEN 1 END) AS losses,
-                SUM(CASE WHEN p.realized_pnl_usd > 0 THEN p.realized_pnl_usd ELSE 0 END) AS gross_wins,
-                SUM(CASE WHEN p.realized_pnl_usd < 0 THEN ABS(p.realized_pnl_usd) ELSE 0 END) AS gross_losses
+                SUM(CASE WHEN p.realized_pnl_usd > 0
+                         THEN p.realized_pnl_usd ELSE 0 END) AS gross_wins,
+                SUM(CASE WHEN p.realized_pnl_usd < 0
+                         THEN ABS(p.realized_pnl_usd) ELSE 0 END) AS gross_losses
             FROM orb_positions p
             JOIN orb_sessions s ON s.id = p.session_id
             WHERE p.closed_at IS NOT NULL
