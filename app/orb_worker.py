@@ -1327,15 +1327,29 @@ async def process_breakout_signal(
         "broker_order_id":      None,
     }
 
-    # For retest entries (price already above entry_limit), price the order at
-    # current market + same buffer — not at the original OR_high + buffer.
-    # Every working ORB implementation uses market/stop orders on breakout;
-    # the closest equivalent with a limit is to price it at current ask + buffer.
-    # This guarantees a fill when price is running rather than waiting for a
-    # pullback to the original OR_high level (which may never happen on fast moves).
+    # Determine order type and submitted price based on candidate type and price location.
+    #
+    # ETF floor candidates (SPY/QQQ): use MARKET order after confirmation.
+    # These are the most liquid instruments ($0.01 spreads) — market orders have
+    # zero meaningful slippage. This matches the tncostatec/daytrade-orb-alpaca
+    # approach (the only working Alpaca ORB live bot found in research). Market
+    # orders on ETFs guarantee fills; limit orders often miss when SPY moves $0.50
+    # during the confirmation window.
+    #
+    # Individual stocks: use LIMIT at current ask + buffer (not original OR_high + buffer).
+    # Volatile stocks can run $10 above OR_high during confirmation; pricing at OR_high
+    # level misses those moves. Pricing at current ask fills immediately on breakout.
+    _is_etf_floor = candidate.get("is_etf_floor", False)
     _submitted_limit = entry_limit
-    if _is_retest_entry:
-        # Same buffer (0.025×ATR) but relative to current ask, not OR_high
+    _order_type = "limit"
+
+    if _is_etf_floor:
+        # Market order for ETFs — guaranteed fill, negligible slippage
+        _order_type = "market"
+        logger.info("etf_market_order symbol=%s — market order (zero slippage risk on ETF)",
+                    sym)
+    elif _is_retest_entry:
+        # Limit at current ask + same buffer for fast-moving individual stocks
         _atr_buffer = entry_limit - candidate["or_high"]   # = 0.025 × ATR
         _submitted_limit = ask + _atr_buffer
         logger.info("retest_limit_adjusted symbol=%s ask=%s original_limit=%s retest_limit=%s",
@@ -1349,6 +1363,7 @@ async def process_breakout_signal(
                 quantity=_actual_qty,
                 limit_price=_submitted_limit,
                 client_order_id=position_id,
+                order_type=_order_type,
             )
         )
         broker_order_id = result.broker_order_id

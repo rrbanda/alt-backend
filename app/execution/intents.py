@@ -15,8 +15,9 @@ class BuyIntent:
     """Entry order intent from strategy."""
     symbol: str
     quantity: int
-    limit_price: Decimal
-    client_order_id: str   # deterministic SHA256 ID, persisted before submit
+    limit_price: Decimal          # used for limit orders; ignored for market orders
+    client_order_id: str          # deterministic SHA256 ID, persisted before submit
+    order_type: str = "limit"     # "limit" or "market"
 
 
 @dataclass(frozen=True)
