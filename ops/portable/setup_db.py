@@ -122,9 +122,9 @@ async def main() -> None:
                 text("SELECT version_num FROM alembic_version")
             )).scalar_one()
         log.info("Schema version: %s", ver)
-        if ver != "0068_intelligence_gate":
+        if ver != "0069_orb_dashboard":
             raise SystemExit(
-                f"UNEXPECTED_SCHEMA expected=0068_intelligence_gate got={ver}"
+                f"UNEXPECTED_SCHEMA expected=0069_orb_dashboard got={ver}"
             )
 
         # 4. Create / update roles and grants

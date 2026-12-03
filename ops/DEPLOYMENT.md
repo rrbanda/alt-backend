@@ -211,7 +211,7 @@ podman logs altoguarda-orb-worker | grep -E "calendar|sleeping|AUTHORIZED"
 # DB migration is current
 podman exec <db-container> psql -U observer -d observer -XAt \
   -c "SELECT version_num FROM alembic_version"
-# Expected: 0068_intelligence_gate
+# Expected: 0069_orb_dashboard
 
 # DB roles exist
 podman exec <db-container> psql -U observer -d observer -XAt \
