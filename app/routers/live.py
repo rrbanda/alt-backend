@@ -11,11 +11,12 @@ from __future__ import annotations
 import secrets
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Optional
+from zoneinfo import ZoneInfo
 
 import httpx
 from fastapi import APIRouter, Depends, Header, HTTPException
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from sqlalchemy import text
+from sqlalchemy import bindparam, text
 
 from app.config import settings
 from app.database import async_session_factory
@@ -24,7 +25,7 @@ router = APIRouter(prefix="/api/v1/live", tags=["live"])
 
 _bearer = HTTPBearer(auto_error=False)
 
-_ET_OFFSET = timedelta(hours=-5)   # EST (UTC-5); DST not modelled — close enough for phase logic
+_ET = ZoneInfo("America/New_York")  # handles DST correctly (EST=UTC-5, EDT=UTC-4)
 
 
 def _require_reader(
@@ -57,7 +58,7 @@ def _now_utc() -> str:
 
 
 def _now_et() -> datetime:
-    return datetime.now(timezone.utc) + _ET_OFFSET
+    return datetime.now(_ET)
 
 
 # ---------------------------------------------------------------------------
@@ -120,11 +121,11 @@ async def get_live_positions() -> dict[str, Any]:
                            p.stop_order_id, s.session AS session_date
                     FROM   orb_positions p
                     JOIN   orb_sessions s ON s.id = p.session_id
-                    WHERE  p.symbol = ANY(:syms)
+                    WHERE  p.symbol IN :syms
                       AND  s.scope  = :scope
                       AND  p.state NOT IN ('CLOSED','CANCELED','REJECTED')
                     ORDER  BY p.created_at DESC
-                """),
+                """).bindparams(bindparam("syms", expanding=True)),
                 {"syms": symbols, "scope": scope},
             )).mappings().all()
         for r_row in rows:

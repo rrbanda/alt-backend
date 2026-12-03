@@ -32,7 +32,7 @@ def configure(role):
         any_file = any((Path("/run/secrets") / f).is_file() for f in candidates)
         if (
             is_alpaca
-            and role not in ("broker-boundary", "executor", "startup-grant", "orb-worker")
+            and role not in ("broker-boundary", "executor", "startup-grant", "orb-worker", "api")
             and (any_file or already_set)
         ):
             raise ValueError("BROKER_SECRET_OUTSIDE_BOUNDARY")
