@@ -611,6 +611,11 @@ async def persist_session(
         )
     # F2: no db.commit() — caller's begin() will commit on successful exit
     logger.info("session_persisted id=%s session=%s", sid[:16], session_date)
+    try:
+        import structlog as _sl
+        _sl.contextvars.bind_contextvars(session_id=sid[:16])
+    except Exception:
+        pass
     return sid
 
 
@@ -2611,6 +2616,19 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
     if _created_executor:
         executor = AlpacaExecutor()
 
+    # Bind session context so every log line in this session carries it.
+    # Uses structlog's contextvars — async-safe, propagates automatically.
+    try:
+        import structlog as _sl
+        _sl.contextvars.clear_contextvars()
+        _sl.contextvars.bind_contextvars(
+            session_date=str(session_date),
+            feed=_resolved_feed,
+            environment=settings.ENVIRONMENT,
+        )
+    except Exception:
+        pass  # structlog not configured yet — logging still works via stdlib
+
     logger.info("orb_session_start date=%s feed=%s intel_mode=%s executor=%s",
                 session_date, _resolved_feed,
                 _intel_consumer._mode if _intel_consumer else "disabled",
@@ -3261,9 +3279,27 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
 async def main() -> None:
     """Main loop — runs every trading day, driven by Alpaca exchange calendar."""
     from app.execution.alpaca import AlpacaExecutor
+    # structlog is configured in app/main.py at import time.
+    # For the worker process (not FastAPI), configure stdlib logging to use
+    # structlog's output so all existing logger.info() calls are captured.
+    import structlog as _structlog
+    _structlog.configure(
+        processors=[
+            _structlog.contextvars.merge_contextvars,
+            _structlog.stdlib.add_log_level,
+            _structlog.stdlib.add_logger_name,
+            _structlog.stdlib.ExtraAdder(),
+            _structlog.processors.TimeStamper(fmt="iso"),
+            _structlog.dev.ConsoleRenderer(),
+        ],
+        wrapper_class=_structlog.stdlib.BoundLogger,
+        context_class=dict,
+        logger_factory=_structlog.stdlib.LoggerFactory(),
+        cache_logger_on_first_use=True,
+    )
     logging.basicConfig(
         level=logging.INFO,
-        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+        format="%(message)s",   # structlog renders the full line
     )
 
     if not _authorized():

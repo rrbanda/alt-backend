@@ -9,13 +9,40 @@ WP01 constraints retained:
 
 from __future__ import annotations
 
+import time
+import uuid
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 
+import structlog
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException
+
+# ---------------------------------------------------------------------------
+# Structlog — configure once at import time.
+# JSON in production, colored console in development.
+# Existing logging.getLogger(__name__) calls are captured automatically
+# via structlog.stdlib.LoggerFactory — zero changes needed to existing code.
+# ---------------------------------------------------------------------------
+_IS_DEV = True  # flip to False or read from settings for JSON in production
+
+structlog.configure(
+    processors=[
+        structlog.contextvars.merge_contextvars,
+        structlog.stdlib.add_log_level,
+        structlog.stdlib.add_logger_name,
+        structlog.stdlib.ExtraAdder(),
+        structlog.processors.TimeStamper(fmt="iso"),
+        structlog.dev.ConsoleRenderer() if _IS_DEV
+        else structlog.processors.JSONRenderer(),
+    ],
+    wrapper_class=structlog.stdlib.BoundLogger,
+    context_class=dict,
+    logger_factory=structlog.stdlib.LoggerFactory(),
+    cache_logger_on_first_use=True,
+)
 
 from app.routers import (
     accounts,
@@ -51,6 +78,9 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
     yield
 
 
+_log = structlog.get_logger(__name__)
+
+
 def create_app() -> FastAPI:
     app = FastAPI(
         title="alt-backend",
@@ -59,6 +89,26 @@ def create_app() -> FastAPI:
         docs_url="/docs",
         redoc_url=None,
     )
+
+    @app.middleware("http")
+    async def request_logging_middleware(request: Request, call_next):
+        """Attach a request_id to every log line within this request."""
+        structlog.contextvars.clear_contextvars()
+        request_id = str(uuid.uuid4())[:8]
+        structlog.contextvars.bind_contextvars(
+            request_id=request_id,
+            method=request.method,
+            path=request.url.path,
+        )
+        t0 = time.monotonic()
+        response = await call_next(request)
+        ms = round((time.monotonic() - t0) * 1000)
+        structlog.contextvars.bind_contextvars(status=response.status_code, ms=ms)
+        # Skip health/metrics polling to avoid log noise
+        if request.url.path not in ("/health", "/api/v1/health"):
+            _log.info("http_request")
+        response.headers["X-Request-Id"] = request_id
+        return response
 
     # Public (no auth)
     app.include_router(health.router)
