@@ -67,6 +67,7 @@ from app.routers import (
     strategies,
     tickets,
     trading,
+    live,
 )
 
 _V1 = "/api/v1"
@@ -154,6 +155,9 @@ def create_app() -> FastAPI:
 
     # Read-only intelligence export (no prefix — router defines its own full path)
     app.include_router(intelligence_export.router)
+
+    # Live data — real-time Alpaca proxy for dashboard polling (no prefix — router defines path)
+    app.include_router(live.router)
 
     return app
 

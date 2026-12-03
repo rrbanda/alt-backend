@@ -131,7 +131,10 @@ docs = [
          'ALT_PAPER_READER_DB':D['READER_DB'],
      }},
     {'apiVersion':'v1','kind':'Secret','metadata':{'name':'altoguarda-api-env'},
-     'stringData':{'POSTGRES_PASSWORD':D['READER_DB'],'AGENT_API_KEY':D['AGENT_API_KEY'],'ALT_AGI_API_TOKEN':D['AGENT_API_KEY']}},
+     'stringData':{'POSTGRES_PASSWORD':D['READER_DB'],'AGENT_API_KEY':D['AGENT_API_KEY'],'ALT_AGI_API_TOKEN':D['AGENT_API_KEY'],
+                   'ALPACA_KEY_ID':D['BROKER_KEY'],'ALPACA_SECRET_KEY':D['BROKER_SECRET_VAL'],
+                   'ALPACA_BASE_URL':D.get('ALPACA_BASE_URL','https://paper-api.alpaca.markets'),
+                   'ALTOGUARDA_PAPER_ACCOUNT_ID':D['BROKER_NUMBER']}},
     {'apiVersion':'v1','kind':'Secret','metadata':{'name':'altoguarda-worker-env'},
      'stringData':{
          'POSTGRES_PASSWORD':D['EXECUTOR_DB'],

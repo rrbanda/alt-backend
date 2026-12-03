@@ -1,0 +1,282 @@
+"""Live data endpoints — real-time Alpaca account, positions, and worker status.
+
+Designed for dashboard polling (every 5-10 seconds). All three endpoints
+proxy Alpaca REST directly so the UI always gets current prices and equity,
+not stale DB values.
+
+Authentication: same AGENT_API_KEY as intelligence-export.
+"""
+from __future__ import annotations
+
+import secrets
+from datetime import date, datetime, timedelta, timezone
+from typing import Any, Optional
+
+import httpx
+from fastapi import APIRouter, Depends, Header, HTTPException
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from sqlalchemy import text
+
+from app.config import settings
+from app.database import async_session_factory
+
+router = APIRouter(prefix="/api/v1/live", tags=["live"])
+
+_bearer = HTTPBearer(auto_error=False)
+
+_ET_OFFSET = timedelta(hours=-5)   # EST (UTC-5); DST not modelled — close enough for phase logic
+
+
+def _require_reader(
+    key: Optional[str] = Header(None, alias="X-API-Key"),
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(_bearer),
+) -> None:
+    supplied = key or (credentials.credentials if credentials else "")
+    agent_key = getattr(settings, "AGENT_API_KEY", "") or ""
+    if not agent_key:
+        raise HTTPException(503, {"error": "EXPORT_NOT_CONFIGURED", "detail": "AGENT_API_KEY not set"})
+    if not supplied or not secrets.compare_digest(supplied.encode(), agent_key.encode()):
+        raise HTTPException(401, {"error": "UNAUTHORIZED", "detail": "Valid AGENT_API_KEY required"})
+
+
+def _alpaca_headers() -> dict[str, str]:
+    key = getattr(settings, "ALPACA_KEY_ID", "")
+    secret = getattr(settings, "ALPACA_SECRET_KEY", "")
+    if not key or not secret:
+        raise HTTPException(503, {"error": "ALPACA_NOT_CONFIGURED",
+                                  "detail": "ALPACA_KEY_ID / ALPACA_SECRET_KEY not set on this service"})
+    return {"APCA-API-KEY-ID": key, "APCA-API-SECRET-KEY": secret}
+
+
+def _base() -> str:
+    return getattr(settings, "ALPACA_BASE_URL", "https://paper-api.alpaca.markets")
+
+
+def _now_utc() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _now_et() -> datetime:
+    return datetime.now(timezone.utc) + _ET_OFFSET
+
+
+# ---------------------------------------------------------------------------
+# GET /api/v1/live/account
+# ---------------------------------------------------------------------------
+
+@router.get("/account", dependencies=[Depends(_require_reader)])
+async def get_live_account() -> dict[str, Any]:
+    """Current account equity, buying power, and day P&L from Alpaca."""
+    headers = _alpaca_headers()
+    async with httpx.AsyncClient(timeout=8) as c:
+        r = await c.get(f"{_base()}/v2/account", headers=headers)
+    if r.status_code != 200:
+        raise HTTPException(502, {"error": "ALPACA_ERROR", "detail": r.text[:200]})
+    a = r.json()
+    equity       = float(a.get("equity") or 0)
+    last_equity  = float(a.get("last_equity") or equity)
+    day_pnl      = round(equity - last_equity, 2)
+    day_pnl_pct  = round((day_pnl / last_equity * 100) if last_equity else 0, 3)
+    return {
+        "equity":           round(equity, 2),
+        "cash":             round(float(a.get("cash") or 0), 2),
+        "buying_power":     round(float(a.get("buying_power") or 0), 2),
+        "portfolio_value":  round(float(a.get("portfolio_value") or equity), 2),
+        "day_pnl":          day_pnl,
+        "day_pnl_pct":      day_pnl_pct,
+        "daytrade_count":   int(a.get("daytrade_count") or 0),
+        "pattern_day_trader": bool(a.get("pattern_day_trader")),
+        "account_number":   a.get("account_number", ""),
+        "status":           a.get("status", ""),
+        "as_of":            _now_utc(),
+    }
+
+
+# ---------------------------------------------------------------------------
+# GET /api/v1/live/positions
+# ---------------------------------------------------------------------------
+
+@router.get("/positions", dependencies=[Depends(_require_reader)])
+async def get_live_positions() -> dict[str, Any]:
+    """All open positions with live prices and ORB strategy context (stop, state, session)."""
+    headers = _alpaca_headers()
+    async with httpx.AsyncClient(timeout=8) as c:
+        r = await c.get(f"{_base()}/v2/positions", headers=headers)
+    if r.status_code != 200:
+        raise HTTPException(502, {"error": "ALPACA_ERROR", "detail": r.text[:200]})
+    broker_positions = r.json()
+    if not isinstance(broker_positions, list):
+        raise HTTPException(502, {"error": "ALPACA_ERROR", "detail": str(broker_positions)[:200]})
+
+    # Enrich with ORB DB context (stop price, state, session date)
+    symbols = [p.get("symbol") for p in broker_positions if p.get("symbol")]
+    orb_ctx: dict[str, dict] = {}
+    if symbols:
+        scope = getattr(settings, "gate_scope", "paper")
+        async with async_session_factory() as db:
+            rows = (await db.execute(
+                text("""
+                    SELECT p.symbol, p.state, p.actual_stop_price,
+                           p.stop_order_id, s.session AS session_date
+                    FROM   orb_positions p
+                    JOIN   orb_sessions s ON s.id = p.session_id
+                    WHERE  p.symbol = ANY(:syms)
+                      AND  s.scope  = :scope
+                      AND  p.state NOT IN ('CLOSED','CANCELED','REJECTED')
+                    ORDER  BY p.created_at DESC
+                """),
+                {"syms": symbols, "scope": scope},
+            )).mappings().all()
+        for r_row in rows:
+            sym = r_row["symbol"]
+            if sym not in orb_ctx:  # keep most recent
+                orb_ctx[sym] = {
+                    "orb_state":    r_row["state"],
+                    "stop_price":   float(r_row["actual_stop_price"]) if r_row["actual_stop_price"] else None,
+                    "session_date": str(r_row["session_date"]) if r_row["session_date"] else None,
+                }
+
+    result = []
+    for p in broker_positions:
+        sym          = p.get("symbol", "")
+        qty          = float(p.get("qty") or 0)
+        entry        = float(p.get("avg_entry_price") or 0)
+        current      = float(p.get("current_price") or 0)
+        unrealized   = float(p.get("unrealized_pl") or 0)
+        unrealized_pct = float(p.get("unrealized_plpc") or 0) * 100
+        market_val   = float(p.get("market_value") or 0)
+        cost_basis   = float(p.get("cost_basis") or 0)
+        ctx          = orb_ctx.get(sym, {})
+        stop         = ctx.get("stop_price")
+        result.append({
+            "symbol":           sym,
+            "qty":              int(qty),
+            "side":             p.get("side", "long"),
+            "avg_entry_price":  round(entry, 4),
+            "current_price":    round(current, 4),
+            "unrealized_pnl":   round(unrealized, 2),
+            "unrealized_pnl_pct": round(unrealized_pct, 3),
+            "market_value":     round(market_val, 2),
+            "cost_basis":       round(cost_basis, 2),
+            "orb_state":        ctx.get("orb_state"),          # PROTECTED, EXITING, etc.
+            "stop_price":       stop,
+            "risk_to_stop":     round(current - stop, 4) if stop else None,
+            "session_date":     ctx.get("session_date"),
+            "is_orb_position":  sym in orb_ctx,
+        })
+
+    total_unrealized = sum(p["unrealized_pnl"] for p in result)
+    return {
+        "positions":       result,
+        "count":           len(result),
+        "total_unrealized_pnl": round(total_unrealized, 2),
+        "as_of":           _now_utc(),
+    }
+
+
+# ---------------------------------------------------------------------------
+# GET /api/v1/live/worker-status
+# ---------------------------------------------------------------------------
+
+_MARKET_OPEN_ET  = (9, 30)   # hour, minute
+_OR_END_ET       = (10, 0)
+_EOD_EXIT_ET     = (15, 45)
+_MARKET_CLOSE_ET = (16, 0)
+
+
+def _et_hm(h: int, m: int) -> datetime:
+    """Today's ET datetime at hour:minute."""
+    now_et = _now_et()
+    return now_et.replace(hour=h, minute=m, second=0, microsecond=0)
+
+
+def _phase_and_next(now_et: datetime, positions_open: int) -> tuple[str, str, int]:
+    """Return (phase, next_event_name, seconds_to_next_event)."""
+    t = (now_et.hour, now_et.minute)
+
+    if t < _MARKET_OPEN_ET:
+        nxt = _et_hm(*_MARKET_OPEN_ET)
+        return "pre_market", "market_open", max(0, int((nxt - now_et).total_seconds()))
+
+    if t < _OR_END_ET:
+        nxt = _et_hm(*_OR_END_ET)
+        return "or_collection", "or_complete", max(0, int((nxt - now_et).total_seconds()))
+
+    if t < _EOD_EXIT_ET:
+        nxt = _et_hm(*_EOD_EXIT_ET)
+        phase = "monitoring" if positions_open > 0 else "awaiting_breakout"
+        return phase, "eod_liquidation", max(0, int((nxt - now_et).total_seconds()))
+
+    if t < _MARKET_CLOSE_ET:
+        nxt = _et_hm(*_MARKET_CLOSE_ET)
+        return "eod_liquidation", "market_close", max(0, int((nxt - now_et).total_seconds()))
+
+    # After market close — next event is tomorrow's open (approximate)
+    tomorrow_open = _et_hm(*_MARKET_OPEN_ET) + timedelta(days=1)
+    return "session_closed", "next_session_open", max(0, int((tomorrow_open - now_et).total_seconds()))
+
+
+@router.get("/worker-status", dependencies=[Depends(_require_reader)])
+async def get_worker_status() -> dict[str, Any]:
+    """Current orb-worker phase, session info, and countdown to next scheduled event."""
+    scope = getattr(settings, "gate_scope", "paper")
+    today = date.today()
+
+    session_id    = None
+    session_date  = None
+    candidate_count = 0
+    positions_open  = 0
+    positions_total = 0
+
+    async with async_session_factory() as db:
+        # Current session
+        sess = (await db.execute(
+            text("""SELECT id, session, candidate_count
+                    FROM orb_sessions
+                    WHERE scope = :scope
+                    ORDER BY session DESC LIMIT 1"""),
+            {"scope": scope},
+        )).mappings().first()
+        if sess:
+            session_id      = sess["id"]
+            session_date    = str(sess["session"])
+            candidate_count = int(sess["candidate_count"] or 0)
+
+        # Open position counts for today
+        if session_id:
+            cnt = (await db.execute(
+                text("""SELECT
+                           COUNT(*) FILTER (WHERE state NOT IN ('CLOSED','CANCELED','REJECTED')) AS open_cnt,
+                           COUNT(*) AS total_cnt
+                        FROM orb_positions WHERE session_id = :sid"""),
+                {"sid": session_id},
+            )).mappings().first()
+            if cnt:
+                positions_open  = int(cnt["open_cnt"] or 0)
+                positions_total = int(cnt["total_cnt"] or 0)
+
+    now_et = _now_et()
+    is_today = session_date == str(today)
+    phase, next_event, secs_to_next = _phase_and_next(now_et, positions_open)
+
+    # If session is from a prior day, the worker is sleeping/pre-market
+    if not is_today and now_et.hour < 16:
+        phase = "pre_market"
+        next_event = "market_open"
+        secs_to_next = max(0, int((_et_hm(*_MARKET_OPEN_ET) - now_et).total_seconds()))
+
+    next_event_at = (datetime.now(timezone.utc) + timedelta(seconds=secs_to_next)).isoformat()
+
+    return {
+        "phase":               phase,
+        "session_date":        session_date,
+        "session_id":          session_id,
+        "candidate_count":     candidate_count,
+        "positions_open":      positions_open,
+        "positions_total":     positions_total,
+        "market_open":         _MARKET_OPEN_ET <= (now_et.hour, now_et.minute) < _MARKET_CLOSE_ET,
+        "next_event":          next_event,
+        "next_event_in_seconds": secs_to_next,
+        "next_event_at":       next_event_at,
+        "as_of":               _now_utc(),
+    }

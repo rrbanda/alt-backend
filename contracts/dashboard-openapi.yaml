@@ -20,13 +20,19 @@ info:
     ## Dashboard rendering order
 
     ```
-    1. GET /intelligence/session/today         → market regime + catalyst + ranking
-    2. GET /reader/premarket-scan              → 8 AM gap candidates (starting universe)
-    3. GET /reader/snapshots                   → OR candidates frozen at 09:35
-    4. GET /reader/signals                     → breakout signals detected + decisions
-    5. GET /reader/executions                  → position lifecycle with timestamps
-    6. GET /reader/performance                 → realized P&L per trade
-    7. GET /reader/decisions                   → AI gate decision per candidate
+    Live (poll every 5-30s):
+    1. GET /api/v1/live/worker-status          → session phase + countdown (30s)
+    2. GET /api/v1/live/account                → equity + day P&L (10s)
+    3. GET /api/v1/live/positions              → open positions + live P&L (5s)
+
+    Historical (load once, refresh on session change):
+    4. GET /intelligence/session/today         → market regime + catalyst + ranking
+    5. GET /reader/premarket-scan              → 8 AM gap candidates (starting universe)
+    6. GET /reader/snapshots                   → OR candidates frozen at 09:35
+    7. GET /reader/signals                     → breakout signals detected + decisions
+    8. GET /reader/executions                  → position lifecycle with timestamps
+    9. GET /reader/performance                 → realized P&L per trade
+   10. GET /reader/decisions                   → AI gate decision per candidate
     ```
 
     ## Authentication
@@ -36,17 +42,22 @@ info:
     - Intelligence: `Authorization: Bearer <key>` header
 
 servers:
+  - url: http://localhost:18849
+    description: API service — live data endpoints (port 18849)
+    x-service: api
   - url: http://localhost:18851
-    description: Reader service (execution data)
+    description: Reader service — execution data (port 18851)
     x-service: reader
   - url: http://localhost:8090
-    description: Intelligence service (alt-agi)
+    description: Intelligence service — alt-agi (port 8090)
     x-service: intelligence
 
 security:
   - ReaderKey: []
 
 tags:
+  - name: Live
+    description: Real-time Alpaca data for dashboard polling — account equity, live positions with P&L, worker phase
   - name: Intelligence
     description: Market regime, catalyst research, opportunity ranking — from alt-agi
   - name: Session
@@ -61,10 +72,136 @@ tags:
     description: AI intelligence gate decisions per candidate
 
 # ---------------------------------------------------------------------------
-# Intelligence service endpoints (alt-agi, port 8090)
+# Live data endpoints (API service, port 18849) — poll every 5-10 seconds
 # ---------------------------------------------------------------------------
 
 paths:
+
+  /api/v1/live/account:
+    get:
+      operationId: getLiveAccount
+      summary: Current account equity and day P&L
+      description: |
+        Proxies Alpaca `/v2/account` in real time. Returns equity, cash,
+        buying power, and day P&L. Poll every 10 seconds for the dashboard
+        account header tile.
+      tags: [Live]
+      servers:
+        - url: http://localhost:18849
+      security:
+        - ReaderKey: []
+      responses:
+        "200":
+          description: Account snapshot
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  equity:            { type: number }
+                  cash:              { type: number }
+                  buying_power:      { type: number }
+                  portfolio_value:   { type: number }
+                  day_pnl:           { type: number }
+                  day_pnl_pct:       { type: number }
+                  daytrade_count:    { type: integer }
+                  pattern_day_trader: { type: boolean }
+                  account_number:    { type: string }
+                  status:            { type: string }
+                  as_of:             { type: string, format: date-time }
+
+  /api/v1/live/positions:
+    get:
+      operationId: getLivePositions
+      summary: Open positions with live prices and ORB context
+      description: |
+        Proxies Alpaca `/v2/positions` and enriches each position with ORB
+        strategy context from the DB: state (PROTECTED/EXITING), stop price,
+        risk to stop, and session date. Poll every 5 seconds for the live
+        positions table. Returns an empty list when no positions are open.
+      tags: [Live]
+      servers:
+        - url: http://localhost:18849
+      security:
+        - ReaderKey: []
+      responses:
+        "200":
+          description: Live positions with ORB context
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  positions:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        symbol:              { type: string }
+                        qty:                 { type: integer }
+                        side:                { type: string, enum: [long, short] }
+                        avg_entry_price:     { type: number }
+                        current_price:       { type: number }
+                        unrealized_pnl:      { type: number }
+                        unrealized_pnl_pct:  { type: number }
+                        market_value:        { type: number }
+                        cost_basis:          { type: number }
+                        orb_state:           { type: string, nullable: true }
+                        stop_price:          { type: number, nullable: true }
+                        risk_to_stop:        { type: number, nullable: true }
+                        session_date:        { type: string, nullable: true }
+                        is_orb_position:     { type: boolean }
+                  count:                     { type: integer }
+                  total_unrealized_pnl:      { type: number }
+                  as_of:                     { type: string, format: date-time }
+
+  /api/v1/live/worker-status:
+    get:
+      operationId: getWorkerStatus
+      summary: orb-worker phase and countdown to next event
+      description: |
+        Returns the current trading session phase and time remaining to the
+        next scheduled event. Derived from DB session state and current ET
+        time — no direct dependency on the worker process. Poll every 30
+        seconds for the session phase indicator.
+
+        **Phase values:**
+        - `pre_market` — before 9:30 AM ET
+        - `or_collection` — 9:30–10:00 AM ET (opening range being built)
+        - `awaiting_breakout` — 10:00 AM–3:45 PM ET, no positions yet
+        - `monitoring` — 10:00 AM–3:45 PM ET, positions open with stops
+        - `eod_liquidation` — 3:45–4:00 PM ET (EOD exit window)
+        - `session_closed` — after 4:00 PM ET
+      tags: [Live]
+      servers:
+        - url: http://localhost:18849
+      security:
+        - ReaderKey: []
+      responses:
+        "200":
+          description: Worker status
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  phase:
+                    type: string
+                    enum: [pre_market, or_collection, awaiting_breakout, monitoring, eod_liquidation, session_closed]
+                  session_date:          { type: string, nullable: true }
+                  session_id:            { type: string, nullable: true }
+                  candidate_count:       { type: integer }
+                  positions_open:        { type: integer }
+                  positions_total:       { type: integer }
+                  market_open:           { type: boolean }
+                  next_event:            { type: string }
+                  next_event_in_seconds: { type: integer }
+                  next_event_at:         { type: string, format: date-time }
+                  as_of:                 { type: string, format: date-time }
+
+# ---------------------------------------------------------------------------
+# Intelligence service endpoints (alt-agi, port 8090)
+# ---------------------------------------------------------------------------
 
   /v1/session/today:
     get:
