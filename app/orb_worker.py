@@ -587,17 +587,25 @@ async def persist_session(
              feed=feed, scope=scope, ucount=len(universe)),
     )
     for item in universe:
+        # Derive source: etf_floor > scan > adv_fallback
+        if item.get("is_etf_floor"):
+            src = "etf_floor"
+        elif item.get("from_scan"):
+            src = "scan"
+        else:
+            src = "adv_fallback"
         await db.execute(
             text("""
                 INSERT INTO orb_universe
-                    (session_id, symbol, asset_id, atr14, adv20, prior_close, rank)
-                VALUES (:sid, :symbol, :asset_id, :atr14, :adv20, :prior_close, :rank)
+                    (session_id, symbol, asset_id, atr14, adv20, prior_close, rank, source)
+                VALUES (:sid, :symbol, :asset_id, :atr14, :adv20, :prior_close, :rank, :source)
                 ON CONFLICT (session_id, symbol) DO NOTHING
             """),
             dict(
                 sid=sid, symbol=item["symbol"], asset_id=item["asset_id"],
                 atr14=str(item["atr14"]), adv20=str(item["adv20"]),
                 prior_close=str(item["prior_close"]), rank=item["rank"],
+                source=src,
             ),
         )
     # F2: no db.commit() — caller's begin() will commit on successful exit

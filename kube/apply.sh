@@ -228,7 +228,7 @@ MIG=$(podman run --rm --network altoguarda-paper \
     psql -h db -U postgres -d observer -XAt \
     -c "SELECT version_num FROM alembic_version" 2>/dev/null)
 info "Migration: $MIG"
-[[ "$MIG" == "0069_orb_dashboard" ]] && info "✓ Schema current" || warn "Migration: $MIG"
+[[ "$MIG" == "0070_orb_universe_source" ]] && info "✓ Schema current" || warn "Migration: $MIG"
 
 echo ""
 info "orb-worker log:"

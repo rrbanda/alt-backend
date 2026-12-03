@@ -254,6 +254,80 @@ async def current_session(db: AsyncSession = Depends(_db_session)) -> dict:
     }
 
 
+@router.get("/universe", dependencies=[Depends(_require_reader)])
+async def universe_snapshot(
+    session_id: str = Query(..., description="ORB session ID"),
+    db: AsyncSession = Depends(_db_session),
+) -> dict:
+    """Full premarket universe for a session — all symbols considered, with source.
+
+    Returns every symbol that was included in the universe before OR collection
+    (not just the top-20 candidates that were frozen). Includes:
+      source=scan          — from TradingView gap scan (best quality, real catalyst)
+      source=adv_fallback  — from ADV top-30 when scan unavailable
+      source=etf_floor     — SPY or QQQ added as guaranteed daily floor
+
+    Use this to show the full pipeline: 200 TV candidates → 15-30 universe
+    symbols → N frozen candidates → M breakout signals.
+    """
+    sess_q = await db.execute(
+        text("SELECT id, session, strategy_version, config_digest, feed, scope, frozen_at "
+             "FROM orb_sessions WHERE id=:sid"),
+        {"sid": session_id},
+    )
+    sess = sess_q.fetchone()
+    if sess is None:
+        raise HTTPException(404, f"Session {session_id!r} not found")
+
+    rows = (await db.execute(
+        text("""
+            SELECT symbol, asset_id, atr14, adv20, prior_close, rank,
+                   COALESCE(source, 'scan') AS source, created_at
+            FROM orb_universe
+            WHERE session_id = :sid
+            ORDER BY rank
+        """),
+        {"sid": session_id},
+    )).fetchall()
+
+    symbols = [
+        {
+            "symbol":      r.symbol,
+            "asset_id":    r.asset_id,
+            "atr14":       str(r.atr14) if r.atr14 else None,
+            "adv20":       str(r.adv20) if r.adv20 else None,
+            "prior_close": str(r.prior_close) if r.prior_close else None,
+            "rank":        r.rank,
+            "source":      r.source,
+            "added_at":    r.created_at.isoformat() if r.created_at else None,
+        }
+        for r in rows
+    ]
+
+    obs_at = datetime.now(timezone.utc).isoformat()
+    snap_id = _snap_id("UNIVERSE", session_id, obs_at)
+    return {
+        "snapshot_id":    snap_id,
+        "snapshot_type":  "UNIVERSE",
+        "context":        _context(sess, "PAPER_ACTUAL"),
+        "source_ref":     f"orb_sessions/{session_id}/universe",
+        "content_digest": snap_id,
+        "observed_at":    obs_at,
+        "available_at":   obs_at,
+        "quality":        "COMPLETE",
+        "payload": {
+            "symbols":     symbols,
+            "total":       len(symbols),
+            "by_source": {
+                "scan":         sum(1 for s in symbols if s["source"] == "scan"),
+                "adv_fallback": sum(1 for s in symbols if s["source"] == "adv_fallback"),
+                "etf_floor":    sum(1 for s in symbols if s["source"] == "etf_floor"),
+            },
+        },
+        "limitations": [],
+    }
+
+
 @router.get("/snapshots", dependencies=[Depends(_require_reader)])
 async def list_snapshots(
     snapshot_type: Optional[str] = Query(None),

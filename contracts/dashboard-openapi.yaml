@@ -384,6 +384,62 @@ paths:
                     target_hit: 0
                     gross_pnl: "0"
 
+  /api/v1/intelligence-export/universe:
+    get:
+      operationId: getUniverse
+      summary: Full premarket universe with candidate source
+      description: |
+        Returns every symbol considered for OR collection — not just the top-20
+        frozen candidates — with a `source` field explaining why each was included.
+
+        **Source values:**
+        - `scan` — from TradingView pre-market gap scan (best quality, real catalyst)
+        - `adv_fallback` — from ADV top-30 fallback when scan is unavailable
+        - `etf_floor` — SPY or QQQ added as guaranteed daily floor candidate
+
+        Use alongside `/snapshots` to show the full pipeline:
+        200 TV candidates → 15-30 universe symbols → N frozen candidates → M signals
+      tags: [Session]
+      parameters:
+        - $ref: "#/components/parameters/ReaderApiKey"
+        - name: session_id
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Universe snapshot
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SnapshotEnvelope"
+              example:
+                snapshot_type: UNIVERSE
+                quality: COMPLETE
+                payload:
+                  total: 22
+                  by_source:
+                    scan: 20
+                    adv_fallback: 0
+                    etf_floor: 2
+                  symbols:
+                    - symbol: CBRS
+                      rank: 1
+                      source: scan
+                      atr14: "11.88"
+                      prior_close: "115.50"
+                    - symbol: QQQ
+                      rank: 21
+                      source: etf_floor
+                      atr14: "8.00"
+                      prior_close: "480.00"
+                    - symbol: SPY
+                      rank: 22
+                      source: etf_floor
+                      atr14: "7.00"
+                      prior_close: "550.00"
+
   /api/v1/intelligence-export/snapshots:
     get:
       operationId: getCandidateSnapshots
