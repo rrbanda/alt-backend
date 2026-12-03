@@ -134,7 +134,9 @@ async def _close_prior_session_residuals(executor: Executor, today: date) -> Non
                 async with _sessions.begin() as db:
                     await db.execute(
                         text(
-                            "UPDATE orb_positions SET state='CLOSED', closed_at=coalesce(closed_at,now()) WHERE id=:pid"
+                            "UPDATE orb_positions"
+                            " SET state='CLOSED', closed_at=coalesce(closed_at,now())"
+                            " WHERE id=:pid"
                         ),
                         {"pid": position_id},
                     )
@@ -153,9 +155,11 @@ async def _close_prior_session_residuals(executor: Executor, today: date) -> Non
         try:
             async with _sessions.begin() as db:
                 await db.execute(
-                    text("""INSERT INTO orb_commands (id, position_id, command_type, payload, submitted_at)
-                            VALUES (:id, :pid, 'EXIT', :payload, now())
-                            ON CONFLICT (id) DO NOTHING"""),
+                    text("""
+                        INSERT INTO orb_commands
+                            (id, position_id, command_type, payload, submitted_at)
+                        VALUES (:id, :pid, 'EXIT', :payload, now())
+                        ON CONFLICT (id) DO NOTHING"""),
                     dict(
                         id=exit_id,
                         pid=position_id,
@@ -171,7 +175,8 @@ async def _close_prior_session_residuals(executor: Executor, today: date) -> Non
                 )
                 await db.execute(
                     text(
-                        "UPDATE orb_positions SET state='EXITING' WHERE id=:pid AND state NOT IN ('EXITING','CLOSED')"
+                        "UPDATE orb_positions SET state='EXITING'"
+                        " WHERE id=:pid AND state NOT IN ('EXITING','CLOSED')"
                     ),
                     {"pid": position_id},
                 )

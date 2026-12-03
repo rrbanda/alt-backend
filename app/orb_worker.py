@@ -37,13 +37,15 @@ from app.config import settings
 from app.database import async_session_factory as _sessions
 from app.execution.base import Executor
 from app.execution.intents import AccountState, BuyIntent, ExitIntent, StopIntent, TargetIntent
-from app.research import alt_orb, orb_portfolio
-from app.services.intelligence_consumer import (
-    IntelligenceConsumer,
-    build_consumer_from_settings,
+from app.orb_cleanup import (
+    _cancel_residual_order,
+    _close_prior_session_residuals,
 )
-from app.services.orb_snapshot import candidate_content_digest, candidate_snap_id
-
+from app.orb_universe import (
+    _fetch_premarket_scan_symbols,
+    build_universe,
+    fetch_or_baseline,
+)
 
 # ---------------------------------------------------------------------------
 # Extracted modules (functions moved out of this file)
@@ -58,15 +60,12 @@ from app.orb_utilities import (
     _sleep_until,
     _wait_until,
 )
-from app.orb_universe import (
-    _fetch_premarket_scan_symbols,
-    build_universe,
-    fetch_or_baseline,
+from app.research import alt_orb, orb_portfolio
+from app.services.intelligence_consumer import (
+    IntelligenceConsumer,
+    build_consumer_from_settings,
 )
-from app.orb_cleanup import (
-    _cancel_residual_order,
-    _close_prior_session_residuals,
-)
+from app.services.orb_snapshot import candidate_content_digest, candidate_snap_id
 
 logger = logging.getLogger(__name__)
 

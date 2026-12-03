@@ -7,19 +7,16 @@ apply filters, and collect opening range data. No session state dependency.
 from __future__ import annotations
 
 import asyncio
-from datetime import UTC, date, datetime, time, timedelta
-from decimal import Decimal, localcontext
-from zoneinfo import ZoneInfo
+from datetime import date, datetime, time, timedelta
+from decimal import Decimal
 
 import httpx
 import structlog
-from sqlalchemy import text
 
 from app.config import settings
-from app.database import async_session_factory as _sessions
 from app.execution.base import Executor
 from app.orb_utilities import ET, _et
-from app.research import alt_orb, orb_portfolio
+from app.research import alt_orb
 
 logger = structlog.get_logger(__name__)
 
@@ -176,9 +173,9 @@ async def build_universe(
     universe.sort(key=lambda x: x["adv20"], reverse=True)
     universe = universe[:30]  # IEX cap: 30 WebSocket symbols
 
-    # Catalyst-first slot allocation: stocks with >= 2% gap from prior close get priority slots (top 20).
-    # Remaining 10 slots filled by ADV rank. Ensures high-catalyst names are watched
-    # even if they don't rank by historical ADV.
+    # Catalyst-first slot allocation: stocks with >= 2% gap from prior close get priority
+    # slots (top 20). Remaining 10 slots filled by ADV rank. Ensures high-catalyst names
+    # are watched even if they don't rank by historical ADV.
     gap_min = alt_orb.RULE_MANIFEST["premarket_gap_min_pct"][0]
     gap_stocks = sorted(
         [u for u in universe if u.get("gap_pct", Decimal("0")) >= gap_min],
