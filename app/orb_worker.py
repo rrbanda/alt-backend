@@ -2516,7 +2516,8 @@ async def _close_prior_session_residuals(executor: Executor, today: "date") -> N
                     text("""SELECT DISTINCT p.symbol
                             FROM orb_positions p
                             JOIN orb_sessions s ON s.id = p.session_id
-                            WHERE s.scope = :scope"""),
+                            WHERE s.scope = :scope
+                              AND p.state NOT IN ('CLOSED','CANCELED','REJECTED')"""),
                     {"scope": settings.gate_scope},
                 )).scalars().all())
             for bp in broker_positions:
