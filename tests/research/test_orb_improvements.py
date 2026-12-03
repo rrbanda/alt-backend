@@ -16,8 +16,10 @@ from app.research.orb_portfolio import MAX_SYMBOL_NOTIONAL, allocate, q_symbol
 
 # ── RULE_MANIFEST changes ────────────────────────────────────────────────────
 
-def test_rvol_threshold_is_1_5():
-    assert RULE_MANIFEST["rvol_threshold"][0] == D("1.5")
+def test_rvol_threshold_is_1_0():
+    # Restored to paper's 1.0 (Zarattini 2024). Strategy uses rank-based top-20;
+    # 1.0 is a floor, not a gate. 1.5 on IEX (~5% of tape) = ~30× real RVOL.
+    assert RULE_MANIFEST["rvol_threshold"][0] == D("1.0")
 
 
 def test_entry_ttl_is_60():

@@ -34,7 +34,13 @@ UNVERIFIED = "UNVERIFIED"
 
 RULE_MANIFEST: dict[str, tuple] = {
     "opening_range_minutes": (5, PUBLISHED_RULE, "09:30-09:35 ET"),
-    "rvol_threshold": (Decimal("1.5"), ALT_ADAPTATION, "raised from paper's 1.0 — edge nonlinear above 1.5x"),
+    "rvol_threshold": (Decimal("1.0"), PUBLISHED_RULE,
+        "restored to paper's 1.0 (Zarattini 2024, SSRN 4729284). The strategy uses "
+        "rank-based top-20 selection — the threshold is a minimum floor, not a fixed "
+        "gate. Candidates are sorted by effective RVOL; the top 20 are frozen. "
+        "1.5× on IEX data (~3-5% of consolidated tape) was effectively requiring "
+        "30-60× real RVOL on individual stocks, causing zero-candidate days "
+        "that have no basis in the research."),
     "candidate_count": (20, PUBLISHED_RULE),
     "direction": ("long_only", ALT_ADAPTATION, "original paper includes shorts"),
     "stop_atr_multiple": (Decimal("0.10"), ALT_ADAPTATION),

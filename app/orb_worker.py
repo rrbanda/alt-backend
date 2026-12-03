@@ -2822,6 +2822,69 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
                 logger.info("universe_strategy: no premarket scan available — using ADV top-30")
                 universe = await build_universe(session_date, executor, feed=_resolved_feed)
 
+            # ETF floor: SPY and QQQ are added as permanent candidates every session.
+            # These ETFs have valid ORB setups on 100% of trading days (19-year backtest
+            # on QQQ: 61% win rate, +0.26R/trade after costs — ORB Setups research 2026).
+            # They only enter the frozen candidate set on days where individual stock
+            # candidates don't fill all 20 slots — the rank-based sort in finalize_candidates
+            # places high-RVOL individual stocks above them. tv_rvol=1.0 sets them at the
+            # minimum qualifying threshold so they always make it through.
+            etf_syms_in_universe = {u["symbol"] for u in universe}
+            etf_floor_added = []
+            for etf_sym in ("QQQ", "SPY"):
+                if etf_sym not in etf_syms_in_universe:
+                    etf_floor_added.append(etf_sym)
+
+            if etf_floor_added:
+                try:
+                    end_dt   = session_date.isoformat()
+                    start_dt = (session_date - timedelta(days=30)).isoformat()
+                    etf_bars = await executor.get_bars(
+                        etf_floor_added, start_dt, end_dt,
+                        timeframe="1Day", feed=_resolved_feed, limit=100,
+                    )
+                except Exception as exc:
+                    logger.warning("etf_floor_bar_fetch_failed err=%s — using defaults", exc)
+                    etf_bars = {}
+
+                for etf_sym in etf_floor_added:
+                    bars = etf_bars.get(etf_sym, [])
+                    atr_val     = Decimal("7") if etf_sym == "SPY" else Decimal("8")
+                    prior_close = Decimal("550") if etf_sym == "SPY" else Decimal("480")
+                    adv_shares  = Decimal("80000000") if etf_sym == "SPY" else Decimal("50000000")
+                    if len(bars) >= 15:
+                        try:
+                            class _B:
+                                __slots__ = ("high", "low", "close", "volume")
+                                def __init__(self, b):
+                                    self.high   = Decimal(str(b["h"]))
+                                    self.low    = Decimal(str(b["l"]))
+                                    self.close  = Decimal(str(b["c"]))
+                                    self.volume = int(b["v"])
+                            bar_objs    = [_B(b) for b in bars]
+                            prior_close = bar_objs[-1].close
+                            atr_val     = alt_orb.atr14(bar_objs)
+                            lookback    = bar_objs[-20:]
+                            adv_shares  = Decimal(sum(b.volume for b in lookback)) / Decimal(len(lookback))
+                        except Exception:
+                            pass  # keep defaults if ATR fails
+                    universe.append({
+                        "symbol":      etf_sym,
+                        "asset_id":    etf_sym,
+                        "atr14":       atr_val,
+                        "adv20":       adv_shares * prior_close,
+                        "adv_shares":  adv_shares,
+                        "prior_close": prior_close,
+                        "gap_pct":     Decimal("0"),
+                        # tv_rvol=1.0 sets ETFs at the minimum qualifying threshold.
+                        # Rank-based sort places higher-RVOL individual stocks above them;
+                        # ETFs only appear in frozen candidates when slots remain.
+                        "tv_rvol":     Decimal("1.0"),
+                        "from_scan":   False,
+                        "is_etf_floor": True,
+                    })
+                logger.info("etf_floor_added symbols=%s", etf_floor_added)
+
             if not universe:
                 logger.warning("EMPTY_UNIVERSE session=%s", session_date)
                 return
