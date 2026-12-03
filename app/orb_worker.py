@@ -604,7 +604,8 @@ async def persist_session(
             dict(
                 sid=sid, symbol=item["symbol"], asset_id=item["asset_id"],
                 atr14=str(item["atr14"]), adv20=str(item["adv20"]),
-                prior_close=str(item["prior_close"]), rank=item["rank"],
+                prior_close=str(item["prior_close"]),
+                rank=item.get("rank", 0),   # ETF floor items have no rank key
                 source=src,
             ),
         )
@@ -2855,6 +2856,15 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
                     logger.warning("etf_floor_bar_fetch_failed err=%s — using defaults", exc)
                     etf_bars = {}
 
+                # Defined once outside the loop — reused for both SPY and QQQ
+                class _EtfBar:
+                    __slots__ = ("high", "low", "close", "volume")
+                    def __init__(self, b: dict) -> None:
+                        self.high   = Decimal(str(b["h"]))
+                        self.low    = Decimal(str(b["l"]))
+                        self.close  = Decimal(str(b["c"]))
+                        self.volume = int(b["v"])
+
                 for etf_sym in etf_floor_added:
                     bars = etf_bars.get(etf_sym, [])
                     atr_val     = Decimal("7") if etf_sym == "SPY" else Decimal("8")
@@ -2862,14 +2872,7 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
                     adv_shares  = Decimal("80000000") if etf_sym == "SPY" else Decimal("50000000")
                     if len(bars) >= 15:
                         try:
-                            class _B:
-                                __slots__ = ("high", "low", "close", "volume")
-                                def __init__(self, b):
-                                    self.high   = Decimal(str(b["h"]))
-                                    self.low    = Decimal(str(b["l"]))
-                                    self.close  = Decimal(str(b["c"]))
-                                    self.volume = int(b["v"])
-                            bar_objs    = [_B(b) for b in bars]
+                            bar_objs    = [_EtfBar(b) for b in bars]
                             prior_close = bar_objs[-1].close
                             atr_val     = alt_orb.atr14(bar_objs)
                             lookback    = bar_objs[-20:]
