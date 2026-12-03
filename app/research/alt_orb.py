@@ -58,6 +58,12 @@ RULE_MANIFEST: dict[str, tuple] = {
     "rvol_lookback_sessions": (14, PUBLISHED_RULE),
     "atr_lookback_sessions": (14, PUBLISHED_RULE),
     "entry_ttl_seconds": (60, ALT_ADAPTATION, "extended from 10s — allows slower breakouts to fill"),
+    "entry_retest_ttl_seconds": (600, ALT_ADAPTATION,
+        "10-minute TTL for retest entries (price already above entry_limit at submission). "
+        "When a stock has run above OR_high before the order is placed, the retest to "
+        "OR_high level takes minutes, not seconds. 60s TTL was cancelling valid retest "
+        "setups too quickly (CBRS Dec 2: ran 10% above OR, limit at OR_high + buffer "
+        "cancelled before it could retrace)."),
     "premarket_gap_min_pct": (Decimal("0.02"), ALT_ADAPTATION, "2% gap from prior close → catalyst proxy for universe slot priority"),
     "or_range_min_pct":          (Decimal("0.001"), ALT_ADAPTATION, "exclude sub-0.1% OR ranges — spread noise, expressed as fraction of price"),
     "or_range_max_atr_multiple": (Decimal("3.0"),   ALT_ADAPTATION,

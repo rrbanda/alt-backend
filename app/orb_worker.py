@@ -1101,7 +1101,8 @@ async def process_breakout_signal(
     # Fetch a current quote for observability. The order is a DAY LIMIT at entry_limit,
     # so it only fills at entry_limit or better regardless of the current ask.
     # We reject only if ask == 0 (bad quote data) — not if ask > entry_limit, because
-    # the limit order itself is the price cap and will fill on a retest or expire in 60s.
+    # the limit order itself is the price cap and will fill on a retest or expire per TTL.
+    _is_retest_entry = False   # default; set True below if ask > entry_limit
     try:
         qt  = await executor.get_latest_quote(sym, _resolved_feed)
         ask = Decimal(str(qt.get("ap", 0) or 0))
@@ -1110,9 +1111,11 @@ async def process_breakout_signal(
             logger.info("signal_rejected symbol=%s reason=%s ask=%s", sym, reason, ask)
             await _persist_signal_rejection(session_id, candidate, trigger_price, trigger_time, reason)
             return
-        if ask > entry_limit:
+        _is_retest_entry = ask > entry_limit
+        if _is_retest_entry:
             # Ask is above entry limit — limit order will wait for a retest.
-            logger.info("quote_above_limit symbol=%s ask=%s limit=%s — submitting limit order (retest entry)",
+            # Use longer TTL (10 min) so the stock has time to pull back to OR_high level.
+            logger.info("quote_above_limit symbol=%s ask=%s limit=%s — submitting limit order (retest entry, ttl=10min)",
                         sym, ask, entry_limit)
         qt_ts = qt.get("t", "")
         if qt_ts:
@@ -1349,8 +1352,17 @@ async def process_breakout_signal(
                     sym, alloc.quantity, entry_limit,
                     broker_order_id[:8] if broker_order_id else "?")
 
+        # Retest entries need more time to pull back to OR_high level.
+        # Initial breakouts (price at OR_high) use 60s TTL.
+        # Retest entries (price already above OR_high) use 10min TTL.
+        _cancel_ttl = (
+            int(alt_orb.RULE_MANIFEST["entry_retest_ttl_seconds"][0])
+            if _is_retest_entry
+            else int(alt_orb.RULE_MANIFEST["entry_ttl_seconds"][0])
+        )
         asyncio.create_task(
-            _cancel_if_unfilled(position_id, broker_order_id, sym, executor),
+            _cancel_if_unfilled(position_id, broker_order_id, sym, executor,
+                                ttl=_cancel_ttl),
             name=f"cancel-{sym}",
         )
 
@@ -1377,13 +1389,21 @@ async def _cancel_if_unfilled(
     broker_order_id: str,
     sym:             str,
     executor:        Executor,
+    ttl:             int | None = None,
 ) -> None:
-    """Cancel an unfilled entry order after 10 seconds.
+    """Cancel an unfilled entry order after `ttl` seconds.
+
+    ttl defaults to entry_ttl_seconds (60s) for initial breakout entries.
+    Retest entries (price already above OR_high at submission) use
+    entry_retest_ttl_seconds (600s = 10min) so the stock has time to
+    pull back to the OR_high support level before giving up.
 
     A cancel request is not confirmation. Poll the order state until terminal.
     If a partial fill occurred before cancellation, protect the actual filled shares.
     """
-    await asyncio.sleep(int(alt_orb.RULE_MANIFEST["entry_ttl_seconds"][0]))
+    if ttl is None:
+        ttl = int(alt_orb.RULE_MANIFEST["entry_ttl_seconds"][0])
+    await asyncio.sleep(ttl)
     pos = _active_positions.get(position_id, {})
     if pos.get("state") not in ("SUBMITTED",):
         return
