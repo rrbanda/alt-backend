@@ -232,12 +232,12 @@ async def test_reconcile_skips_stop_when_bracket_command_exists(db):
     mock_executor.get_order_state = AsyncMock(return_value=mock_order_state)
     mock_executor.submit_stop = AsyncMock()
 
-    # Patch _sessions to use our test db
-    from sqlalchemy.ext.asyncio import async_sessionmaker
-    from sqlalchemy.pool import NullPool
+    # Patch _sessions with a context manager that returns our test db session
+    from contextlib import asynccontextmanager
 
-    engine = db.get_bind()
-    factory = async_sessionmaker(engine, expire_on_commit=False)
+    @asynccontextmanager
+    async def _test_sessions():
+        yield db
 
     # Provide a mock _session so _sess() doesn't fail
     from app.execution.intents import ORBPosition, ORBPositionState, ORBSessionState
@@ -247,8 +247,8 @@ async def test_reconcile_skips_stop_when_bracket_command_exists(db):
         stop_order_id="stop-bracket-leg", session_id=sid,
     )
 
-    with patch("app.orb_worker._sessions", factory):
-        with patch("app.orb_monitor._sessions", factory):
+    with patch("app.orb_worker._sessions", _test_sessions):
+        with patch("app.orb_monitor._sessions", _test_sessions):
             with patch("app.orb_worker._session", mock_session):
                 await reconcile_position(pid, mock_executor)
 
