@@ -1,17 +1,17 @@
-"""ORB EOD/session lifecycle phase functions."""
+"""ORB EOD/session lifecycle phase functions — EOD liquidation, session teardown."""
 
 from __future__ import annotations
 
 import asyncio
 import json
 from datetime import UTC, date, datetime, time, timedelta
-from typing import Any
 
 from sqlalchemy import text
 
 from app.database import async_session_factory as _sessions
 from app.execution.base import Executor
 from app.execution.intents import ORBSessionState
+from app.orb_monitor import _eod_exit_one_position
 from app.orb_or_collection import _fetch_intel_tiers_at_freeze
 from app.orb_utilities import _et, _wait_until
 
@@ -24,10 +24,87 @@ def _sess() -> ORBSessionState:
     return _worker_sess()
 
 
-def _get_eod_liquidation() -> Any:
-    from app.orb_worker import eod_liquidation
+async def _eod_cancel_entry_order(sym: str, broker_id: str, executor: Executor) -> None:
+    """Cancel an open SUBMITTED entry order at EOD."""
+    try:
+        cancelled = await executor.cancel_order(broker_id)
+        if cancelled:
+            logger.info("eod_cancel_entry symbol=%s", sym)
+        else:
+            logger.debug("eod_cancel_entry_already_terminal symbol=%s", sym)
+    except Exception as exc:
+        logger.warning("eod_cancel_failed symbol=%s err=%s", sym, exc)
 
-    return eod_liquidation
+
+async def eod_liquidation(
+    session_id: str, executor: Executor, session: ORBSessionState | None = None
+) -> None:
+    """Cancel outstanding entries; market-close all strategy-owned positions.
+
+    Always queries the DB for position state — never relies on process-local
+    active_positions which may be stale or incomplete after restart.
+    Uses actual_quantity from DB for sell orders; never uses planned_quantity
+    as a substitute for unknown actual ownership.
+    Does not sell unrelated account holdings.
+    """
+    sess = session if session is not None else _sess()
+    logger.info("eod_liquidation_start session_id=%s", session_id[:16])
+
+    # Authoritative position list from DB (not process-local dict)
+    async with _sessions() as db:
+        rows = (
+            (
+                await db.execute(
+                    text("""SELECT id, symbol, state, actual_quantity, planned_quantity,
+                           broker_order_id, stop_order_id
+                    FROM orb_positions
+                    WHERE session_id=:sid
+                      AND state NOT IN ('CLOSED','CANCELED','REJECTED')"""),
+                    {"sid": session_id},
+                )
+            )
+            .mappings()
+            .all()
+        )
+
+    for p in rows:
+        sym = p["symbol"]
+        state = p["state"]
+        position_id = p["id"]
+
+        if state == "RESERVED":
+            # Allocation reserved but entry never submitted to broker (crashed between
+            # _insert_entry_to_db and _record_bracket_submission). Cancel in DB and
+            # release the reservation so capital is freed for the next session.
+            async with _sessions.begin() as db:
+                await db.execute(
+                    text("UPDATE orb_positions SET state='CANCELED' WHERE id=:pid AND state='RESERVED'"),
+                    {"pid": position_id},
+                )
+                await db.execute(
+                    text("UPDATE orb_reservations SET state='RELEASED', released_at=now() WHERE position_id=:pid AND state!='RELEASED'"),
+                    {"pid": position_id},
+                )
+            logger.info("eod_cancel_reserved symbol=%s position_id=%s", sym, position_id[:8])
+
+        elif state == "SUBMITTED":
+            bid = p.get("broker_order_id")
+            if bid:
+                await _eod_cancel_entry_order(sym, bid, executor)
+
+        elif state in ("FILLED", "PARTIAL_FILLED", "PROTECTED", "RECOVERING", "EXITING"):
+            await _eod_exit_one_position(
+                position_id=position_id,
+                sym=sym,
+                state=state,
+                broker_order_id=p.get("broker_order_id"),
+                stop_order_id=p.get("stop_order_id"),
+                db_actual_qty=int(p.get("actual_quantity") or 0),
+                executor=executor,
+                session=sess,
+            )
+
+    logger.info("eod_liquidation_complete session_id=%s", session_id[:16])
 
 
 async def _session_eod_phase(
@@ -74,7 +151,7 @@ async def _session_eod_phase(
 
     # EOD liquidation
     await _wait_until(eod_liq_start)
-    await _get_eod_liquidation()(sess.session_id, executor, session=sess)
+    await eod_liquidation(sess.session_id, executor, session=sess)
 
     # Wait for session close + 5 min reconciliation
     await _wait_until(session_close + timedelta(minutes=5))

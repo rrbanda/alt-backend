@@ -241,7 +241,7 @@ def test_state_string_equality_for_db_comparison():
 @pytest.mark.asyncio
 async def test_eod_liquidation_no_rows_is_noop():
     """eod_liquidation with no open positions does nothing."""
-    from app.orb_worker import eod_liquidation
+    from app.orb_eod import eod_liquidation
 
     session = _make_session()
     mock_executor = AsyncMock()
@@ -249,7 +249,7 @@ async def test_eod_liquidation_no_rows_is_noop():
     mock_sessions = _mock_sessions_ctx(rows=[])
 
     with patch("app.orb_worker._session", session), \
-         patch("app.orb_worker._sessions", mock_sessions):
+         patch("app.orb_eod._sessions", mock_sessions):
         await eod_liquidation("sess-abc", mock_executor)
 
     mock_executor.submit_exit.assert_not_called()

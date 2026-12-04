@@ -1,0 +1,415 @@
+"""ORB session lifecycle — session persistence, universe orchestration, and OR collection branch.
+
+Owns everything that happens between 'universe is built' and 'entry window opens':
+  - Persisting the session and universe to DB (persist_session, _persist_session_and_scan)
+  - Building the fresh universe from scan or ADV (_build_fresh_universe)
+  - Collecting opening ranges and finalizing candidates (_session_or_collection_branch)
+  - SPY regime context (_check_spy_regime)
+
+orb_worker.run_session() delegates all of this here, keeping the orchestrator thin.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import logging
+from datetime import UTC, date, datetime, time, timedelta
+from decimal import Decimal
+from typing import Any
+
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.config import settings
+from app.database import async_session_factory as _sessions
+from app.execution.base import Executor
+from app.execution.intents import BreakoutCallback, ORBSessionState
+from app.metrics import orb_candidates
+from app.orb_or_collection import (
+    _collect_or_rest_batch,
+    _fetch_intel_tiers_at_freeze,
+    _finalize_or_from_stream,
+    finalize_candidates,
+)
+from app.orb_scan import _add_etf_floor_to_universe, build_universe_from_premarket_scan
+from app.orb_universe import (
+    _fetch_premarket_scan_symbols,
+    build_universe,
+    fetch_or_baseline,
+    fetch_sector_sma_state,
+)
+from app.orb_utilities import _et, _wait_until
+from app.research import alt_orb
+from app.services.orb_snapshot import candidate_content_digest, candidate_snap_id
+
+logger = logging.getLogger(__name__)
+
+
+def _sess() -> ORBSessionState:
+    from app.orb_worker import _sess as _worker_sess
+
+    return _worker_sess()
+
+
+async def _check_spy_regime(
+    executor: Executor, session_date: date, session: ORBSessionState | None = None
+) -> None:
+    """Fetch SPY prior close and log the 200-day SMA context for observability.
+
+    Day traders care about today's price action, not a 200-day lagging average.
+    The SMA200 is a swing-trader tool — blocking an ORB trade on a stock with
+    500% RVOL on FDA approval because SPY is 1% below its SMA200 is wrong.
+    The RVOL >= 1.5 filter and catalyst filters already handle directionless days.
+
+    This function:
+      - Sets sess.spy_prior_close for the relative-strength-vs-SPY check
+      - Logs the SMA200 position for analytics and observability
+      - Never blocks entries (always returns None)
+    """
+    sess = session if session is not None else _sess()
+    try:
+        end_dt = session_date.isoformat()
+        start_dt = (session_date - timedelta(days=310)).isoformat()
+        bars = await executor.get_bars(
+            ["SPY"], start_dt, end_dt, timeframe="1Day", feed="iex", limit=250
+        )
+        spy_bars = bars.get("SPY", [])
+        if len(spy_bars) < 2:
+            logger.warning("spy_context: insufficient bars=%d — skipping", len(spy_bars))
+            return
+        closes = [float(b["c"]) for b in spy_bars]
+        last_close = closes[-1]
+        sess.spy_prior_close = Decimal(str(last_close))
+        if len(closes) >= 200:
+            sma200 = sum(closes[-200:]) / 200
+            context = "below_sma200" if last_close < sma200 else "above_sma200"
+            logger.info(
+                "spy_context: prior_close=%.2f sma200=%.2f position=%s "
+                "(informational only — does not block entries)",
+                last_close,
+                sma200,
+                context,
+            )
+        else:
+            logger.info("spy_context: prior_close=%.2f (< 200 bars for SMA)", last_close)
+    except Exception as exc:
+        logger.debug("spy_context fetch failed err=%s — spy_prior_close not set", exc)
+
+
+def _session_id_from(session_date: date, scope: str, version: str, config_digest: str) -> str:
+    raw = json.dumps([str(session_date), scope, version, config_digest], sort_keys=True)
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+async def persist_session(
+    db: AsyncSession,
+    session_date: date,
+    universe: list[dict[str, Any]],
+    feed: str,
+) -> str:
+    """Write orb_sessions and orb_universe rows; return session_id.
+    F2: caller owns the transaction — do NOT call db.commit() here.
+    """
+    cfg = alt_orb.config()
+    config_digest = cfg["digest"]
+    version = f"{alt_orb.ID}.{alt_orb.VERSION}"
+    scope = settings.gate_scope
+    sid = _session_id_from(session_date, scope, version, config_digest)
+
+    await db.execute(
+        text("""
+            INSERT INTO orb_sessions
+                (id, session, strategy_version, config_digest, feed, scope, universe_count)
+            VALUES (:id, :session, :version, :digest, :feed, :scope, :ucount)
+            ON CONFLICT (id) DO NOTHING
+        """),
+        dict(
+            id=sid,
+            session=session_date,
+            version=version,
+            digest=config_digest,
+            feed=feed,
+            scope=scope,
+            ucount=len(universe),
+        ),
+    )
+    for item in universe:
+        # Derive source: etf_floor > scan > adv_fallback
+        if item.get("is_etf_floor"):
+            src = "etf_floor"
+        elif item.get("from_scan"):
+            src = "scan"
+        else:
+            src = "adv_fallback"
+        await db.execute(
+            text("""
+                INSERT INTO orb_universe
+                    (session_id, symbol, asset_id, atr14, adv20, prior_close, rank, source)
+                VALUES (:sid, :symbol, :asset_id, :atr14, :adv20, :prior_close, :rank, :source)
+                ON CONFLICT (session_id, symbol) DO NOTHING
+            """),
+            dict(
+                sid=sid,
+                symbol=item["symbol"],
+                asset_id=item["asset_id"],
+                atr14=str(item["atr14"]),
+                adv20=str(item["adv20"]),
+                prior_close=str(item["prior_close"]),
+                rank=item.get("rank", 0),  # ETF floor items have no rank key
+                source=src,
+            ),
+        )
+    # F2: no db.commit() — caller's begin() will commit on successful exit
+    logger.info("session_persisted id=%s session=%s", sid[:16], session_date)
+    try:
+        import structlog as _sl
+
+        _sl.contextvars.bind_contextvars(session_id=sid[:16])
+    except Exception as exc:
+        logger.debug("structlog_bind_failed err=%s", exc)
+    return sid
+
+
+async def _persist_session_and_scan(
+    session_date: date,
+    universe: list[dict[str, Any]],
+    scan_candidates: list[dict[str, Any]],
+    session: ORBSessionState | None = None,
+) -> None:
+    """Persist the new session row and pre-market scan candidates to DB.
+
+    Writes orb_sessions (via persist_session) and orb_premarket_scans.
+    Updates sess.session_id. Non-fatal on scan persist failure — trading
+    continues with a missing scan record (dashboard gap only, not execution gap).
+    """
+    sess = session if session is not None else _sess()
+    async with _sessions.begin() as db:
+        sess.session_id = await persist_session(
+            db, session_date, universe, sess.resolved_feed
+        )
+
+    if scan_candidates and sess.session_id:
+        try:
+            scan_id = hashlib.sha256(f"premarket-scan:{sess.session_id}".encode()).hexdigest()[
+                :32
+            ]
+            async with _sessions.begin() as db:
+                await db.execute(
+                    text("""
+                        INSERT INTO orb_premarket_scans
+                            (id, session_id, source, scanned_at, total_returned, candidates)
+                        VALUES (:id, :sid, 'tradingview', now(), :total, :cands)
+                        ON CONFLICT (id) DO NOTHING
+                    """),
+                    {
+                        "id": scan_id,
+                        "sid": sess.session_id,
+                        "total": len(scan_candidates),
+                        "cands": json.dumps(scan_candidates),
+                    },
+                )
+            logger.info(
+                "premarket_scan_persisted session_id=%s total=%d",
+                sess.session_id[:16],
+                len(scan_candidates),
+            )
+        except Exception as exc:
+            logger.warning("premarket_scan_persist_failed err=%s", exc)
+
+
+async def _build_fresh_universe(
+    session_date: date,
+    executor: Executor,
+    session: ORBSessionState | None = None,
+) -> tuple[list[dict[str, Any]], list[Any], dict[str, list[int]]] | None:
+    """Build the ORB universe from pre-market scan or ADV fallback.
+
+    Returns (universe, symbols_with_baseline, baseline) or None if empty.
+    Also persists session and pre-market scan to DB via helper functions.
+    """
+    sess = session if session is not None else _sess()
+    feed = sess.resolved_feed
+
+    # PRE-MARKET: try catalyst-first universe from alt-agi; fall back to ADV.
+    scan_candidates = await _fetch_premarket_scan_symbols(session_date.isoformat())
+    if scan_candidates:
+        logger.info("universe_strategy: using premarket scan (%d candidates)", len(scan_candidates))
+        universe = await build_universe_from_premarket_scan(
+            scan_candidates, session_date, executor, feed=feed
+        )
+        if not universe:
+            logger.warning("premarket_scan_universe_empty — falling back to ADV")
+            universe = await build_universe(session_date, executor, feed=feed)
+    else:
+        logger.info("universe_strategy: no premarket scan available — using ADV top-30")
+        universe = await build_universe(session_date, executor, feed=feed)
+
+    # Add SPY/QQQ ETF floor candidates
+    await _add_etf_floor_to_universe(universe, session_date, executor, feed)
+
+    if not universe:
+        logger.warning("EMPTY_UNIVERSE session=%s", session_date)
+        return None
+
+    # Fetch OR baselines for WebSocket stream tracking
+    symbols = [u["symbol"] for u in universe]
+    baseline = await fetch_or_baseline(symbols, session_date, executor, feed=feed)
+    symbols_with_baseline = [s for s in symbols if s in baseline]
+    logger.info(
+        "universe=%d symbols_with_baseline=%d",
+        len(symbols),
+        len(symbols_with_baseline),
+    )
+
+    # Persist session + pre-market scan to DB
+    await _persist_session_and_scan(session_date, universe, scan_candidates, session=sess)
+
+    return universe, symbols_with_baseline, baseline
+
+
+async def _session_or_collection_branch(
+    session_date: date,
+    executor: Executor,
+    session_close: datetime,
+    universe: list[dict[str, Any]],
+    symbols_with_baseline: list[Any],
+    baseline: dict[str, Any],
+    session: ORBSessionState | None = None,
+) -> tuple[datetime, asyncio.Task[None] | None]:
+    """Collect OR, finalize candidates, fetch intel. Returns (finalized_at, stream_task)."""
+    from app.orb_entry import on_breakout_handler
+
+    sess = session if session is not None else _sess()
+    stream_task: asyncio.Task[None] | None = None
+    # Determine OR window times
+    or_start = _et(session_date, time(9, 30))
+    finalize_target = _et(session_date, time(9, 35, 30))
+
+    # Connect IEX stream using BreakoutCallback — replaces the former _on_breakout closure.
+    # finalized_at starts None; set_finalized() is called after OR collection is complete.
+    _brk_ctx = BreakoutCallback(session=sess, executor=executor, session_close=session_close)
+    # finalized_at is a property of _brk_ctx — will be set after finalize_candidates()
+    stream = None
+    _ORBStream: type | None = None
+    try:
+        from app.brokers.orb_stream import ORBStream as _ORBStreamCls
+
+        _ORBStream = _ORBStreamCls
+    except ImportError:
+        logger.warning("orb_stream unavailable — using REST polling for OR")
+
+    if _ORBStream is not None:
+        stream = _ORBStream(
+            symbols=symbols_with_baseline[:30],
+            api_key=settings.ALPACA_KEY_ID,
+            api_secret=settings.ALPACA_SECRET_KEY,
+            on_breakout=lambda evt: asyncio.ensure_future(on_breakout_handler(evt, _brk_ctx)),
+        )
+        stream_task = asyncio.create_task(stream.run(), name="orb-iex-stream")
+
+    # Wait for OR window to open (09:30 ET)
+    await _wait_until(or_start)
+    logger.info("or_window_open")
+
+    # Wait until finalize target (09:35:30 ET)
+    await _wait_until(finalize_target)
+    logger.info("or_window_closed — finalizing")
+
+    # Collect OR data via REST batch + finalize from stream (or REST fallback)
+    await _collect_or_rest_batch(session_date, universe, executor, session=sess)
+    await _finalize_or_from_stream(stream, symbols_with_baseline, session_date, session=sess)
+
+    # Step 3: compute and persist candidates  (F2: no db.commit inside)
+    async with _sessions.begin() as db:
+        sess.candidates = await finalize_candidates(
+            db,
+            sess.session_id,
+            sess.or_data,
+            baseline,
+            universe,
+            session=sess,
+        )
+    # Fetch sector rotation filter state BEFORE setting finalized_at so the
+    # very first breakout processed by on_breakout_handler already has sector state.
+    # Non-blocking: failure returns {} which means filter passes (fail-open).
+    try:
+        sess.sector_sma_state = await fetch_sector_sma_state(executor, session_date)
+        _sectors_above = sum(1 for v in sess.sector_sma_state.values() if v)
+        _sectors_total = len(sess.sector_sma_state)
+        logger.info(
+            "sector_rotation_state sectors_above_sma=%d/%d",
+            _sectors_above,
+            _sectors_total,
+        )
+    except Exception as exc:
+        logger.warning("sector_rotation_fetch_failed err=%s — filter disabled", exc)
+        sess.sector_sma_state = {}
+
+    # Open the entry window — BreakoutCallback becomes active from this point
+    _brk_ctx.set_finalized(datetime.now(UTC))
+    finalized_at = _brk_ctx.finalized_at  # for return value and logging
+    # (do NOT call stream.finalize_opening_range again — already done above)
+
+    logger.info(
+        "or_collection_complete candidates=%d session=%s finalized_at=%s",
+        len(sess.candidates),
+        sess.session_id[:8] if sess.session_id else "none",
+        (finalized_at or datetime.now(UTC)).isoformat(),
+    )
+    logger.info("candidates_finalized count=%d", len(sess.candidates))
+    orb_candidates.set(len(sess.candidates))
+
+    # Build canonical candidate snapshot identity from committed DB data
+    if sess.candidates and sess.session_id:
+        async with _sessions() as _snap_db:
+            _frozen_at_committed = await _snap_db.scalar(
+                text("SELECT frozen_at FROM orb_sessions WHERE id=:sid"),
+                {"sid": sess.session_id},
+            )
+        if _frozen_at_committed is None:
+            logger.warning("canonical_snap_id: orb_sessions.frozen_at is null — intel disabled")
+            sess.cand_snap_id = None
+            sess.cand_digest = None
+        else:
+            sess.cand_snap_id = candidate_snap_id(
+                sess.session_id, _frozen_at_committed, alt_orb.config()["digest"]
+            )
+            sess.cand_digest = candidate_content_digest(
+                sess.candidates, sess.session_id, alt_orb.config()["digest"]
+            )
+            logger.info(
+                "canonical_snap_id=%s digest=%s",
+                (sess.cand_snap_id or "")[:12],
+                (sess.cand_digest or "")[:12],
+            )
+
+    # Initial intelligence fetch at freeze time (09:35:30 ET).
+    # alt-agi's pipeline hasn't had time to import CANDIDATES + run ranking yet,
+    # so this call almost always returns all "unranked" (fail-open).
+    _tiers = await _fetch_intel_tiers_at_freeze(
+        sess.candidates, sess.cand_snap_id or "", session=sess
+    )
+
+    # Delayed re-fetch: schedule a second tier refresh 4 minutes after freeze.
+    # By then alt-agi will have imported the CANDIDATES snapshot and completed
+    # the opportunity-ranking pipeline (~2-3 min total). The re-fetch updates
+    # sess.intel_tier so the intelligence gate is active for the rest of the session.
+    async def _delayed_tier_refresh(candidates: list[dict[str, Any]], snap_id: str) -> None:
+        await asyncio.sleep(240)  # 4 minutes
+        if sess.new_entries_open and snap_id:
+            logger.info("intel_tier_refresh: re-fetching tiers (pipeline should be done by now)")
+            await _fetch_intel_tiers_at_freeze(candidates, snap_id, session=sess)
+
+    if sess.cand_snap_id:
+        # Cancel any prior refresh task before scheduling a new one (e.g. intraday rescan)
+        _prior_refresh = sess.intel_refresh_task
+        if _prior_refresh is not None and not _prior_refresh.done():
+            _prior_refresh.cancel()
+        sess.intel_refresh_task = asyncio.create_task(
+            _delayed_tier_refresh(list(sess.candidates), sess.cand_snap_id or ""),
+            name="intel-tier-refresh",
+        )
+
+    return finalized_at or datetime.now(UTC), stream_task

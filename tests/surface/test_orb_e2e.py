@@ -182,7 +182,7 @@ class FakeHttpxClient:
 # ---------------------------------------------------------------------------
 
 def _make_session_id(d: date) -> str:
-    from app.orb_worker import _session_id_from
+    from app.orb_session import _session_id_from
     from app.research import alt_orb
     cfg = alt_orb.config()
     return _session_id_from(d, "paper:local-strategy-shadow",
@@ -423,7 +423,8 @@ def patch_orb_sessions(request, engine, monkeypatch):
 @pytest.mark.asyncio
 async def test_step1_or_finalization_produces_candidates(db):
     """OR data with RVOL >= 1.0 produces a non-empty ranked candidate list."""
-    from app.orb_worker import finalize_candidates, _session_id_from, persist_session
+    from app.orb_session import _session_id_from, persist_session
+    from app.orb_or_collection import finalize_candidates
     from app.research import alt_orb
 
     today = date.today()
