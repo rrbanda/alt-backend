@@ -802,29 +802,6 @@ async def process_breakout_signal(
 
     # VWAP gate removed — see _check_entry_preconditions docstring for math proof.
 
-    # ── Live trading safety guards (only active in LIVE mode) ─────────────────
-    # In paper mode, guards log but never block — real enforcement requires LIVE mode.
-    if settings.TRADING_MODE.value == "LIVE":
-        import pytz
-
-        from app.services.live_trading_guards import run_all_live_guards
-        _now_et = __import__("datetime").datetime.now(pytz.timezone("America/New_York"))
-        _live_rejection = run_all_live_guards(
-            equity=account.equity,
-            planned_notional=entry_limit * alloc.quantity,
-            planned_risk=planned_risk,
-            daytrades_last_5_days=getattr(account, "daytrade_count", 0),
-            consecutive_losses=sess.session_stats.get("stopped", 0),
-            session_realized_pnl=sess.realized_pnl,
-            now_et=_now_et,
-        )
-        if _live_rejection:
-            await _persist_signal_rejection(
-                session_id, candidate, trigger_price, trigger_time,
-                f"LIVE_GUARD:{_live_rejection[:50]}"
-            )
-            return
-
     # ── Daily session loss limit (pure, no I/O) ───────────────────────────────
     loss_rejection = _check_daily_loss_limit(sess.realized_pnl)
     if loss_rejection:
@@ -914,6 +891,28 @@ async def process_breakout_signal(
             return
 
         planned_risk = (entry_limit - stop_ref) * alloc.quantity
+
+        # ── Live trading safety guards (LIVE mode only) ─────────────────────
+        if settings.TRADING_MODE.value == "LIVE":
+            import pytz
+            from app.services.live_trading_guards import run_all_live_guards
+            _now_et = __import__("datetime").datetime.now(pytz.timezone("America/New_York"))
+            _live_rejection = run_all_live_guards(
+                equity=account.equity,
+                planned_notional=entry_limit * alloc.quantity,
+                planned_risk=planned_risk,
+                daytrades_last_5_days=getattr(account, "daytrade_count", 0),
+                consecutive_losses=sess.session_stats.get("stopped", 0),
+                session_realized_pnl=sess.realized_pnl,
+                now_et=_now_et,
+            )
+            if _live_rejection:
+                await _persist_signal_rejection(
+                    session_id, candidate, trigger_price, trigger_time,
+                    f"LIVE_GUARD:{_live_rejection[:50]}"
+                )
+                return
+
 
         # Record intelligence tier for attribution (no quantity modification)
         _intel_tier_for_sym = sess.intel_tier.get(sym, "unranked")
