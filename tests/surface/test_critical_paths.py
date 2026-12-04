@@ -21,6 +21,15 @@ from app.execution.intents import (
 from app.orb_worker import _calculate_bracket_pricing
 
 
+@pytest.fixture(autouse=True)
+def reset_orb_session():
+    """Ensure _session is None before and after every test to prevent state leak."""
+    import app.orb_worker as worker
+    worker._session = None
+    yield
+    worker._session = None
+
+
 # ---------------------------------------------------------------------------
 # _calculate_bracket_pricing — pure function, no mocks needed
 # ---------------------------------------------------------------------------
