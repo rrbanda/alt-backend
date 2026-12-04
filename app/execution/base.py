@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 from datetime import date, datetime
+from typing import Any
 
 from app.execution.intents import (
     AccountState,
@@ -73,18 +74,18 @@ class Executor:
         Raises RuntimeError on HTTP errors (not 404)."""
         raise NotImplementedError
 
-    async def get_all_positions(self) -> list[dict]:
+    async def get_all_positions(self) -> list[dict[str, Any]]:
         """Return all open broker positions as raw dicts."""
         raise NotImplementedError
 
-    async def get_all_orders(self, status: str = "all", limit: int = 100) -> list[dict]:
+    async def get_all_orders(self, status: str = "all", limit: int = 100) -> list[dict[str, Any]]:
         """Return orders as raw dicts (for polling fallback)."""
         raise NotImplementedError
 
     # ── Event subscriptions ─────────────────────────────────────────────────
     async def subscribe_trade_updates(
         self,
-        on_fill: Callable[[dict], Awaitable[None]],
+        on_fill: Callable[[dict[str, Any]], Awaitable[None]],
         on_terminal: Callable[[str, str, Executor], Awaitable[None]],
     ) -> None:
         """Subscribe to broker trade-update stream.
@@ -101,5 +102,5 @@ class Executor:
     async def __aenter__(self) -> Executor:
         return self
 
-    async def __aexit__(self, *args) -> None:
+    async def __aexit__(self, *args: object) -> None:
         await self.stop_subscriptions()

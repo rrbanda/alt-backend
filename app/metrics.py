@@ -59,13 +59,13 @@ except ImportError:
     # prometheus_client not installed — provide no-op stubs so orb_worker
     # can call .inc()/.set()/.observe() without conditional checks everywhere.
 
-    class _Noop:  # type: ignore[no-untyped-def]
-        def labels(self, **_):  # noqa: ANN001, ANN201
+    class _Noop:
+        def labels(self, **_: object) -> "_Noop":
             return self
 
-        def inc(self, *_, **__): ...  # noqa: ANN001
-        def set(self, *_, **__): ...  # noqa: ANN001
-        def observe(self, *_, **__): ...  # noqa: ANN001
+        def inc(self, *_: object, **__: object) -> None: ...
+        def set(self, *_: object, **__: object) -> None: ...
+        def observe(self, *_: object, **__: object) -> None: ...
 
     orb_orders_submitted = _Noop()  # type: ignore[assignment]
     orb_fills = _Noop()  # type: ignore[assignment]

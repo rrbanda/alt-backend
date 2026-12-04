@@ -8,6 +8,8 @@ No network calls. All order state is managed in-process dictionaries.
 
 from __future__ import annotations
 
+from typing import Any
+
 import asyncio
 import logging
 from collections.abc import Callable
@@ -44,19 +46,19 @@ class SimulatedExecutor(Executor):
         self.equity = equity
         self.account_id = account_id
         # Both dicts point to the SAME order dict — indexed by two keys
-        self.orders: dict[str, dict] = {}  # client_order_id → order state
-        self.broker_orders: dict[str, dict] = {}  # broker_order_id → same dict
-        self.submissions: list[dict] = []  # all submitted payloads
+        self.orders: dict[str, dict[str, Any]] = {}  # client_order_id → order state
+        self.broker_orders: dict[str, dict[str, Any]] = {}  # broker_order_id → same dict
+        self.submissions: list[dict[str, Any]] = []  # all submitted payloads
         self.deleted_order_ids: list[str] = []
         self._counter = 0
-        self._fill_callbacks: list[Callable] = []
-        self._terminal_callbacks: list[Callable] = []
+        self._fill_callbacks: list[Callable[..., Any]] = []
+        self._terminal_callbacks: list[Callable[..., Any]] = []
 
     def _new_broker_id(self) -> str:
         self._counter += 1
         return f"sim-broker-{self._counter:04d}"
 
-    def _register(self, intent_cid: str, payload: dict) -> SubmittedOrder:
+    def _register(self, intent_cid: str, payload: dict[str, Any]) -> SubmittedOrder:
         bid = self._new_broker_id()
         order = {
             "id": bid,
@@ -159,7 +161,7 @@ class SimulatedExecutor(Executor):
         return self._to_order_state(order, order.get("client_order_id", ""))
 
     @staticmethod
-    def _to_order_state(order: dict, client_order_id: str) -> OrderState:
+    def _to_order_state(order: dict[str, Any], client_order_id: str) -> OrderState:
         avg = order.get("filled_avg_price")
         raw_qty = order.get("qty", 0)
         return OrderState(
@@ -174,26 +176,26 @@ class SimulatedExecutor(Executor):
     async def get_symbol_holding(self, symbol: str) -> int | None:
         return None  # simulated: no unrelated holdings
 
-    async def get_all_positions(self) -> list[dict]:
+    async def get_all_positions(self) -> list[dict[str, Any]]:
         return []
 
-    async def get_all_orders(self, status: str = "all", limit: int = 100) -> list[dict]:
+    async def get_all_orders(self, status: str = "all", limit: int = 100) -> list[dict[str, Any]]:
         return list(self.broker_orders.values())[:limit]
 
     # ── Bars / market data stubs ────────────────────────────────────────────
 
-    async def get_bars(self, symbols, start, end, timeframe="1Day", feed="iex", limit=50):
+    async def get_bars(self, symbols: list[str], start: str, end: str, timeframe: str = "1Day", feed: str = "iex", limit: int = 50) -> dict[str, Any]:
         return {s: [] for s in symbols}
 
-    async def get_assets(self, **params):
+    async def get_assets(self, **params: Any) -> list[dict[str, Any]]:
         return []
 
-    async def get_latest_quote(self, symbol: str, feed: str = "iex") -> dict:
+    async def get_latest_quote(self, symbol: str, feed: str = "iex") -> dict[str, Any]:
         return {}
 
     # ── Event subscriptions ─────────────────────────────────────────────────
 
-    async def subscribe_trade_updates(self, on_fill, on_terminal) -> None:
+    async def subscribe_trade_updates(self, on_fill: Any, on_terminal: Any) -> None:
         """Long-running coroutine: registers callbacks and blocks until cancelled.
 
         Test code drives fills via simulate_fill() / simulate_cancel() helpers;
@@ -245,7 +247,7 @@ class SimulatedExecutor(Executor):
         symbol: str,
         side: str | None = None,
         type_: str | None = None,
-    ) -> list[dict]:
+    ) -> list[dict[str, Any]]:
         return [
             s
             for s in self.submissions
