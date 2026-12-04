@@ -166,9 +166,9 @@ def _filter_scan_candidates_by_tv_data(scan_candidates: list[dict[str, Any]]) ->
 
 
 def _rank_scan_universe_by_catalyst(
-    tv_filtered: list[dict],
-    refined: dict[str, dict],
-) -> list[dict]:
+    tv_filtered: list[dict[str, Any]],
+    refined: dict[str, dict[str, Any]],
+) -> list[dict[str, Any]]:
     """Merge Alpaca bar refinements into TV-filtered candidates, rank catalyst-first.
 
     Gap stocks (gap_pct ≥ threshold) fill the first 20 slots; remaining 10 go to
@@ -176,7 +176,7 @@ def _rank_scan_universe_by_catalyst(
 
     Pure function — no I/O, testable in isolation.
     """
-    universe: list[dict] = []
+    universe: list[dict[str, Any]] = []
     for entry in tv_filtered[:30]:
         sym = entry["symbol"]
         r = refined.get(sym, {})
@@ -3458,7 +3458,7 @@ async def _session_or_collection_branch(
     # By then alt-agi will have imported the CANDIDATES snapshot and completed
     # the opportunity-ranking pipeline (~2-3 min total). The re-fetch updates
     # _sess().intel_tier so the intelligence gate is active for the rest of the session.
-    async def _delayed_tier_refresh(candidates, snap_id):
+    async def _delayed_tier_refresh(candidates: list[dict[str, Any]], snap_id: str) -> None:
         await asyncio.sleep(240)  # 4 minutes
         if _sess().new_entries_open and snap_id:
             logger.info(

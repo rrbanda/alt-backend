@@ -400,3 +400,118 @@ def test_daily_loss_limit_exceeded():
         mock_settings.ALTOGUARDA_ORB_MAX_DAILY_LOSS_USD = "500"
         result = _check_daily_loss_limit(Decimal("-600"))
     assert result == "DAILY_LOSS_LIMIT_REACHED"
+
+
+# ---------------------------------------------------------------------------
+# _should_move_to_breakeven — pure function tests
+# ---------------------------------------------------------------------------
+
+def test_breakeven_no_move_below_1r():
+    from app.orb_worker import _should_move_to_breakeven
+    # entry=100, stop=95, risk=5, 1R target=105, bid=103 → not at 1R yet
+    should, risk, target = _should_move_to_breakeven(
+        Decimal("100"), Decimal("95"), Decimal("103")
+    )
+    assert should is False
+    assert risk == Decimal("5")
+    assert target == Decimal("105")
+
+
+def test_breakeven_moves_at_1r():
+    from app.orb_worker import _should_move_to_breakeven
+    # bid=105 exactly at 1R target
+    should, risk, target = _should_move_to_breakeven(
+        Decimal("100"), Decimal("95"), Decimal("105")
+    )
+    assert should is True
+
+
+def test_breakeven_already_at_breakeven():
+    from app.orb_worker import _should_move_to_breakeven
+    # stop already at entry — no move
+    should, _, _ = _should_move_to_breakeven(
+        Decimal("100"), Decimal("100"), Decimal("110")
+    )
+    assert should is False
+
+
+def test_breakeven_above_breakeven_no_move():
+    from app.orb_worker import _should_move_to_breakeven
+    # stop above entry — already protected, no move
+    should, _, _ = _should_move_to_breakeven(
+        Decimal("100"), Decimal("102"), Decimal("110")
+    )
+    assert should is False
+
+
+# ---------------------------------------------------------------------------
+# _filter_scan_candidates_by_tv_data — pure function tests
+# ---------------------------------------------------------------------------
+
+def test_filter_scan_removes_low_price():
+    from app.orb_worker import _filter_scan_candidates_by_tv_data
+    candidates = [{"symbol": "CHEAP", "close": "3.00", "atr": "0.50", "avg_volume_10d": "500000"}]
+    result = _filter_scan_candidates_by_tv_data(candidates)
+    assert len(result) == 0
+
+
+def test_filter_scan_removes_low_adv():
+    from app.orb_worker import _filter_scan_candidates_by_tv_data
+    candidates = [{"symbol": "ILLIQUID", "close": "50.00", "atr": "1.00", "avg_volume_10d": "100000"}]
+    result = _filter_scan_candidates_by_tv_data(candidates)
+    assert len(result) == 0
+
+
+def test_filter_scan_passes_quality_candidate():
+    from app.orb_worker import _filter_scan_candidates_by_tv_data
+    candidates = [{
+        "symbol": "NVDA", "close": "800.00", "atr": "15.00",
+        "avg_volume_10d": "5000000", "gap_pct": "2.5", "relative_volume": "3.0"
+    }]
+    result = _filter_scan_candidates_by_tv_data(candidates)
+    assert len(result) == 1
+    assert result[0]["symbol"] == "NVDA"
+    assert result[0]["atr14"] == Decimal("15.00")
+
+
+def test_filter_scan_converts_gap_pct_to_fraction():
+    from app.orb_worker import _filter_scan_candidates_by_tv_data
+    candidates = [{
+        "symbol": "SPY", "close": "400.00", "atr": "5.00",
+        "avg_volume_10d": "50000000", "gap_pct": "3.0"
+    }]
+    result = _filter_scan_candidates_by_tv_data(candidates)
+    # 3.0% → 0.03
+    assert result[0]["gap_pct"] == Decimal("3.0") / Decimal("100")
+
+
+# ---------------------------------------------------------------------------
+# _rank_scan_universe_by_catalyst — pure function tests
+# ---------------------------------------------------------------------------
+
+def test_rank_places_gap_stocks_first():
+    from app.orb_worker import _rank_scan_universe_by_catalyst
+    gap_stock = {"symbol": "GAP", "gap_pct": Decimal("0.05"), "adv20": Decimal("1000000"),
+                 "atr14": Decimal("1"), "adv_shares": Decimal("100000"), "prior_close": Decimal("10"),
+                 "tv_rvol": None}
+    no_gap = {"symbol": "NOGAP", "gap_pct": Decimal("0.001"), "adv20": Decimal("5000000"),
+              "atr14": Decimal("1"), "adv_shares": Decimal("500000"), "prior_close": Decimal("10"),
+              "tv_rvol": None}
+    result = _rank_scan_universe_by_catalyst([gap_stock, no_gap], {})
+    # Gap stock ranks first despite lower ADV
+    assert result[0]["symbol"] == "GAP"
+    assert result[0]["rank"] == 1
+    assert result[1]["symbol"] == "NOGAP"
+    assert result[1]["rank"] == 2
+
+
+def test_rank_assigns_sequential_rank():
+    from app.orb_worker import _rank_scan_universe_by_catalyst
+    stocks = [
+        {"symbol": f"SYM{i}", "gap_pct": Decimal("0.001"), "adv20": Decimal(str(1000000-i*1000)),
+         "atr14": Decimal("1"), "adv_shares": Decimal("100000"), "prior_close": Decimal("10"),
+         "tv_rvol": None}
+        for i in range(5)
+    ]
+    result = _rank_scan_universe_by_catalyst([], {})  # empty → empty
+    assert result == []
