@@ -958,7 +958,7 @@ async def process_breakout_signal(
     else:
         _consumption = "DISABLED"
 
-    asyncio.create_task(
+    _attr_task = asyncio.create_task(
         _persist_attribution_safe(
             session_id=session_id,
             signal_id=sig_id,
@@ -973,6 +973,8 @@ async def process_breakout_signal(
         ),
         name=f"orb-attribution-{sig_id[:8]}",
     )
+    sess.attribution_tasks.add(_attr_task)
+    _attr_task.add_done_callback(sess.attribution_tasks.discard)
 
     # Mark symbol in-flight locally BEFORE broker POST
     sess.session_entries.add(sym)

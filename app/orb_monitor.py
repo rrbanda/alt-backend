@@ -206,12 +206,19 @@ async def _process_position_close(
     pos_row: Any,
     active_positions: dict[str, Any],
     executor: Executor,
-) -> None:
+) -> bool:
     """Handle the case where all shares are sold (remaining_shares == 0).
 
     Updates DB to CLOSED, releases reservations, updates in-memory state,
     and fires cancel tasks for any residual stop/target orders.
-    Does NOT touch _sess().realized_pnl — caller accumulates that.
+
+    Returns True if this call performed the first CLOSED transition (caller
+    should accumulate P&L). Returns False if the position was already terminal
+    (concurrent reconcile_position call beat us — skip P&L accumulation to
+    prevent double-counting).
+
+    The is_terminal() check and transition() are executed without an intervening
+    await, making the check-and-set atomic at the asyncio cooperative level.
     """
     async with _sessions.begin() as db:
         await db.execute(
@@ -226,8 +233,16 @@ async def _process_position_close(
                     WHERE position_id=:pid AND state!='RELEASED'"""),
             {"pid": position_id},
         )
-    if position_id in active_positions:
+    # Atomic check-and-set (no await between check and transition) — prevents
+    # P&L double-counting when two concurrent reconcile_position tasks both see
+    # remaining_shares==0 before either commits the CLOSED transition.
+    was_first_close = False
+    if position_id in active_positions and not active_positions[position_id].is_terminal():
         active_positions[position_id].transition(ORBPositionState.CLOSED)
+        was_first_close = True
+    if not was_first_close:
+        logger.debug("position_close_duplicate pos=%s — skipping P&L accumulation", position_id[:8])
+        return False
     logger.info("position_closed symbol=%s qty=%d pnl=%s", sym, cum_buy_qty, pnl_gross)
     orb_fills.labels(symbol=sym, fill_type="stop_or_target").inc()
     orb_positions_open.dec()
@@ -243,6 +258,7 @@ async def _process_position_close(
         _cancel_residual_target(position_id, sym, executor),
         name=f"cancel-residual-target-{position_id[:8]}",
     )
+    return True
 
 
 async def _submit_stop_and_persist(
@@ -357,12 +373,14 @@ async def _place_or_restore_stop(
     pos_row: Any,
     active_positions: dict[str, Any],
     executor: Executor,
+    session: ORBSessionState | None = None,
 ) -> None:
     """Place or restore a protective stop when no active stop exists.
 
     Guards against EOD-exit race. Delegates stop submission to
     _submit_stop_and_persist and target submission to _submit_profit_target.
     """
+    sess = session if session is not None else _sess()
     if active_positions.get(position_id) and active_positions[position_id].eod_exit_attempted:
         logger.debug("reconcile_skip_protection pos=%s — eod_exit_attempted", position_id[:8])
         return
@@ -378,7 +396,7 @@ async def _place_or_restore_stop(
 
     if not actual_stop_price or actual_stop_price <= 0:
         logger.error("cannot_protect symbol=%s no_valid_stop_price", sym)
-        asyncio.create_task(_emergency_close(position_id, sym, remaining_shares, executor))
+        asyncio.create_task(_emergency_close(position_id, sym, remaining_shares, executor, session=sess))
         return
 
     stop_cmd_id = hashlib.sha256(f"stop:{position_id}:{remaining_shares}".encode()).hexdigest()[:32]
@@ -391,7 +409,7 @@ async def _place_or_restore_stop(
             active_positions=active_positions, executor=executor,
         )
         if not broker_stop_id:
-            asyncio.create_task(_emergency_close(position_id, sym, remaining_shares, executor))
+            asyncio.create_task(_emergency_close(position_id, sym, remaining_shares, executor, session=sess))
             return
         await _submit_profit_target(
             position_id=position_id, sym=sym, remaining_shares=remaining_shares,
@@ -400,7 +418,7 @@ async def _place_or_restore_stop(
         )
     except Exception as exc:
         logger.error("protection_failed symbol=%s err=%s", sym, exc)
-        asyncio.create_task(_emergency_close(position_id, sym, remaining_shares, executor))
+        asyncio.create_task(_emergency_close(position_id, sym, remaining_shares, executor, session=sess))
 
 
 async def _update_active_position_quantity(
@@ -602,7 +620,7 @@ async def reconcile_position(
         pnl_gross = (
             (avg_exit - avg_entry) * cum_buy_qty if avg_exit > 0 and avg_entry > 0 else Decimal("0")
         )
-        await _process_position_close(
+        was_first_close = await _process_position_close(
             position_id,
             sym,
             cum_buy_qty,
@@ -612,19 +630,22 @@ async def reconcile_position(
             sess.active_positions,
             executor,
         )
-        # Accumulate session P&L (realized_pnl for loss limit; gross_pnl for dashboard)
-        sess.realized_pnl += pnl_gross
-        orb_session_pnl.set(float(sess.realized_pnl))
-        # Also update gross_pnl in session_stats (int cents) so EOD summary is correct
-        sess.session_stats["gross_pnl"] = sess.session_stats.get("gross_pnl", 0) + int(
-            pnl_gross * 100
-        )
-        logger.info(
-            "session_pnl_update symbol=%s trade_pnl=%s cumulative=%s",
-            sym,
-            pnl_gross,
-            sess.realized_pnl,
-        )
+        # Accumulate session P&L only when this call performed the first CLOSED transition.
+        # Concurrent reconcile_position tasks can both reach this branch before either
+        # commits the CLOSED transition — _process_position_close returns False for the
+        # duplicate, preventing P&L double-counting that would skew the daily loss limit.
+        if was_first_close:
+            sess.realized_pnl += pnl_gross
+            orb_session_pnl.set(float(sess.realized_pnl))
+            sess.session_stats["gross_pnl"] = sess.session_stats.get("gross_pnl", 0) + int(
+                round(pnl_gross * 100)
+            )
+            logger.info(
+                "session_pnl_update symbol=%s trade_pnl=%s cumulative=%s",
+                sym,
+                pnl_gross,
+                sess.realized_pnl,
+            )
         return
 
     if remaining_shares > 0 and all_entries_terminal and not has_active_stop:
@@ -644,6 +665,7 @@ async def reconcile_position(
             pos_row,
             sess.active_positions,
             executor,
+            session=sess,
         )
 
     elif remaining_shares > 0 and has_active_stop:

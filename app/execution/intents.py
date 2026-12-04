@@ -115,6 +115,7 @@ class ORBSessionState:
     cand_snap_id: str | None = None
     cand_digest: str | None = None
     intel_refresh_task: asyncio.Task | None = None  # type: ignore[type-arg]
+    attribution_tasks: set[asyncio.Task[None]] = field(default_factory=set)
 
     # P&L and risk tracking
     realized_pnl: Decimal = Decimal("0")
@@ -152,6 +153,7 @@ class ORBSessionState:
         self.cand_snap_id = None
         self.cand_digest = None
         self.intel_refresh_task = None
+        self.attribution_tasks.clear()
 
 
 @dataclass(frozen=True)

@@ -53,15 +53,17 @@ async def _session_eod_phase(
         await _wait_until(intraday_rescan_time)
         if sess.new_entries_open and sess.intel_consumer:
             try:
-                tiers = await _fetch_intel_tiers_at_freeze(sess.candidates, sess.cand_snap_id or "")
-                if tiers:
-                    sess.intel_tier = tiers
-                    _approved = sum(1 for t in tiers.values() if t == "approved")
-                    logger.info(
-                        "intraday_rescan_complete approved=%d doubtful=%d",
-                        _approved,
-                        sum(1 for t in tiers.values() if t == "doubtful"),
-                    )
+                # _fetch_intel_tiers_at_freeze mutates sess.intel_tier directly;
+                # the local `tiers` return value is redundant — read sess.intel_tier after.
+                await _fetch_intel_tiers_at_freeze(
+                    sess.candidates, sess.cand_snap_id or "", session=sess
+                )
+                _approved = sum(1 for t in sess.intel_tier.values() if t == "approved")
+                logger.info(
+                    "intraday_rescan_complete approved=%d doubtful=%d",
+                    _approved,
+                    sum(1 for t in sess.intel_tier.values() if t == "doubtful"),
+                )
             except Exception as exc:
                 logger.warning("intraday_rescan_failed err=%s — using prior tiers", exc)
 
@@ -72,7 +74,7 @@ async def _session_eod_phase(
 
     # EOD liquidation
     await _wait_until(eod_liq_start)
-    await _get_eod_liquidation()(sess.session_id, executor)
+    await _get_eod_liquidation()(sess.session_id, executor, session=sess)
 
     # Wait for session close + 5 min reconciliation
     await _wait_until(session_close + timedelta(minutes=5))
@@ -124,6 +126,10 @@ async def _session_post_cleanup(session_date: date, session: ORBSessionState | N
     for _sym, _task in list(sess.pending_confirmations.items()):
         _task.cancel()
     sess.pending_confirmations.clear()
+    # Cancel any in-flight attribution write tasks (prevent cross-session DB writes)
+    for _attr_task in list(sess.attribution_tasks):
+        _attr_task.cancel()
+    sess.attribution_tasks.clear()
 
     logger.info(
         "orb_session_summary date=%s entries_attempted=%d",

@@ -660,7 +660,22 @@ async def eod_liquidation(
         state = p["state"]
         position_id = p["id"]
 
-        if state == "SUBMITTED":
+        if state == "RESERVED":
+            # Allocation reserved but entry never submitted to broker (crashed between
+            # _insert_entry_to_db and _record_bracket_submission). Cancel in DB and
+            # release the reservation so capital is freed for the next session.
+            async with _sessions.begin() as db:
+                await db.execute(
+                    text("UPDATE orb_positions SET state='CANCELED' WHERE id=:pid AND state='RESERVED'"),
+                    {"pid": position_id},
+                )
+                await db.execute(
+                    text("UPDATE orb_reservations SET state='RELEASED', released_at=now() WHERE position_id=:pid AND state!='RELEASED'"),
+                    {"pid": position_id},
+                )
+            logger.info("eod_cancel_reserved symbol=%s position_id=%s", sym, position_id[:8])
+
+        elif state == "SUBMITTED":
             bid = p.get("broker_order_id")
             if bid:
                 await _eod_cancel_entry_order(sym, bid, executor)

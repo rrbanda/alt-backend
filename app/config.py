@@ -201,6 +201,11 @@ class Settings(BaseSettings):
             raise ValueError(
                 "ALTOGUARDA_LIVE_EXECUTION_ENABLED must remain false — not authorized in this release"  # noqa: E501
             )
+        if self.ALTOGUARDA_PAPER_AUTONOMOUS_APPROVED and not self.INSTALLATION_ID:
+            raise ValueError(
+                "INSTALLATION_ID must be set when ALTOGUARDA_PAPER_AUTONOMOUS_APPROVED=true — "
+                "empty INSTALLATION_ID causes session ID collisions between deployments"
+            )
         return self
 
     @property

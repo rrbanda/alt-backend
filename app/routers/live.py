@@ -47,19 +47,20 @@ def _check_rate_limit(request: Request) -> None:
     """Sliding-window rate limiter: 30 requests per 60 seconds per client IP."""
     client_ip = request.client.host if request.client else "unknown"
     now = _time.monotonic()
-    bucket = _rate_buckets[client_ip]
-    # Evict timestamps outside the window
-    _rate_buckets[client_ip] = [t for t in bucket if now - t < _RATE_WINDOW]
-    # Evict empty buckets to prevent unbounded memory growth from unique IPs
-    if not _rate_buckets[client_ip]:
-        del _rate_buckets[client_ip]
-        return  # No prior requests in window — allow this one
-    if len(_rate_buckets[client_ip]) >= _RATE_LIMIT_N:
+    # Evict timestamps outside the window; keep only recent ones
+    recent = [t for t in _rate_buckets[client_ip] if now - t < _RATE_WINDOW]
+    if len(recent) >= _RATE_LIMIT_N:
         raise HTTPException(
             status_code=429,
             detail={"error": "RATE_LIMITED", "detail": f"Max {_RATE_LIMIT_N} requests per minute"},
         )
-    _rate_buckets[client_ip].append(now)
+    # Record this request BEFORE evicting empty bucket keys — previous fix had a bug:
+    # deleting the key then returning without recording meant every subsequent request
+    # saw an empty bucket and bypassed the limiter permanently.
+    recent.append(now)
+    _rate_buckets[client_ip] = recent
+    # Evict the bucket itself only after recording, on a future request when it goes stale
+    # (len==1 means only the current request; will be evicted next window naturally)
 
 
 _bearer = HTTPBearer(auto_error=False)

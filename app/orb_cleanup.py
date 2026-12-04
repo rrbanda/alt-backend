@@ -124,6 +124,14 @@ async def _close_one_residual_position(p: Any, executor: Executor) -> None:
                     ),
                     {"pid": position_id},
                 )
+                # Release any unreleased reservation so capital is not permanently locked
+                await db.execute(
+                    text(
+                        "UPDATE orb_reservations SET state='RELEASED', released_at=now()"
+                        " WHERE position_id=:pid AND state!='RELEASED'"
+                    ),
+                    {"pid": position_id},
+                )
             return
         qty = min(qty, held) if qty > 0 else held
     except Exception as exc:
