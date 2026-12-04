@@ -1,0 +1,273 @@
+"""ORB session restore — F9 restart path and broker state reconciliation."""
+from __future__ import annotations
+
+import asyncio
+from datetime import UTC, date, datetime
+from decimal import Decimal
+from typing import Any
+
+from sqlalchemy import text
+
+from app.config import settings
+from app.execution.base import Executor
+from app.execution.intents import (
+    BreakoutCallback,
+    ORBPosition,
+    ORBPositionState,
+    ORBSessionState,
+)
+from app.orb_utilities import _et
+from app.research import alt_orb
+from app.services.orb_snapshot import candidate_content_digest, candidate_snap_id
+
+# Cross-module function imports — deferred to avoid circular imports at load time
+# These are resolved at call time via the lazy import pattern below
+logger = __import__("structlog").get_logger(__name__)
+
+
+from app.database import async_session_factory as _sessions
+from app.orb_monitor import handle_fill, _handle_order_terminal
+from app.orb_entry import _cancel_if_unfilled, on_breakout_handler
+from app.orb_or_collection import _fetch_intel_tiers_at_freeze
+
+
+def _sess() -> ORBSessionState:
+    from app.orb_worker import _sess as _worker_sess
+    return _worker_sess()
+
+
+
+async def _reconcile_broker_state(executor: Executor, session_id: str) -> None:
+    """On container restart, reconcile each active position against the broker.
+
+    For every orb_position not yet closed/canceled/rejected, fetch the entry order.
+    If it filled (fully or partially), trigger handle_fill() to ensure
+    the stop-market is submitted.  This guarantees protection is not lost across restarts.
+    """
+    async with _sessions() as db:
+        rows = (
+            (
+                await db.execute(
+                    text("""SELECT id, symbol, broker_order_id, stop_order_id, state
+                    FROM orb_positions
+                    WHERE session_id=:sid
+                      AND state NOT IN ('CLOSED','CANCELED','REJECTED')"""),
+                    {"sid": session_id},
+                )
+            )
+            .mappings()
+            .all()
+        )
+
+    default_ttl = int(alt_orb.RULE_MANIFEST["entry_ttl_seconds"][0])
+
+    for p in rows:
+        bid = p.get("broker_order_id")
+        if not bid:
+            continue
+        try:
+            os = await executor.get_order_state_by_broker_id(bid)
+            if os is None:
+                continue
+            if os.status in ("filled", "partially_filled") and os.filled_qty > 0 and os.avg_price:
+                await handle_fill(
+                    {
+                        "order": {"id": bid},
+                        "qty": str(os.filled_qty),
+                        "price": str(os.avg_price),
+                    },
+                    executor,
+                )
+            elif os.status in ("canceled", "expired", "rejected"):
+                await _handle_order_terminal(bid, os.status, executor)
+            elif os.status == "new" and p.get("state") == "SUBMITTED":
+                # Still pending at restart — re-arm the cancel TTL task.
+                # If TTL already elapsed, cancel immediately; otherwise schedule for remainder.
+                submitted_at = p.get("submitted_at")
+                elapsed = (
+                    (datetime.now(UTC) - submitted_at).total_seconds()
+                    if submitted_at else default_ttl + 1
+                )
+                remaining_ttl = max(0, int(default_ttl - elapsed))
+                position_id = p["id"]
+                sym = p["symbol"]
+                asyncio.create_task(
+                    _cancel_if_unfilled(position_id, bid, sym, executor, ttl=remaining_ttl),
+                    name=f"restart-ttl-{position_id[:8]}",
+                )
+                logger.info(
+                    "restart_rearm_cancel symbol=%s elapsed=%.0fs remaining_ttl=%ds",
+                    sym, elapsed, remaining_ttl,
+                )
+        except Exception as exc:
+            logger.warning("reconcile_failed symbol=%s err=%s", p["symbol"], exc)
+
+
+
+
+async def _restore_session_state_from_db(existing_sid: str, session: "ORBSessionState | None" = None) -> None:
+    """Restore candidates, positions, and session stats from DB into sess.
+
+    Single DB session for all three queries to avoid multiple round-trips.
+    Modifies sess.candidates, active_positions, session_entries, session_stats.
+    """
+    sess = session if session is not None else _sess()
+    decimal_fields = {"or_open", "or_high", "or_low", "or_close", "rvol", "atr14",
+                      "entry_limit", "stop_reference"}
+    async with _sessions() as db:
+        # Restore candidates with OR data and ETF floor flag
+        rows = (await db.execute(
+            text("""SELECT o.symbol, o.asset_id, o.or_open, o.or_high, o.or_low,
+                           o.or_close, o.or_volume, o.rvol, o.rvol_rank,
+                           o.is_bullish, o.atr14, o.entry_limit, o.stop_reference,
+                           COALESCE(u.source, 'scan') AS universe_source
+                    FROM   orb_opening_ranges o
+                    LEFT JOIN orb_universe u
+                           ON u.session_id=o.session_id AND u.symbol=o.symbol
+                    WHERE  o.session_id=:sid ORDER BY o.rvol_rank"""),
+            {"sid": existing_sid},
+        )).mappings().all()
+        for r in rows:
+            cand: dict[str, Any] = {
+                k: (Decimal(str(v)) if k in decimal_fields and v is not None else v)
+                for k, v in r.items() if k != "universe_source"
+            }
+            cand["is_etf_floor"] = r.get("universe_source") == "etf_floor"
+            sess.candidates.append(cand)
+
+        # Restore active positions and session entries
+        pos_rows = (await db.execute(
+            text("""SELECT symbol, broker_order_id, state, actual_quantity, stop_order_id, id
+                    FROM orb_positions WHERE session_id=:sid"""),
+            {"sid": existing_sid},
+        )).mappings().all()
+        for p in pos_rows:
+            if p["state"] not in ("CANDIDATE",):
+                sess.session_entries.add(p["symbol"])
+            if p["state"] not in ("CLOSED", "CANCELED", "REJECTED"):
+                sess.active_positions[p["id"]] = ORBPosition(
+                    position_id=p["id"], symbol=p["symbol"],
+                    state=ORBPositionState(p["state"]),
+                    broker_order_id=p["broker_order_id"] or "",
+                    stop_order_id=p["stop_order_id"] or "",
+                    actual_quantity=int(p["actual_quantity"] or 0),
+                    session_id=existing_sid,
+                )
+
+        # Restore session stats counters
+        stat_rows = (await db.execute(
+            text("""SELECT state, realized_pnl_usd FROM orb_positions
+                    WHERE session_id=:sid AND state NOT IN ('CANDIDATE')"""),
+            {"sid": existing_sid},
+        )).mappings().all()
+        for sr in stat_rows:
+            sess.session_stats["attempted"] = sess.session_stats.get("attempted", 0) + 1
+            if sr["state"] in ("PROTECTED", "EXITING", "CLOSED"):
+                sess.session_stats["filled"] = sess.session_stats.get("filled", 0) + 1
+            if sr["state"] == "CLOSED" and sr.get("realized_pnl_usd") is not None:
+                pnl = Decimal(str(sr["realized_pnl_usd"]))
+                sess.session_stats["gross_pnl"] = (
+                    sess.session_stats.get("gross_pnl", 0) + int(pnl * 100)
+                )
+                if pnl < 0:
+                    sess.session_stats["stopped"] = sess.session_stats.get("stopped", 0) + 1
+                elif pnl > 0:
+                    sess.session_stats["target_hit"] = sess.session_stats.get("target_hit", 0) + 1
+
+
+
+
+async def _restore_snap_id_and_intel(existing_sid: str, session: "ORBSessionState | None" = None) -> None:
+    """Recompute vwap_or analytics and restore canonical snapshot identity + intel tiers."""
+    sess = session if session is not None else _sess()
+    for _c in sess.candidates:
+        if all(_c.get(_k) for _k in ("or_high", "or_low", "or_close")):
+            try:
+                _c["vwap_or"] = alt_orb.compute_vwap_or(_c["or_high"], _c["or_low"], _c["or_close"])
+            except Exception as exc:
+                logger.debug("vwap_or_calc_failed symbol=%s err=%s", _c.get("symbol"), exc)
+
+    if sess.candidates and existing_sid:
+        async with _sessions() as _snap_db:
+            _frozen_at_committed = await _snap_db.scalar(
+                text("SELECT frozen_at FROM orb_sessions WHERE id=:sid"), {"sid": existing_sid}
+            )
+        if _frozen_at_committed:
+            sess.cand_snap_id = candidate_snap_id(
+                existing_sid, _frozen_at_committed, alt_orb.config()["digest"]
+            )
+            sess.cand_digest = candidate_content_digest(
+                sess.candidates, existing_sid, alt_orb.config()["digest"]
+            )
+            await _fetch_intel_tiers_at_freeze(sess.candidates, sess.cand_snap_id or "")
+
+
+
+
+async def _session_restore_branch(
+    session_date: date,
+    executor: Executor,
+    session_close: datetime,
+    existing_sid: str,
+    session: "ORBSessionState | None" = None,
+) -> tuple[datetime, "asyncio.Task[None] | None"]:
+    """Restore a frozen session from DB (F9 restart path). Returns (finalized_at, stream_task)."""
+    sess = session if session is not None else _sess()
+    sess.session_id = existing_sid
+    logger.info("session_restored session_id=%s — skipping OR collection", existing_sid[:16])
+
+    await _restore_session_state_from_db(existing_sid)
+    logger.info(
+        "session_restored candidates=%d active_positions=%d session_entries=%d",
+        len(sess.candidates), len(sess.active_positions), len(sess.session_entries),
+    )
+
+    await _restore_snap_id_and_intel(existing_sid)
+
+    # F6-restart: build BreakoutCallback replacing the former _on_breakout closure.
+    # finalized_at starts at now (session already finalized before restart).
+    _brk_ctx = BreakoutCallback(
+        session=_sess(), executor=executor, session_close=session_close
+    )
+    _brk_ctx.set_finalized(datetime.now(UTC))
+    finalized_at = _brk_ctx.finalized_at  # for _confirm_and_enter compatibility
+
+    # Recreate IEX stream from persisted candidate list
+    stream = None
+    stream_task = None
+    restored_symbols = [c["symbol"] for c in sess.candidates if c.get("symbol")][:30]
+    if restored_symbols:
+        try:
+            from app.brokers.orb_stream import ORBStream
+            from app.brokers.orb_stream import OROpeningRange as _OR
+
+            stream = ORBStream(
+                symbols=restored_symbols,
+                api_key=settings.ALPACA_KEY_ID,
+                api_secret=settings.ALPACA_SECRET_KEY,
+                on_breakout=lambda evt: asyncio.ensure_future(on_breakout_handler(evt, _brk_ctx)),
+            )
+            # Seed finalized OR data so crossing detector is armed
+            for c in sess.candidates:
+                if c.get("or_high"):
+                    snap = _OR(
+                        symbol=c["symbol"],
+                        or_open=c["or_open"],
+                        or_high=c["or_high"],
+                        or_low=c["or_low"],
+                        or_close=c["or_close"],
+                        or_volume=int(c.get("or_volume", 0) or 0),
+                        observed_at=datetime.now(UTC),
+                        is_bullish=bool(c.get("is_bullish")),
+                        trade_count=0,
+                    )
+                    stream.finalize_opening_range(c["symbol"], snap)
+            stream_task = asyncio.create_task(stream.run(), name="orb-iex-stream")
+            logger.info("restart_stream_recreated symbols=%d", len(restored_symbols))
+        except Exception as exc:
+            logger.warning("restart_stream_failed err=%s — no live breakout detection", exc)
+
+    # Reconcile broker state before resuming (ensures stops are placed)
+    await _reconcile_broker_state(executor, existing_sid)
+    return finalized_at or datetime.now(UTC), stream_task  # always set via _brk_ctx
+

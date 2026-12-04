@@ -239,3 +239,37 @@ class SessionSchedule:
     session_date: date
     open_utc: datetime
     close_utc: datetime
+
+
+@dataclass
+class BreakoutCallback:
+    """Explicit context for _on_breakout — replaces the closure pattern.
+
+    The closure `_on_breakout` inside _session_or_collection_branch captures
+    `finalized_at`, `executor`, and `session_close` from its enclosing scope.
+    This dataclass makes those captures explicit so `_on_breakout` can be a
+    top-level function that accepts a BreakoutCallback rather than a closure.
+
+    `finalized_at` uses a mutable list[datetime | None] as a reference cell
+    so the callback can observe the value being set AFTER it is registered
+    with the stream. Setting finalized_at_ref[0] = dt from the caller is
+    visible inside the callback without rebinding the local variable.
+    """
+
+    session: "ORBSessionState"
+    executor: Any  # Executor — Any to avoid circular import with execution.base
+    session_close: datetime
+    finalized_at_ref: "list[datetime | None]" = field(default_factory=lambda: [None])
+
+    def is_finalized(self) -> bool:
+        """True once OR collection is complete and entries are allowed."""
+        return self.finalized_at_ref[0] is not None
+
+    def set_finalized(self, dt: datetime) -> None:
+        """Call after finalize_candidates() to open the entry window."""
+        self.finalized_at_ref[0] = dt
+
+    @property
+    def finalized_at(self) -> datetime | None:
+        """The finalization timestamp, or None if OR collection is not yet done."""
+        return self.finalized_at_ref[0]

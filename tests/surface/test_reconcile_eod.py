@@ -59,14 +59,14 @@ def _mock_sessions_ctx(rows=None, pos_row=None, cmd_rows=None):
 @pytest.mark.asyncio
 async def test_reconcile_no_db_row_returns_early():
     """reconcile_position is a no-op when the DB has no row for the position."""
-    from app.orb_worker import reconcile_position
+    from app.orb_monitor import reconcile_position
 
     session = _make_session()
     mock_executor = AsyncMock()
     mock_sessions = _mock_sessions_ctx(cmd_rows=[], pos_row=None)
 
     with patch("app.orb_worker._session", session), \
-         patch("app.orb_worker._sessions", mock_sessions):
+         patch("app.orb_monitor._sessions", mock_sessions):
         await reconcile_position("nonexistent-pid", mock_executor)
 
     mock_executor.submit_stop.assert_not_called()
@@ -76,7 +76,7 @@ async def test_reconcile_no_db_row_returns_early():
 @pytest.mark.asyncio
 async def test_reconcile_eod_exit_attempted_flag_blocks_stop():
     """When eod_exit_attempted=True in _session, reconcile must NOT place a new stop."""
-    from app.orb_worker import reconcile_position
+    from app.orb_monitor import reconcile_position
 
     pos = ORBPosition(
         position_id="p1",
@@ -124,7 +124,7 @@ async def test_reconcile_eod_exit_attempted_flag_blocks_stop():
     mock_executor.get_order_state = AsyncMock(return_value=filled_state)
 
     with patch("app.orb_worker._session", session), \
-         patch("app.orb_worker._sessions", mock_sessions):
+         patch("app.orb_monitor._sessions", mock_sessions):
         await reconcile_position("p1", mock_executor)
 
     mock_executor.submit_stop.assert_not_called()
@@ -133,7 +133,7 @@ async def test_reconcile_eod_exit_attempted_flag_blocks_stop():
 @pytest.mark.asyncio
 async def test_reconcile_db_exiting_state_blocks_stop():
     """When DB state='EXITING', reconcile must NOT place a new stop (EOD ownership guard)."""
-    from app.orb_worker import reconcile_position
+    from app.orb_monitor import reconcile_position
 
     # _session has no eod_exit_attempted but DB says EXITING
     pos = ORBPosition(
@@ -177,7 +177,7 @@ async def test_reconcile_db_exiting_state_blocks_stop():
     mock_executor.get_order_state = AsyncMock(return_value=filled_state)
 
     with patch("app.orb_worker._session", session), \
-         patch("app.orb_worker._sessions", mock_sessions):
+         patch("app.orb_monitor._sessions", mock_sessions):
         await reconcile_position("p1", mock_executor)
 
     mock_executor.submit_stop.assert_not_called()

@@ -163,13 +163,18 @@ def _make_db_mock(pos_row=None, cmd_rows=None):
 @pytest.mark.asyncio
 async def test_reconcile_no_op_when_position_not_found():
     """reconcile_position is a no-op when position_id has no DB row."""
-    from app.orb_worker import reconcile_position
+    import app.orb_worker as worker
+    from app.orb_monitor import reconcile_position
+    from app.execution.intents import ORBSessionState
+    from datetime import date
 
     mock_executor = AsyncMock()
     mock_ctx = _make_db_mock(pos_row=None, cmd_rows=[])
+    mock_session = ORBSessionState(session_id="test", session_date=date.today())
 
-    with patch("app.orb_worker._sessions", return_value=mock_ctx):
-        await reconcile_position("nonexistent-pid", mock_executor)
+    with patch("app.orb_monitor._sessions", return_value=mock_ctx):
+        with patch.object(worker, "_session", mock_session):
+            await reconcile_position("nonexistent-pid", mock_executor)
 
     # Should not call any executor methods when pos_row is None
     mock_executor.get_order_state.assert_not_called()
@@ -180,7 +185,7 @@ async def test_reconcile_no_op_when_position_not_found():
 async def test_reconcile_eod_guard_in_memory():
     """When eod_exit_attempted=True in active_positions, skip stop re-placement."""
     import app.orb_worker as worker
-    from app.orb_worker import reconcile_position
+    from app.orb_monitor import reconcile_position
     from app.execution.intents import ORBSessionState
     from datetime import date
 
@@ -231,7 +236,7 @@ async def test_reconcile_eod_guard_in_memory():
     mock_ctx = _make_db_mock(pos_row=pos_row, cmd_rows=cmd_rows)
 
     with (
-        patch("app.orb_worker._sessions", return_value=mock_ctx),
+        patch("app.orb_monitor._sessions", return_value=mock_ctx),
         patch.object(worker, "_session", mock_session),
     ):
         await reconcile_position(pid, mock_executor)
@@ -245,7 +250,7 @@ async def test_reconcile_eod_guard_in_memory():
 async def test_reconcile_eod_guard_db_state():
     """When DB state='EXITING', skip stop re-placement even without in-memory flag."""
     import app.orb_worker as worker
-    from app.orb_worker import reconcile_position
+    from app.orb_monitor import reconcile_position
     from app.execution.intents import ORBSessionState
     from datetime import date
 
@@ -286,7 +291,7 @@ async def test_reconcile_eod_guard_db_state():
     mock_ctx = _make_db_mock(pos_row=pos_row, cmd_rows=cmd_rows)
 
     with (
-        patch("app.orb_worker._sessions", return_value=mock_ctx),
+        patch("app.orb_monitor._sessions", return_value=mock_ctx),
         patch.object(worker, "_session", mock_session),
     ):
         await reconcile_position(pid, mock_executor)
@@ -364,7 +369,7 @@ def test_daily_loss_limit_no_config():
     from app.orb_worker import _check_daily_loss_limit
     from decimal import Decimal
     from unittest.mock import patch
-    with patch("app.orb_worker.settings") as mock_settings:
+    with patch("app.orb_entry.settings") as mock_settings:
         mock_settings.ALTOGUARDA_ORB_MAX_DAILY_LOSS_USD = "NONE"
         result = _check_daily_loss_limit(Decimal("-999"))
     assert result is None
@@ -375,7 +380,7 @@ def test_daily_loss_limit_not_reached():
     from app.orb_worker import _check_daily_loss_limit
     from decimal import Decimal
     from unittest.mock import patch
-    with patch("app.orb_worker.settings") as mock_settings:
+    with patch("app.orb_entry.settings") as mock_settings:
         mock_settings.ALTOGUARDA_ORB_MAX_DAILY_LOSS_USD = "500"
         result = _check_daily_loss_limit(Decimal("-200"))
     assert result is None
@@ -386,7 +391,7 @@ def test_daily_loss_limit_reached():
     from app.orb_worker import _check_daily_loss_limit
     from decimal import Decimal
     from unittest.mock import patch
-    with patch("app.orb_worker.settings") as mock_settings:
+    with patch("app.orb_entry.settings") as mock_settings:
         mock_settings.ALTOGUARDA_ORB_MAX_DAILY_LOSS_USD = "500"
         result = _check_daily_loss_limit(Decimal("-500"))
     assert result == "DAILY_LOSS_LIMIT_REACHED"
@@ -396,7 +401,7 @@ def test_daily_loss_limit_exceeded():
     from app.orb_worker import _check_daily_loss_limit
     from decimal import Decimal
     from unittest.mock import patch
-    with patch("app.orb_worker.settings") as mock_settings:
+    with patch("app.orb_entry.settings") as mock_settings:
         mock_settings.ALTOGUARDA_ORB_MAX_DAILY_LOSS_USD = "500"
         result = _check_daily_loss_limit(Decimal("-600"))
     assert result == "DAILY_LOSS_LIMIT_REACHED"

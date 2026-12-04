@@ -33,6 +33,11 @@ jobs:
           python -m mypy \
             app/execution/ \
             app/orb_worker.py \
+            app/orb_monitor.py \
+            app/orb_entry.py \
+            app/orb_or_collection.py \
+            app/orb_restore.py \
+            app/orb_eod.py \
             app/orb_cleanup.py \
             app/orb_universe.py \
             app/orb_utilities.py \
