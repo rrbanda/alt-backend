@@ -118,12 +118,96 @@ def _sess() -> ORBSessionState:
 # ---------------------------------------------------------------------------
 
 
+def _filter_scan_candidates_by_tv_data(scan_candidates: list[dict]) -> list[dict]:
+    """Pass 1: filter TradingView scan candidates using their own reported metrics.
+
+    TV already enforces price/volume at scan time (full-tape data). We apply
+    quality floors (price > $5, ADV > 300k shares, ATR > $0.10) and convert
+    units. This avoids fetching Alpaca bars for all 200 candidates — only
+    survivors proceed to the targeted Alpaca bar fetch in Pass 2.
+
+    Pure function — no I/O, no side effects, testable in isolation.
+    """
+    tv_filtered: list[dict] = []
+    for c in scan_candidates:
+        sym = c.get("symbol")
+        if not sym:
+            continue
+        try:
+            close_raw = c.get("close")
+            atr_raw = c.get("atr")
+            adv_raw = c.get("avg_volume_10d")
+            gap_raw = c.get("gap_pct")
+            tv_rvol_raw = c.get("relative_volume")
+            if close_raw is None or atr_raw is None:
+                continue
+            prior_close = Decimal(str(close_raw))
+            atr_val = Decimal(str(atr_raw))
+            adv_shares = Decimal(str(adv_raw)) if adv_raw else Decimal("0")
+            adv_dollar = adv_shares * prior_close
+            tv_rvol = Decimal(str(tv_rvol_raw)) if tv_rvol_raw is not None else None
+            if (
+                prior_close <= Decimal("5")
+                or adv_shares < Decimal("300000")
+                or atr_val <= Decimal("0.10")
+            ):
+                continue
+            tv_filtered.append({
+                "symbol": sym, "prior_close": prior_close, "atr14": atr_val,
+                "adv_shares": adv_shares, "adv20": adv_dollar,
+                "gap_pct": Decimal(str(gap_raw or 0)) / Decimal("100"),
+                "tv_rvol": tv_rvol,
+            })
+        except Exception as exc:
+            logger.debug("universe_from_scan: skip_tv sym=%s err=%s", sym, exc)
+    return tv_filtered
+
+
+def _rank_scan_universe_by_catalyst(
+    tv_filtered: list[dict],
+    refined: dict[str, dict],
+) -> list[dict]:
+    """Merge Alpaca bar refinements into TV-filtered candidates, rank catalyst-first.
+
+    Gap stocks (gap_pct ≥ threshold) fill the first 20 slots; remaining 10 go to
+    highest-ADV non-gap stocks. Each item gets a 1-based rank.
+
+    Pure function — no I/O, testable in isolation.
+    """
+    universe: list[dict] = []
+    for entry in tv_filtered[:30]:
+        sym = entry["symbol"]
+        r = refined.get(sym, {})
+        universe.append({
+            "symbol": sym, "asset_id": sym,
+            "atr14": r.get("atr14", entry["atr14"]),
+            "adv20": r.get("adv20", entry["adv20"]),
+            "adv_shares": r.get("adv_shares", entry["adv_shares"]),
+            "prior_close": r.get("prior_close", entry["prior_close"]),
+            "gap_pct": entry["gap_pct"], "tv_rvol": entry["tv_rvol"], "from_scan": True,
+        })
+    gap_min = alt_orb.RULE_MANIFEST["premarket_gap_min_pct"][0]
+    gap_stocks = sorted(
+        [u for u in universe if u["gap_pct"] >= gap_min],
+        key=lambda x: x["gap_pct"], reverse=True,
+    )[:20]
+    gap_syms = {u["symbol"] for u in gap_stocks}
+    adv_stocks = sorted(
+        [u for u in universe if u["symbol"] not in gap_syms],
+        key=lambda x: x["adv20"], reverse=True,
+    )[:10]
+    universe = gap_stocks + adv_stocks
+    for i, item in enumerate(universe):
+        item["rank"] = i + 1
+    return universe
+
+
 async def build_universe_from_premarket_scan(
-    scan_candidates: list[dict],
+    scan_candidates: list[dict[str, Any]],
     session_date: date,
     executor: Executor,
     feed: str = "iex",
-) -> list[dict]:
+) -> list[dict[str, Any]]:
     """Build ORB universe from alt-agi pre-market scan candidates.
 
     Fetches daily bars for each symbol to compute ATR14 / ADV, applies price
@@ -146,7 +230,7 @@ async def build_universe_from_premarket_scan(
 
     end_dt = session_date.isoformat()
     start_dt = (session_date - timedelta(days=60)).isoformat()
-    bar_data: dict[str, list[dict]] = {}
+    bar_data: dict[str, list[dict[str, Any]]] = {}
 
     batch_size = 100
     for i in range(0, len(symbols), batch_size):
@@ -165,53 +249,7 @@ async def build_universe_from_premarket_scan(
             logger.warning("universe_from_scan: bar fetch failed batch_start=%d err=%s", i, exc)
         await asyncio.sleep(0.12)
 
-    # ── Pass 1: filter using TradingView's own data (full-tape, already pre-filtered) ──
-    # TradingView already enforces price > min_price and volume > min_volume at scan time.
-    # We use TV's avg_volume_10d / atr / close directly rather than re-fetching Alpaca
-    # bars for all 200 candidates. The Alpaca bar fetch only had data for the small subset
-    # of symbols with IEX coverage, dropping most catalyst stocks (which skew small-cap
-    # and low-IEX) before they even reached the RVOL check.
-    # Precision Alpaca values are fetched in Pass 2 for the surviving top-30 only.
-    tv_filtered: list[dict] = []
-    for c in scan_candidates:
-        sym = c.get("symbol")
-        if not sym:
-            continue
-        try:
-            close_raw = c.get("close")
-            atr_raw = c.get("atr")
-            adv_raw = c.get("avg_volume_10d")
-            gap_raw = c.get("gap_pct")
-            tv_rvol_raw = c.get("relative_volume")
-            if close_raw is None or atr_raw is None:
-                continue
-            prior_close = Decimal(str(close_raw))
-            atr_val = Decimal(str(atr_raw))
-            adv_shares = Decimal(str(adv_raw)) if adv_raw else Decimal("0")
-            adv_dollar = adv_shares * prior_close
-            tv_rvol = Decimal(str(tv_rvol_raw)) if tv_rvol_raw is not None else None
-            # Apply same quality filters as the Alpaca-bar path, slightly relaxed
-            # for scan results (ADV floor 300k not 500k — TV pre-screened for volume).
-            if (
-                prior_close <= Decimal("5")
-                or adv_shares < Decimal("300000")
-                or atr_val <= Decimal("0.10")
-            ):
-                continue
-            tv_filtered.append(
-                {
-                    "symbol": sym,
-                    "prior_close": prior_close,
-                    "atr14": atr_val,
-                    "adv_shares": adv_shares,
-                    "adv20": adv_dollar,
-                    "gap_pct": Decimal(str(gap_raw or 0)) / Decimal("100"),
-                    "tv_rvol": tv_rvol,
-                }
-            )
-        except Exception as exc:
-            logger.debug("universe_from_scan: skip_tv sym=%s err=%s", sym, exc)
-
+    tv_filtered = _filter_scan_candidates_by_tv_data(scan_candidates)
     logger.info(
         "universe_from_scan: tv_pass1 survivors=%d from %d scan symbols",
         len(tv_filtered),
@@ -222,13 +260,13 @@ async def build_universe_from_premarket_scan(
     # Refines ATR14 / ADV20 / prior_close with Alpaca's authoritative daily bars
     # where available. Falls back to TradingView values when Alpaca has no history.
     survivor_syms = [u["symbol"] for u in tv_filtered[:30]]
-    refined: dict[str, dict] = {}
+    refined: dict[str, dict[str, Any]] = {}
     if survivor_syms and bar_data:
 
         class _ScanBar:
             __slots__ = ("high", "low", "close", "volume")
 
-            def __init__(self, b: dict) -> None:
+            def __init__(self, b: dict[str, Any]) -> None:
                 self.high = Decimal(str(b["h"]))
                 self.low = Decimal(str(b["l"]))
                 self.close = Decimal(str(b["c"]))
@@ -251,41 +289,7 @@ async def build_universe_from_premarket_scan(
             except Exception as exc:
                 logger.debug("adv_calc_failed symbol=%s err=%s", sym, exc)
 
-    universe: list[dict] = []
-    for entry in tv_filtered[:30]:
-        sym = entry["symbol"]
-        r = refined.get(sym, {})
-        universe.append(
-            {
-                "symbol": sym,
-                "asset_id": sym,
-                "atr14": r.get("atr14", entry["atr14"]),
-                "adv20": r.get("adv20", entry["adv20"]),
-                "adv_shares": r.get("adv_shares", entry["adv_shares"]),
-                "prior_close": r.get("prior_close", entry["prior_close"]),
-                "gap_pct": entry["gap_pct"],
-                "tv_rvol": entry["tv_rvol"],
-                "from_scan": True,
-            }
-        )
-
-    # Catalyst-first allocation: gap stocks (≥ threshold) fill first 20 slots
-    gap_min = alt_orb.RULE_MANIFEST["premarket_gap_min_pct"][0]
-    gap_stocks = sorted(
-        [u for u in universe if u["gap_pct"] >= gap_min],
-        key=lambda x: x["gap_pct"],
-        reverse=True,
-    )[:20]
-    gap_syms = {u["symbol"] for u in gap_stocks}
-    adv_stocks = sorted(
-        [u for u in universe if u["symbol"] not in gap_syms],
-        key=lambda x: x["adv20"],
-        reverse=True,
-    )[:10]
-    universe = gap_stocks + adv_stocks
-    for i, item in enumerate(universe):
-        item["rank"] = i + 1
-
+    universe = _rank_scan_universe_by_catalyst(tv_filtered, refined)
     logger.info(
         "universe_from_scan: built %d candidates from %d scan symbols", len(universe), len(symbols)
     )
@@ -372,7 +376,7 @@ def _session_id_from(session_date: date, scope: str, version: str, config_digest
 async def persist_session(
     db,
     session_date: date,
-    universe: list[dict],
+    universe: list[dict[str, Any]],
     feed: str,
 ) -> str:
     """Write orb_sessions and orb_universe rows; return session_id.
@@ -441,15 +445,15 @@ async def persist_session(
 async def finalize_candidates(
     db,
     session_id: str,
-    or_snapshots: dict[str, dict],
+    or_snapshots: dict[str, dict[str, Any]],
     baseline: dict[str, list[int]],
-    universe: list[dict],
-) -> list[dict]:
+    universe: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
     """Compute RVOL, freeze top-20, persist orb_opening_ranges.
     F2: caller owns the transaction — do NOT call db.commit() here.
     """
     universe_by_sym = {u["symbol"]: u for u in universe}
-    candidates_raw: list[dict] = []
+    candidates_raw: list[dict[str, Any]] = []
 
     threshold = alt_orb.RULE_MANIFEST["rvol_threshold"][0]
 
@@ -636,7 +640,7 @@ async def _query_live_exposure(
 
 async def _persist_signal_rejection(
     session_id: str,
-    candidate: dict,
+    candidate: dict[str, Any],
     trigger_price: Decimal,
     trigger_time: datetime,
     reason: str,
@@ -763,7 +767,7 @@ async def _persist_attribution_safe(
 async def _confirm_and_enter(
     sym: str,
     session_id: str,
-    candidate: dict,
+    candidate: dict[str, Any],
     trigger_price: Decimal,
     trigger_time: datetime,
     executor: Executor,
@@ -913,7 +917,7 @@ def _calculate_bracket_pricing(
 
 
 def _check_entry_preconditions(
-    candidate: dict,
+    candidate: dict[str, Any],
     trigger_price: Decimal,
     observed_at: datetime,
     session_close: datetime,
@@ -969,7 +973,7 @@ def _check_daily_loss_limit(realized_pnl: Decimal) -> str | None:
 
 async def process_breakout_signal(
     session_id: str,
-    candidate: dict,
+    candidate: dict[str, Any],
     trigger_price: Decimal,
     trigger_time: datetime,
     observed_at: datetime,
@@ -1587,7 +1591,7 @@ async def _process_position_close(
     avg_entry: Decimal,
     pnl_gross: Decimal,
     pos_row: Any,
-    active_positions: dict,
+    active_positions: dict[str, Any],
     executor: Executor,
 ) -> None:
     """Handle the case where all shares are sold (remaining_shares == 0).
@@ -1629,7 +1633,7 @@ async def _place_or_restore_stop(
     cum_buy_qty: int,
     avg_entry: Decimal,
     pos_row: Any,
-    active_positions: dict,
+    active_positions: dict[str, Any],
     executor: Executor,
 ) -> None:
     """Place or restore a protective stop when no active stop exists.
@@ -1759,7 +1763,7 @@ async def _update_active_position_quantity(
     sym: str,
     cum_buy_qty: int,
     avg_entry: Decimal,
-    active_positions: dict,
+    active_positions: dict[str, Any],
     active_stop_broker_id: str | None,
     remaining_shares: int,
     pos_row: Any,
@@ -2005,7 +2009,7 @@ async def reconcile_position(position_id: str, executor: Executor) -> None:
 # ---------------------------------------------------------------------------
 
 
-async def handle_fill(fill_event: dict, executor: Executor) -> None:
+async def handle_fill(fill_event: dict[str, Any], executor: Executor) -> None:
     """Route a broker fill/partial_fill event to reconcile_position().
 
     Does NOT short-circuit for PROTECTED state — a PROTECTED position can receive
@@ -2164,7 +2168,7 @@ async def _listen_trade_updates(executor: Executor) -> None:
     Wraps executor.subscribe_trade_updates as a create_task-compatible coroutine.
     """
 
-    async def on_fill(fill_event: dict) -> None:
+    async def on_fill(fill_event: dict[str, Any]) -> None:
         await handle_fill(fill_event, executor)
 
     async def on_terminal(broker_order_id: str, event: str, _exec: Executor) -> None:
@@ -2746,7 +2750,7 @@ async def _reconcile_broker_state(executor: Executor, session_id: str) -> None:
 # ---------------------------------------------------------------------------
 
 
-async def _fetch_intel_tiers_at_freeze(candidates: list[dict], cand_snap_id: str) -> dict[str, str]:
+async def _fetch_intel_tiers_at_freeze(candidates: list[dict[str, Any]], cand_snap_id: str) -> dict[str, str]:
     """Fetch intelligence ranking at candidate freeze time and return tier map.
 
     This is the ONLY point where intelligence is fetched per session.
@@ -2798,9 +2802,9 @@ async def _session_restore_branch(
     executor: Executor,
     session_close: datetime,
     existing_sid: str,
-) -> tuple[datetime, "asyncio.Task | None"]:
+) -> tuple[datetime, "asyncio.Task[None] | None"]:
     """Restore a frozen session from DB (F9 restart path). Returns (finalized_at, stream_task)."""
-    stream_task: asyncio.Task | None = None
+    stream_task: asyncio.Task[None] | None = None
     finalized_at: datetime = datetime.now(UTC)
     logger.info(
         "session_restored session_id=%s — skipping OR collection", existing_sid[:16]
@@ -3073,7 +3077,7 @@ async def _build_fresh_universe(
         class _EtfBar:
             __slots__ = ("high", "low", "close", "volume")
 
-            def __init__(self, b: dict) -> None:
+            def __init__(self, b: dict[str, Any]) -> None:
                 self.high = Decimal(str(b["h"]))
                 self.low = Decimal(str(b["l"]))
                 self.close = Decimal(str(b["c"]))
@@ -3179,10 +3183,10 @@ async def _session_or_collection_branch(
     session_close: datetime,
     universe: list,
     symbols_with_baseline: list,
-    baseline: dict,
-) -> "tuple[datetime, asyncio.Task | None]":
+    baseline: dict[str, Any],
+) -> "tuple[datetime, asyncio.Task[None] | None]":
     """Collect OR, finalize candidates, fetch intel. Returns (finalized_at, stream_task)."""
-    stream_task: asyncio.Task | None = None
+    stream_task: asyncio.Task[None] | None = None
     finalized_at: datetime = datetime.now(UTC)
     # Determine OR window times
     or_start = _et(session_date, time(9, 30))
@@ -3619,6 +3623,7 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
     _created_executor = executor is None
     if _created_executor:
         executor = AlpacaExecutor()
+    assert executor is not None  # always set above when _created_executor
 
     # Bind session context so every log line in this session carries it.
     # Uses structlog's contextvars — async-safe, propagates automatically.
