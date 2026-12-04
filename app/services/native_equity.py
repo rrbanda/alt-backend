@@ -352,7 +352,7 @@ async def record(
                         scope=scope,
                         severity="CRITICAL",
                         alert_type=line["classification"],
-                        message=f"{line['symbol']}: no verified stop; full market value charged as risk.",
+                        message=f"{line['symbol']}: no verified stop; full market value charged as risk.",  # noqa: E501
                     )
                     .on_conflict_do_nothing()
                 )

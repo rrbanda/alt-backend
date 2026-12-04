@@ -34,7 +34,7 @@ async def overrun(db, scope, desk, position, reserve, actual, source):
             account_id=desk,
             severity="CRITICAL",
             alert_type="PAPER_FEE_RESERVE_EXCEEDED",
-            message=f"Attributed fee ${actual} exceeds estimated reserve ${reserve}. Reconcile before new entries.",
+            message=f"Attributed fee ${actual} exceeds estimated reserve ${reserve}. Reconcile before new entries.",  # noqa: E501
         )
         .on_conflict_do_nothing()
     )

@@ -377,7 +377,7 @@ async def commitments(db, desk, native, mark, now, opening=None):
         select from validation_once_consents c join validation_once_reviews r using(ref,native)
         where c.native=:n and r.desk=:d and r.scope=:s and r.body->>'image'=:image
         and cast(r.body->>'untilET' as timestamptz)>:t and not exists(
-        select from momentum_run_positions p where p.id=c.ref and p.state in ('CLOSED','ENTRY_SKIPPED')))"""),
+        select from momentum_run_positions p where p.id=c.ref and p.state in ('CLOSED','ENTRY_SKIPPED')))"""),  # noqa: E501
         dict(n=native, d=desk, s=settings.gate_scope, image=settings.PAPER_EXECUTOR_IMAGE, t=now),
     ):
         raise ValueError("SLOT_RESERVED_FOR_OWNER_EXECUTION_VALIDATION")

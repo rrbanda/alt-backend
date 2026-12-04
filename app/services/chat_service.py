@@ -92,7 +92,7 @@ REASONS = {
     "QUOTE_STALE_OR_UNAVAILABLE": "The entry quote was missing or too old for this decision.",
     "ENTRY_OR_BOOK_EXPIRED": "The entry window or the account observation had expired.",
     "EPS_VINTAGE_REQUIRED": "Comparable earnings evidence available before release was missing.",
-    "UNCLASSIFIED_HOLDING": "At least one holding must be classified before allocation can be calculated.",
+    "UNCLASSIFIED_HOLDING": "At least one holding must be classified before allocation can be calculated.",  # noqa: E501
     "INSUFFICIENT_IRA_CASH": "The available IRA cash could not fund the proposed exchanges.",
 }
 

@@ -17,7 +17,7 @@ async def opening_quotes(b):
     return quotes
 
 
-from app.research import entry_timing as timing
+from app.research import entry_timing as timing  # noqa: E402
 
 
 async def opening_observations(b):

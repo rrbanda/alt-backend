@@ -237,7 +237,7 @@ async def compare(db, user, request):
                 lotIds=[],
                 evidenceRefs=[eligible[l["account"]][2]],
             )
-            for i, l in enumerate(result.get("legs", []), 1)
+            for i, l in enumerate(result.get("legs", []), 1)  # noqa: E741
         ]
         plan = dict(
             planId=ident,

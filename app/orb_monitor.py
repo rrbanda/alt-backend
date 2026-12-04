@@ -276,7 +276,7 @@ async def _place_or_restore_stop(
             )
             await db.execute(
                 text(
-                    "UPDATE orb_reservations SET state='CONSUMED' WHERE position_id=:pid AND state='PENDING'"
+                    "UPDATE orb_reservations SET state='CONSUMED' WHERE position_id=:pid AND state='PENDING'"  # noqa: E501
                 ),
                 {"pid": position_id},
             )
@@ -365,7 +365,7 @@ async def _update_active_position_quantity(
     async with _sessions.begin() as db:
         await db.execute(
             text(
-                "UPDATE orb_positions SET actual_quantity=:qty, actual_avg_entry=:entry WHERE id=:pid"
+                "UPDATE orb_positions SET actual_quantity=:qty, actual_avg_entry=:entry WHERE id=:pid"  # noqa: E501
             ),
             dict(qty=cum_buy_qty, entry=str(avg_entry), pid=position_id),
         )
@@ -673,7 +673,7 @@ async def _handle_order_terminal(
             async with _sessions() as db:
                 position_id = await db.scalar(
                     text(
-                        "SELECT id FROM orb_positions WHERE broker_order_id=:oid OR stop_order_id=:oid LIMIT 1"
+                        "SELECT id FROM orb_positions WHERE broker_order_id=:oid OR stop_order_id=:oid LIMIT 1"  # noqa: E501
                     ),
                     {"oid": broker_order_id},
                 )
@@ -817,7 +817,7 @@ async def _check_and_move_breakeven(
             return  # not yet at 1R profit or already at breakeven
 
         logger.info(
-            "breakeven_trigger symbol=%s bid=%.4f entry=%.4f risk=%.4f 1R_target=%.4f — moving stop",
+            "breakeven_trigger symbol=%s bid=%.4f entry=%.4f risk=%.4f 1R_target=%.4f — moving stop",  # noqa: E501
             sym,
             float(bid),
             float(avg_entry),
@@ -1025,7 +1025,7 @@ async def _eod_exit_one_position(
                 (
                     await db.execute(
                         text(
-                            "SELECT id FROM orb_commands WHERE position_id=:pid AND command_type='TARGET'"
+                            "SELECT id FROM orb_commands WHERE position_id=:pid AND command_type='TARGET'"  # noqa: E501
                         ),
                         {"pid": position_id},
                     )

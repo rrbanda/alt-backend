@@ -75,6 +75,19 @@ line-length = 100
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP"]
 
+[tool.ruff.lint.per-file-ignores]
+# Legacy financial service files with intentional long SQL queries and variable names
+"app/services/*.py" = ["E501", "E741"]
+"app/research/orb_replay.py" = ["E501"]
+"app/momentum_worker.py" = ["E501"]
+"app/routers/controls.py" = ["E501"]
+# New orb modules: SQL strings are inherently long — wrap at SQL keywords not Python 100-char limit
+"app/orb_monitor.py" = ["E501"]
+"app/orb_or_collection.py" = ["E501"]
+"app/orb_restore.py" = ["E501"]
+"app/orb_worker.py" = ["E501"]
+"app/orb_entry.py" = ["E501"]
+
 [tool.mypy]
 explicit_package_bases = true
 python_version = "3.12"

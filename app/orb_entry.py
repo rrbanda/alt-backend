@@ -571,7 +571,7 @@ async def _insert_entry_to_db(
     await db.execute(
         text("""INSERT INTO orb_reservations (id, session_id, scope, account_id, symbol,
                      cash_hold_usd, risk_hold_usd, notional_usd, position_id, state)
-                VALUES (:id, :sid, :scope, :acct, :symbol, :cash, :risk, :notional, :pid, 'PENDING')"""),
+                VALUES (:id, :sid, :scope, :acct, :symbol, :cash, :risk, :notional, :pid, 'PENDING')"""),  # noqa: E501
         dict(
             id=hashlib.sha256(f"res:{position_id}".encode()).hexdigest(),
             sid=session_id,
@@ -634,7 +634,7 @@ async def _record_bracket_submission(
     async with _sessions.begin() as db:
         await db.execute(
             text(
-                "UPDATE orb_positions SET state='SUBMITTED', broker_order_id=:oid, submitted_at=now() WHERE id=:pid"
+                "UPDATE orb_positions SET state='SUBMITTED', broker_order_id=:oid, submitted_at=now() WHERE id=:pid"  # noqa: E501
             ),
             {"oid": broker_order_id, "pid": position_id},
         )
@@ -646,8 +646,8 @@ async def _record_bracket_submission(
                 (target_cid, "TARGET", target_broker_id, "limit_price", str(target_price)),
             ]:
                 await db.execute(
-                    text("""INSERT INTO orb_commands (id, position_id, command_type, payload, submitted_at)
-                            VALUES (:id, :pid, :ctype, :payload, now()) ON CONFLICT (id) DO NOTHING"""),
+                    text("""INSERT INTO orb_commands (id, position_id, command_type, payload, submitted_at)  # noqa: E501
+                            VALUES (:id, :pid, :ctype, :payload, now()) ON CONFLICT (id) DO NOTHING"""),  # noqa: E501
                     dict(
                         id=cid,
                         pid=position_id,
@@ -658,8 +658,10 @@ async def _record_bracket_submission(
                     ),
                 )
             await db.execute(
-                text("""UPDATE orb_positions SET state='PROTECTED', stop_order_id=:soid,
-                               actual_stop_price=:stop, filled_at=coalesce(filled_at,now()), protected_at=now()
+                text("""UPDATE orb_positions
+                               SET state='PROTECTED', stop_order_id=:soid,
+                                   actual_stop_price=:stop,
+                                   filled_at=coalesce(filled_at,now()), protected_at=now()
                          WHERE id=:pid AND state='SUBMITTED'"""),
                 {"soid": stop_broker_id, "stop": str(stop_ref), "pid": position_id},
             )

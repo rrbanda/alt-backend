@@ -104,7 +104,7 @@ def check_circuit_breaker(
     if session_realized_pnl < 0 and session_loss_pct >= _CIRCUIT_BREAKER_SESSION_LOSS_PCT:
         return (
             f"CIRCUIT_BREAKER: Session loss ${abs(session_realized_pnl):.2f} "
-            f"({session_loss_pct * 100:.1f}%) exceeds {_CIRCUIT_BREAKER_SESSION_LOSS_PCT * 100:.0f}% limit. "
+            f"({session_loss_pct * 100:.1f}%) exceeds {_CIRCUIT_BREAKER_SESSION_LOSS_PCT * 100:.0f}% limit. "  # noqa: E501
             f"Halting new entries."
         )
     return None
@@ -137,9 +137,9 @@ def check_market_hours(now_et: datetime) -> str | None:
     hour, minute = now_et.hour, now_et.minute
     # Regular market hours: 9:30 AM – 4:00 PM ET
     if (hour, minute) < (9, 30):
-        return f"OUTSIDE_MARKET_HOURS: pre-market ({hour:02d}:{minute:02d} ET). No live orders before 09:30."
+        return f"OUTSIDE_MARKET_HOURS: pre-market ({hour:02d}:{minute:02d} ET). No live orders before 09:30."  # noqa: E501
     if (hour, minute) >= (16, 0):
-        return f"OUTSIDE_MARKET_HOURS: after-hours ({hour:02d}:{minute:02d} ET). No live orders after 16:00."
+        return f"OUTSIDE_MARKET_HOURS: after-hours ({hour:02d}:{minute:02d} ET). No live orders after 16:00."  # noqa: E501
     return None
 
 

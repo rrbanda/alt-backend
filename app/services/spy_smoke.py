@@ -56,7 +56,7 @@ async def binding(db, desk, n):
        and (acknowledged_at is null) and alert_type<>'EXTERNAL_UNPROTECTED'
        and not(id=:old and alert_type='EXIT_PENDING'))
        or exists(select 1 from mechanical_authority_v2)
-       or exists(select 1 from standing_grants where native=:n and disabled_at is null and (expires is null or expires>now()))"""),
+       or exists(select 1 from standing_grants where native=:n and disabled_at is null and (expires is null or expires>now()))"""),  # noqa: E501
         dict(s=s.gate_scope, n=n, old=digest([old, "TIMED_EXIT_PENDING"])),
     ):
         raise ValueError("OTHER_GRANT_OR_INCIDENT")
@@ -674,7 +674,7 @@ async def incident(reason):
                 account_id=b["desk"],
                 alert_type="SPY_SMOKE_HALTED",
                 severity="CRITICAL",
-                message="SPY Paper protection or execution unresolved. Halt entries; separate owner remediation required.",
+                message="SPY Paper protection or execution unresolved. Halt entries; separate owner remediation required.",  # noqa: E501
             )
             .on_conflict_do_nothing()
         )

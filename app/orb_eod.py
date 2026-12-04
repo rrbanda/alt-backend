@@ -147,7 +147,7 @@ async def _session_post_cleanup(session_date: date, session: ORBSessionState | N
                         "sid": sess.session_id,
                         "stats": json.dumps(
                             {
-                                # gross_pnl is stored as int(cents), convert to float USD for display
+                                # gross_pnl is stored as int(cents), convert to float USD for display  # noqa: E501
                                 k: round(v / 100, 2) if k == "gross_pnl" else v
                                 for k, v in sess.session_stats.items()
                             }

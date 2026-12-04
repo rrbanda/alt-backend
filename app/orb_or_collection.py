@@ -235,7 +235,7 @@ async def _fetch_intel_tiers_at_freeze(
         doubtful = sum(1 for t in tiers.values() if t == "doubtful")
         unranked = sum(1 for t in tiers.values() if t == "unranked")
         logger.info(
-            "intel_tiers_fetched snap=%s approved=%d doubtful=%d unranked=%d mode=%s threshold=%.2f",
+            "intel_tiers_fetched snap=%s approved=%d doubtful=%d unranked=%d mode=%s threshold=%.2f",  # noqa: E501
             cand_snap_id[:12],
             approved,
             doubtful,

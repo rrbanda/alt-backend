@@ -67,6 +67,6 @@ async def reopen_entries(
         503,
         {
             "error": "REOPEN_REQUIRES_EVIDENCE",
-            "message": "Gate reopening requires authorized actor and incident-specific evidence (WP08).",
+            "message": "Gate reopening requires authorized actor and incident-specific evidence (WP08).",  # noqa: E501
         },
     )

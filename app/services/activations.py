@@ -210,7 +210,7 @@ async def process_one(db, now, *, only_version=None):
         decisions = []
         for s in new.values():
             refs = batch.evidence[s["signalId"]]["citations"]
-            # Filing accession URL or PEAD issuer/release key, independent of scan ID and archive hash.
+            # Filing accession URL or PEAD issuer/release key, independent of scan ID and archive hash.  # noqa: E501
             event_ref = refs[0]
             from app.research.decisions import digest
 

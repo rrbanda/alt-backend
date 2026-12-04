@@ -12,8 +12,9 @@ from __future__ import annotations
 import asyncio
 import json
 import secrets
+from collections.abc import AsyncGenerator
 from datetime import UTC, date, datetime, timedelta
-from typing import Any, AsyncGenerator
+from typing import Any
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -34,8 +35,8 @@ router = APIRouter(prefix="/api/v1/live", tags=["live"])
 # Protects the Alpaca API proxy from client abuse (200 req/min Alpaca limit).
 # Dashboard polls at 5-30s intervals so 30 req/min is generous for real use.
 # ---------------------------------------------------------------------------
-import time as _time
-from collections import defaultdict
+import time as _time  # noqa: E402
+from collections import defaultdict  # noqa: E402
 
 _rate_buckets: dict[str, list[float]] = defaultdict(list)
 _RATE_WINDOW = 60.0  # seconds
@@ -334,11 +335,7 @@ async def get_worker_status() -> dict[str, Any]:
             last_active_at = sess.get("last_active_at")
             # Worker is alive if heartbeat is within the last 90s
             if last_active_at:
-                from datetime import timezone as _tz
-
-                age_s = (
-                    datetime.now(_tz.utc) - last_active_at.replace(tzinfo=_tz.utc)
-                ).total_seconds()
+                age_s = (datetime.now(UTC) - last_active_at.replace(tzinfo=UTC)).total_seconds()
                 worker_alive = age_s < 90
 
         # Open position counts for today

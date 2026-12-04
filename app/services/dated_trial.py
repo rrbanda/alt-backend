@@ -166,7 +166,7 @@ async def poll(sessions, *, now=lambda: datetime.now(UTC), check=observe):
             (
                 await db.execute(
                     text(
-                        """select * from standing_grants where term=:term and scope=:s and native=:n and disabled_at is null order by issued desc limit 1"""
+                        """select * from standing_grants where term=:term and scope=:s and native=:n and disabled_at is null order by issued desc limit 1"""  # noqa: E501
                     ),
                     dict(
                         term=TERM, s=settings.gate_scope, n=settings.MOMENTUM_VALIDATION_ACCOUNT_ID

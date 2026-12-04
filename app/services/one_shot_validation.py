@@ -180,7 +180,7 @@ async def review(db, desk, *, ceiling, clock):
             raise ValueError("VALIDATION_FLAT_STRATEGY_BOOK_REQUIRED")
         if await db.scalar(
             text("""select exists(select from momentum_run_positions p join accounts a
-            on a.id=p.account_id where a.broker_account_ref=:n and p.state not in ('CLOSED','ENTRY_SKIPPED'))"""),
+            on a.id=p.account_id where a.broker_account_ref=:n and p.state not in ('CLOSED','ENTRY_SKIPPED'))"""),  # noqa: E501
             {"n": n},
         ):
             raise ValueError("VALIDATION_SLOT_OCCUPIED")

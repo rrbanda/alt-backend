@@ -147,7 +147,7 @@ def reconcile(base, snap, lots, *, partitioned=False, cat_proofs=None):
                 raise ValueError("V2_UNRECONCILED_ADJUSTMENT")
             matches = [
                 l
-                for l in lots
+                for l in lots  # noqa: E741
                 if (
                     (r.get("order_id") in l["orders"])
                     if r.get("order_id")
@@ -164,7 +164,7 @@ def reconcile(base, snap, lots, *, partitioned=False, cat_proofs=None):
                     or expected[f_id][0] != owners.get(proof["order"])
                 ):
                     raise ValueError("V2_CAT_LOT_BINDING_CONFLICT")
-                matches = [l for l in lots if l["id"] == expected[f_id][0]]
+                matches = [l for l in lots if l["id"] == expected[f_id][0]]  # noqa: E741
             if len(matches) != 1:
                 raise ValueError("V2_UNATTRIBUTED_POSTED_FEE")
             if r.get("symbol") not in (None, "", matches[0]["symbol"]):

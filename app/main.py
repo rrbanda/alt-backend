@@ -45,7 +45,7 @@ structlog.configure(
     cache_logger_on_first_use=True,
 )
 
-from app.routers import (
+from app.routers import (  # noqa: E402  — must import after structlog.configure()
     accounts,
     alerts,
     audit_api,

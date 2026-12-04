@@ -373,7 +373,7 @@ async def cycle(
                 if final_book is not None:
                     base = await db.scalar(
                         text(
-                            "select baseline from standing_sleeves where scope=:s and desk=:d and native=:n"
+                            "select baseline from standing_sleeves where scope=:s and desk=:d and native=:n"  # noqa: E501
                         ),
                         dict(s=row.scope, d=row.account_id, n=p["account"]),
                     )

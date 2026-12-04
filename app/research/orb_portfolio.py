@@ -39,7 +39,7 @@ class AllocationResult(NamedTuple):
 def effective_equity(
     actual_equity: Decimal, capital_ceiling: str | Decimal | None = "ACCOUNT_EQUITY"
 ) -> Decimal:
-    """Return the equity to size against: min(actual, ceiling) or actual if ceiling is ACCOUNT_EQUITY."""
+    """Return the equity to size against: min(actual, ceiling) or actual if ceiling is ACCOUNT_EQUITY."""  # noqa: E501
     with localcontext() as ctx:
         ctx.prec = 60
         eq = Decimal(actual_equity)

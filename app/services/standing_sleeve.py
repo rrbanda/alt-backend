@@ -428,7 +428,7 @@ async def portfolio(db, desk, native, proof, snap, base, *, free=False, isolated
             ]
         )
         if legacy:
-            l = snap["legacyLot"]
+            l = snap["legacyLot"]  # noqa: E741
             f = snap["v2Ledger"]["trades"][l["id"]]
             lots = [
                 dict(

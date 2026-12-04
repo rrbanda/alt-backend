@@ -172,7 +172,7 @@ class IntelligenceConsumer:
             logger.debug("Intelligence unavailable: %s", exc)
             return None
 
-        # Collect all operational matching records; prefer non-deterministic (Hermes) over deterministic.
+        # Collect all operational matching records; prefer non-deterministic (Hermes) over deterministic.  # noqa: E501
         # alt-agi may have both: deterministic (fast, floor) and Hermes (slower, richer).
         # Hermes records supersede the floor — we want the richest available record.
         deterministic_fallback = None

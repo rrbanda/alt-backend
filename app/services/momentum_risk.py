@@ -363,7 +363,7 @@ async def capture(
     observe_account=observe,
     return_sample=False,
 ):
-    """Immutable historical pages are reused; current-session minutes and current positions are reread."""
+    """Immutable historical pages are reused; current-session minutes and current positions are reread."""  # noqa: E501
     from app.models.momentum_worker import MomentumRunPosition
 
     if (
@@ -486,7 +486,7 @@ async def capture(
         if abs(booked_cash - money(obs["account"]["cash"], True)) > D(".005"):
             problems.append("ACTIVITY_CASH_TIEOUT_FAILED")
         verified_assets = {
-            l["assetId"] for l in lines if l["classification"].endswith("_PROTECTED")
+            l["assetId"] for l in lines if l["classification"].endswith("_PROTECTED")  # noqa: E741
         }
         if any(o["asset_id"] not in verified_assets for o in obs["orders"]):
             problems.append("OUTSTANDING_COMMITMENTS_UNRECONCILED")
@@ -517,7 +517,7 @@ async def capture(
             problems.append("STALE_ACCOUNT_VALUATION")
         if risk >= money(obs["account"]["equity"]) * D(".02"):
             problems.append("PORTFOLIO_RISK_BUDGET_EXHAUSTED")
-        if any(l["classification"] == "MANAGED_UNPROTECTED" for l in lines):
+        if any(l["classification"] == "MANAGED_UNPROTECTED" for l in lines):  # noqa: E741
             problems.append("MANAGED_PROTECTION_UNCONFIRMED")
         from app.services.equity_candidate import reviewed_pages
 
@@ -606,7 +606,7 @@ async def capture(
             sourceRef=src,
             session=day,
             orderDigest=digest(order_identity(obs["orders"])),
-            heldAssets=[l["assetId"] for l in lines],
+            heldAssets=[l["assetId"] for l in lines],  # noqa: E741
             openStopRisk=str(risk) if risk is not None else None,
             priorCloseEquity=obs["account"].get("last_equity"),
             eligible=not problems,
@@ -645,7 +645,7 @@ async def capture(
                 )
                 .on_conflict_do_nothing()
             )
-        for l in lines:
+        for l in lines:  # noqa: E741
             if l["classification"].endswith("_UNPROTECTED"):
                 alert_id = digest([POLICY, scope, desk, l["assetId"], l["classification"]])
                 await db.execute(
@@ -656,7 +656,7 @@ async def capture(
                         account_id=desk,
                         severity="CRITICAL",
                         alert_type=l["classification"],
-                        message=f"{l['symbol']}: no verified stop; full current market value charged as risk.",
+                        message=f"{l['symbol']}: no verified stop; full current market value charged as risk.",  # noqa: E501
                     )
                     .on_conflict_do_nothing()
                 )

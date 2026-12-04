@@ -267,7 +267,7 @@ async def list_tax_lots(
             quantity=l.quantity,
             cost_basis_per_share=l.cost_basis_per_share,
         )
-        for l in lots
+        for l in lots  # noqa: E741
     ]
 
 

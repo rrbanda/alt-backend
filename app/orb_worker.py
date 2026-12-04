@@ -538,7 +538,7 @@ async def _emergency_close(
                 )
                 await db.execute(
                     text(
-                        "UPDATE orb_positions SET state='RECOVERING' WHERE id=:pid AND state NOT IN ('EXITING','CLOSED')"
+                        "UPDATE orb_positions SET state='RECOVERING' WHERE id=:pid AND state NOT IN ('EXITING','CLOSED')"  # noqa: E501
                     ),
                     {"pid": position_id},
                 )

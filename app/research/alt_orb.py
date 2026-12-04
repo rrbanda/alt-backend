@@ -102,7 +102,7 @@ RULE_MANIFEST: dict[str, tuple] = {
     "spy_sma_period": (
         200,
         ALT_ADAPTATION,
-        "SPY SMA200 logged for context only — not used as an entry gate (day traders trade catalysts regardless of SMA200)",
+        "SPY SMA200 logged for context only — not used as an entry gate (day traders trade catalysts regardless of SMA200)",  # noqa: E501
     ),
     "candle_confirm_seconds": (
         60,

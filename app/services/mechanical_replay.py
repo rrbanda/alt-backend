@@ -224,7 +224,7 @@ async def replay(
                 account_id=terms["desk"],
                 severity="CRITICAL",
                 alert_type="ORIGINAL_PROTECTION_UNVERIFIED",
-                message="Original Paper bracket coverage unverified. Block entries; separate authorization required for remediation.",
+                message="Original Paper bracket coverage unverified. Block entries; separate authorization required for remediation.",  # noqa: E501
             )
             .on_conflict_do_nothing()
         )

@@ -457,7 +457,7 @@ async def monitor_cash(db, scope, desk, native, snap, reader, obs, clock, *, sav
         return obs
     hold = await pilot.original_hold(db, scope, desk, native)
     parts = await account_partition(db, epoch["legacyCommissioning"], hold, snap, reader, clock)
-    l = parts["legacyLot"]
+    l = parts["legacyLot"]  # noqa: E741
     if (
         obs["executions"] != l["executions"]
         or int(obs["owned"]) != l["owned"]

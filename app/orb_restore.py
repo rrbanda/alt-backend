@@ -10,6 +10,10 @@ from typing import Any
 from sqlalchemy import text
 
 from app.config import settings
+
+# Cross-module function imports — deferred to avoid circular imports at load time
+# These are resolved at call time via the lazy import pattern below
+from app.database import async_session_factory as _sessions
 from app.execution.base import Executor
 from app.execution.intents import (
     BreakoutCallback,
@@ -17,18 +21,13 @@ from app.execution.intents import (
     ORBPositionState,
     ORBSessionState,
 )
-from app.research import alt_orb
-from app.services.orb_snapshot import candidate_content_digest, candidate_snap_id
-
-# Cross-module function imports — deferred to avoid circular imports at load time
-# These are resolved at call time via the lazy import pattern below
-logger = __import__("structlog").get_logger(__name__)
-
-
-from app.database import async_session_factory as _sessions
 from app.orb_entry import _cancel_if_unfilled, on_breakout_handler
 from app.orb_monitor import _handle_order_terminal, handle_fill
 from app.orb_or_collection import _fetch_intel_tiers_at_freeze
+from app.research import alt_orb
+from app.services.orb_snapshot import candidate_content_digest, candidate_snap_id
+
+logger = __import__("structlog").get_logger(__name__)
 
 
 def _sess() -> ORBSessionState:

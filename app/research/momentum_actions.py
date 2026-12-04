@@ -1,4 +1,4 @@
-"""Translate captured Alpaca events only when the original vintage and listing identity are known."""
+"""Translate captured Alpaca events only when the original vintage and listing identity are known."""  # noqa: E501
 
 import json
 import re
