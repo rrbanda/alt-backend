@@ -106,7 +106,7 @@ source = ["app"]
 omit = ["app/migrations/*", "*/tests/*"]
 
 [tool.coverage.report]
-fail_under = 70
+fail_under = 72
 show_missing = true
 exclude_lines = [
     "pragma: no cover",
