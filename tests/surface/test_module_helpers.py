@@ -337,7 +337,7 @@ async def test_restore_session_state_populates_candidates():
     pos_rows = [{
         "id": "pid-001", "symbol": "SPY", "state": "PROTECTED",
         "broker_order_id": "broker-123", "stop_order_id": "stop-456",
-        "actual_quantity": 13,
+        "actual_quantity": 13, "actual_avg_entry": "738.00", "actual_stop_price": "733.00",
     }]
     stat_rows = []
 

@@ -1040,7 +1040,7 @@ async def process_breakout_signal(
             )
         # Schedule reconciliation to recover via client_order_id
         asyncio.create_task(
-            reconcile_position(position_id, executor), name=f"lost-ack-recover-{sym}"
+            reconcile_position(position_id, executor, session=sess), name=f"lost-ack-recover-{sym}"
         )
 
 

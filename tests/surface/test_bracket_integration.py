@@ -128,7 +128,9 @@ async def _insert_bracket_commands(
                 id=cmd_id,
                 pid=position_id,
                 ctype=ctype,
-                payload=json.dumps({price_field: price_val, "broker_id": broker_id}),
+                # Production code (_record_bracket_submission) stores "broker_order_id" —
+                # not "broker_id". Match that key so the test validates the real path.
+                payload=json.dumps({price_field: price_val, "broker_order_id": broker_id}),
             ),
         )
     await db.flush()
@@ -163,9 +165,9 @@ async def test_bracket_commands_recorded_after_submission(db):
     for r in rows:
         payload = r[1] if isinstance(r[1], dict) else json.loads(r[1])
         if r[0] == "STOP":
-            assert payload["broker_id"] == "stop-456"
+            assert payload["broker_order_id"] == "stop-456"
         elif r[0] == "TARGET":
-            assert payload["broker_id"] == "target-789"
+            assert payload["broker_order_id"] == "target-789"
 
 
 @pytest.mark.asyncio
