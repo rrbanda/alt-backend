@@ -16,7 +16,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 import structlog
-from fastapi import APIRouter, Depends, Header, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import bindparam, text
 
@@ -25,6 +25,28 @@ from app.database import async_session_factory
 
 logger = structlog.get_logger(__name__)
 router = APIRouter(prefix="/api/v1/live", tags=["live"])
+
+# ---------------------------------------------------------------------------
+# Rate limiting — prevent dashboard clients from hammering Alpaca proxy
+# and exhausting the 200 req/min Alpaca rate limit
+# ---------------------------------------------------------------------------
+try:
+    from slowapi import Limiter
+    from slowapi.util import get_remote_address
+
+    _limiter = Limiter(key_func=get_remote_address)
+    _RATE_LIMIT = "30/minute"  # 30 req/min per IP — generous for 5s polling, tight for abuse
+    _rate_limit_enabled = True
+except ImportError:
+    _limiter = None  # type: ignore[assignment]
+    _RATE_LIMIT = "30/minute"
+    _rate_limit_enabled = False
+
+
+def _rate_limit(request: Request) -> None:
+    """Apply rate limiting when slowapi is available; no-op otherwise."""
+    if _rate_limit_enabled and _limiter:
+        _limiter.check()  # noqa: SIM117 — intentional; slowapi manages state internally
 
 _bearer = HTTPBearer(auto_error=False)
 

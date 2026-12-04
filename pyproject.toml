@@ -43,6 +43,9 @@ dependencies = [
     "prometheus-fastapi-instrumentator>=7.0",
     "prometheus-client>=0.20",
 
+    # Rate limiting — protects live Alpaca-proxy endpoints from client abuse
+    "slowapi>=0.1.9",
+
     # Utilities
     "python-multipart>=0.0.9",
     "python-dateutil>=2.9",

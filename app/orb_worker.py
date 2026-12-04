@@ -2373,6 +2373,22 @@ async def _periodic_reconciliation(executor: Executor) -> None:
                         raise
                     except Exception as exc:
                         logger.debug("breakeven_check_failed pid=%s err=%s", pid[:8], exc)
+
+                # RECOVERING watchdog: alert if position stuck in RECOVERING > 2 minutes
+                pos = _active_positions.get(pid, {})
+                if pos.get("state") == "RECOVERING":
+                    recovering_since = pos.get("recovering_since")
+                    if recovering_since is None:
+                        _active_positions[pid]["recovering_since"] = datetime.now(UTC)
+                    elif (datetime.now(UTC) - recovering_since).total_seconds() > 120:
+                        logger.error(
+                            "recovering_watchdog_alert pid=%s symbol=%s — RECOVERING for >2min,"
+                            " no stop placed, manual check required",
+                            pid[:8],
+                            pos.get("symbol", "?"),
+                        )
+                        orb_reconcile_errors.inc()
+
         except asyncio.CancelledError:
             break
         except Exception as exc:
