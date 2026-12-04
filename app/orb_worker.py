@@ -2080,11 +2080,11 @@ async def handle_fill(
         )
         for pid in list(sess.active_positions.keys()):
             if not sess.active_positions[pid].is_terminal():
-                asyncio.create_task(reconcile_position(pid, executor), name=f"reconcile-{pid[:8]}")
+                asyncio.create_task(reconcile_position(pid, executor, session=sess), name=f"reconcile-{pid[:8]}")
         return
 
     asyncio.create_task(
-        reconcile_position(position_id, executor), name=f"reconcile-{position_id[:8]}"
+        reconcile_position(position_id, executor, session=sess), name=f"reconcile-{position_id[:8]}"
     )
 
 
@@ -2125,7 +2125,7 @@ async def _handle_order_terminal(
 
     if position_id and executor:
         asyncio.create_task(
-            reconcile_position(position_id, executor), name=f"terminal-reconcile-{position_id[:8]}"
+            reconcile_position(position_id, executor, session=sess), name=f"terminal-reconcile-{position_id[:8]}"
         )
     else:
         logger.debug(
@@ -2251,7 +2251,7 @@ async def _poll_orders_fallback(
                                 executor,
                             )
                         elif status in ("canceled", "expired", "rejected"):
-                            await _handle_order_terminal(oid, status, executor)
+                            await _handle_order_terminal(oid, status, executor, session=sess)
 
                 # --- Stop fill check (PROTECTED positions) ---
                 # Catches stop fills that arrived during a WebSocket reconnect gap.
@@ -2474,7 +2474,7 @@ async def _periodic_reconciliation(
                     logger.debug("heartbeat_write_failed err=%s", exc)
             for pid in active_pids:
                 try:
-                    await reconcile_position(pid, executor)
+                    await reconcile_position(pid, executor, session=sess)
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
@@ -2483,7 +2483,7 @@ async def _periodic_reconciliation(
                 # Breakeven check: move stop to entry price after 1R profit
                 if sess.active_positions[pid].state == ORBPositionState.PROTECTED:
                     try:
-                        await _check_and_move_breakeven(pid, executor)
+                        await _check_and_move_breakeven(pid, executor, session=sess)
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:
@@ -2619,7 +2619,7 @@ async def _eod_exit_one_position(
                 if st_os is None:
                     break
                 if st_os.status == "filled":
-                    asyncio.create_task(reconcile_position(position_id, executor))
+                    asyncio.create_task(reconcile_position(position_id, executor, session=sess))
                     qty = 0
                     break
                 if st_os.status in ("canceled", "expired", "rejected"):
