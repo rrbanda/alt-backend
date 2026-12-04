@@ -882,6 +882,48 @@ async def _confirm_and_enter(
     )
 
 
+def _calculate_bracket_pricing(
+    entry_limit: Decimal,
+    stop_ref: Decimal,
+    or_high: Decimal,
+    is_etf_floor: bool,
+    is_retest_entry: bool,
+    ask: Decimal,
+    sym: str = "",
+) -> tuple[Decimal, Decimal | None]:
+    """Compute submitted_limit and bracket target_price for an entry.
+
+    Pure function — no side effects, no global state. Extracted for testability.
+
+    Returns:
+        (submitted_limit, target_price)
+        target_price is None when risk_per_share <= 0 (stop at or above entry).
+    """
+    submitted_limit = entry_limit
+
+    if is_retest_entry and not is_etf_floor:
+        # Ask is above OR_high — shift limit to current ask + same ATR buffer
+        # so the order fills at market price rather than waiting for a retest.
+        atr_buffer = entry_limit - or_high  # = 0.025 × ATR by construction
+        submitted_limit = ask + atr_buffer
+        logger.info(
+            "retest_limit_adjusted symbol=%s ask=%s original_limit=%s retest_limit=%s",
+            sym, ask, entry_limit, submitted_limit,
+        )
+
+    if is_etf_floor:
+        logger.info("etf_market_order symbol=%s — market order (zero slippage risk on ETF)", sym)
+
+    target_price: Decimal | None = None
+    if stop_ref and stop_ref > 0:
+        risk_per_share = submitted_limit - stop_ref
+        if risk_per_share > 0:
+            target_r = alt_orb.RULE_MANIFEST["profit_target_r"][0]
+            target_price = alt_orb.tick_round_down(submitted_limit + target_r * risk_per_share)
+
+    return submitted_limit, target_price
+
+
 async def process_breakout_signal(
     session_id: str,
     candidate: dict,
@@ -1261,38 +1303,19 @@ async def process_breakout_signal(
         is_etf_floor=_is_etf_floor,
     )
 
-    # Refine submitted price for retest entries (ask > entry_limit).
-    # _is_etf_floor, _submitted_limit, _order_type already initialized above.
-    if _is_retest_entry and not _is_etf_floor:
-        # Limit at current ask + same ATR buffer — fills at market, not at OR_high level
-        _atr_buffer = entry_limit - candidate["or_high"]  # = 0.025 × ATR
-        _submitted_limit = ask + _atr_buffer
-        logger.info(
-            "retest_limit_adjusted symbol=%s ask=%s original_limit=%s retest_limit=%s",
-            sym,
-            ask,
-            entry_limit,
-            _submitted_limit,
-        )
-
-    if _is_etf_floor:
-        logger.info("etf_market_order symbol=%s — market order (zero slippage risk on ETF)", sym)
+    # Refine submitted price and compute bracket targets.
+    _submitted_limit, _target_price = _calculate_bracket_pricing(
+        entry_limit=entry_limit,
+        stop_ref=stop_ref,
+        or_high=candidate["or_high"],
+        is_etf_floor=_is_etf_floor,
+        is_retest_entry=_is_retest_entry,
+        ask=ask,
+        sym=sym,
+    )
 
     # Submit order via executor
     try:
-        # Bracket: include stop and take-profit in the entry order itself.
-        # This eliminates the OCA group 403 problem — Alpaca natively manages
-        # the cancel-on-fill between the stop and target legs. Stop at OR_low
-        # (structural support), target at 2R above entry_limit (approximation;
-        # actual fill price may differ slightly but OR_low stop is always correct).
-        _target_price: Decimal | None = None
-        if stop_ref and stop_ref > 0:
-            _risk_per_share = _submitted_limit - stop_ref
-            if _risk_per_share > 0:
-                target_r = alt_orb.RULE_MANIFEST["profit_target_r"][0]
-                _target_price = alt_orb.tick_round_down(
-                    _submitted_limit + target_r * _risk_per_share
-                )
 
         result = await executor.submit_entry(
             BuyIntent(
@@ -2358,7 +2381,12 @@ async def _periodic_reconciliation(executor: Executor) -> None:
     Runs alongside the WebSocket trade-update stream throughout the session.
     Catches missed events, recovers from connection drops and verifies that
     DB PROTECTED states have corresponding active broker stops.
+
+    Also writes a heartbeat (last_active_at) to orb_sessions every cycle so
+    /live/worker-status can report true worker liveness rather than inferring
+    phase from time-of-day alone.
     """
+    _heartbeat_cycle = 0
     while True:
         try:
             await asyncio.sleep(30)
@@ -2367,6 +2395,17 @@ async def _periodic_reconciliation(executor: Executor) -> None:
                 for pid, pos in list(_active_positions.items())
                 if not pos.is_terminal()
             ]
+            # Write heartbeat every cycle (every 30s) while session is active
+            _heartbeat_cycle += 1
+            if _session_id and _heartbeat_cycle % 2 == 0:  # every 60s
+                try:
+                    async with _sessions.begin() as db:
+                        await db.execute(
+                            text("UPDATE orb_sessions SET last_active_at=now() WHERE id=:sid"),
+                            {"sid": _session_id},
+                        )
+                except Exception as exc:
+                    logger.debug("heartbeat_write_failed err=%s", exc)
             for pid in active_pids:
                 try:
                     await reconcile_position(pid, executor)

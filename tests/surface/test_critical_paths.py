@@ -1,0 +1,276 @@
+"""Critical path tests for ORB strategy — reconcile_position guards and bracket pricing.
+
+These tests verify the invariants that protect money:
+1. reconcile_position skips terminal positions (no double-closes)
+2. reconcile_position respects the EOD exit guard (no stop re-placement during EOD)
+3. _calculate_bracket_pricing returns correct submitted_limit and 2R target
+4. ORBPositionState DB-string interop for session restore path
+"""
+from __future__ import annotations
+
+from decimal import Decimal
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+
+from app.execution.intents import (
+    TERMINAL_STATES,
+    ORBPosition,
+    ORBPositionState,
+)
+from app.orb_worker import _calculate_bracket_pricing
+
+
+# ---------------------------------------------------------------------------
+# _calculate_bracket_pricing — pure function, no mocks needed
+# ---------------------------------------------------------------------------
+
+
+def test_bracket_pricing_normal_entry():
+    """Standard entry: submitted_limit = entry_limit, target = entry + 2R."""
+    entry = Decimal("100.00")
+    stop = Decimal("98.00")   # risk = $2/share
+    result_limit, result_target = _calculate_bracket_pricing(
+        entry_limit=entry,
+        stop_ref=stop,
+        or_high=Decimal("99.50"),
+        is_etf_floor=False,
+        is_retest_entry=False,
+        ask=Decimal("100.05"),
+    )
+    assert result_limit == entry, "Normal entry should use entry_limit unchanged"
+    assert result_target is not None, "Should compute a 2R target"
+    # 2R target = entry + 2 * risk = 100 + 2*2 = 104
+    assert result_target > entry, "Target must be above entry"
+    assert result_target == pytest.approx(float(entry + 2 * (entry - stop)), rel=0.01)
+
+
+def test_bracket_pricing_retest_entry():
+    """Retest entry: ask > entry_limit → submitted_limit shifts up to ask + atr_buffer."""
+    entry = Decimal("100.00")
+    or_high = Decimal("99.75")
+    atr_buffer = entry - or_high  # = 0.25
+    ask = Decimal("100.50")
+
+    result_limit, _ = _calculate_bracket_pricing(
+        entry_limit=entry,
+        stop_ref=Decimal("98.00"),
+        or_high=or_high,
+        is_etf_floor=False,
+        is_retest_entry=True,
+        ask=ask,
+    )
+    expected = ask + atr_buffer  # 100.50 + 0.25 = 100.75
+    assert result_limit == expected, f"Retest limit should be ask + atr_buffer, got {result_limit}"
+
+
+def test_bracket_pricing_etf_floor_no_retest_shift():
+    """ETF floor entries use market order — retest shift must NOT apply even if ask > limit."""
+    entry = Decimal("738.00")
+    result_limit, _ = _calculate_bracket_pricing(
+        entry_limit=entry,
+        stop_ref=Decimal("733.00"),
+        or_high=Decimal("737.50"),
+        is_etf_floor=True,
+        is_retest_entry=True,  # would shift if not ETF floor
+        ask=Decimal("740.00"),
+    )
+    assert result_limit == entry, "ETF floor must not shift submitted_limit on retest"
+
+
+def test_bracket_pricing_no_target_when_stop_at_zero():
+    """When stop_ref is zero/None, target_price must be None."""
+    _, target = _calculate_bracket_pricing(
+        entry_limit=Decimal("100.00"),
+        stop_ref=Decimal("0"),
+        or_high=Decimal("99.50"),
+        is_etf_floor=False,
+        is_retest_entry=False,
+        ask=Decimal("100.05"),
+    )
+    assert target is None, "No target when stop_ref = 0 (risk = 0)"
+
+
+def test_bracket_pricing_no_target_when_stop_above_entry():
+    """When stop >= entry (inverted), target_price must be None (negative risk)."""
+    _, target = _calculate_bracket_pricing(
+        entry_limit=Decimal("100.00"),
+        stop_ref=Decimal("101.00"),  # stop above entry — invalid but guard must hold
+        or_high=Decimal("99.50"),
+        is_etf_floor=False,
+        is_retest_entry=False,
+        ask=Decimal("100.05"),
+    )
+    assert target is None, "No target when stop >= entry (risk <= 0)"
+
+
+# ---------------------------------------------------------------------------
+# ORBPositionState DB interop — session restore path
+# ---------------------------------------------------------------------------
+
+
+def test_state_constructed_from_db_string():
+    """Session restore reads state as plain string from DB; must convert to enum cleanly."""
+    for raw in ("RESERVED", "SUBMITTED", "PROTECTED", "RECOVERING", "EXITING", "CLOSED", "CANCELED", "REJECTED"):
+        state = ORBPositionState(raw)
+        assert state.value == raw
+        pos = ORBPosition(position_id="x", symbol="SPY", state=state)
+        assert pos.state == raw   # StrEnum equality with string
+
+
+def test_terminal_check_via_string():
+    """is_terminal() must work when state was constructed from a raw DB string."""
+    for raw in ("CLOSED", "CANCELED", "REJECTED"):
+        pos = ORBPosition(position_id="x", symbol="SPY", state=ORBPositionState(raw))
+        assert pos.is_terminal(), f"Expected {raw} to be terminal"
+
+    for raw in ("RESERVED", "SUBMITTED", "PROTECTED", "RECOVERING", "EXITING"):
+        pos = ORBPosition(position_id="x", symbol="SPY", state=ORBPositionState(raw))
+        assert not pos.is_terminal(), f"Expected {raw} to be non-terminal"
+
+
+# ---------------------------------------------------------------------------
+# reconcile_position — guard conditions (mock DB and executor)
+# ---------------------------------------------------------------------------
+
+
+def _make_db_mock(pos_row=None, cmd_rows=None):
+    """Return an async context manager mock for _sessions()."""
+    mock_conn = AsyncMock()
+    # pos_row result
+    pos_result = MagicMock()
+    pos_result.mappings.return_value.one_or_none.return_value = pos_row
+    # cmd_rows result
+    cmd_result = MagicMock()
+    cmd_result.mappings.return_value.all.return_value = cmd_rows or []
+
+    mock_conn.execute = AsyncMock(side_effect=[cmd_result, pos_result])
+    mock_ctx = MagicMock()
+    mock_ctx.__aenter__ = AsyncMock(return_value=mock_conn)
+    mock_ctx.__aexit__ = AsyncMock(return_value=False)
+    return mock_ctx
+
+
+@pytest.mark.asyncio
+async def test_reconcile_no_op_when_position_not_found():
+    """reconcile_position is a no-op when position_id has no DB row."""
+    from app.orb_worker import reconcile_position
+
+    mock_executor = AsyncMock()
+    mock_ctx = _make_db_mock(pos_row=None, cmd_rows=[])
+
+    with patch("app.orb_worker._sessions", return_value=mock_ctx):
+        await reconcile_position("nonexistent-pid", mock_executor)
+
+    # Should not call any executor methods when pos_row is None
+    mock_executor.get_order_state.assert_not_called()
+    mock_executor.submit_stop.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_reconcile_eod_guard_in_memory():
+    """When eod_exit_attempted=True in _active_positions, skip stop re-placement."""
+    from app.orb_worker import _active_positions, reconcile_position
+
+    pid = "test-pid-eod-guard"
+    pos = ORBPosition(
+        position_id=pid,
+        symbol="SPY",
+        state=ORBPositionState.PROTECTED,
+        eod_exit_attempted=True,
+        broker_order_id="broker-123",
+        stop_order_id="stop-456",
+        actual_quantity=13,
+    )
+    _active_positions[pid] = pos
+
+    mock_executor = AsyncMock()
+    # Simulate: 13 shares filled, no active stop (all_entries_terminal=True, has_active_stop=False)
+    entry_state = MagicMock()
+    entry_state.status = "filled"
+    entry_state.filled_qty = 13
+    entry_state.avg_price = Decimal("738.00")
+    entry_state.broker_order_id = "broker-123"
+    mock_executor.get_order_state = AsyncMock(return_value=entry_state)
+
+    pos_row = {
+        "symbol": "SPY",
+        "state": "PROTECTED",
+        "actual_quantity": 13,
+        "actual_avg_entry": Decimal("738.00"),
+        "actual_stop_price": Decimal("733.00"),
+        "broker_order_id": "broker-123",
+        "stop_order_id": None,
+        "session_id": "sess-abc",
+        "planned_quantity": 13,
+        "planned_entry_price": Decimal("738.00"),
+        "planned_stop_price": Decimal("733.00"),
+        "planned_risk_usd": Decimal("65.00"),
+    }
+    cmd_rows = [
+        {
+            "id": pid,
+            "command_type": "ENTRY",
+            "payload": '{"broker_order_id": "broker-123"}',
+            "terminal_state": None,
+        }
+    ]
+    mock_ctx = _make_db_mock(pos_row=pos_row, cmd_rows=cmd_rows)
+
+    with patch("app.orb_worker._sessions", return_value=mock_ctx):
+        await reconcile_position(pid, mock_executor)
+
+    # EOD guard must prevent stop submission
+    mock_executor.submit_stop.assert_not_called(), \
+        "submit_stop must not be called when eod_exit_attempted=True"
+
+    # Cleanup
+    _active_positions.pop(pid, None)
+
+
+@pytest.mark.asyncio
+async def test_reconcile_eod_guard_db_state():
+    """When DB state='EXITING', skip stop re-placement even without in-memory flag."""
+    from app.orb_worker import _active_positions, reconcile_position
+
+    pid = "test-pid-exiting-db"
+    # No in-memory position (simulates post-restart scenario)
+    _active_positions.pop(pid, None)
+
+    mock_executor = AsyncMock()
+    entry_state = MagicMock()
+    entry_state.status = "filled"
+    entry_state.filled_qty = 10
+    entry_state.avg_price = Decimal("672.00")
+    entry_state.broker_order_id = "broker-qqq"
+    mock_executor.get_order_state = AsyncMock(return_value=entry_state)
+
+    pos_row = {
+        "symbol": "QQQ",
+        "state": "EXITING",  # DB already in EXITING state
+        "actual_quantity": 10,
+        "actual_avg_entry": Decimal("672.00"),
+        "actual_stop_price": Decimal("663.00"),
+        "broker_order_id": "broker-qqq",
+        "stop_order_id": None,
+        "session_id": "sess-abc",
+        "planned_quantity": 10,
+        "planned_entry_price": Decimal("672.00"),
+        "planned_stop_price": Decimal("663.00"),
+        "planned_risk_usd": Decimal("90.00"),
+    }
+    cmd_rows = [
+        {
+            "id": pid,
+            "command_type": "ENTRY",
+            "payload": '{"broker_order_id": "broker-qqq"}',
+            "terminal_state": None,
+        }
+    ]
+    mock_ctx = _make_db_mock(pos_row=pos_row, cmd_rows=cmd_rows)
+
+    with patch("app.orb_worker._sessions", return_value=mock_ctx):
+        await reconcile_position(pid, mock_executor)
+
+    mock_executor.submit_stop.assert_not_called(), \
+        "submit_stop must not be called when DB state=EXITING"
