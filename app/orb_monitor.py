@@ -52,12 +52,14 @@ def _should_move_to_breakeven(
 
 
 def _cancel_residual_order(*args: Any, **kwargs: Any) -> Any:
+    """Thin re-export so callers in this module don't need to import from orb_cleanup."""
     from app.orb_cleanup import _cancel_residual_order as _w
 
     return _w(*args, **kwargs)
 
 
 async def _emergency_close(*args: Any, **kwargs: Any) -> Any:
+    """Thin re-export delegating to orb_worker._emergency_close to avoid circular import."""
     from app.orb_worker import _emergency_close as _w
 
     return await _w(*args, **kwargs)
@@ -95,10 +97,14 @@ async def _accumulate_fill_data(
         try:
             os = await executor.get_order_state(client_oid)
             if os is None:
+                # Fallback chain: try broker_order_id from various sources.
+                # Bracket stop/target commands record their broker ID as payload["broker_id"]
+                # (not "broker_order_id") — check both keys to avoid a false None.
                 broker_oid = (
                     payload.get("broker_order_id")
+                    or payload.get("broker_id")  # bracket leg commands use this key
                     or (pos_row["broker_order_id"] if cmd["command_type"] == "ENTRY" else None)
-                    or (pos_row["stop_order_id"] if cmd["command_type"] != "ENTRY" else None)
+                    or (pos_row["stop_order_id"] if cmd["command_type"] not in ("ENTRY", "TARGET") else None)
                 )
                 if broker_oid:
                     os = await executor.get_order_state_by_broker_id(broker_oid)
@@ -570,6 +576,13 @@ async def reconcile_position(
         return
 
     if remaining_shares > 0 and all_entries_terminal and not has_active_stop:
+        # Only place stop when we're certain no active stop exists — the
+        # bracket_legs_recorded log confirms if one was already set at submit time.
+        logger.info(
+            "reconcile_placing_stop pos=%s sym=%s remaining=%d "
+            "entries_terminal=%s has_active_stop=%s",
+            position_id[:8], sym, remaining_shares, all_entries_terminal, has_active_stop,
+        )
         await _place_or_restore_stop(
             position_id,
             sym,

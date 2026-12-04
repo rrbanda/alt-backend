@@ -26,6 +26,7 @@ logger = __import__("structlog").get_logger(__name__)
 
 
 def _sess() -> ORBSessionState:
+    """Return the active ORBSessionState from orb_worker, asserting it is not None."""
     from app.orb_worker import _sess as _worker_sess
 
     return _worker_sess()
