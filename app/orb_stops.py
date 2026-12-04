@@ -295,34 +295,20 @@ async def _place_or_restore_stop(
         asyncio.create_task(_emergency_close(position_id, sym, remaining_shares, executor, session=sess))
 
 
-async def _update_active_position_quantity(
+async def _fix_stop_coverage(
     position_id: str,
     sym: str,
-    cum_buy_qty: int,
-    avg_entry: Decimal,
-    active_positions: dict[str, Any],
-    active_stop_broker_id: str | None,
     remaining_shares: int,
+    active_stop_broker_id: str,
     pos_row: Any,
     executor: Executor,
 ) -> None:
-    """Update position quantity when an active stop already exists.
+    """Detect stop-quantity mismatch and re-issue the stop if it under-covers owned shares.
 
-    Handles partial-fill accumulation and stop quantity mismatch (cancellation race).
+    Called when a partial fill means the existing stop no longer covers all shares.
+    Cancels the existing stop, waits for cancellation confirmation, then submits
+    a fresh stop for the full remaining quantity.
     """
-    async with _sessions.begin() as db:
-        await db.execute(
-            text(
-                "UPDATE orb_positions SET actual_quantity=:qty, actual_avg_entry=:entry WHERE id=:pid"  # noqa: E501
-            ),
-            dict(qty=cum_buy_qty, entry=str(avg_entry), pid=position_id),
-        )
-    _pos_obj = active_positions.get(position_id)
-    if _pos_obj is not None:
-        _pos_obj.actual_quantity = cum_buy_qty
-
-    if not active_stop_broker_id:
-        return
     try:
         stop_os = await executor.get_order_state_by_broker_id(active_stop_broker_id)
         if not stop_os:
@@ -406,6 +392,45 @@ async def _update_active_position_quantity(
             )
     except Exception as exc:
         logger.warning("stop_coverage_check_failed symbol=%s err=%s", sym, exc)
+
+
+async def _update_active_position_quantity(
+    position_id: str,
+    sym: str,
+    cum_buy_qty: int,
+    avg_entry: Decimal,
+    active_positions: dict[str, Any],
+    active_stop_broker_id: str | None,
+    remaining_shares: int,
+    pos_row: Any,
+    executor: Executor,
+) -> None:
+    """Update position quantity and fix stop coverage when an active stop already exists.
+
+    Persists the new actual_quantity to DB and updates in-memory state.
+    Delegates stop-quantity mismatch detection and re-issue to _fix_stop_coverage.
+    """
+    async with _sessions.begin() as db:
+        await db.execute(
+            text(
+                "UPDATE orb_positions SET actual_quantity=:qty, actual_avg_entry=:entry WHERE id=:pid"  # noqa: E501
+            ),
+            dict(qty=cum_buy_qty, entry=str(avg_entry), pid=position_id),
+        )
+    _pos_obj = active_positions.get(position_id)
+    if _pos_obj is not None:
+        _pos_obj.actual_quantity = cum_buy_qty
+
+    if not active_stop_broker_id:
+        return
+    await _fix_stop_coverage(
+        position_id=position_id,
+        sym=sym,
+        remaining_shares=remaining_shares,
+        active_stop_broker_id=active_stop_broker_id,
+        pos_row=pos_row,
+        executor=executor,
+    )
 
 
 async def _check_and_move_breakeven(
