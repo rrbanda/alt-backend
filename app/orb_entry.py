@@ -4,6 +4,7 @@ All functions accept an explicit session: ORBSessionState parameter
 (backward-compatible default=None falls back to _sess() global accessor).
 This module is externally importable and unit-testable with injected state.
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -23,18 +24,15 @@ from app.execution.intents import (
     AccountState,
     BreakoutCallback,
     BuyIntent,
-    ExitIntent,
     ORBPosition,
     ORBPositionState,
     ORBSessionState,
-    StopIntent,
-    TargetIntent,
 )
 from app.metrics import orb_orders_submitted, orb_positions_open
-from app.orb_utilities import _position_id
+from app.orb_monitor import handle_fill, reconcile_position
 from app.orb_universe import is_sector_allowed
+from app.orb_utilities import _position_id
 from app.research import alt_orb, orb_portfolio
-from app.orb_monitor import reconcile_position, handle_fill
 
 logger = __import__("structlog").get_logger(__name__)
 _logger = logger
@@ -43,22 +41,21 @@ _logger = logger
 def _sess() -> ORBSessionState:
     """Module-local alias to orb_worker._sess() for the backward-compat fallback."""
     from app.orb_worker import _sess as _worker_sess
-    return _worker_sess()
 
+    return _worker_sess()
 
 
 async def _query_live_exposure(
     db: AsyncSession,
     session_id: str,
     symbol: str,
-    session: "ORBSessionState | None" = None,
+    session: ORBSessionState | None = None,
 ) -> tuple[Decimal, Decimal, Decimal]:
     """Return (open_risk_usd, gross_used_usd, symbol_used_usd) from authoritative DB state.
 
     F8: replaces process-local sess.active_positions scan that fails after restart.
     Returns all Decimal values; 0 when no matching rows exist.
     """
-    sess = session if session is not None else _sess()
     rows = (
         (
             await db.execute(
@@ -93,15 +90,13 @@ async def _query_live_exposure(
     return open_risk, gross_used, sym_used
 
 
-
-
 async def _persist_signal_rejection(
     session_id: str,
     candidate: dict[str, Any],
     trigger_price: Decimal,
     trigger_time: datetime,
     reason: str,
-    session: "ORBSessionState | None" = None,
+    session: ORBSessionState | None = None,
 ) -> None:
     """Persist a rejected signal for observability."""
     sess = session if session is not None else _sess()
@@ -138,8 +133,6 @@ async def _persist_signal_rejection(
         logger.debug("signal_rejection_persist_error sym=%s err=%s", candidate["symbol"], exc)
 
 
-
-
 async def _persist_attribution_safe(
     *,
     session_id: str,
@@ -152,7 +145,7 @@ async def _persist_attribution_safe(
     actual_quantity: int,
     candidate_snapshot_id: str | None,
     candidate_content_digest: str | None,
-    session: "ORBSessionState | None" = None,
+    session: ORBSessionState | None = None,
 ) -> None:
     """Persist decision attribution in a SEPARATE transaction.
 
@@ -221,9 +214,7 @@ async def _persist_attribution_safe(
         )
 
 
-
-
-async def on_breakout_handler(event: Any, ctx: "BreakoutCallback") -> None:
+async def on_breakout_handler(event: Any, ctx: BreakoutCallback) -> None:
     """Handle a breakout event from the IEX stream. Externally callable replacement
     for the former _on_breakout closure. Uses BreakoutCallback instead of captured
     closure variables. Called via lambda from ORBStream on_breakout callback.
@@ -255,14 +246,13 @@ async def on_breakout_handler(event: Any, ctx: "BreakoutCallback") -> None:
                 trigger_time=event.trigger_time,
                 executor=ctx.executor,
                 session_close=ctx.session_close,
-                finalized_at=ctx.finalized_at or datetime.now(UTC),  # always set before breakouts fire
+                finalized_at=ctx.finalized_at
+                or datetime.now(UTC),  # always set before breakouts fire
                 session=ctx.session,
             ),
             name=f"confirm-{sym}",
         )
         logger.info("confirmation_pending symbol=%s — waiting 60s", sym)
-
-
 
 
 async def _confirm_and_enter(
@@ -274,7 +264,7 @@ async def _confirm_and_enter(
     executor: Executor,
     session_close: datetime,
     finalized_at: datetime,
-    session: "ORBSessionState | None" = None,
+    session: ORBSessionState | None = None,
 ) -> None:
     """Wait 60 seconds then confirm price is still above OR high before entering.
 
@@ -379,8 +369,6 @@ async def _confirm_and_enter(
     )
 
 
-
-
 def _calculate_bracket_pricing(
     entry_limit: Decimal,
     stop_ref: Decimal,
@@ -407,7 +395,10 @@ def _calculate_bracket_pricing(
         submitted_limit = ask + atr_buffer
         logger.info(
             "retest_limit_adjusted symbol=%s ask=%s original_limit=%s retest_limit=%s",
-            sym, ask, entry_limit, submitted_limit,
+            sym,
+            ask,
+            entry_limit,
+            submitted_limit,
         )
 
     if is_etf_floor:
@@ -421,8 +412,6 @@ def _calculate_bracket_pricing(
             target_price = alt_orb.tick_round_down(submitted_limit + target_r * risk_per_share)
 
     return submitted_limit, target_price
-
-
 
 
 def _check_entry_preconditions(
@@ -461,8 +450,6 @@ def _check_entry_preconditions(
     return None
 
 
-
-
 def _check_daily_loss_limit(realized_pnl: Decimal) -> str | None:
     """Check the daily session loss limit. Pure — reads only settings and the given pnl.
 
@@ -482,8 +469,6 @@ def _check_daily_loss_limit(realized_pnl: Decimal) -> str | None:
     return None
 
 
-
-
 async def _check_symbol_exclusion(sym: str, session_id: str, executor: Executor) -> bool:
     """Return True if entry is allowed, False if the symbol is held by another strategy.
 
@@ -498,12 +483,16 @@ async def _check_symbol_exclusion(sym: str, session_id: str, executor: Executor)
         # Broker holds shares — verify ORB owns them in this session
         async with _sessions() as db:
             orb_owns = await db.scalar(
-                text("SELECT count(*) FROM orb_positions WHERE session_id=:sid AND symbol=:sym"
-                     " AND state NOT IN ('CLOSED','CANCELED','REJECTED')"),
+                text(
+                    "SELECT count(*) FROM orb_positions WHERE session_id=:sid AND symbol=:sym"
+                    " AND state NOT IN ('CLOSED','CANCELED','REJECTED')"
+                ),
                 {"sid": session_id, "sym": sym},
             )
         if not orb_owns:
-            logger.info("signal_rejected symbol=%s reason=UNRELATED_HOLDING_EXISTS — quarantining", sym)
+            logger.info(
+                "signal_rejected symbol=%s reason=UNRELATED_HOLDING_EXISTS — quarantining", sym
+            )
             return False
         return True
     except Exception as exc:
@@ -511,10 +500,8 @@ async def _check_symbol_exclusion(sym: str, session_id: str, executor: Executor)
         return True
 
 
-
-
 async def _insert_entry_to_db(
-    db: "AsyncSession",
+    db: AsyncSession,
     session_id: str,
     position_id: str,
     sym: str,
@@ -527,7 +514,7 @@ async def _insert_entry_to_db(
     actual_qty: int,
     submitted_limit: Decimal,
     is_retest: bool,
-    session: "ORBSessionState | None" = None,
+    session: ORBSessionState | None = None,
 ) -> str:
     """Insert signal → position → reservation → command in FK dependency order (F3).
 
@@ -548,8 +535,16 @@ async def _insert_entry_to_db(
                 VALUES (:id, :sid, :symbol, 'BREAKOUT_LONG', :or_high, :trigger_price,
                         :trigger_time, now(), :qty, 'ELIGIBLE', :digest)
                 ON CONFLICT (id) DO NOTHING"""),
-        dict(id=sig_id, sid=session_id, symbol=sym, or_high=str(candidate["or_high"]),
-             trigger_price=str(trigger_price), trigger_time=trigger_time, qty=actual_qty, digest=cfg_digest),
+        dict(
+            id=sig_id,
+            sid=session_id,
+            symbol=sym,
+            or_high=str(candidate["or_high"]),
+            trigger_price=str(trigger_price),
+            trigger_time=trigger_time,
+            qty=actual_qty,
+            digest=cfg_digest,
+        ),
     )
     await db.execute(
         text("""INSERT INTO orb_positions (id, session_id, scope, account_id, symbol, asset_id,
@@ -557,32 +552,59 @@ async def _insert_entry_to_db(
                      planned_risk_usd, strategy_version, config_digest)
                 VALUES (:id, :sid, :scope, :acct, :symbol, :asset_id, 'RESERVED', :signal_id,
                         :qty, :entry, :stop, :risk, :version, :digest)"""),
-        dict(id=position_id, sid=session_id, scope=scope, acct=acct, symbol=sym,
-             asset_id=candidate["asset_id"], signal_id=sig_id, qty=actual_qty,
-             entry=str(entry_limit), stop=str(stop_ref), risk=str(planned_risk),
-             version=f"{alt_orb.ID}.{alt_orb.VERSION}", digest=cfg_digest),
+        dict(
+            id=position_id,
+            sid=session_id,
+            scope=scope,
+            acct=acct,
+            symbol=sym,
+            asset_id=candidate["asset_id"],
+            signal_id=sig_id,
+            qty=actual_qty,
+            entry=str(entry_limit),
+            stop=str(stop_ref),
+            risk=str(planned_risk),
+            version=f"{alt_orb.ID}.{alt_orb.VERSION}",
+            digest=cfg_digest,
+        ),
     )
     await db.execute(
         text("""INSERT INTO orb_reservations (id, session_id, scope, account_id, symbol,
                      cash_hold_usd, risk_hold_usd, notional_usd, position_id, state)
                 VALUES (:id, :sid, :scope, :acct, :symbol, :cash, :risk, :notional, :pid, 'PENDING')"""),
-        dict(id=hashlib.sha256(f"res:{position_id}".encode()).hexdigest(),
-             sid=session_id, scope=scope, acct=acct, symbol=sym,
-             cash=str(entry_limit * actual_qty), risk=str(planned_risk),
-             notional=str(entry_limit * actual_qty), pid=position_id),
+        dict(
+            id=hashlib.sha256(f"res:{position_id}".encode()).hexdigest(),
+            sid=session_id,
+            scope=scope,
+            acct=acct,
+            symbol=sym,
+            cash=str(entry_limit * actual_qty),
+            risk=str(planned_risk),
+            notional=str(entry_limit * actual_qty),
+            pid=position_id,
+        ),
     )
     await db.execute(
         text("""INSERT INTO orb_commands (id, position_id, command_type, payload, submitted_at)
                 VALUES (:id, :pid, 'ENTRY', :payload, now())"""),
-        dict(id=position_id, pid=position_id, payload=json.dumps({
-            "symbol": sym, "qty": actual_qty, "limit_price": str(submitted_limit),
-            "side": "buy", "type": "limit", "time_in_force": "day",
-            "client_order_id": position_id, "is_retest": is_retest,
-        })),
+        dict(
+            id=position_id,
+            pid=position_id,
+            payload=json.dumps(
+                {
+                    "symbol": sym,
+                    "qty": actual_qty,
+                    "limit_price": str(submitted_limit),
+                    "side": "buy",
+                    "type": "limit",
+                    "time_in_force": "day",
+                    "client_order_id": position_id,
+                    "is_retest": is_retest,
+                }
+            ),
+        ),
     )
     return sig_id
-
-
 
 
 async def _record_bracket_submission(
@@ -598,7 +620,7 @@ async def _record_bracket_submission(
     order_type: str,
     is_retest: bool,
     executor: Executor,
-    session: "ORBSessionState | None" = None,
+    session: ORBSessionState | None = None,
 ) -> None:
     """Persist post-submission state: mark SUBMITTED in DB, record bracket legs if present.
 
@@ -611,7 +633,9 @@ async def _record_bracket_submission(
     is_bracket = bool(stop_broker_id and target_broker_id)
     async with _sessions.begin() as db:
         await db.execute(
-            text("UPDATE orb_positions SET state='SUBMITTED', broker_order_id=:oid, submitted_at=now() WHERE id=:pid"),
+            text(
+                "UPDATE orb_positions SET state='SUBMITTED', broker_order_id=:oid, submitted_at=now() WHERE id=:pid"
+            ),
             {"oid": broker_order_id, "pid": position_id},
         )
         if is_bracket and target_price:
@@ -624,8 +648,14 @@ async def _record_bracket_submission(
                 await db.execute(
                     text("""INSERT INTO orb_commands (id, position_id, command_type, payload, submitted_at)
                             VALUES (:id, :pid, :ctype, :payload, now()) ON CONFLICT (id) DO NOTHING"""),
-                    dict(id=cid, pid=position_id, ctype=ctype,
-                         payload=json.dumps({"symbol": sym, "qty": qty, pf: pv, "broker_order_id": bid})),
+                    dict(
+                        id=cid,
+                        pid=position_id,
+                        ctype=ctype,
+                        payload=json.dumps(
+                            {"symbol": sym, "qty": qty, pf: pv, "broker_order_id": bid}
+                        ),
+                    ),
                 )
             await db.execute(
                 text("""UPDATE orb_positions SET state='PROTECTED', stop_order_id=:soid,
@@ -636,27 +666,37 @@ async def _record_bracket_submission(
             sess.active_positions[position_id].transition(ORBPositionState.PROTECTED)
             sess.active_positions[position_id].stop_order_id = stop_broker_id
             orb_positions_open.inc()
-            logger.info("bracket_legs_recorded symbol=%s stop=%s target=%s",
-                        sym, stop_broker_id[:8], target_broker_id[:8])
+            logger.info(
+                "bracket_legs_recorded symbol=%s stop=%s target=%s",
+                sym,
+                stop_broker_id[:8],
+                target_broker_id[:8],
+            )
 
     sess.active_positions[position_id].broker_order_id = broker_order_id
     if not is_bracket:
         sess.active_positions[position_id].transition(ORBPositionState.SUBMITTED)
-    logger.info("order_submitted symbol=%s qty=%d limit=%s broker_id=%s%s",
-                sym, qty, entry_limit, broker_order_id[:8] if broker_order_id else "?",
-                " [bracket]" if is_bracket else "")
-    orb_orders_submitted.labels(symbol=sym, order_type="bracket" if is_bracket else order_type).inc()
+    logger.info(
+        "order_submitted symbol=%s qty=%d limit=%s broker_id=%s%s",
+        sym,
+        qty,
+        entry_limit,
+        broker_order_id[:8] if broker_order_id else "?",
+        " [bracket]" if is_bracket else "",
+    )
+    orb_orders_submitted.labels(
+        symbol=sym, order_type="bracket" if is_bracket else order_type
+    ).inc()
 
     _cancel_ttl = (
-        int(alt_orb.RULE_MANIFEST["entry_retest_ttl_seconds"][0]) if is_retest
+        int(alt_orb.RULE_MANIFEST["entry_retest_ttl_seconds"][0])
+        if is_retest
         else int(alt_orb.RULE_MANIFEST["entry_ttl_seconds"][0])
     )
     asyncio.create_task(
         _cancel_if_unfilled(position_id, broker_order_id, sym, executor, ttl=_cancel_ttl),
         name=f"cancel-{sym}",
     )
-
-
 
 
 async def process_breakout_signal(
@@ -669,7 +709,7 @@ async def process_breakout_signal(
     executor: Executor,
     session_close: datetime,
     finalized_at: datetime,
-    session: "ORBSessionState | None" = None,
+    session: ORBSessionState | None = None,
 ) -> None:
     """Evaluate a breakout signal and submit an entry order if eligible.
     F3: inserts in FK dependency order: signal → position → reservation → command.
@@ -698,12 +738,17 @@ async def process_breakout_signal(
             logger.warning(
                 "signal_rejected symbol=%s reason=NO_ENTRY_LIMIT atr=%s or_high=%s"
                 " (ATR too small for a tradable entry limit above OR high)",
-                sym, candidate.get("atr14"), candidate.get("or_high"),
+                sym,
+                candidate.get("atr14"),
+                candidate.get("or_high"),
             )
         elif precondition_rejection == "PRICE_EXCEEDS_LIMIT":
             logger.info(
                 "signal_rejected symbol=%s reason=%s trigger=%s limit=%s",
-                sym, precondition_rejection, trigger_price, candidate.get("entry_limit"),
+                sym,
+                precondition_rejection,
+                trigger_price,
+                candidate.get("entry_limit"),
             )
         else:
             logger.info("signal_rejected symbol=%s reason=%s", sym, precondition_rejection)
@@ -719,7 +764,9 @@ async def process_breakout_signal(
     if loss_rejection:
         logger.info(
             "signal_rejected symbol=%s reason=%s pnl=%s",
-            sym, loss_rejection, sess.realized_pnl,
+            sym,
+            loss_rejection,
+            sess.realized_pnl,
         )
         await _persist_signal_rejection(
             session_id, candidate, trigger_price, trigger_time, loss_rejection
@@ -752,11 +799,15 @@ async def process_breakout_signal(
         if _is_retest_entry:
             logger.info(
                 "quote_above_limit symbol=%s ask=%s limit=%s — retest entry, ttl=10min",
-                sym, ask, entry_limit,
+                sym,
+                ask,
+                entry_limit,
             )
         qt_ts = qt.get("t", "")
         if qt_ts:
-            age = (datetime.now(UTC) - datetime.fromisoformat(qt_ts.replace("Z", "+00:00"))).total_seconds()
+            age = (
+                datetime.now(UTC) - datetime.fromisoformat(qt_ts.replace("Z", "+00:00"))
+            ).total_seconds()
             if age > 30:
                 logger.info("quote_stale symbol=%s age=%.1fs — proceeding", sym, age)
     except Exception as exc:
@@ -827,8 +878,10 @@ async def process_breakout_signal(
         if sess.intel_consumer and getattr(sess.intel_consumer, "enabled", False):
             logger.info(
                 "intel_tier sym=%s tier=%s mode=%s — baseline_qty=%d (unchanged)",
-                sym, _intel_tier_for_sym,
-                getattr(settings, "ALT_AGI_CONSUMER_MODE", "disabled"), alloc.quantity,
+                sym,
+                _intel_tier_for_sym,
+                getattr(settings, "ALT_AGI_CONSUMER_MODE", "disabled"),
+                alloc.quantity,
             )
         _actual_qty = alloc.quantity  # intelligence never modifies position size
 
@@ -902,7 +955,6 @@ async def process_breakout_signal(
 
     # Submit order via executor
     try:
-
         result = await executor.submit_entry(
             BuyIntent(
                 symbol=sym,
@@ -950,15 +1002,13 @@ async def process_breakout_signal(
         )
 
 
-
-
 async def _cancel_if_unfilled(
     position_id: str,
     broker_order_id: str,
     sym: str,
     executor: Executor,
     ttl: int | None = None,
-    session: "ORBSessionState | None" = None,
+    session: ORBSessionState | None = None,
 ) -> None:
     """Cancel an unfilled entry order after `ttl` seconds.
 
@@ -982,8 +1032,11 @@ async def _cancel_if_unfilled(
     try:
         cancelled = await executor.cancel_order(broker_order_id)
         if not cancelled:
-            logger.warning("cancel_order_failed symbol=%s broker_id=%s — may already be terminal",
-                           sym, broker_order_id[:8])
+            logger.warning(
+                "cancel_order_failed symbol=%s broker_id=%s — may already be terminal",
+                sym,
+                broker_order_id[:8],
+            )
     except Exception as exc:
         logger.warning("cancel_request_failed symbol=%s err=%s", sym, exc)
         return
@@ -1068,4 +1121,3 @@ async def _cancel_if_unfilled(
     logger.warning(
         "cancel_unconfirmed symbol=%s — state left as SUBMITTED for REST reconciliation", sym
     )
-

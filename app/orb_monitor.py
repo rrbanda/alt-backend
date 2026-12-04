@@ -4,6 +4,7 @@ Extracted from orb_worker.py (Step 4 of explicit-session refactor).
 All functions accept session: ORBSessionState | None = None for external testability.
 When session is None, falls back to orb_worker._sess() (the module-level accessor).
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -16,22 +17,20 @@ from typing import TYPE_CHECKING, Any
 import structlog
 from sqlalchemy import text
 
-from app.config import settings
 from app.database import async_session_factory as _sessions
 from app.execution.base import Executor
 from app.execution.intents import (
-    ORBPosition,
+    ExitIntent,
     ORBPositionState,
     ORBSessionState,
     StopIntent,
     TargetIntent,
-    ExitIntent,
 )
 from app.metrics import orb_fills, orb_positions_open, orb_reconcile_errors, orb_session_pnl
 from app.research import alt_orb
 
 if TYPE_CHECKING:
-    from sqlalchemy.ext.asyncio import AsyncSession
+    pass
 
 logger = structlog.get_logger(__name__)
 
@@ -39,6 +38,7 @@ logger = structlog.get_logger(__name__)
 def _sess() -> ORBSessionState:
     """Return current session — imported from orb_worker at call time to avoid circular import."""
     from app.orb_worker import _sess as _worker_sess
+
     return _worker_sess()
 
 
@@ -47,16 +47,19 @@ def _should_move_to_breakeven(
 ) -> tuple[bool, Decimal, Decimal]:
     """Return (should_move, risk_per_share, one_r_target) — forwarded from orb_worker."""
     from app.orb_worker import _should_move_to_breakeven as _w
+
     return _w(avg_entry, actual_stop, bid)
 
 
 def _cancel_residual_order(*args: Any, **kwargs: Any) -> Any:
     from app.orb_cleanup import _cancel_residual_order as _w
+
     return _w(*args, **kwargs)
 
 
 async def _emergency_close(*args: Any, **kwargs: Any) -> Any:
     from app.orb_worker import _emergency_close as _w
+
     return await _w(*args, **kwargs)
 
 
@@ -83,8 +86,11 @@ async def _accumulate_fill_data(
     active_stop_broker_id: str | None = None
 
     for cmd in cmd_rows:
-        payload = (cmd["payload"] if isinstance(cmd["payload"], dict)
-                   else json.loads(cmd["payload"] or "{}"))
+        payload = (
+            cmd["payload"]
+            if isinstance(cmd["payload"], dict)
+            else json.loads(cmd["payload"] or "{}")
+        )
         client_oid = cmd["id"]
         try:
             os = await executor.get_order_state(client_oid)
@@ -122,13 +128,23 @@ async def _accumulate_fill_data(
             cum_sell_qty += filled
             if avg_p > 0:
                 cum_sell_proceeds += avg_p * filled
-            if (not is_terminal and ctype != "TARGET"
-                    and status in ("new", "partially_filled", "accepted", "pending_new")):
+            if (
+                not is_terminal
+                and ctype != "TARGET"
+                and status in ("new", "partially_filled", "accepted", "pending_new")
+            ):
                 has_active_stop = True
                 active_stop_broker_id = os.broker_order_id
 
-    return (cum_buy_qty, cum_buy_cost, cum_sell_qty, cum_sell_proceeds,
-            all_entries_terminal, has_active_stop, active_stop_broker_id)
+    return (
+        cum_buy_qty,
+        cum_buy_cost,
+        cum_sell_qty,
+        cum_sell_proceeds,
+        all_entries_terminal,
+        has_active_stop,
+        active_stop_broker_id,
+    )
 
 
 async def _process_position_close(
@@ -232,11 +248,14 @@ async def _place_or_restore_stop(
                 dict(
                     id=stop_cmd_id,
                     pid=position_id,
-                    payload=json.dumps({
-                        "symbol": sym, "qty": remaining_shares,
-                        "stop_price": str(actual_stop_price),
-                        "broker_order_id": broker_stop_id,
-                    }),
+                    payload=json.dumps(
+                        {
+                            "symbol": sym,
+                            "qty": remaining_shares,
+                            "stop_price": str(actual_stop_price),
+                            "broker_order_id": broker_stop_id,
+                        }
+                    ),
                 ),
             )
             await db.execute(
@@ -247,11 +266,18 @@ async def _place_or_restore_stop(
                             filled_at=coalesce(filled_at, now()),
                             protected_at=coalesce(protected_at, now())
                         WHERE id=:pid"""),
-                dict(soid=broker_stop_id, qty=cum_buy_qty, entry=str(avg_entry),
-                     stop=str(actual_stop_price), pid=position_id),
+                dict(
+                    soid=broker_stop_id,
+                    qty=cum_buy_qty,
+                    entry=str(avg_entry),
+                    stop=str(actual_stop_price),
+                    pid=position_id,
+                ),
             )
             await db.execute(
-                text("UPDATE orb_reservations SET state='CONSUMED' WHERE position_id=:pid AND state='PENDING'"),
+                text(
+                    "UPDATE orb_reservations SET state='CONSUMED' WHERE position_id=:pid AND state='PENDING'"
+                ),
                 {"pid": position_id},
             )
         if position_id in active_positions:
@@ -262,7 +288,9 @@ async def _place_or_restore_stop(
         orb_positions_open.inc()
         logger.info(
             "protection_placed symbol=%s qty=%d stop=%s broker_id=%s",
-            sym, remaining_shares, actual_stop_price,
+            sym,
+            remaining_shares,
+            actual_stop_price,
             broker_stop_id[:8] if broker_stop_id else "?",
         )
         # Submit 2R profit target alongside the stop
@@ -281,25 +309,39 @@ async def _place_or_restore_stop(
                                 (id, position_id, command_type, payload, submitted_at)
                                 VALUES (:id, :pid, 'TARGET', :payload, now())
                                 ON CONFLICT (id) DO NOTHING"""),
-                        dict(id=target_cmd_id, pid=position_id, payload=json.dumps({
-                            "symbol": sym, "qty": remaining_shares,
-                            "limit_price": str(target_price), "client_order_id": target_cmd_id,
-                        })),
+                        dict(
+                            id=target_cmd_id,
+                            pid=position_id,
+                            payload=json.dumps(
+                                {
+                                    "symbol": sym,
+                                    "qty": remaining_shares,
+                                    "limit_price": str(target_price),
+                                    "client_order_id": target_cmd_id,
+                                }
+                            ),
+                        ),
                     )
                 target_result = await executor.submit_target(
                     TargetIntent(
-                        symbol=sym, quantity=remaining_shares,
-                        limit_price=target_price, client_order_id=target_cmd_id,
+                        symbol=sym,
+                        quantity=remaining_shares,
+                        limit_price=target_price,
+                        client_order_id=target_cmd_id,
                         oca_group=oca_group_id,
                     )
                 )
                 logger.info(
                     "target_placed symbol=%s qty=%d target=%s broker_id=%s",
-                    sym, remaining_shares, target_price,
+                    sym,
+                    remaining_shares,
+                    target_price,
                     target_result.broker_order_id[:8] if target_result.broker_order_id else "?",
                 )
             except Exception as target_exc:
-                logger.warning("target_submit_failed symbol=%s err=%s — stop remains", sym, target_exc)
+                logger.warning(
+                    "target_submit_failed symbol=%s err=%s — stop remains", sym, target_exc
+                )
     except Exception as exc:
         logger.error("protection_failed symbol=%s err=%s", sym, exc)
         asyncio.create_task(_emergency_close(position_id, sym, remaining_shares, executor))
@@ -322,10 +364,12 @@ async def _update_active_position_quantity(
     """
     async with _sessions.begin() as db:
         await db.execute(
-            text("UPDATE orb_positions SET actual_quantity=:qty, actual_avg_entry=:entry WHERE id=:pid"),
+            text(
+                "UPDATE orb_positions SET actual_quantity=:qty, actual_avg_entry=:entry WHERE id=:pid"
+            ),
             dict(qty=cum_buy_qty, entry=str(avg_entry), pid=position_id),
         )
-    active_positions.get(position_id, {})["actual_quantity"] = cum_buy_qty  # noqa: legacy dict write
+    active_positions.get(position_id, {})["actual_quantity"] = cum_buy_qty  # noqa: E501
 
     if not active_stop_broker_id:
         return
@@ -339,7 +383,9 @@ async def _update_active_position_quantity(
 
         logger.info(
             "stop_qty_mismatch symbol=%s stop_covers=%d owned=%d — reissuing",
-            sym, stop_remaining_qty, remaining_shares,
+            sym,
+            stop_remaining_qty,
+            remaining_shares,
         )
         await executor.cancel_order(active_stop_broker_id)
         cancel_confirmed = False
@@ -364,21 +410,35 @@ async def _update_active_position_quantity(
             actual_stop = Decimal(str(pos_row["planned_stop_price"]))
         if not actual_stop:
             return
-        new_stop_cid = hashlib.sha256(f"stop:{position_id}:{remaining_shares}".encode()).hexdigest()[:32]
+        new_stop_cid = hashlib.sha256(
+            f"stop:{position_id}:{remaining_shares}".encode()
+        ).hexdigest()[:32]
         async with _sessions.begin() as db:
             await db.execute(
                 text("""INSERT INTO orb_commands
                         (id, position_id, command_type, payload, submitted_at)
                         VALUES (:id, :pid, 'STOP', :payload, now())
                         ON CONFLICT (id) DO UPDATE SET terminal_state=NULL"""),
-                dict(id=new_stop_cid, pid=position_id, payload=json.dumps({
-                    "symbol": sym, "qty": remaining_shares,
-                    "stop_price": str(actual_stop), "client_order_id": new_stop_cid,
-                })),
+                dict(
+                    id=new_stop_cid,
+                    pid=position_id,
+                    payload=json.dumps(
+                        {
+                            "symbol": sym,
+                            "qty": remaining_shares,
+                            "stop_price": str(actual_stop),
+                            "client_order_id": new_stop_cid,
+                        }
+                    ),
+                ),
             )
         new_stop_result = await executor.submit_stop(
-            StopIntent(symbol=sym, quantity=remaining_shares,
-                       stop_price=actual_stop, client_order_id=new_stop_cid)
+            StopIntent(
+                symbol=sym,
+                quantity=remaining_shares,
+                stop_price=actual_stop,
+                client_order_id=new_stop_cid,
+            )
         )
         new_stop_bid = new_stop_result.broker_order_id
         if new_stop_bid:
@@ -389,7 +449,9 @@ async def _update_active_position_quantity(
                 )
             logger.info(
                 "stop_reissued symbol=%s qty=%d stop=%s broker_id=%s",
-                sym, remaining_shares, actual_stop,
+                sym,
+                remaining_shares,
+                actual_stop,
                 new_stop_bid[:8] if new_stop_bid else "?",
             )
     except Exception as exc:
@@ -399,7 +461,7 @@ async def _update_active_position_quantity(
 async def reconcile_position(
     position_id: str,
     executor: Executor,
-    session: "ORBSessionState | None" = None,
+    session: ORBSessionState | None = None,
 ) -> None:
     """Single authoritative reconciliation for all order types (ENTRY/STOP/EXIT/EMERGENCY_EXIT).
 
@@ -454,10 +516,15 @@ async def reconcile_position(
     has_active_stop = False
     active_stop_broker_id: str | None = None
 
-    (cum_buy_qty, cum_buy_cost, cum_sell_qty, cum_sell_proceeds,
-     all_entries_terminal, has_active_stop, active_stop_broker_id) = (
-        await _accumulate_fill_data(list(cmd_rows), pos_row, executor)
-    )
+    (
+        cum_buy_qty,
+        cum_buy_cost,
+        cum_sell_qty,
+        cum_sell_proceeds,
+        all_entries_terminal,
+        has_active_stop,
+        active_stop_broker_id,
+    ) = await _accumulate_fill_data(list(cmd_rows), pos_row, executor)
     remaining_shares = max(0, cum_buy_qty - cum_sell_qty)
     avg_entry = (cum_buy_cost / cum_buy_qty) if cum_buy_qty > 0 else Decimal("0")
     avg_exit = (cum_sell_proceeds / cum_sell_qty) if cum_sell_qty > 0 else Decimal("0")
@@ -478,40 +545,60 @@ async def reconcile_position(
             (avg_exit - avg_entry) * cum_buy_qty if avg_exit > 0 and avg_entry > 0 else Decimal("0")
         )
         await _process_position_close(
-            position_id, sym, cum_buy_qty, avg_entry, pnl_gross,
-            pos_row, sess.active_positions, executor,
+            position_id,
+            sym,
+            cum_buy_qty,
+            avg_entry,
+            pnl_gross,
+            pos_row,
+            sess.active_positions,
+            executor,
         )
         # Accumulate session P&L (realized_pnl for loss limit; gross_pnl for dashboard)
         sess.realized_pnl += pnl_gross
         orb_session_pnl.set(float(sess.realized_pnl))
         # Also update gross_pnl in session_stats (int cents) so EOD summary is correct
-        sess.session_stats["gross_pnl"] = (
-            sess.session_stats.get("gross_pnl", 0) + int(pnl_gross * 100)
+        sess.session_stats["gross_pnl"] = sess.session_stats.get("gross_pnl", 0) + int(
+            pnl_gross * 100
         )
         logger.info(
             "session_pnl_update symbol=%s trade_pnl=%s cumulative=%s",
-            sym, pnl_gross, sess.realized_pnl,
+            sym,
+            pnl_gross,
+            sess.realized_pnl,
         )
         return
 
     if remaining_shares > 0 and all_entries_terminal and not has_active_stop:
         await _place_or_restore_stop(
-            position_id, sym, remaining_shares, cum_buy_qty, avg_entry,
-            pos_row, sess.active_positions, executor,
+            position_id,
+            sym,
+            remaining_shares,
+            cum_buy_qty,
+            avg_entry,
+            pos_row,
+            sess.active_positions,
+            executor,
         )
 
     elif remaining_shares > 0 and has_active_stop:
         await _update_active_position_quantity(
-            position_id, sym, cum_buy_qty, avg_entry,
-            sess.active_positions, active_stop_broker_id,
-            remaining_shares, pos_row, executor,
+            position_id,
+            sym,
+            cum_buy_qty,
+            avg_entry,
+            sess.active_positions,
+            active_stop_broker_id,
+            remaining_shares,
+            pos_row,
+            executor,
         )
 
 
 async def handle_fill(
     fill_event: dict[str, Any],
     executor: Executor,
-    session: "ORBSessionState | None" = None,
+    session: ORBSessionState | None = None,
 ) -> None:
     """Route a broker fill/partial_fill event to reconcile_position().
 
@@ -528,10 +615,7 @@ async def handle_fill(
     # Identify position by entry order id OR stop order id
     position_id: str | None = None
     for pid, pos in sess.active_positions.items():
-        if (
-            pos.broker_order_id == broker_order_id
-            or pos.stop_order_id == broker_order_id
-        ):
+        if pos.broker_order_id == broker_order_id or pos.stop_order_id == broker_order_id:
             position_id = pid
             break
 
@@ -554,7 +638,9 @@ async def handle_fill(
         )
         for pid in list(sess.active_positions.keys()):
             if not sess.active_positions[pid].is_terminal():
-                asyncio.create_task(reconcile_position(pid, executor, session=sess), name=f"reconcile-{pid[:8]}")
+                asyncio.create_task(
+                    reconcile_position(pid, executor, session=sess), name=f"reconcile-{pid[:8]}"
+                )
         return
 
     asyncio.create_task(
@@ -566,7 +652,7 @@ async def _handle_order_terminal(
     broker_order_id: str,
     event: str,
     executor: Executor | None = None,
-    session: "ORBSessionState | None" = None,
+    session: ORBSessionState | None = None,
 ) -> None:
     """Route a terminal order event through reconcile_position().
 
@@ -578,10 +664,7 @@ async def _handle_order_terminal(
     # Find the position this order belongs to
     position_id = None
     for pid, pos in list(sess.active_positions.items()):
-        if (
-            pos.broker_order_id == broker_order_id
-            or pos.stop_order_id == broker_order_id
-        ):
+        if pos.broker_order_id == broker_order_id or pos.stop_order_id == broker_order_id:
             position_id = pid
             break
 
@@ -599,7 +682,8 @@ async def _handle_order_terminal(
 
     if position_id and executor:
         asyncio.create_task(
-            reconcile_position(position_id, executor, session=sess), name=f"terminal-reconcile-{position_id[:8]}"
+            reconcile_position(position_id, executor, session=sess),
+            name=f"terminal-reconcile-{position_id[:8]}",
         )
     else:
         logger.debug(
@@ -611,7 +695,7 @@ async def _handle_order_terminal(
 
 async def _poll_orders_fallback(
     executor: Executor,
-    session: "ORBSessionState | None" = None,
+    session: ORBSessionState | None = None,
 ) -> None:
     """REST polling fallback when WebSocket trade updates are unavailable.
 
@@ -681,7 +765,7 @@ async def _poll_orders_fallback(
 async def _check_and_move_breakeven(
     position_id: str,
     executor: Executor,
-    session: "ORBSessionState | None" = None,
+    session: ORBSessionState | None = None,
 ) -> None:
     """Move the protective stop to breakeven (avg_entry) when unrealized profit >= 1R.
 
@@ -814,7 +898,7 @@ async def _check_and_move_breakeven(
 
 async def _periodic_reconciliation(
     executor: Executor,
-    session: "ORBSessionState | None" = None,
+    session: ORBSessionState | None = None,
 ) -> None:
     """REST reconciliation every 30 s for all active positions.
 
@@ -832,9 +916,7 @@ async def _periodic_reconciliation(
         try:
             await asyncio.sleep(30)
             active_pids = [
-                pid
-                for pid, pos in list(sess.active_positions.items())
-                if not pos.is_terminal()
+                pid for pid, pos in list(sess.active_positions.items()) if not pos.is_terminal()
             ]
             # Write heartbeat every cycle (every 30s) while session is active
             _heartbeat_cycle += 1
@@ -897,7 +979,7 @@ async def _eod_exit_one_position(
     stop_order_id: str | None,
     db_actual_qty: int,
     executor: Executor,
-    session: "ORBSessionState | None" = None,
+    session: ORBSessionState | None = None,
 ) -> None:
     """Execute the 4-step EOD exit for a single filled/protected position.
 
@@ -997,7 +1079,9 @@ async def _eod_exit_one_position(
             return
         qty = min(qty, held)
     except Exception as exc:
-        logger.warning("eod_holding_check_failed symbol=%s err=%s — proceeding with DB qty", sym, exc)
+        logger.warning(
+            "eod_holding_check_failed symbol=%s err=%s — proceeding with DB qty", sym, exc
+        )
 
     # Step 4: submit market exit (idempotent)
     exit_id = hashlib.sha256(f"exit:{position_id}".encode()).hexdigest()[:32]
@@ -1006,8 +1090,11 @@ async def _eod_exit_one_position(
             await db.execute(
                 text("""INSERT INTO orb_commands (id, position_id, command_type, payload, submitted_at)
                         VALUES (:id, :pid, 'EXIT', :payload, now()) ON CONFLICT (id) DO NOTHING"""),
-                dict(id=exit_id, pid=position_id,
-                     payload=json.dumps({"symbol": sym, "qty": qty, "type": "market"})),
+                dict(
+                    id=exit_id,
+                    pid=position_id,
+                    payload=json.dumps({"symbol": sym, "qty": qty, "type": "market"}),
+                ),
             )
             await db.execute(
                 text(
@@ -1022,4 +1109,3 @@ async def _eod_exit_one_position(
         logger.info("eod_exit_submitted symbol=%s qty=%d", sym, qty)
     except Exception as exc:
         logger.error("eod_exit_failed symbol=%s err=%s", sym, exc)
-

@@ -209,7 +209,7 @@ async def test_reconcile_skips_stop_when_bracket_command_exists(db):
     This is the core bracket safety invariant: the bracket stop leg is already
     live at Alpaca, so placing a second stop would over-sell the position.
     """
-    from app.orb_worker import reconcile_position
+    from app.orb_monitor import reconcile_position
 
     session_date = date(2026, 12, 4)
     sid = await _insert_session(db, session_date)

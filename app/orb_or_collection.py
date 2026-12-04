@@ -3,6 +3,7 @@
 Functions for collecting OR data via WebSocket/REST and finalizing the
 candidate set at 09:35 ET. All functions accept explicit session parameter.
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -20,16 +21,14 @@ from app.execution.base import Executor
 from app.execution.intents import ORBSessionState
 from app.orb_utilities import _et
 from app.research import alt_orb
-from app.services.intelligence_consumer import IntelligenceConsumer
 
 logger = __import__("structlog").get_logger(__name__)
 
 
 def _sess() -> ORBSessionState:
     from app.orb_worker import _sess as _worker_sess
+
     return _worker_sess()
-
-
 
 
 def _compute_ranked_candidates(
@@ -134,17 +133,13 @@ def _compute_ranked_candidates(
     return top20
 
 
-
-
-
-
 async def finalize_candidates(
     db: AsyncSession,
     session_id: str,
     or_snapshots: dict[str, dict[str, Any]],
     baseline: dict[str, list[int]],
     universe: list[dict[str, Any]],
-    session: "ORBSessionState | None" = None,
+    session: ORBSessionState | None = None,
 ) -> list[dict[str, Any]]:
     """Compute RVOL, freeze top-20, persist orb_opening_ranges.
     F2: caller owns the transaction — do NOT call db.commit() here.
@@ -199,9 +194,9 @@ async def finalize_candidates(
     return top20
 
 
-
-
-async def _fetch_intel_tiers_at_freeze(candidates: list[dict[str, Any]], cand_snap_id: str, session: "ORBSessionState | None" = None) -> dict[str, Any]:
+async def _fetch_intel_tiers_at_freeze(
+    candidates: list[dict[str, Any]], cand_snap_id: str, session: ORBSessionState | None = None
+) -> dict[str, Any]:
     """Fetch intelligence ranking at candidate freeze time and return tier map.
 
     This is the ONLY point where intelligence is fetched per session.
@@ -255,13 +250,11 @@ async def _fetch_intel_tiers_at_freeze(candidates: list[dict[str, Any]], cand_sn
         return {}
 
 
-
-
 async def _collect_or_rest_batch(
     session_date: date,
     universe: list[dict[str, Any]],
     executor: Executor,
-    session: "ORBSessionState | None" = None,
+    session: ORBSessionState | None = None,
 ) -> None:
     """Fetch the first 5-min bar via REST for all universe symbols at OR close (09:35).
 
@@ -276,11 +269,15 @@ async def _collect_or_rest_batch(
         all_syms = [u["symbol"] for u in universe]
         logger.info("or_rest_batch: fetching first 5-min bar for %d symbols", len(all_syms))
         for i in range(0, len(all_syms), 100):
-            batch = all_syms[i:i + 100]
+            batch = all_syms[i : i + 100]
             try:
                 bars = await executor.get_bars(
-                    batch, or_start_str, or_end_str,
-                    timeframe="1Min", feed=sess.resolved_feed, limit=10,
+                    batch,
+                    or_start_str,
+                    or_end_str,
+                    timeframe="1Min",
+                    feed=sess.resolved_feed,
+                    limit=10,
                 )
                 for sym, sym_bars in bars.items():
                     if not sym_bars:
@@ -291,8 +288,11 @@ async def _collect_or_rest_batch(
                     closes = [Decimal(str(b["c"])) for b in sym_bars]
                     vols = [int(b["v"]) for b in sym_bars]
                     sess.or_data[sym] = {
-                        "or_open": opens[0], "or_high": max(highs), "or_low": min(lows),
-                        "or_close": closes[-1], "or_volume": sum(vols),
+                        "or_open": opens[0],
+                        "or_high": max(highs),
+                        "or_low": min(lows),
+                        "or_close": closes[-1],
+                        "or_volume": sum(vols),
                         "is_bullish": closes[-1] > opens[0],
                     }
             except Exception as exc:
@@ -300,19 +300,18 @@ async def _collect_or_rest_batch(
             await asyncio.sleep(0.1)
         logger.info(
             "or_rest_batch: got OR data for %d/%d symbols",
-            sum(1 for s in all_syms if s in sess.or_data), len(all_syms),
+            sum(1 for s in all_syms if s in sess.or_data),
+            len(all_syms),
         )
     except Exception as exc:
         logger.warning("or_rest_batch: overall error err=%s — using WebSocket OR data only", exc)
-
-
 
 
 async def _finalize_or_from_stream(
     stream: Any,
     symbols_with_baseline: list[Any],
     session_date: date,
-    session: "ORBSessionState | None" = None,
+    session: ORBSessionState | None = None,
 ) -> None:
     """Finalize opening range data from the IEX WebSocket stream or REST fallback (F1).
 
@@ -326,8 +325,14 @@ async def _finalize_or_from_stream(
     from app.brokers.orb_stream import fetch_rest_opening_range
 
     def _snap_to_dict(snap: Any) -> dict[str, Any]:
-        return {"or_open": snap.or_open, "or_high": snap.or_high, "or_low": snap.or_low,
-                "or_close": snap.or_close, "or_volume": snap.or_volume, "is_bullish": snap.is_bullish}
+        return {
+            "or_open": snap.or_open,
+            "or_high": snap.or_high,
+            "or_low": snap.or_low,
+            "or_close": snap.or_close,
+            "or_volume": snap.or_volume,
+            "is_bullish": snap.is_bullish,
+        }
 
     if stream:
         for sym in symbols_with_baseline:
@@ -335,8 +340,10 @@ async def _finalize_or_from_stream(
             if sym not in stream._accum:
                 try:
                     rest_snap = await fetch_rest_opening_range(
-                        sym, session_date,
-                        settings.ALPACA_KEY_ID, settings.ALPACA_SECRET_KEY,
+                        sym,
+                        session_date,
+                        settings.ALPACA_KEY_ID,
+                        settings.ALPACA_SECRET_KEY,
                         feed=sess.resolved_feed,
                     )
                 except Exception as exc:
@@ -350,12 +357,13 @@ async def _finalize_or_from_stream(
         for sym in symbols_with_baseline:
             try:
                 snap = await fetch_rest_opening_range(
-                    sym, session_date,
-                    settings.ALPACA_KEY_ID, settings.ALPACA_SECRET_KEY,
+                    sym,
+                    session_date,
+                    settings.ALPACA_KEY_ID,
+                    settings.ALPACA_SECRET_KEY,
                     feed=sess.resolved_feed,
                 )
                 if snap:
                     sess.or_data[sym] = _snap_to_dict(snap)
             except Exception as exc:
                 logger.debug("rest_or_failed sym=%s err=%s", sym, exc)
-

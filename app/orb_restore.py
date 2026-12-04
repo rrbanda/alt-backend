@@ -1,4 +1,5 @@
 """ORB session restore — F9 restart path and broker state reconciliation."""
+
 from __future__ import annotations
 
 import asyncio
@@ -16,7 +17,6 @@ from app.execution.intents import (
     ORBPositionState,
     ORBSessionState,
 )
-from app.orb_utilities import _et
 from app.research import alt_orb
 from app.services.orb_snapshot import candidate_content_digest, candidate_snap_id
 
@@ -26,15 +26,15 @@ logger = __import__("structlog").get_logger(__name__)
 
 
 from app.database import async_session_factory as _sessions
-from app.orb_monitor import handle_fill, _handle_order_terminal
 from app.orb_entry import _cancel_if_unfilled, on_breakout_handler
+from app.orb_monitor import _handle_order_terminal, handle_fill
 from app.orb_or_collection import _fetch_intel_tiers_at_freeze
 
 
 def _sess() -> ORBSessionState:
     from app.orb_worker import _sess as _worker_sess
-    return _worker_sess()
 
+    return _worker_sess()
 
 
 async def _reconcile_broker_state(executor: Executor, session_id: str) -> None:
@@ -86,7 +86,8 @@ async def _reconcile_broker_state(executor: Executor, session_id: str) -> None:
                 submitted_at = p.get("submitted_at")
                 elapsed = (
                     (datetime.now(UTC) - submitted_at).total_seconds()
-                    if submitted_at else default_ttl + 1
+                    if submitted_at
+                    else default_ttl + 1
                 )
                 remaining_ttl = max(0, int(default_ttl - elapsed))
                 position_id = p["id"]
@@ -97,27 +98,39 @@ async def _reconcile_broker_state(executor: Executor, session_id: str) -> None:
                 )
                 logger.info(
                     "restart_rearm_cancel symbol=%s elapsed=%.0fs remaining_ttl=%ds",
-                    sym, elapsed, remaining_ttl,
+                    sym,
+                    elapsed,
+                    remaining_ttl,
                 )
         except Exception as exc:
             logger.warning("reconcile_failed symbol=%s err=%s", p["symbol"], exc)
 
 
-
-
-async def _restore_session_state_from_db(existing_sid: str, session: "ORBSessionState | None" = None) -> None:
+async def _restore_session_state_from_db(
+    existing_sid: str, session: ORBSessionState | None = None
+) -> None:
     """Restore candidates, positions, and session stats from DB into sess.
 
     Single DB session for all three queries to avoid multiple round-trips.
     Modifies sess.candidates, active_positions, session_entries, session_stats.
     """
     sess = session if session is not None else _sess()
-    decimal_fields = {"or_open", "or_high", "or_low", "or_close", "rvol", "atr14",
-                      "entry_limit", "stop_reference"}
+    decimal_fields = {
+        "or_open",
+        "or_high",
+        "or_low",
+        "or_close",
+        "rvol",
+        "atr14",
+        "entry_limit",
+        "stop_reference",
+    }
     async with _sessions() as db:
         # Restore candidates with OR data and ETF floor flag
-        rows = (await db.execute(
-            text("""SELECT o.symbol, o.asset_id, o.or_open, o.or_high, o.or_low,
+        rows = (
+            (
+                await db.execute(
+                    text("""SELECT o.symbol, o.asset_id, o.or_open, o.or_high, o.or_low,
                            o.or_close, o.or_volume, o.rvol, o.rvol_rank,
                            o.is_bullish, o.atr14, o.entry_limit, o.stop_reference,
                            COALESCE(u.source, 'scan') AS universe_source
@@ -125,28 +138,40 @@ async def _restore_session_state_from_db(existing_sid: str, session: "ORBSession
                     LEFT JOIN orb_universe u
                            ON u.session_id=o.session_id AND u.symbol=o.symbol
                     WHERE  o.session_id=:sid ORDER BY o.rvol_rank"""),
-            {"sid": existing_sid},
-        )).mappings().all()
+                    {"sid": existing_sid},
+                )
+            )
+            .mappings()
+            .all()
+        )
         for r in rows:
             cand: dict[str, Any] = {
                 k: (Decimal(str(v)) if k in decimal_fields and v is not None else v)
-                for k, v in r.items() if k != "universe_source"
+                for k, v in r.items()
+                if k != "universe_source"
             }
             cand["is_etf_floor"] = r.get("universe_source") == "etf_floor"
             sess.candidates.append(cand)
 
         # Restore active positions and session entries
-        pos_rows = (await db.execute(
-            text("""SELECT symbol, broker_order_id, state, actual_quantity, stop_order_id, id
+        pos_rows = (
+            (
+                await db.execute(
+                    text("""SELECT symbol, broker_order_id, state, actual_quantity, stop_order_id, id
                     FROM orb_positions WHERE session_id=:sid"""),
-            {"sid": existing_sid},
-        )).mappings().all()
+                    {"sid": existing_sid},
+                )
+            )
+            .mappings()
+            .all()
+        )
         for p in pos_rows:
             if p["state"] not in ("CANDIDATE",):
                 sess.session_entries.add(p["symbol"])
             if p["state"] not in ("CLOSED", "CANCELED", "REJECTED"):
                 sess.active_positions[p["id"]] = ORBPosition(
-                    position_id=p["id"], symbol=p["symbol"],
+                    position_id=p["id"],
+                    symbol=p["symbol"],
                     state=ORBPositionState(p["state"]),
                     broker_order_id=p["broker_order_id"] or "",
                     stop_order_id=p["stop_order_id"] or "",
@@ -155,19 +180,25 @@ async def _restore_session_state_from_db(existing_sid: str, session: "ORBSession
                 )
 
         # Restore session stats counters
-        stat_rows = (await db.execute(
-            text("""SELECT state, realized_pnl_usd FROM orb_positions
+        stat_rows = (
+            (
+                await db.execute(
+                    text("""SELECT state, realized_pnl_usd FROM orb_positions
                     WHERE session_id=:sid AND state NOT IN ('CANDIDATE')"""),
-            {"sid": existing_sid},
-        )).mappings().all()
+                    {"sid": existing_sid},
+                )
+            )
+            .mappings()
+            .all()
+        )
         for sr in stat_rows:
             sess.session_stats["attempted"] = sess.session_stats.get("attempted", 0) + 1
             if sr["state"] in ("PROTECTED", "EXITING", "CLOSED"):
                 sess.session_stats["filled"] = sess.session_stats.get("filled", 0) + 1
             if sr["state"] == "CLOSED" and sr.get("realized_pnl_usd") is not None:
                 pnl = Decimal(str(sr["realized_pnl_usd"]))
-                sess.session_stats["gross_pnl"] = (
-                    sess.session_stats.get("gross_pnl", 0) + int(pnl * 100)
+                sess.session_stats["gross_pnl"] = sess.session_stats.get("gross_pnl", 0) + int(
+                    pnl * 100
                 )
                 if pnl < 0:
                     sess.session_stats["stopped"] = sess.session_stats.get("stopped", 0) + 1
@@ -175,9 +206,9 @@ async def _restore_session_state_from_db(existing_sid: str, session: "ORBSession
                     sess.session_stats["target_hit"] = sess.session_stats.get("target_hit", 0) + 1
 
 
-
-
-async def _restore_snap_id_and_intel(existing_sid: str, session: "ORBSessionState | None" = None) -> None:
+async def _restore_snap_id_and_intel(
+    existing_sid: str, session: ORBSessionState | None = None
+) -> None:
     """Recompute vwap_or analytics and restore canonical snapshot identity + intel tiers."""
     sess = session if session is not None else _sess()
     for _c in sess.candidates:
@@ -202,15 +233,13 @@ async def _restore_snap_id_and_intel(existing_sid: str, session: "ORBSessionStat
             await _fetch_intel_tiers_at_freeze(sess.candidates, sess.cand_snap_id or "")
 
 
-
-
 async def _session_restore_branch(
     session_date: date,
     executor: Executor,
     session_close: datetime,
     existing_sid: str,
-    session: "ORBSessionState | None" = None,
-) -> tuple[datetime, "asyncio.Task[None] | None"]:
+    session: ORBSessionState | None = None,
+) -> tuple[datetime, asyncio.Task[None] | None]:
     """Restore a frozen session from DB (F9 restart path). Returns (finalized_at, stream_task)."""
     sess = session if session is not None else _sess()
     sess.session_id = existing_sid
@@ -219,16 +248,16 @@ async def _session_restore_branch(
     await _restore_session_state_from_db(existing_sid)
     logger.info(
         "session_restored candidates=%d active_positions=%d session_entries=%d",
-        len(sess.candidates), len(sess.active_positions), len(sess.session_entries),
+        len(sess.candidates),
+        len(sess.active_positions),
+        len(sess.session_entries),
     )
 
     await _restore_snap_id_and_intel(existing_sid)
 
     # F6-restart: build BreakoutCallback replacing the former _on_breakout closure.
     # finalized_at starts at now (session already finalized before restart).
-    _brk_ctx = BreakoutCallback(
-        session=_sess(), executor=executor, session_close=session_close
-    )
+    _brk_ctx = BreakoutCallback(session=_sess(), executor=executor, session_close=session_close)
     _brk_ctx.set_finalized(datetime.now(UTC))
     finalized_at = _brk_ctx.finalized_at  # for _confirm_and_enter compatibility
 
@@ -270,4 +299,3 @@ async def _session_restore_branch(
     # Reconcile broker state before resuming (ensures stops are placed)
     await _reconcile_broker_state(executor, existing_sid)
     return finalized_at or datetime.now(UTC), stream_task  # always set via _brk_ctx
-

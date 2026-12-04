@@ -18,7 +18,7 @@ from app.execution.intents import (
     ORBPosition,
     ORBPositionState,
 )
-from app.orb_worker import _calculate_bracket_pricing
+from app.orb_entry import _calculate_bracket_pricing
 
 
 @pytest.fixture(autouse=True)
@@ -316,7 +316,7 @@ def _make_candidate(is_bullish=True, entry_limit="100.00", or_high="99.00"):
 
 
 def test_check_preconditions_allows_eligible_signal():
-    from app.orb_worker import _check_entry_preconditions
+    from app.orb_entry import _check_entry_preconditions
     from datetime import UTC, datetime, timedelta
     from decimal import Decimal
 
@@ -332,7 +332,7 @@ def test_check_preconditions_allows_eligible_signal():
 
 
 def test_check_preconditions_rejects_missing_entry_limit():
-    from app.orb_worker import _check_entry_preconditions
+    from app.orb_entry import _check_entry_preconditions
     from datetime import UTC, datetime, timedelta
     from decimal import Decimal
 
@@ -346,7 +346,7 @@ def test_check_preconditions_rejects_missing_entry_limit():
 
 
 def test_check_preconditions_rejects_price_exceeds_limit():
-    from app.orb_worker import _check_entry_preconditions
+    from app.orb_entry import _check_entry_preconditions
     from datetime import UTC, datetime, timedelta
     from decimal import Decimal
 
@@ -366,7 +366,7 @@ def test_check_preconditions_rejects_price_exceeds_limit():
 
 def test_daily_loss_limit_no_config():
     """When ALTOGUARDA_ORB_MAX_DAILY_LOSS_USD is not set, always passes."""
-    from app.orb_worker import _check_daily_loss_limit
+    from app.orb_entry import _check_daily_loss_limit
     from decimal import Decimal
     from unittest.mock import patch
     with patch("app.orb_entry.settings") as mock_settings:
@@ -377,7 +377,7 @@ def test_daily_loss_limit_no_config():
 
 def test_daily_loss_limit_not_reached():
     """P&L above the limit → no rejection."""
-    from app.orb_worker import _check_daily_loss_limit
+    from app.orb_entry import _check_daily_loss_limit
     from decimal import Decimal
     from unittest.mock import patch
     with patch("app.orb_entry.settings") as mock_settings:
@@ -388,7 +388,7 @@ def test_daily_loss_limit_not_reached():
 
 def test_daily_loss_limit_reached():
     """P&L at or below the limit → rejection."""
-    from app.orb_worker import _check_daily_loss_limit
+    from app.orb_entry import _check_daily_loss_limit
     from decimal import Decimal
     from unittest.mock import patch
     with patch("app.orb_entry.settings") as mock_settings:
@@ -398,7 +398,7 @@ def test_daily_loss_limit_reached():
 
 
 def test_daily_loss_limit_exceeded():
-    from app.orb_worker import _check_daily_loss_limit
+    from app.orb_entry import _check_daily_loss_limit
     from decimal import Decimal
     from unittest.mock import patch
     with patch("app.orb_entry.settings") as mock_settings:

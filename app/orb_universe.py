@@ -15,12 +15,11 @@ import httpx
 import structlog
 
 from app.config import settings
-from app.execution.base import Executor
 from app.orb_utilities import ET, _et
 from app.research import alt_orb
 
 if TYPE_CHECKING:
-    from app.execution.alpaca import AlpacaExecutor
+    pass
 
 logger = structlog.get_logger(__name__)
 

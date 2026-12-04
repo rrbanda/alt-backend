@@ -1,46 +1,44 @@
 """ORB EOD/session lifecycle phase functions."""
+
 from __future__ import annotations
 
 import asyncio
 import json
 from datetime import UTC, date, datetime, time, timedelta
-from decimal import Decimal
 from typing import Any
 
 from sqlalchemy import text
 
-from app.config import settings
-from app.execution.base import Executor
-from app.execution.intents import ORBPositionState, ORBSessionState
-from app.orb_utilities import _et, _sleep_until, _wait_until
-from app.research import alt_orb
-
 from app.database import async_session_factory as _sessions
+from app.execution.base import Executor
+from app.execution.intents import ORBSessionState
 from app.orb_or_collection import _fetch_intel_tiers_at_freeze
+from app.orb_utilities import _et, _wait_until
 
 logger = __import__("structlog").get_logger(__name__)
 
 
 def _sess() -> ORBSessionState:
     from app.orb_worker import _sess as _worker_sess
+
     return _worker_sess()
 
 
 def _get_eod_liquidation() -> Any:
     from app.orb_worker import eod_liquidation
-    return eod_liquidation
 
+    return eod_liquidation
 
 
 async def _session_eod_phase(
     executor: Executor,
     session_date: date,
     session_close: datetime,
-    trade_task: "asyncio.Task[None]",
-    recon_task: "asyncio.Task[None]",
-    poll_task: "asyncio.Task[None]",
-    stream_task: "asyncio.Task[None] | None",
-    session: "ORBSessionState | None" = None,
+    trade_task: asyncio.Task[None],
+    recon_task: asyncio.Task[None],
+    poll_task: asyncio.Task[None],
+    stream_task: asyncio.Task[None] | None,
+    session: ORBSessionState | None = None,
 ) -> None:
     """Intraday rescan, entry window, EOD liquidation, task teardown."""
     sess = session if session is not None else _sess()
@@ -55,9 +53,7 @@ async def _session_eod_phase(
         await _wait_until(intraday_rescan_time)
         if sess.new_entries_open and sess.intel_consumer:
             try:
-                tiers = await _fetch_intel_tiers_at_freeze(
-                    sess.candidates, sess.cand_snap_id or ""
-                )
+                tiers = await _fetch_intel_tiers_at_freeze(sess.candidates, sess.cand_snap_id or "")
                 if tiers:
                     sess.intel_tier = tiers
                     _approved = sum(1 for t in tiers.values() if t == "approved")
@@ -84,9 +80,7 @@ async def _session_eod_phase(
     # Final reconcile
     try:
         strategy_syms = {
-            pos.symbol
-            for pos in sess.active_positions.values()
-            if not pos.is_terminal()
+            pos.symbol for pos in sess.active_positions.values() if not pos.is_terminal()
         }
         if strategy_syms:
             all_positions = await executor.get_all_positions()
@@ -123,10 +117,7 @@ async def _session_eod_phase(
             pass
 
 
-
-
-
-async def _session_post_cleanup(session_date: date, session: "ORBSessionState | None" = None) -> None:
+async def _session_post_cleanup(session_date: date, session: ORBSessionState | None = None) -> None:
     """Cancel pending confirmation tasks and persist session stats to DB."""
     sess = session if session is not None else _sess()
     # Cancel any dangling candle-close confirmation tasks
@@ -164,7 +155,9 @@ async def _session_post_cleanup(session_date: date, session: "ORBSessionState | 
                     },
                 )
             logger.info(
-                "session_stats_persisted session_id=%s stats=%s", sess.session_id[:16], sess.session_stats
+                "session_stats_persisted session_id=%s stats=%s",
+                sess.session_id[:16],
+                sess.session_stats,
             )
         except Exception as exc:
             logger.warning("session_stats_persist_failed err=%s", exc)
@@ -174,5 +167,5 @@ async def _session_post_cleanup(session_date: date, session: "ORBSessionState | 
     # Clear module-level session state so stale state is never accessible
     # between sessions. The assert in _sess() catches any post-session access.
     import app.orb_worker as _ow
-    _ow._session = None
 
+    _ow._session = None

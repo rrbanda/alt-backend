@@ -13,7 +13,7 @@ TARGET_R = RULE_MANIFEST["profit_target_r"][0]  # Decimal("2.0")
 
 def _price(entry: str, stop: str, or_high: str, ask: str,
            etf: bool = False, retest: bool = False):
-    from app.orb_worker import _calculate_bracket_pricing
+    from app.orb_entry import _calculate_bracket_pricing
     return _calculate_bracket_pricing(
         entry_limit=Decimal(entry),
         stop_ref=Decimal(stop),

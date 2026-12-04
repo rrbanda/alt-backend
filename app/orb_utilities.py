@@ -23,7 +23,7 @@ ET = ZoneInfo("America/New_York")
 
 
 @contextlib.asynccontextmanager
-async def _nullctx(obj: object) -> "collections.abc.AsyncGenerator[object, None]":
+async def _nullctx(obj: object) -> collections.abc.AsyncGenerator[object, None]:
     """No-op async context manager — lets us write 'async with _nullctx(x)' when x is injected."""
     yield obj
 

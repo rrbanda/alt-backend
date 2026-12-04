@@ -29,11 +29,10 @@ import hashlib
 import json
 import logging
 from datetime import UTC, date, datetime, time, timedelta
-from decimal import Decimal, localcontext
+from decimal import Decimal
 from typing import Any
 
 import httpx
-
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -41,41 +40,45 @@ from app.config import settings
 from app.database import async_session_factory as _sessions
 from app.execution.base import Executor
 from app.execution.intents import (
-    AccountState,
     BreakoutCallback,
-    BuyIntent,
     ExitIntent,
-    ORBPosition,
-    ORBPositionState,
     ORBSessionState,
-    StopIntent,
-    TargetIntent,
-    TERMINAL_STATES,
+)
+from app.metrics import (
+    orb_candidates,
 )
 from app.orb_cleanup import (
-    _cancel_residual_order,
     _close_prior_session_residuals,
 )
-
+from app.orb_entry import (
+    on_breakout_handler,
+)
+from app.orb_eod import (
+    _session_eod_phase,
+    _session_post_cleanup,
+)
 from app.orb_monitor import (
-    _accumulate_fill_data,
-    _check_and_move_breakeven,
     _eod_exit_one_position,
     _handle_order_terminal,
     _periodic_reconciliation,
-    _place_or_restore_stop,
     _poll_orders_fallback,
-    _process_position_close,
-    _update_active_position_quantity,
     handle_fill,
     reconcile_position,
+)
+from app.orb_or_collection import (
+    _collect_or_rest_batch,
+    _fetch_intel_tiers_at_freeze,
+    _finalize_or_from_stream,
+    finalize_candidates,
+)
+from app.orb_restore import (
+    _session_restore_branch,
 )
 from app.orb_universe import (
     _fetch_premarket_scan_symbols,
     build_universe,
     fetch_or_baseline,
     fetch_sector_sma_state,
-    is_sector_allowed,
 )
 
 # ---------------------------------------------------------------------------
@@ -86,58 +89,15 @@ from app.orb_utilities import (
     _authorized,
     _et,
     _nullctx,
-    _position_id,
     _resolve_feed,
     _sleep_until,
     _wait_until,
 )
-from app.orb_eod import (
-    _session_eod_phase,
-    _session_post_cleanup,
-)
-from app.orb_restore import (
-    _reconcile_broker_state,
-    _restore_session_state_from_db,
-    _restore_snap_id_and_intel,
-    _session_restore_branch,
-)
-from app.orb_or_collection import (
-    _collect_or_rest_batch,
-    _compute_ranked_candidates,
-    _fetch_intel_tiers_at_freeze,
-    _finalize_or_from_stream,
-    finalize_candidates,
-)
-from app.orb_entry import (
-    _calculate_bracket_pricing,
-    _cancel_if_unfilled,
-    _check_daily_loss_limit,
-    _check_entry_preconditions,
-    _check_symbol_exclusion,
-    _confirm_and_enter,
-    _insert_entry_to_db,
-    _persist_attribution_safe,
-    _persist_signal_rejection,
-    _query_live_exposure,
-    _record_bracket_submission,
-    on_breakout_handler,
-    process_breakout_signal,
-)
-from app.research import alt_orb, orb_portfolio
+from app.research import alt_orb
 from app.services.intelligence_consumer import (
-    IntelligenceConsumer,
     build_consumer_from_settings,
 )
 from app.services.orb_snapshot import candidate_content_digest, candidate_snap_id
-from app.metrics import (
-    orb_candidates,
-    orb_fills,
-    orb_orders_failed,
-    orb_orders_submitted,
-    orb_positions_open,
-    orb_reconcile_errors,
-    orb_session_pnl,
-)
 
 logger = logging.getLogger(__name__)
 
@@ -815,7 +775,7 @@ async def _persist_session_and_scan(
 async def _build_fresh_universe(
     session_date: date,
     executor: Executor,
-) -> "tuple[list[dict[str, Any]], list[Any], dict[str, list[int]]] | None":
+) -> tuple[list[dict[str, Any]], list[Any], dict[str, list[int]]] | None:
     """Build the ORB universe from pre-market scan or ADV fallback.
 
     Returns (universe, symbols_with_baseline, baseline) or None if empty.
@@ -866,7 +826,7 @@ async def _session_or_collection_branch(
     universe: list[dict[str, Any]],
     symbols_with_baseline: list[Any],
     baseline: dict[str, Any],
-) -> "tuple[datetime, asyncio.Task[None] | None]":
+) -> tuple[datetime, asyncio.Task[None] | None]:
     """Collect OR, finalize candidates, fetch intel. Returns (finalized_at, stream_task)."""
     stream_task: asyncio.Task[None] | None = None
     # Determine OR window times
@@ -1162,7 +1122,7 @@ def _configure_worker_logging() -> None:
     logging.getLogger("hpack").setLevel(logging.WARNING)
 
 
-async def _verify_alpaca_at_startup(probe: "AlpacaExecutor") -> bool:  # type: ignore[name-defined]
+async def _verify_alpaca_at_startup(probe: Executor) -> bool:
     """Verify Alpaca API credentials before market open.
 
     Retries up to 5 times with 10s delay to handle transient connectivity
