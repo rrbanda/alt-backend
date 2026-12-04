@@ -895,6 +895,7 @@ async def process_breakout_signal(
         # ── Live trading safety guards (LIVE mode only) ─────────────────────
         if settings.TRADING_MODE.value == "LIVE":
             import pytz
+
             from app.services.live_trading_guards import run_all_live_guards
             _now_et = __import__("datetime").datetime.now(pytz.timezone("America/New_York"))
             _live_rejection = run_all_live_guards(
