@@ -228,6 +228,7 @@ async def test_reconcile_skips_stop_when_bracket_command_exists(db):
     mock_order_state = MagicMock()
     mock_order_state.status = "new"
     mock_order_state.filled_qty = 0
+    mock_order_state.avg_price = Decimal("0")  # needed for _accumulate_fill_data avg_p > 0 check
     mock_order_state.broker_order_id = "stop-bracket-leg"
     mock_executor.get_order_state = AsyncMock(return_value=mock_order_state)
     mock_executor.submit_stop = AsyncMock()
