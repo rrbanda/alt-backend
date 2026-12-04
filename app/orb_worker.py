@@ -3465,6 +3465,28 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
         entry_cutoff = session_close - timedelta(minutes=30)
         eod_liq_start = session_close - timedelta(minutes=15)
 
+        # Intraday rescan at 10:30 AM ET — refresh intelligence tiers for late breakouts.
+        # Zarattini (2024) finds ORB candidates emerge throughout the first 90 minutes.
+        # Candidates with updated catalyst scores are re-ranked at 10:30 AM.
+        intraday_rescan_time = _et(session_date, time(10, 30))
+        if datetime.now(UTC) < intraday_rescan_time:
+            await _wait_until(intraday_rescan_time)
+            if _session.new_entries_open and _session.intel_consumer:
+                try:
+                    tiers = await _fetch_intel_tiers_at_freeze(
+                        _session.candidates, _session.cand_snap_id or ""
+                    )
+                    if tiers:
+                        _session.intel_tier = tiers
+                        _approved = sum(1 for t in tiers.values() if t == "approved")
+                        logger.info(
+                            "intraday_rescan_complete approved=%d doubtful=%d",
+                            _approved,
+                            sum(1 for t in tiers.values() if t == "doubtful"),
+                        )
+                except Exception as exc:
+                    logger.warning("intraday_rescan_failed err=%s — using prior tiers", exc)
+
         # Monitor until entry cutoff
         await _wait_until(entry_cutoff)
         _session.new_entries_open = False
