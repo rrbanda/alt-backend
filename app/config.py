@@ -55,7 +55,9 @@ class Settings(BaseSettings):
     REDIS_URL: str = "redis://localhost:6379/0"
 
     # --- Auth ---
-    NEXTAUTH_SECRET: str = Field(default="", repr=False)  # required for authenticated routes; liveness exempt
+    NEXTAUTH_SECRET: str = Field(
+        default="", repr=False
+    )  # required for authenticated routes; liveness exempt
     DESK_ASSERTION_SECRET: str = Field(default="", repr=False)
     AGENT_API_KEY: str = Field(default="", repr=False)
     OWNER_SUBJECT: str = ""
@@ -123,13 +125,13 @@ class Settings(BaseSettings):
 
     # --- Interactive Brokers Gateway (future live trading path) ---
     IBKR_GATEWAY_HOST: str = "localhost"
-    IBKR_GATEWAY_PORT_LIVE: int = 7497   # IB Gateway live port (TWS uses 7496)
+    IBKR_GATEWAY_PORT_LIVE: int = 7497  # IB Gateway live port (TWS uses 7496)
     IBKR_GATEWAY_PORT_PAPER: int = 7498  # IB Gateway paper port (TWS paper uses 7497)
-    IBKR_CLIENT_ID: int = 1              # Must be unique per simultaneous connection
-    IBKR_ACCOUNT_ID: str = ""            # IB account number (DU... for paper, U... for live)
+    IBKR_CLIENT_ID: int = 1  # Must be unique per simultaneous connection
+    IBKR_ACCOUNT_ID: str = ""  # IB account number (DU... for paper, U... for live)
 
     # --- ALT-ORB-01 Paper authorization (§17) — env is the standing authorization source ---
-    # Only deployment administrators can set these; no user API or strategy agent grants itself authority.
+    # Only deployment administrators can set these; no user API or strategy agent grants itself autho  # noqa: E501
     ALTOGUARDA_PAPER_AUTONOMOUS_APPROVED: bool = (
         False  # true = owner-authorized simulated Paper writes
     )
@@ -197,7 +199,7 @@ class Settings(BaseSettings):
             raise ValueError("BOT_MODE=LIVE requires TRADING_MODE=LIVE")
         if self.ALTOGUARDA_LIVE_EXECUTION_ENABLED:
             raise ValueError(
-                "ALTOGUARDA_LIVE_EXECUTION_ENABLED must remain false — not authorized in this release"
+                "ALTOGUARDA_LIVE_EXECUTION_ENABLED must remain false — not authorized in this release"  # noqa: E501
             )
         return self
 

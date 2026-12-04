@@ -93,7 +93,9 @@ async def _reconcile_broker_state(executor: Executor, session_id: str) -> None:
                 position_id = p["id"]
                 sym = p["symbol"]
                 asyncio.create_task(
-                    _cancel_if_unfilled(position_id, bid, sym, executor, ttl=remaining_ttl, session=_sess()),
+                    _cancel_if_unfilled(
+                        position_id, bid, sym, executor, ttl=remaining_ttl, session=_sess()
+                    ),
                     name=f"restart-ttl-{position_id[:8]}",
                 )
                 logger.info(

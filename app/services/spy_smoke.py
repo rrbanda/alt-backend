@@ -29,6 +29,8 @@ from app.validation_worker import enabled, request
 
 def now() -> datetime:
     return datetime.now(UTC)
+
+
 terminal = {"filled", "expired", "canceled", "rejected"}
 BOUNDED = "SPY_SINGLE_BOUNDED_V2"
 DATES = ("2026-11-24", "2026-11-25")

@@ -6,15 +6,12 @@ strategy code can run in both modes with mode-appropriate safety levels.
 
 All guards fail-closed: any exception → block the trade and log.
 """
+
 from __future__ import annotations
 
 import logging
-from datetime import UTC, date, datetime, timedelta
+from datetime import datetime
 from decimal import Decimal
-from typing import Any
-
-from app.config import settings
-from app.execution.intents import ORBPositionState
 
 logger = logging.getLogger(__name__)
 
@@ -76,7 +73,7 @@ def check_position_size(
     if planned_notional > max_notional:
         return (
             f"POSITION_TOO_LARGE: notional=${planned_notional:.2f} exceeds "
-            f"{limit_pct*100:.0f}% of equity (${max_notional:.2f}). "
+            f"{limit_pct * 100:.0f}% of equity (${max_notional:.2f}). "
             f"Reduce position size."
         )
     return None
@@ -107,7 +104,7 @@ def check_circuit_breaker(
     if session_realized_pnl < 0 and session_loss_pct >= _CIRCUIT_BREAKER_SESSION_LOSS_PCT:
         return (
             f"CIRCUIT_BREAKER: Session loss ${abs(session_realized_pnl):.2f} "
-            f"({session_loss_pct*100:.1f}%) exceeds {_CIRCUIT_BREAKER_SESSION_LOSS_PCT*100:.0f}% limit. "
+            f"({session_loss_pct * 100:.1f}%) exceeds {_CIRCUIT_BREAKER_SESSION_LOSS_PCT * 100:.0f}% limit. "
             f"Halting new entries."
         )
     return None
@@ -185,7 +182,9 @@ def run_all_live_guards(
         if reason:
             logger.warning(
                 "live_guard_blocked reason=%s equity=%.2f notional=%.2f",
-                reason[:80], float(equity), float(planned_notional),
+                reason[:80],
+                float(equity),
+                float(planned_notional),
             )
             return reason
     return None

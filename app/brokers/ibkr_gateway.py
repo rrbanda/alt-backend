@@ -48,11 +48,15 @@ from app.execution.intents import (
 logger = logging.getLogger(__name__)
 
 try:
-    import ib_insync  # type: ignore[import]
+    import ib_insync as _ib_insync  # type: ignore[import]  # noqa: F401
+
     IB_AVAILABLE = True
+    del _ib_insync  # only imported for availability check
 except ImportError:
     IB_AVAILABLE = False
-    logger.debug("ib_insync not installed — IBKRExecutor will raise NotImplementedError on all calls")
+    logger.debug(
+        "ib_insync not installed — IBKRExecutor will raise NotImplementedError on all calls"
+    )
 
 
 class IBKRExecutor(Executor):
@@ -85,11 +89,9 @@ class IBKRExecutor(Executor):
         self._account_id = account_id
         self._ib: Any = None  # ib_insync.IB instance when connected
 
-    async def __aenter__(self) -> "IBKRExecutor":
+    async def __aenter__(self) -> IBKRExecutor:
         if not IB_AVAILABLE:
-            raise RuntimeError(
-                "ib_insync is not installed. Run: pip install ib_insync==0.9.86"
-            )
+            raise RuntimeError("ib_insync is not installed. Run: pip install ib_insync==0.9.86")
         # ib = ib_insync.IB()
         # await ib.connectAsync(self._host, self._port, clientId=self._client_id)
         # self._ib = ib
@@ -208,7 +210,7 @@ class IBKRExecutor(Executor):
         feed: str = "iex",
         limit: int = 500,
     ) -> dict[str, Any]:
-        """IB: reqHistoricalDataAsync(contract, endDateTime, durationStr, barSizeSetting, whatToShow).
+        """IB: reqHistoricalDataAsync(contract, endDateTime, durationStr, barSizeSetting, whatToS
         Note: IB historical data has pacing limits (10 req/sec, 60 req/10min per contract)."""
         raise NotImplementedError(
             "IBKRExecutor.get_bars: ib.reqHistoricalDataAsync() — note IB pacing limits"

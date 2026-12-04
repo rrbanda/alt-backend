@@ -8,13 +8,12 @@ No network calls. All order state is managed in-process dictionaries.
 
 from __future__ import annotations
 
-from typing import Any
-
 import asyncio
 import logging
 from collections.abc import Callable
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
+from typing import Any
 
 from app.execution.base import Executor
 from app.execution.intents import (
@@ -184,7 +183,15 @@ class SimulatedExecutor(Executor):
 
     # ── Bars / market data stubs ────────────────────────────────────────────
 
-    async def get_bars(self, symbols: list[str], start: str, end: str, timeframe: str = "1Day", feed: str = "iex", limit: int = 50) -> dict[str, Any]:
+    async def get_bars(
+        self,
+        symbols: list[str],
+        start: str,
+        end: str,
+        timeframe: str = "1Day",
+        feed: str = "iex",
+        limit: int = 50,
+    ) -> dict[str, Any]:
         return {s: [] for s in symbols}
 
     async def get_assets(self, **params: Any) -> list[dict[str, Any]]:

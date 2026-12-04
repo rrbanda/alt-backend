@@ -128,7 +128,9 @@ def _sess() -> ORBSessionState:
 # ---------------------------------------------------------------------------
 
 
-def _filter_scan_candidates_by_tv_data(scan_candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _filter_scan_candidates_by_tv_data(
+    scan_candidates: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
     """Pass 1: filter TradingView scan candidates using their own reported metrics.
 
     TV already enforces price/volume at scan time (full-tape data). We apply
@@ -164,12 +166,17 @@ def _filter_scan_candidates_by_tv_data(scan_candidates: list[dict[str, Any]]) ->
                 or (tv_rvol is not None and tv_rvol < min_rvol)
             ):
                 continue
-            tv_filtered.append({
-                "symbol": sym, "prior_close": prior_close, "atr14": atr_val,
-                "adv_shares": adv_shares, "adv20": adv_dollar,
-                "gap_pct": Decimal(str(gap_raw or 0)) / Decimal("100"),
-                "tv_rvol": tv_rvol,
-            })
+            tv_filtered.append(
+                {
+                    "symbol": sym,
+                    "prior_close": prior_close,
+                    "atr14": atr_val,
+                    "adv_shares": adv_shares,
+                    "adv20": adv_dollar,
+                    "gap_pct": Decimal(str(gap_raw or 0)) / Decimal("100"),
+                    "tv_rvol": tv_rvol,
+                }
+            )
         except Exception as exc:
             logger.debug("universe_from_scan: skip_tv sym=%s err=%s", sym, exc)
     return tv_filtered
@@ -190,23 +197,30 @@ def _rank_scan_universe_by_catalyst(
     for entry in tv_filtered[:30]:
         sym = entry["symbol"]
         r = refined.get(sym, {})
-        universe.append({
-            "symbol": sym, "asset_id": sym,
-            "atr14": r.get("atr14", entry["atr14"]),
-            "adv20": r.get("adv20", entry["adv20"]),
-            "adv_shares": r.get("adv_shares", entry["adv_shares"]),
-            "prior_close": r.get("prior_close", entry["prior_close"]),
-            "gap_pct": entry["gap_pct"], "tv_rvol": entry["tv_rvol"], "from_scan": True,
-        })
+        universe.append(
+            {
+                "symbol": sym,
+                "asset_id": sym,
+                "atr14": r.get("atr14", entry["atr14"]),
+                "adv20": r.get("adv20", entry["adv20"]),
+                "adv_shares": r.get("adv_shares", entry["adv_shares"]),
+                "prior_close": r.get("prior_close", entry["prior_close"]),
+                "gap_pct": entry["gap_pct"],
+                "tv_rvol": entry["tv_rvol"],
+                "from_scan": True,
+            }
+        )
     gap_min = alt_orb.RULE_MANIFEST["premarket_gap_min_pct"][0]
     gap_stocks = sorted(
         [u for u in universe if u["gap_pct"] >= gap_min],
-        key=lambda x: x["gap_pct"], reverse=True,
+        key=lambda x: x["gap_pct"],
+        reverse=True,
     )[:20]
     gap_syms = {u["symbol"] for u in gap_stocks}
     adv_stocks = sorted(
         [u for u in universe if u["symbol"] not in gap_syms],
-        key=lambda x: x["adv20"], reverse=True,
+        key=lambda x: x["adv20"],
+        reverse=True,
     )[:10]
     universe = gap_stocks + adv_stocks
     for i, item in enumerate(universe):
@@ -462,7 +476,7 @@ async def persist_session(
 # ---------------------------------------------------------------------------
 # Signal processing and order submission  (F3: correct FK insert order)
 # ---------------------------------------------------------------------------
-        # Attribution failure MUST NOT propagate — baseline execution continues
+# Attribution failure MUST NOT propagate — baseline execution continues
 
 
 # ---------------------------------------------------------------------------
@@ -704,6 +718,7 @@ async def _add_etf_floor_to_universe(
 
     class _EtfBar:
         __slots__ = ("high", "low", "close", "volume")
+
         def __init__(self, b: Any) -> None:
             self.high = Decimal(str(b["h"]))
             self.low = Decimal(str(b["l"]))
@@ -724,13 +739,20 @@ async def _add_etf_floor_to_universe(
                 adv_shares = Decimal(sum(b.volume for b in lookback)) / Decimal(len(lookback))
             except Exception as exc:
                 logger.debug("etf_atr_calc_failed sym=%s err=%s — using defaults", etf_sym, exc)
-        universe.append({
-            "symbol": etf_sym, "asset_id": etf_sym,
-            "atr14": atr_val, "adv20": adv_shares * prior_close,
-            "adv_shares": adv_shares, "prior_close": prior_close,
-            "gap_pct": Decimal("0"), "tv_rvol": Decimal("1.0"),
-            "from_scan": False, "is_etf_floor": True,
-        })
+        universe.append(
+            {
+                "symbol": etf_sym,
+                "asset_id": etf_sym,
+                "atr14": atr_val,
+                "adv20": adv_shares * prior_close,
+                "adv_shares": adv_shares,
+                "prior_close": prior_close,
+                "gap_pct": Decimal("0"),
+                "tv_rvol": Decimal("1.0"),
+                "from_scan": False,
+                "is_etf_floor": True,
+            }
+        )
     logger.info("etf_floor_added symbols=%s", etf_floor_needed)
 
 
@@ -746,13 +768,15 @@ async def _persist_session_and_scan(
     continues with a missing scan record (dashboard gap only, not execution gap).
     """
     async with _sessions.begin() as db:
-        _sess().session_id = await persist_session(db, session_date, universe, _sess().resolved_feed)
+        _sess().session_id = await persist_session(
+            db, session_date, universe, _sess().resolved_feed
+        )
 
     if scan_candidates and _sess().session_id:
         try:
-            scan_id = hashlib.sha256(
-                f"premarket-scan:{_sess().session_id}".encode()
-            ).hexdigest()[:32]
+            scan_id = hashlib.sha256(f"premarket-scan:{_sess().session_id}".encode()).hexdigest()[
+                :32
+            ]
             async with _sessions.begin() as db:
                 await db.execute(
                     text("""
@@ -761,12 +785,17 @@ async def _persist_session_and_scan(
                         VALUES (:id, :sid, 'tradingview', now(), :total, :cands)
                         ON CONFLICT (id) DO NOTHING
                     """),
-                    {"id": scan_id, "sid": _sess().session_id,
-                     "total": len(scan_candidates), "cands": json.dumps(scan_candidates)},
+                    {
+                        "id": scan_id,
+                        "sid": _sess().session_id,
+                        "total": len(scan_candidates),
+                        "cands": json.dumps(scan_candidates),
+                    },
                 )
             logger.info(
                 "premarket_scan_persisted session_id=%s total=%d",
-                _sess().session_id[:16], len(scan_candidates),
+                _sess().session_id[:16],
+                len(scan_candidates),
             )
         except Exception as exc:
             logger.warning("premarket_scan_persist_failed err=%s", exc)
@@ -810,7 +839,8 @@ async def _build_fresh_universe(
     symbols_with_baseline = [s for s in symbols if s in baseline]
     logger.info(
         "universe=%d symbols_with_baseline=%d",
-        len(symbols), len(symbols_with_baseline),
+        len(symbols),
+        len(symbols_with_baseline),
     )
 
     # Persist session + pre-market scan to DB
@@ -835,14 +865,13 @@ async def _session_or_collection_branch(
 
     # Connect IEX stream using BreakoutCallback — replaces the former _on_breakout closure.
     # finalized_at starts None; set_finalized() is called after OR collection is complete.
-    _brk_ctx = BreakoutCallback(
-        session=_sess(), executor=executor, session_close=session_close
-    )
+    _brk_ctx = BreakoutCallback(session=_sess(), executor=executor, session_close=session_close)
     # finalized_at is a property of _brk_ctx — will be set after finalize_candidates()
     stream = None
     _ORBStream: type | None = None
     try:
         from app.brokers.orb_stream import ORBStream as _ORBStreamCls
+
         _ORBStream = _ORBStreamCls
     except ImportError:
         logger.warning("orb_stream unavailable — using REST polling for OR")
@@ -887,7 +916,8 @@ async def _session_or_collection_branch(
         _sectors_total = len(_sess().sector_sma_state)
         logger.info(
             "sector_rotation_state sectors_above_sma=%d/%d",
-            _sectors_above, _sectors_total,
+            _sectors_above,
+            _sectors_total,
         )
     except Exception as exc:
         logger.warning("sector_rotation_fetch_failed err=%s — filter disabled", exc)
@@ -915,9 +945,7 @@ async def _session_or_collection_branch(
                 {"sid": _sess().session_id},
             )
         if _frozen_at_committed is None:
-            logger.warning(
-                "canonical_snap_id: orb_sessions.frozen_at is null — intel disabled"
-            )
+            logger.warning("canonical_snap_id: orb_sessions.frozen_at is null — intel disabled")
             _sess().cand_snap_id = None
             _sess().cand_digest = None
         else:
@@ -936,7 +964,9 @@ async def _session_or_collection_branch(
     # Initial intelligence fetch at freeze time (09:35:30 ET).
     # alt-agi's pipeline hasn't had time to import CANDIDATES + run ranking yet,
     # so this call almost always returns all "unranked" (fail-open).
-    _tiers = await _fetch_intel_tiers_at_freeze(_sess().candidates, _sess().cand_snap_id or "", session=_sess())
+    _tiers = await _fetch_intel_tiers_at_freeze(
+        _sess().candidates, _sess().cand_snap_id or "", session=_sess()
+    )
 
     # Delayed re-fetch: schedule a second tier refresh 4 minutes after freeze.
     # By then alt-agi will have imported the CANDIDATES snapshot and completed
@@ -945,9 +975,7 @@ async def _session_or_collection_branch(
     async def _delayed_tier_refresh(candidates: list[dict[str, Any]], snap_id: str) -> None:
         await asyncio.sleep(240)  # 4 minutes
         if _sess().new_entries_open and snap_id:
-            logger.info(
-                "intel_tier_refresh: re-fetching tiers (pipeline should be done by now)"
-            )
+            logger.info("intel_tier_refresh: re-fetching tiers (pipeline should be done by now)")
             await _fetch_intel_tiers_at_freeze(candidates, snap_id)
 
     if _sess().cand_snap_id:
@@ -969,7 +997,6 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
               Defaults to AlpacaExecutor() when None.
     """
     from app.execution.alpaca import AlpacaExecutor
-
 
     if not _authorized():
         logger.error("ORB_SESSION_NOT_AUTHORIZED")
@@ -1065,13 +1092,15 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
                 return
             universe, symbols_with_baseline, baseline = _result
             finalized_at, stream_task = await _session_or_collection_branch(
-                session_date, executor, session_close,
-                universe, symbols_with_baseline, baseline,
+                session_date,
+                executor,
+                session_close,
+                universe,
+                symbols_with_baseline,
+                baseline,
             )
 
-        trade_task = asyncio.create_task(
-            _listen_trade_updates(executor), name="orb-trade-updates"
-        )
+        trade_task = asyncio.create_task(_listen_trade_updates(executor), name="orb-trade-updates")
         recon_task = asyncio.create_task(
             _periodic_reconciliation(executor, session=_sess()), name="orb-periodic-recon"
         )
@@ -1080,8 +1109,13 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
         )
 
         await _session_eod_phase(
-            executor, session_date, session_close,
-            trade_task, recon_task, poll_task, stream_task,
+            executor,
+            session_date,
+            session_close,
+            trade_task,
+            recon_task,
+            poll_task,
+            stream_task,
             session=_sess(),
         )
 
@@ -1145,13 +1179,15 @@ async def _verify_alpaca_at_startup(probe: Executor) -> bool:
                 return False
             logger.warning(
                 "alpaca_startup_error status=%d attempt=%d — retrying in 10s",
-                exc.response.status_code, _auth_attempt + 1,
+                exc.response.status_code,
+                _auth_attempt + 1,
             )
             await asyncio.sleep(10)
         except Exception as exc:
             logger.warning(
                 "alpaca_startup_error err=%s attempt=%d — retrying in 10s",
-                exc, _auth_attempt + 1,
+                exc,
+                _auth_attempt + 1,
             )
             await asyncio.sleep(10)
     logger.error("alpaca_startup_failed — could not connect after 5 attempts")
@@ -1199,7 +1235,9 @@ async def main() -> None:
                 try:
                     next_open = await probe.get_next_market_open(datetime.now(UTC))
                 except Exception as exc:
-                    logger.warning("next_session_schedule_failed err=%s — using 1-day fallback", exc)
+                    logger.warning(
+                        "next_session_schedule_failed err=%s — using 1-day fallback", exc
+                    )
                     next_open = _et(today + timedelta(days=1), time(8, 0))
                 wakeup = next_open - timedelta(hours=1)
                 wait_secs = max((wakeup - datetime.now(UTC)).total_seconds(), 60)
@@ -1217,7 +1255,9 @@ async def main() -> None:
                 try:
                     next_open = await probe.get_next_market_open(datetime.now(UTC))
                 except Exception as exc:
-                    logger.warning("next_session_schedule_failed err=%s — using 1-day fallback", exc)
+                    logger.warning(
+                        "next_session_schedule_failed err=%s — using 1-day fallback", exc
+                    )
                     next_open = _et(today + timedelta(days=1), time(8, 0))
                 wakeup = next_open - timedelta(hours=1)
                 wait_secs = max((wakeup - datetime.now(UTC)).total_seconds(), 60)

@@ -14,7 +14,7 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from app.services.intelligence_consumer import IntelligenceConsumer
+    pass
 
 
 class ORBPositionState(StrEnum):
@@ -27,22 +27,24 @@ class ORBPositionState(StrEnum):
       Any state → CANCELED | REJECTED (terminal, broker-side)
     """
 
-    RESERVED = "RESERVED"      # allocation held, entry not yet submitted
-    SUBMITTED = "SUBMITTED"    # entry order live at broker, awaiting fill
-    PROTECTED = "PROTECTED"    # entry filled, stop-loss active
+    RESERVED = "RESERVED"  # allocation held, entry not yet submitted
+    SUBMITTED = "SUBMITTED"  # entry order live at broker, awaiting fill
+    PROTECTED = "PROTECTED"  # entry filled, stop-loss active
     RECOVERING = "RECOVERING"  # entry fill confirmed but stop submission failed
-    EXITING = "EXITING"        # exit order submitted (EOD or stop hit)
-    CLOSED = "CLOSED"          # position fully closed, P&L recorded
-    CANCELED = "CANCELED"      # entry never filled, order canceled
-    REJECTED = "REJECTED"      # entry rejected by broker
+    EXITING = "EXITING"  # exit order submitted (EOD or stop hit)
+    CLOSED = "CLOSED"  # position fully closed, P&L recorded
+    CANCELED = "CANCELED"  # entry never filled, order canceled
+    REJECTED = "REJECTED"  # entry rejected by broker
 
 
 # Terminal states — position can never re-enter active monitoring from these
-TERMINAL_STATES: frozenset[ORBPositionState] = frozenset({
-    ORBPositionState.CLOSED,
-    ORBPositionState.CANCELED,
-    ORBPositionState.REJECTED,
-})
+TERMINAL_STATES: frozenset[ORBPositionState] = frozenset(
+    {
+        ORBPositionState.CLOSED,
+        ORBPositionState.CANCELED,
+        ORBPositionState.REJECTED,
+    }
+)
 
 
 @dataclass
@@ -256,10 +258,10 @@ class BreakoutCallback:
     visible inside the callback without rebinding the local variable.
     """
 
-    session: "ORBSessionState"
+    session: ORBSessionState
     executor: Any  # Executor — Any to avoid circular import with execution.base
     session_close: datetime
-    finalized_at_ref: "list[datetime | None]" = field(default_factory=lambda: [None])
+    finalized_at_ref: list[datetime | None] = field(default_factory=lambda: [None])
 
     def is_finalized(self) -> bool:
         """True once OR collection is complete and entries are allowed."""

@@ -58,7 +58,9 @@ async def _post_with_retry(client: httpx.AsyncClient, url: str, **kwargs: Any) -
                 logger.warning(
                     "alpaca_%s url=%s attempt=%d retry_after=%.1fs%s",
                     "rate_limited" if r.status_code == 429 else "service_unavailable",
-                    url, attempt, retry_after,
+                    url,
+                    attempt,
+                    retry_after,
                     " (max retries reached)" if is_last else "",
                 )
                 if not is_last:

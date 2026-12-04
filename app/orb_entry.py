@@ -696,7 +696,9 @@ async def _record_bracket_submission(
     # Pass sess explicitly so _cancel_if_unfilled doesn't call _sess() when it
     # fires asynchronously — _sess() raises AssertionError after _session=None.
     asyncio.create_task(
-        _cancel_if_unfilled(position_id, broker_order_id, sym, executor, ttl=_cancel_ttl, session=sess),
+        _cancel_if_unfilled(
+            position_id, broker_order_id, sym, executor, ttl=_cancel_ttl, session=sess
+        ),
         name=f"cancel-{sym}",
     )
 

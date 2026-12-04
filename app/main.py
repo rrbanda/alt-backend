@@ -9,12 +9,11 @@ WP01 constraints retained:
 
 from __future__ import annotations
 
+import os
 import time
 import uuid
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
-
-import os
 
 import structlog
 from fastapi import FastAPI, Request

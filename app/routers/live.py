@@ -12,7 +12,6 @@ from __future__ import annotations
 import asyncio
 import json
 import secrets
-import time as _time_module
 from datetime import UTC, date, datetime, timedelta
 from typing import Any, AsyncGenerator
 from zoneinfo import ZoneInfo
@@ -39,8 +38,8 @@ import time as _time
 from collections import defaultdict
 
 _rate_buckets: dict[str, list[float]] = defaultdict(list)
-_RATE_WINDOW = 60.0   # seconds
-_RATE_LIMIT_N = 30    # max requests per window per IP
+_RATE_WINDOW = 60.0  # seconds
+_RATE_LIMIT_N = 30  # max requests per window per IP
 
 
 def _check_rate_limit(request: Request) -> None:
@@ -56,6 +55,7 @@ def _check_rate_limit(request: Request) -> None:
             detail={"error": "RATE_LIMITED", "detail": f"Max {_RATE_LIMIT_N} requests per minute"},
         )
     _rate_buckets[client_ip].append(now)
+
 
 _bearer = HTTPBearer(auto_error=False)
 
@@ -117,7 +117,13 @@ async def get_live_account() -> dict[str, Any]:
         r = await c.get(f"{_base()}/v2/account", headers=headers)
     if r.status_code != 200:
         logger.warning("alpaca_error status=%d body=%s", r.status_code, r.text[:200])
-        raise HTTPException(502, {"error": "ALPACA_UPSTREAM_ERROR", "detail": "Alpaca API returned an error. Check server logs."})
+        raise HTTPException(
+            502,
+            {
+                "error": "ALPACA_UPSTREAM_ERROR",
+                "detail": "Alpaca API returned an error. Check server logs.",
+            },
+        )
     a = r.json()
     equity = float(a.get("equity") or 0)
     last_equity = float(a.get("last_equity") or equity)
@@ -151,11 +157,23 @@ async def get_live_positions() -> dict[str, Any]:
         r = await c.get(f"{_base()}/v2/positions", headers=headers)
     if r.status_code != 200:
         logger.warning("alpaca_error status=%d body=%s", r.status_code, r.text[:200])
-        raise HTTPException(502, {"error": "ALPACA_UPSTREAM_ERROR", "detail": "Alpaca API returned an error. Check server logs."})
+        raise HTTPException(
+            502,
+            {
+                "error": "ALPACA_UPSTREAM_ERROR",
+                "detail": "Alpaca API returned an error. Check server logs.",
+            },
+        )
     broker_positions = r.json()
     if not isinstance(broker_positions, list):
         logger.warning("alpaca_positions_unexpected_format body=%s", str(broker_positions)[:200])
-        raise HTTPException(502, {"error": "ALPACA_UPSTREAM_ERROR", "detail": "Alpaca API returned an error. Check server logs."})
+        raise HTTPException(
+            502,
+            {
+                "error": "ALPACA_UPSTREAM_ERROR",
+                "detail": "Alpaca API returned an error. Check server logs.",
+            },
+        )
 
     # Enrich with ORB DB context (stop price, state, session date)
     symbols = [p.get("symbol") for p in broker_positions if p.get("symbol")]
@@ -317,7 +335,10 @@ async def get_worker_status() -> dict[str, Any]:
             # Worker is alive if heartbeat is within the last 90s
             if last_active_at:
                 from datetime import timezone as _tz
-                age_s = (datetime.now(_tz.utc) - last_active_at.replace(tzinfo=_tz.utc)).total_seconds()
+
+                age_s = (
+                    datetime.now(_tz.utc) - last_active_at.replace(tzinfo=_tz.utc)
+                ).total_seconds()
                 worker_alive = age_s < 90
 
         # Open position counts for today
@@ -361,7 +382,7 @@ async def get_worker_status() -> dict[str, Any]:
         "positions_open": positions_open,
         "positions_total": positions_total,
         "market_open": _MARKET_OPEN_ET <= (now_et.hour, now_et.minute) < _MARKET_CLOSE_ET,
-        "worker_alive": worker_alive,            # True only if heartbeat < 90s old
+        "worker_alive": worker_alive,  # True only if heartbeat < 90s old
         "last_active_at": last_active_at.isoformat() if last_active_at else None,
         "next_event": next_event,
         "next_event_in_seconds": secs_to_next,
@@ -373,6 +394,7 @@ async def get_worker_status() -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # GET /api/v1/live/stream — Server-Sent Events push channel
 # ---------------------------------------------------------------------------
+
 
 async def _sse_event(data: dict[str, Any], event: str = "update") -> str:
     """Format a dict as an SSE frame."""
@@ -417,13 +439,17 @@ async def _stream_live_data(
             positions_data: list[dict[str, Any]] = []
             if pos_r.status_code == 200 and isinstance(pos_r.json(), list):
                 for p in pos_r.json():
-                    positions_data.append({
-                        "symbol": p.get("symbol"),
-                        "qty": int(float(p.get("qty") or 0)),
-                        "current_price": round(float(p.get("current_price") or 0), 4),
-                        "unrealized_pnl": round(float(p.get("unrealized_pl") or 0), 2),
-                        "unrealized_pnl_pct": round(float(p.get("unrealized_plpc") or 0) * 100, 3),
-                    })
+                    positions_data.append(
+                        {
+                            "symbol": p.get("symbol"),
+                            "qty": int(float(p.get("qty") or 0)),
+                            "current_price": round(float(p.get("current_price") or 0), 4),
+                            "unrealized_pnl": round(float(p.get("unrealized_pl") or 0), 2),
+                            "unrealized_pnl_pct": round(
+                                float(p.get("unrealized_plpc") or 0) * 100, 3
+                            ),
+                        }
+                    )
 
             payload = {
                 "account": account_data,
@@ -474,7 +500,7 @@ async def live_stream(
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
-            "X-Accel-Buffering": "no",   # disable nginx buffering
+            "X-Accel-Buffering": "no",  # disable nginx buffering
             "Connection": "keep-alive",
         },
     )

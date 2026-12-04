@@ -17,11 +17,11 @@ from app.config import settings
 engine = create_async_engine(
     settings.DATABASE_URL,
     echo=False,
-    pool_pre_ping=True,     # validate connections before use
-    pool_size=10,           # base pool: orb-worker + API + reader concurrent sessions
-    max_overflow=5,         # allow burst to 15 total connections
-    pool_timeout=5,         # raise after 5s if no connection available
-    pool_recycle=1800,      # recycle connections after 30 min to avoid stale conn errors
+    pool_pre_ping=True,  # validate connections before use
+    pool_size=10,  # base pool: orb-worker + API + reader concurrent sessions
+    max_overflow=5,  # allow burst to 15 total connections
+    pool_timeout=5,  # raise after 5s if no connection available
+    pool_recycle=1800,  # recycle connections after 30 min to avoid stale conn errors
 )
 
 async_session_factory: async_sessionmaker[AsyncSession] = async_sessionmaker(

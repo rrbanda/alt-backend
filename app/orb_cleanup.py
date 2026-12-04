@@ -34,9 +34,16 @@ async def _cancel_residual_order(
         await asyncio.sleep(1)  # give broker a moment after the closing fill settles
         cancelled = await executor.cancel_order(broker_order_id)
         if cancelled:
-            logger.info("residual_%s_cancelled symbol=%s broker_id=%s", label, sym, broker_order_id[:8])
+            logger.info(
+                "residual_%s_cancelled symbol=%s broker_id=%s", label, sym, broker_order_id[:8]
+            )
         else:
-            logger.debug("residual_%s_already_terminal symbol=%s broker_id=%s", label, sym, broker_order_id[:8])
+            logger.debug(
+                "residual_%s_already_terminal symbol=%s broker_id=%s",
+                label,
+                sym,
+                broker_order_id[:8],
+            )
     except Exception as exc:
         logger.debug("residual_%s_cancel_failed symbol=%s err=%s", label, sym, exc)
 
@@ -120,11 +127,15 @@ async def _close_prior_session_residuals(executor: Executor, today: date) -> Non
                 if st and st.status not in ("canceled", "expired", "rejected", "filled"):
                     cancelled = await executor.cancel_order(st.broker_order_id)
                     if cancelled:
-                        logger.info("residual_cancel_%s symbol=%s", cmd["command_type"].lower(), sym)
+                        logger.info(
+                            "residual_cancel_%s symbol=%s", cmd["command_type"].lower(), sym
+                        )
                     else:
                         logger.warning(
                             "residual_cancel_returned_false %s symbol=%s broker_id=%s",
-                            cmd["command_type"].lower(), sym, st.broker_order_id[:8],
+                            cmd["command_type"].lower(),
+                            sym,
+                            st.broker_order_id[:8],
                         )
             except Exception as exc:
                 logger.debug(

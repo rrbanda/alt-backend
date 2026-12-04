@@ -4,6 +4,7 @@ Imported by orb_worker.py. All metrics use the 'orb_' prefix so they're
 easy to filter in Prometheus/Grafana. Gracefully no-ops when
 prometheus_client is not installed.
 """
+
 from __future__ import annotations
 
 try:
@@ -60,7 +61,7 @@ except ImportError:
     # can call .inc()/.set()/.observe() without conditional checks everywhere.
 
     class _Noop:
-        def labels(self, **_: object) -> "_Noop":
+        def labels(self, **_: object) -> _Noop:
             return self
 
         def inc(self, *_: object, **__: object) -> None: ...

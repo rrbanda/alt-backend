@@ -79,14 +79,17 @@ async def fetch_sector_sma_state(
         if len(sym_bars) < sma_days + 1:
             result[sym] = True  # insufficient data → allow (fail-open)
             continue
-        recent = sym_bars[-sma_days - 1:]  # last N+1 bars
+        recent = sym_bars[-sma_days - 1 :]  # last N+1 bars
         closes = [float(getattr(b, "close", 0)) for b in recent]
         sma = sum(closes[:-1]) / sma_days  # SMA of the N bars before today
         latest_close = closes[-1]
         result[sym] = latest_close >= sma
         logger.debug(
             "sector_sma sym=%s close=%.2f sma=%.2f above_sma=%s",
-            sym, latest_close, sma, result[sym],
+            sym,
+            latest_close,
+            sma,
+            result[sym],
         )
 
     return result
@@ -116,7 +119,9 @@ def is_sector_allowed(
     if not allowed:
         logger.info(
             "sector_rotation_blocked symbol=%s sector=%s etf=%s — below 5-day SMA",
-            candidate.get("symbol"), sector, etf,
+            candidate.get("symbol"),
+            sector,
+            etf,
         )
     return allowed
 
