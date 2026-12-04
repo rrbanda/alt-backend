@@ -2762,6 +2762,803 @@ async def _fetch_intel_tiers_at_freeze(candidates: list[dict], cand_snap_id: str
         return {}
 
 
+async def _session_restore_branch(
+    session_date: date,
+    executor: Executor,
+    session_close: datetime,
+    existing_sid: str,
+) -> tuple[datetime, "asyncio.Task | None"]:
+    """Restore a frozen session from DB (F9 restart path). Returns (finalized_at, stream_task)."""
+    stream_task: asyncio.Task | None = None
+    finalized_at: datetime = datetime.now(UTC)
+    logger.info(
+        "session_restored session_id=%s — skipping OR collection", existing_sid[:16]
+    )
+    _session.session_id = existing_sid
+    # Restore candidates from DB
+    async with _sessions() as db:
+        rows = (
+            (
+                await db.execute(
+                    text("""SELECT o.symbol, o.asset_id, o.or_open, o.or_high, o.or_low,
+                           o.or_close, o.or_volume, o.rvol, o.rvol_rank,
+                           o.is_bullish, o.atr14, o.entry_limit, o.stop_reference,
+                           COALESCE(u.source, 'scan') AS universe_source
+                    FROM   orb_opening_ranges o
+                    LEFT JOIN orb_universe u
+                           ON u.session_id = o.session_id AND u.symbol = o.symbol
+                    WHERE  o.session_id=:sid
+                    ORDER  BY o.rvol_rank"""),
+                    {"sid": existing_sid},
+                )
+            )
+            .mappings()
+            .all()
+        )
+        for r in rows:
+            cand = {
+                k: (
+                    Decimal(str(v))
+                    if k
+                    in (
+                        "or_open",
+                        "or_high",
+                        "or_low",
+                        "or_close",
+                        "rvol",
+                        "atr14",
+                        "entry_limit",
+                        "stop_reference",
+                    )
+                    and v is not None
+                    else v
+                )
+                for k, v in r.items()
+                if k != "universe_source"
+            }
+            # Restore is_etf_floor from universe source so market orders
+            # still fire correctly after a session restart.
+            cand["is_etf_floor"] = r.get("universe_source") == "etf_floor"
+            _session.candidates.append(cand)
+        # Restore session entries
+        pos_rows = (
+            (
+                await db.execute(
+                    text("""SELECT symbol, broker_order_id, state, planned_quantity,
+                           planned_entry_price, planned_stop_price,
+                           planned_risk_usd, actual_quantity, stop_order_id, id
+                    FROM   orb_positions
+                    WHERE  session_id=:sid"""),
+                    {"sid": existing_sid},
+                )
+            )
+            .mappings()
+            .all()
+        )
+        for p in pos_rows:
+            if p["state"] not in ("CANDIDATE",):
+                _session.session_entries.add(p["symbol"])
+            if p["state"] not in ("CLOSED", "CANCELED", "REJECTED"):
+                _session.active_positions[p["id"]] = ORBPosition(
+                    position_id=p["id"],
+                    symbol=p["symbol"],
+                    state=ORBPositionState(p["state"]),
+                    broker_order_id=p["broker_order_id"] or "",
+                    stop_order_id=p["stop_order_id"] or "",
+                    actual_quantity=int(p["actual_quantity"] or 0),
+                    session_id=existing_sid,
+                )
+        # Restore session stats from DB — inside the same session so db is not closed.
+        stat_rows = (
+            (
+                await db.execute(
+                    text("""SELECT state, realized_pnl_usd FROM orb_positions
+                    WHERE session_id=:sid AND state NOT IN ('CANDIDATE')"""),
+                    {"sid": existing_sid},
+                )
+            )
+            .mappings()
+            .all()
+        )
+        for sr in stat_rows:
+            _session.session_stats["attempted"] += 1
+            if sr["state"] in ("PROTECTED", "EXITING", "CLOSED"):
+                _session.session_stats["filled"] += 1
+            if sr["state"] == "CLOSED" and sr.get("realized_pnl_usd") is not None:
+                pnl = Decimal(str(sr["realized_pnl_usd"]))
+                _session.session_stats["gross_pnl"] += pnl
+                if pnl < 0:
+                    _session.session_stats["stopped"] += 1
+                elif pnl > 0:
+                    _session.session_stats["target_hit"] += 1
+
+    logger.info(
+        "session_restored candidates=%d active_positions=%d session_entries=%d",
+        len(_session.candidates),
+        len(_session.active_positions),
+        len(_session.session_entries),
+    )
+    # Recompute vwap_or for each restored candidate (not stored in orb_opening_ranges).
+    # vwap_or is used for analytics/logging only — no entry gate depends on it.
+    for _c in _session.candidates:
+        if all(_c.get(_k) for _k in ("or_high", "or_low", "or_close")):
+            try:
+                _c["vwap_or"] = alt_orb.compute_vwap_or(
+                    _c["or_high"], _c["or_low"], _c["or_close"]
+                )
+            except Exception as exc:
+                logger.debug("vwap_or_calc_failed symbol=%s err=%s", _c.get("symbol"), exc)
+
+    # Recompute snap_id from the restored session's committed frozen_at
+    if _session.candidates and existing_sid:
+        async with _sessions() as _snap_db:
+            _frozen_at_committed = await _snap_db.scalar(
+                text("SELECT frozen_at FROM orb_sessions WHERE id=:sid"),
+                {"sid": existing_sid},
+            )
+        if _frozen_at_committed:
+            _session.cand_snap_id = candidate_snap_id(
+                existing_sid, _frozen_at_committed, alt_orb.config()["digest"]
+            )
+            _session.cand_digest = candidate_content_digest(
+                _session.candidates, existing_sid, alt_orb.config()["digest"]
+            )
+            # Re-fetch intelligence tiers using the restored snapshot
+            await _fetch_intel_tiers_at_freeze(_session.candidates, _session.cand_snap_id)
+
+    # F6-restart: define _on_breakout at session scope (available in both branches)
+    finalized_at = datetime.now(UTC)
+
+    async def _on_breakout(event) -> None:  # type: ignore[misc]
+        if not _session.new_entries_open or finalized_at is None:
+            return
+        # No time-of-day blackout applied. Zarattini et al. (2024) finds no
+        # statistically significant dead zone in the 09:35–15:30 entry window.
+        cand = next((c for c in _session.candidates if c["symbol"] == event.symbol), None)
+        if not cand:
+            return
+        if _session.intel_consumer and _session.intel_consumer.gate_active:
+            tier = _session.intel_tier.get(event.symbol, "unranked")
+            if tier == "doubtful":
+                logger.info(
+                    "intel_gate_blocked sym=%s tier=doubtful — skipping (restart)",
+                    event.symbol,
+                )
+                return
+        # Candle-close confirmation: buffer 60s before submitting entry
+        sym = cand["symbol"]
+        if sym not in _session.pending_confirmations and sym not in _session.session_entries:
+            _session.pending_confirmations[sym] = asyncio.create_task(
+                _confirm_and_enter(
+                    sym=sym,
+                    session_id=_session.session_id,
+                    candidate=cand,
+                    trigger_price=event.trigger_price,
+                    trigger_time=event.trigger_time,
+                    executor=executor,
+                    session_close=session_close,
+                    finalized_at=finalized_at,
+                ),
+                name=f"confirm-{sym}",
+            )
+            logger.info("confirmation_pending symbol=%s — waiting 60s", sym)
+
+    # Recreate IEX stream from persisted candidate list
+    stream = None
+    stream_task = None
+    restored_symbols = [c["symbol"] for c in _session.candidates if c.get("symbol")][:30]
+    if restored_symbols:
+        try:
+            from app.brokers.orb_stream import ORBStream
+            from app.brokers.orb_stream import OROpeningRange as _OR
+
+            stream = ORBStream(
+                symbols=restored_symbols,
+                api_key=settings.ALPACA_KEY_ID,
+                api_secret=settings.ALPACA_SECRET_KEY,
+                on_breakout=_on_breakout,
+            )
+            # Seed finalized OR data so crossing detector is armed
+            for c in _session.candidates:
+                if c.get("or_high"):
+                    snap = _OR(
+                        symbol=c["symbol"],
+                        or_open=c["or_open"],
+                        or_high=c["or_high"],
+                        or_low=c["or_low"],
+                        or_close=c["or_close"],
+                        or_volume=int(c.get("or_volume", 0) or 0),
+                        observed_at=datetime.now(UTC),
+                        is_bullish=bool(c.get("is_bullish")),
+                        trade_count=0,
+                    )
+                    stream.finalize_opening_range(c["symbol"], snap)
+            stream_task = asyncio.create_task(stream.run(), name="orb-iex-stream")
+            logger.info("restart_stream_recreated symbols=%d", len(restored_symbols))
+        except Exception as exc:
+            logger.warning("restart_stream_failed err=%s — no live breakout detection", exc)
+
+    # Reconcile broker state before resuming (ensures stops are placed)
+    await _reconcile_broker_state(executor, existing_sid)
+    return finalized_at, stream_task
+
+
+async def _build_fresh_universe(
+    session_date: date,
+    executor: Executor,
+) -> "tuple[list, list, list] | None":
+    """Build the ORB universe from pre-market scan or ADV fallback.
+
+    Returns (universe, symbols_with_baseline, baseline) or None if empty.
+    Also persists session and pre-market scan to DB.
+    """
+    # PRE-MARKET: try catalyst-first universe from alt-agi pre-market scan;
+    # fall back to ADV top-30 when scan is unavailable or returns nothing.
+    scan_candidates = await _fetch_premarket_scan_symbols(session_date.isoformat())
+    if scan_candidates:
+        logger.info(
+            "universe_strategy: using premarket scan (%d candidates)", len(scan_candidates)
+        )
+        universe = await build_universe_from_premarket_scan(
+            scan_candidates, session_date, executor, feed=_session.resolved_feed
+        )
+        if not universe:
+            logger.warning("premarket_scan_universe_empty — falling back to ADV")
+            universe = await build_universe(session_date, executor, feed=_session.resolved_feed)
+    else:
+        logger.info("universe_strategy: no premarket scan available — using ADV top-30")
+        universe = await build_universe(session_date, executor, feed=_session.resolved_feed)
+
+    # ETF floor: SPY and QQQ are added as permanent candidates every session.
+    # These ETFs have valid ORB setups on 100% of trading days (19-year backtest
+    # on QQQ: 61% win rate, +0.26R/trade after costs — ORB Setups research 2026).
+    # They only enter the frozen candidate set on days where individual stock
+    # candidates don't fill all 20 slots — the rank-based sort in finalize_candidates
+    # places high-RVOL individual stocks above them. tv_rvol=1.0 sets them at the
+    # minimum qualifying threshold so they always make it through.
+    etf_syms_in_universe = {u["symbol"] for u in universe}
+    etf_floor_added = []
+    for etf_sym in ("QQQ", "SPY"):
+        if etf_sym not in etf_syms_in_universe:
+            etf_floor_added.append(etf_sym)
+
+    if etf_floor_added:
+        try:
+            end_dt = session_date.isoformat()
+            start_dt = (session_date - timedelta(days=30)).isoformat()
+            etf_bars = await executor.get_bars(
+                etf_floor_added,
+                start_dt,
+                end_dt,
+                timeframe="1Day",
+                feed=_session.resolved_feed,
+                limit=100,
+            )
+        except Exception as exc:
+            logger.warning("etf_floor_bar_fetch_failed err=%s — using defaults", exc)
+            etf_bars = {}
+
+        # Defined once outside the loop — reused for both SPY and QQQ
+        class _EtfBar:
+            __slots__ = ("high", "low", "close", "volume")
+
+            def __init__(self, b: dict) -> None:
+                self.high = Decimal(str(b["h"]))
+                self.low = Decimal(str(b["l"]))
+                self.close = Decimal(str(b["c"]))
+                self.volume = int(b["v"])
+
+        for etf_sym in etf_floor_added:
+            bars = etf_bars.get(etf_sym, [])
+            atr_val = Decimal("7") if etf_sym == "SPY" else Decimal("8")
+            prior_close = Decimal("550") if etf_sym == "SPY" else Decimal("480")
+            adv_shares = Decimal("80000000") if etf_sym == "SPY" else Decimal("50000000")
+            if len(bars) >= 15:
+                try:
+                    bar_objs = [_EtfBar(b) for b in bars]
+                    prior_close = bar_objs[-1].close
+                    atr_val = alt_orb.atr14(bar_objs)
+                    lookback = bar_objs[-20:]
+                    adv_shares = Decimal(sum(b.volume for b in lookback)) / Decimal(
+                        len(lookback)
+                    )
+                except Exception as exc:
+                    logger.debug("atr_adv_calc_failed err=%s — using defaults", exc)
+            universe.append(
+                {
+                    "symbol": etf_sym,
+                    "asset_id": etf_sym,
+                    "atr14": atr_val,
+                    "adv20": adv_shares * prior_close,
+                    "adv_shares": adv_shares,
+                    "prior_close": prior_close,
+                    "gap_pct": Decimal("0"),
+                    # tv_rvol=1.0 sets ETFs at the minimum qualifying threshold.
+                    # Rank-based sort places higher-RVOL individual stocks above them;
+                    # ETFs only appear in frozen candidates when slots remain.
+                    "tv_rvol": Decimal("1.0"),
+                    "from_scan": False,
+                    "is_etf_floor": True,
+                }
+            )
+        logger.info("etf_floor_added symbols=%s", etf_floor_added)
+
+    if not universe:
+        logger.warning("EMPTY_UNIVERSE session=%s", session_date)
+        return
+
+    symbols = [u["symbol"] for u in universe]
+    baseline = await fetch_or_baseline(symbols, session_date, executor, feed=_session.resolved_feed)
+    # symbols_with_baseline: used for WebSocket stream tracking and stream finalization.
+    # TV RVOL candidates without IEX baseline are still included in OR collection
+    # via the REST batch fetch (which covers the full universe, not just baseline symbols).
+    # They are excluded from WebSocket tracking only — their OR data comes from REST batch.
+    symbols_with_baseline = [s for s in symbols if s in baseline]
+    # All universe symbols are eligible for OR data collection via REST batch.
+    # Symbols without 14-day IEX baseline use TV RVOL as their qualifying signal.
+    symbols_for_or = symbols
+    logger.info(
+        "universe=%d symbols_with_baseline=%d symbols_for_or=%d",
+        len(symbols),
+        len(symbols_with_baseline),
+        len(symbols_for_or),
+    )
+
+    # Persist session to DB
+    async with _sessions.begin() as db:
+        _session.session_id = await persist_session(db, session_date, universe, _session.resolved_feed)
+
+    # Persist pre-market scan candidates (Gap 1 — dashboard data).
+    # Stored immediately after session creation so the UI can show the
+    # full 8 AM starting universe before any ATR/ADV/RVOL filtering.
+    if scan_candidates and _session.session_id:
+        try:
+            scan_id = hashlib.sha256(f"premarket-scan:{_session.session_id}".encode()).hexdigest()[
+                :32
+            ]
+            async with _sessions.begin() as db:
+                await db.execute(
+                    text("""
+                        INSERT INTO orb_premarket_scans
+                            (id, session_id, source, scanned_at, total_returned, candidates)
+                        VALUES (:id, :sid, 'tradingview', now(), :total, :cands)
+                        ON CONFLICT (id) DO NOTHING
+                    """),
+                    {
+                        "id": scan_id,
+                        "sid": _session.session_id,
+                        "total": len(scan_candidates),
+                        "cands": json.dumps(scan_candidates),
+                    },
+                )
+            logger.info(
+                "premarket_scan_persisted session_id=%s total=%d",
+                _session.session_id[:16],
+                len(scan_candidates),
+            )
+        except Exception as exc:
+            logger.warning("premarket_scan_persist_failed err=%s", exc)
+
+    return universe, symbols_with_baseline, baseline
+
+
+async def _session_or_collection_branch(
+    session_date: date,
+    executor: Executor,
+    session_close: datetime,
+    universe: list,
+    symbols_with_baseline: list,
+    baseline: dict,
+) -> "tuple[datetime, asyncio.Task | None]":
+    """Collect OR, finalize candidates, fetch intel. Returns (finalized_at, stream_task)."""
+    stream_task: asyncio.Task | None = None
+    finalized_at: datetime = datetime.now(UTC)
+    # Determine OR window times
+    or_start = _et(session_date, time(9, 30))
+    finalize_target = _et(session_date, time(9, 35, 30))
+
+    # Connect IEX stream
+    stream = None
+    try:
+        from app.brokers.orb_stream import ORBStream  # noqa: F401
+    except ImportError:
+        logger.warning("orb_stream unavailable — using REST polling for OR")
+        ORBStream = None
+
+    finalized_at: datetime | None = None
+
+    async def _on_breakout(event) -> None:
+        if not _session.new_entries_open or finalized_at is None:
+            return
+        # No time-of-day blackout applied. Zarattini et al. (2024) finds no
+        # statistically significant dead zone in the 09:35–15:30 entry window.
+        cand = next((c for c in _session.candidates if c["symbol"] == event.symbol), None)
+        if not cand:
+            return
+        # Intelligence gate: in active_paper mode, skip doubtful candidates entirely.
+        # In shadow/disabled, all candidates proceed (tier is recorded for research).
+        if _session.intel_consumer and _session.intel_consumer.gate_active:
+            tier = _session.intel_tier.get(event.symbol, "unranked")
+            if tier == "doubtful":
+                logger.info(
+                    "intel_gate_blocked sym=%s tier=doubtful — skipping", event.symbol
+                )
+                return
+
+        # Sector rotation filter: skip individual stock entries when their sector
+        # ETF is below its 5-day SMA — macro headwind suppresses breakout win rate.
+        # ETF floor candidates (SPY/QQQ) are exempt from this check.
+        if not is_sector_allowed(cand, _session.sector_sma_state):
+            return  # logged inside is_sector_allowed()
+
+        # Candle-close confirmation: buffer 60s before submitting entry
+        sym = cand["symbol"]
+        if sym not in _session.pending_confirmations and sym not in _session.session_entries:
+            _session.pending_confirmations[sym] = asyncio.create_task(
+                _confirm_and_enter(
+                    sym=sym,
+                    session_id=_session.session_id,
+                    candidate=cand,
+                    trigger_price=event.trigger_price,
+                    trigger_time=event.trigger_time,
+                    executor=executor,
+                    session_close=session_close,
+                    finalized_at=finalized_at,
+                ),
+                name=f"confirm-{sym}",
+            )
+            logger.info("confirmation_pending symbol=%s — waiting 60s", sym)
+
+    if ORBStream:
+        stream = ORBStream(
+            symbols=symbols[:30],
+            api_key=settings.ALPACA_KEY_ID,
+            api_secret=settings.ALPACA_SECRET_KEY,
+            on_breakout=_on_breakout,
+        )
+        stream_task = asyncio.create_task(stream.run(), name="orb-iex-stream")
+
+    # Wait for OR window to open (09:30 ET)
+    await _wait_until(or_start)
+    logger.info("or_window_open")
+
+    # Wait until finalize target (09:35:30 ET)
+    await _wait_until(finalize_target)
+    logger.info("or_window_closed — finalizing")
+
+    # ── REST batch OR fetch — covers symbols outside the 30-symbol WebSocket cap ──
+    # Fetches the first 5-min bar via REST for ALL universe symbols at 09:35.
+    # Supplements WebSocket OR data; never removes data already collected.
+    # Critical when PREMARKET_SCAN universe has 100-200 symbols.
+    # Uses _et() helper for DST-correct ET→UTC conversion (not hardcoded offset).
+    try:
+        _or_start_str = _et(session_date, time(9, 30)).isoformat()
+        _or_end_str = _et(session_date, time(9, 35)).isoformat()
+        _all_syms = [u["symbol"] for u in universe]
+        logger.info(
+            "or_rest_batch: fetching first 5-min bar for %d symbols", len(_all_syms)
+        )
+        _batch_sz = 100
+        for _i in range(0, len(_all_syms), _batch_sz):
+            _batch = _all_syms[_i : _i + _batch_sz]
+            try:
+                _bars = await executor.get_bars(
+                    _batch,
+                    _or_start_str,
+                    _or_end_str,
+                    timeframe="1Min",
+                    feed=_session.resolved_feed,
+                    limit=10,
+                )
+                for _sym, _sym_bars in _bars.items():
+                    if not _sym_bars:
+                        continue
+                    _opens = [Decimal(str(b["o"])) for b in _sym_bars]
+                    _highs = [Decimal(str(b["h"])) for b in _sym_bars]
+                    _lows = [Decimal(str(b["l"])) for b in _sym_bars]
+                    _closes = [Decimal(str(b["c"])) for b in _sym_bars]
+                    _vols = [int(b["v"]) for b in _sym_bars]
+                    _session.or_data[_sym] = {
+                        "or_open": _opens[0],
+                        "or_high": max(_highs),
+                        "or_low": min(_lows),
+                        "or_close": _closes[-1],
+                        "or_volume": sum(_vols),
+                        "is_bullish": _closes[-1] > _opens[0],
+                    }
+            except Exception as _exc:
+                logger.warning("or_rest_batch: failed batch_start=%d err=%s", _i, _exc)
+            await asyncio.sleep(0.1)
+        logger.info(
+            "or_rest_batch: got OR data for %d/%d symbols",
+            sum(1 for s in _all_syms if s in _session.or_data),
+            len(_all_syms),
+        )
+    except Exception as _exc:
+        logger.warning(
+            "or_rest_batch: overall error err=%s — using WebSocket OR data only", _exc
+        )
+
+    # ── F1: correct finalization sequence ──────────────────────────
+    # Step 1: finalize_opening_range() first (moves _accum → _finalized)
+    #         For symbols missing from stream, attempt REST recovery
+    if stream:
+        from app.brokers.orb_stream import fetch_rest_opening_range
+
+        for sym in symbols_with_baseline:
+            rest_snap = None
+            if sym not in stream._accum:
+                try:
+                    rest_snap = await fetch_rest_opening_range(
+                        sym,
+                        session_date,
+                        settings.ALPACA_KEY_ID,
+                        settings.ALPACA_SECRET_KEY,
+                        feed=_session.resolved_feed,
+                    )
+                except Exception as exc:
+                    logger.debug("rest_or_recovery_failed sym=%s err=%s", sym, exc)
+            stream.finalize_opening_range(sym, rest_snap)
+
+        # Step 2: NOW read finalized data
+        for sym in symbols_with_baseline:
+            snap = stream.get_opening_range(sym)
+            if snap:
+                _session.or_data[sym] = {
+                    "or_open": snap.or_open,
+                    "or_high": snap.or_high,
+                    "or_low": snap.or_low,
+                    "or_close": snap.or_close,
+                    "or_volume": snap.or_volume,
+                    "is_bullish": snap.is_bullish,
+                }
+    else:
+        # REST-only fallback
+        from app.brokers.orb_stream import fetch_rest_opening_range
+
+        for sym in symbols_with_baseline:
+            try:
+                snap = await fetch_rest_opening_range(
+                    sym,
+                    session_date,
+                    settings.ALPACA_KEY_ID,
+                    settings.ALPACA_SECRET_KEY,
+                    feed=_session.resolved_feed,
+                )
+                if snap:
+                    _session.or_data[sym] = {
+                        "or_open": snap.or_open,
+                        "or_high": snap.or_high,
+                        "or_low": snap.or_low,
+                        "or_close": snap.or_close,
+                        "or_volume": snap.or_volume,
+                        "is_bullish": snap.is_bullish,
+                    }
+            except Exception as exc:
+                logger.debug("rest_or_failed sym=%s err=%s", sym, exc)
+    # ── F1 end ──────────────────────────────────────────────────────
+
+    # Step 3: compute and persist candidates  (F2: no db.commit inside)
+    async with _sessions.begin() as db:
+        _session.candidates = await finalize_candidates(
+            db,
+            _session.session_id,
+            _session.or_data,
+            baseline,
+            universe,
+        )
+    finalized_at = datetime.now(UTC)
+    # (do NOT call stream.finalize_opening_range again — already done above)
+
+    logger.info(
+        "or_collection_complete candidates=%d session=%s finalized_at=%s",
+        len(_session.candidates),
+        _session.session_id[:8] if _session.session_id else "none",
+        finalized_at.isoformat(),
+    )
+    logger.info("candidates_finalized count=%d", len(_session.candidates))
+    orb_candidates.set(len(_session.candidates))
+
+    # Fetch sector rotation filter state — once per session at OR close.
+    # Non-blocking: failure returns {} which means filter passes for all sectors.
+    try:
+        _session.sector_sma_state = await fetch_sector_sma_state(executor, session_date)
+        _sectors_above = sum(1 for v in _session.sector_sma_state.values() if v)
+        _sectors_total = len(_session.sector_sma_state)
+        logger.info(
+            "sector_rotation_state sectors_above_sma=%d/%d",
+            _sectors_above, _sectors_total,
+        )
+    except Exception as exc:
+        logger.warning("sector_rotation_fetch_failed err=%s — filter disabled", exc)
+        _session.sector_sma_state = {}
+
+    # Build canonical candidate snapshot identity from committed DB data
+    if _session.candidates and _session.session_id:
+        async with _sessions() as _snap_db:
+            _frozen_at_committed = await _snap_db.scalar(
+                text("SELECT frozen_at FROM orb_sessions WHERE id=:sid"),
+                {"sid": _session.session_id},
+            )
+        if _frozen_at_committed is None:
+            logger.warning(
+                "canonical_snap_id: orb_sessions.frozen_at is null — intel disabled"
+            )
+            _session.cand_snap_id = None
+            _session.cand_digest = None
+        else:
+            _session.cand_snap_id = candidate_snap_id(
+                _session.session_id, _frozen_at_committed, alt_orb.config()["digest"]
+            )
+            _session.cand_digest = candidate_content_digest(
+                _session.candidates, _session.session_id, alt_orb.config()["digest"]
+            )
+            logger.info(
+                "canonical_snap_id=%s digest=%s", _session.cand_snap_id[:12], _session.cand_digest[:12]
+            )
+
+    # Initial intelligence fetch at freeze time (09:35:30 ET).
+    # alt-agi's pipeline hasn't had time to import CANDIDATES + run ranking yet,
+    # so this call almost always returns all "unranked" (fail-open).
+    _tiers = await _fetch_intel_tiers_at_freeze(_session.candidates, _session.cand_snap_id or "")
+
+    # Delayed re-fetch: schedule a second tier refresh 4 minutes after freeze.
+    # By then alt-agi will have imported the CANDIDATES snapshot and completed
+    # the opportunity-ranking pipeline (~2-3 min total). The re-fetch updates
+    # _session.intel_tier so the intelligence gate is active for the rest of the session.
+    async def _delayed_tier_refresh(candidates, snap_id):
+        await asyncio.sleep(240)  # 4 minutes
+        if _session.new_entries_open and snap_id:
+            logger.info(
+                "intel_tier_refresh: re-fetching tiers (pipeline should be done by now)"
+            )
+            await _fetch_intel_tiers_at_freeze(candidates, snap_id)
+
+    if _session.cand_snap_id:
+        asyncio.create_task(
+            _delayed_tier_refresh(list(_session.candidates), _session.cand_snap_id),
+            name="intel-tier-refresh",
+        )
+
+    return finalized_at, stream_task
+
+
+async def _session_eod_phase(
+    executor: Executor,
+    session_date: date,
+    session_close: datetime,
+    trade_task: "asyncio.Task[None]",
+    recon_task: "asyncio.Task[None]",
+    poll_task: "asyncio.Task[None]",
+    stream_task: "asyncio.Task[None] | None",
+) -> None:
+    """Intraday rescan, entry window, EOD liquidation, task teardown."""
+    entry_cutoff = session_close - timedelta(minutes=30)
+    eod_liq_start = session_close - timedelta(minutes=15)
+
+    # Intraday rescan at 10:30 AM ET — refresh intelligence tiers for late breakouts.
+    # Zarattini (2024) finds ORB candidates emerge throughout the first 90 minutes.
+    # Candidates with updated catalyst scores are re-ranked at 10:30 AM.
+    intraday_rescan_time = _et(session_date, time(10, 30))
+    if datetime.now(UTC) < intraday_rescan_time:
+        await _wait_until(intraday_rescan_time)
+        if _session.new_entries_open and _session.intel_consumer:
+            try:
+                tiers = await _fetch_intel_tiers_at_freeze(
+                    _session.candidates, _session.cand_snap_id or ""
+                )
+                if tiers:
+                    _session.intel_tier = tiers
+                    _approved = sum(1 for t in tiers.values() if t == "approved")
+                    logger.info(
+                        "intraday_rescan_complete approved=%d doubtful=%d",
+                        _approved,
+                        sum(1 for t in tiers.values() if t == "doubtful"),
+                    )
+            except Exception as exc:
+                logger.warning("intraday_rescan_failed err=%s — using prior tiers", exc)
+
+    # Monitor until entry cutoff
+    await _wait_until(entry_cutoff)
+    _session.new_entries_open = False
+    logger.info("entry_window_closed — no new entries")
+
+    # EOD liquidation
+    await _wait_until(eod_liq_start)
+    await eod_liquidation(_session.session_id, executor)
+
+    # Wait for session close + 5 min reconciliation
+    await _wait_until(session_close + timedelta(minutes=5))
+
+    # Final reconcile
+    try:
+        strategy_syms = {
+            pos["symbol"]
+            for pos in _session.active_positions.values()
+            if not pos.is_terminal()
+        }
+        if strategy_syms:
+            all_positions = await executor.get_all_positions()
+            for p in all_positions:
+                if p.get("symbol") in strategy_syms:
+                    logger.error(
+                        "RESIDUAL_POSITION_AFTER_CLOSE symbol=%s qty=%s",
+                        p["symbol"],
+                        p.get("qty"),
+                    )
+    except Exception as exc:
+        logger.warning("post_session_reconcile_error err=%s", exc)
+
+    # Cancel background tasks
+    for t in (trade_task, recon_task, poll_task):
+        t.cancel()
+        try:
+            await t
+        except asyncio.CancelledError:
+            pass
+    if stream_task is not None and not stream_task.done():
+        stream_task.cancel()
+        try:
+            await stream_task
+        except asyncio.CancelledError:
+            pass
+    # Cancel intelligence refresh
+    if _session.intel_refresh_task and not _session.intel_refresh_task.done():
+        _session.intel_refresh_task.cancel()
+        try:
+            await _session.intel_refresh_task
+        except asyncio.CancelledError:
+            pass
+
+
+
+async def _session_post_cleanup(session_date: date) -> None:
+    """Cancel pending confirmation tasks and persist session stats to DB."""
+    # Cancel any dangling candle-close confirmation tasks
+    for _sym, _task in list(_session.pending_confirmations.items()):
+        _task.cancel()
+    _session.pending_confirmations.clear()
+
+    logger.info(
+        "orb_session_summary date=%s entries_attempted=%d",
+        session_date,
+        _session.session_stats.get("attempted", 0),
+    )
+
+    # Persist session stats to DB (Gap 3 — dashboard data).
+    # Writes the in-memory _session.session_stats dict to orb_sessions.session_stats
+    # so the UI can query session-level performance without parsing logs.
+    if _session.session_id and _session.session_stats:
+        try:
+            async with _sessions.begin() as db:
+                await db.execute(
+                    text("""
+                        UPDATE orb_sessions
+                        SET session_stats = :stats
+                        WHERE id = :sid
+                    """),
+                    {
+                        "sid": _session.session_id,
+                        "stats": json.dumps(
+                            {
+                                k: str(v)
+                                if hasattr(v, "__class__") and v.__class__.__name__ == "Decimal"
+                                else v
+                                for k, v in _session.session_stats.items()
+                            }
+                        ),
+                    },
+                )
+            logger.info(
+                "session_stats_persisted session_id=%s stats=%s", _session.session_id[:16], _session.session_stats
+            )
+        except Exception as exc:
+            logger.warning("session_stats_persist_failed err=%s", exc)
+
+    logger.info("orb_session_complete date=%s", session_date)
+
+
+
 async def run_session(  # noqa: C901 (complexity OK for orchestrator)
     session_date: date,
     executor: Executor | None = None,
@@ -2856,766 +3653,37 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
                           AND frozen_at IS NOT NULL"""),
                 {"d": session_date, "s": settings.gate_scope, "v": version},
             )
+
         if existing_sid:
-            logger.info(
-                "session_restored session_id=%s — skipping OR collection", existing_sid[:16]
+            finalized_at, stream_task = await _session_restore_branch(
+                session_date, executor, session_close, existing_sid
             )
-            _session.session_id = existing_sid
-            # Restore candidates from DB
-            async with _sessions() as db:
-                rows = (
-                    (
-                        await db.execute(
-                            text("""SELECT o.symbol, o.asset_id, o.or_open, o.or_high, o.or_low,
-                                   o.or_close, o.or_volume, o.rvol, o.rvol_rank,
-                                   o.is_bullish, o.atr14, o.entry_limit, o.stop_reference,
-                                   COALESCE(u.source, 'scan') AS universe_source
-                            FROM   orb_opening_ranges o
-                            LEFT JOIN orb_universe u
-                                   ON u.session_id = o.session_id AND u.symbol = o.symbol
-                            WHERE  o.session_id=:sid
-                            ORDER  BY o.rvol_rank"""),
-                            {"sid": existing_sid},
-                        )
-                    )
-                    .mappings()
-                    .all()
-                )
-                for r in rows:
-                    cand = {
-                        k: (
-                            Decimal(str(v))
-                            if k
-                            in (
-                                "or_open",
-                                "or_high",
-                                "or_low",
-                                "or_close",
-                                "rvol",
-                                "atr14",
-                                "entry_limit",
-                                "stop_reference",
-                            )
-                            and v is not None
-                            else v
-                        )
-                        for k, v in r.items()
-                        if k != "universe_source"
-                    }
-                    # Restore is_etf_floor from universe source so market orders
-                    # still fire correctly after a session restart.
-                    cand["is_etf_floor"] = r.get("universe_source") == "etf_floor"
-                    _session.candidates.append(cand)
-                # Restore session entries
-                pos_rows = (
-                    (
-                        await db.execute(
-                            text("""SELECT symbol, broker_order_id, state, planned_quantity,
-                                   planned_entry_price, planned_stop_price,
-                                   planned_risk_usd, actual_quantity, stop_order_id, id
-                            FROM   orb_positions
-                            WHERE  session_id=:sid"""),
-                            {"sid": existing_sid},
-                        )
-                    )
-                    .mappings()
-                    .all()
-                )
-                for p in pos_rows:
-                    if p["state"] not in ("CANDIDATE",):
-                        _session.session_entries.add(p["symbol"])
-                    if p["state"] not in ("CLOSED", "CANCELED", "REJECTED"):
-                        _session.active_positions[p["id"]] = ORBPosition(
-                            position_id=p["id"],
-                            symbol=p["symbol"],
-                            state=ORBPositionState(p["state"]),
-                            broker_order_id=p["broker_order_id"] or "",
-                            stop_order_id=p["stop_order_id"] or "",
-                            actual_quantity=int(p["actual_quantity"] or 0),
-                            session_id=existing_sid,
-                        )
-                # Restore session stats from DB — inside the same session so db is not closed.
-                stat_rows = (
-                    (
-                        await db.execute(
-                            text("""SELECT state, realized_pnl_usd FROM orb_positions
-                            WHERE session_id=:sid AND state NOT IN ('CANDIDATE')"""),
-                            {"sid": existing_sid},
-                        )
-                    )
-                    .mappings()
-                    .all()
-                )
-                for sr in stat_rows:
-                    _session.session_stats["attempted"] += 1
-                    if sr["state"] in ("PROTECTED", "EXITING", "CLOSED"):
-                        _session.session_stats["filled"] += 1
-                    if sr["state"] == "CLOSED" and sr.get("realized_pnl_usd") is not None:
-                        pnl = Decimal(str(sr["realized_pnl_usd"]))
-                        _session.session_stats["gross_pnl"] += pnl
-                        if pnl < 0:
-                            _session.session_stats["stopped"] += 1
-                        elif pnl > 0:
-                            _session.session_stats["target_hit"] += 1
-
-            logger.info(
-                "session_restored candidates=%d active_positions=%d session_entries=%d",
-                len(_session.candidates),
-                len(_session.active_positions),
-                len(_session.session_entries),
-            )
-            # Recompute vwap_or for each restored candidate (not stored in orb_opening_ranges).
-            # vwap_or is used for analytics/logging only — no entry gate depends on it.
-            for _c in _session.candidates:
-                if all(_c.get(_k) for _k in ("or_high", "or_low", "or_close")):
-                    try:
-                        _c["vwap_or"] = alt_orb.compute_vwap_or(
-                            _c["or_high"], _c["or_low"], _c["or_close"]
-                        )
-                    except Exception as exc:
-                        logger.debug("vwap_or_calc_failed symbol=%s err=%s", _c.get("symbol"), exc)
-
-            # Recompute snap_id from the restored session's committed frozen_at
-            if _session.candidates and existing_sid:
-                async with _sessions() as _snap_db:
-                    _frozen_at_committed = await _snap_db.scalar(
-                        text("SELECT frozen_at FROM orb_sessions WHERE id=:sid"),
-                        {"sid": existing_sid},
-                    )
-                if _frozen_at_committed:
-                    _session.cand_snap_id = candidate_snap_id(
-                        existing_sid, _frozen_at_committed, alt_orb.config()["digest"]
-                    )
-                    _session.cand_digest = candidate_content_digest(
-                        _session.candidates, existing_sid, alt_orb.config()["digest"]
-                    )
-                    # Re-fetch intelligence tiers using the restored snapshot
-                    await _fetch_intel_tiers_at_freeze(_session.candidates, _session.cand_snap_id)
-
-            # F6-restart: define _on_breakout at session scope (available in both branches)
-            finalized_at = datetime.now(UTC)
-
-            async def _on_breakout(event) -> None:  # type: ignore[misc]
-                if not _session.new_entries_open or finalized_at is None:
-                    return
-                # No time-of-day blackout applied. Zarattini et al. (2024) finds no
-                # statistically significant dead zone in the 09:35–15:30 entry window.
-                cand = next((c for c in _session.candidates if c["symbol"] == event.symbol), None)
-                if not cand:
-                    return
-                if _session.intel_consumer and _session.intel_consumer.gate_active:
-                    tier = _session.intel_tier.get(event.symbol, "unranked")
-                    if tier == "doubtful":
-                        logger.info(
-                            "intel_gate_blocked sym=%s tier=doubtful — skipping (restart)",
-                            event.symbol,
-                        )
-                        return
-                # Candle-close confirmation: buffer 60s before submitting entry
-                sym = cand["symbol"]
-                if sym not in _session.pending_confirmations and sym not in _session.session_entries:
-                    _session.pending_confirmations[sym] = asyncio.create_task(
-                        _confirm_and_enter(
-                            sym=sym,
-                            session_id=_session.session_id,
-                            candidate=cand,
-                            trigger_price=event.trigger_price,
-                            trigger_time=event.trigger_time,
-                            executor=executor,
-                            session_close=session_close,
-                            finalized_at=finalized_at,
-                        ),
-                        name=f"confirm-{sym}",
-                    )
-                    logger.info("confirmation_pending symbol=%s — waiting 60s", sym)
-
-            # Recreate IEX stream from persisted candidate list
-            stream = None
-            stream_task = None
-            restored_symbols = [c["symbol"] for c in _session.candidates if c.get("symbol")][:30]
-            if restored_symbols:
-                try:
-                    from app.brokers.orb_stream import ORBStream
-                    from app.brokers.orb_stream import OROpeningRange as _OR
-
-                    stream = ORBStream(
-                        symbols=restored_symbols,
-                        api_key=settings.ALPACA_KEY_ID,
-                        api_secret=settings.ALPACA_SECRET_KEY,
-                        on_breakout=_on_breakout,
-                    )
-                    # Seed finalized OR data so crossing detector is armed
-                    for c in _session.candidates:
-                        if c.get("or_high"):
-                            snap = _OR(
-                                symbol=c["symbol"],
-                                or_open=c["or_open"],
-                                or_high=c["or_high"],
-                                or_low=c["or_low"],
-                                or_close=c["or_close"],
-                                or_volume=int(c.get("or_volume", 0) or 0),
-                                observed_at=datetime.now(UTC),
-                                is_bullish=bool(c.get("is_bullish")),
-                                trade_count=0,
-                            )
-                            stream.finalize_opening_range(c["symbol"], snap)
-                    stream_task = asyncio.create_task(stream.run(), name="orb-iex-stream")
-                    logger.info("restart_stream_recreated symbols=%d", len(restored_symbols))
-                except Exception as exc:
-                    logger.warning("restart_stream_failed err=%s — no live breakout detection", exc)
-
-            # Reconcile broker state before resuming (ensures stops are placed)
-            await _reconcile_broker_state(executor, existing_sid)
         else:
-            # PRE-MARKET: try catalyst-first universe from alt-agi pre-market scan;
-            # fall back to ADV top-30 when scan is unavailable or returns nothing.
-            scan_candidates = await _fetch_premarket_scan_symbols(session_date.isoformat())
-            if scan_candidates:
-                logger.info(
-                    "universe_strategy: using premarket scan (%d candidates)", len(scan_candidates)
-                )
-                universe = await build_universe_from_premarket_scan(
-                    scan_candidates, session_date, executor, feed=_session.resolved_feed
-                )
-                if not universe:
-                    logger.warning("premarket_scan_universe_empty — falling back to ADV")
-                    universe = await build_universe(session_date, executor, feed=_session.resolved_feed)
-            else:
-                logger.info("universe_strategy: no premarket scan available — using ADV top-30")
-                universe = await build_universe(session_date, executor, feed=_session.resolved_feed)
-
-            # ETF floor: SPY and QQQ are added as permanent candidates every session.
-            # These ETFs have valid ORB setups on 100% of trading days (19-year backtest
-            # on QQQ: 61% win rate, +0.26R/trade after costs — ORB Setups research 2026).
-            # They only enter the frozen candidate set on days where individual stock
-            # candidates don't fill all 20 slots — the rank-based sort in finalize_candidates
-            # places high-RVOL individual stocks above them. tv_rvol=1.0 sets them at the
-            # minimum qualifying threshold so they always make it through.
-            etf_syms_in_universe = {u["symbol"] for u in universe}
-            etf_floor_added = []
-            for etf_sym in ("QQQ", "SPY"):
-                if etf_sym not in etf_syms_in_universe:
-                    etf_floor_added.append(etf_sym)
-
-            if etf_floor_added:
-                try:
-                    end_dt = session_date.isoformat()
-                    start_dt = (session_date - timedelta(days=30)).isoformat()
-                    etf_bars = await executor.get_bars(
-                        etf_floor_added,
-                        start_dt,
-                        end_dt,
-                        timeframe="1Day",
-                        feed=_session.resolved_feed,
-                        limit=100,
-                    )
-                except Exception as exc:
-                    logger.warning("etf_floor_bar_fetch_failed err=%s — using defaults", exc)
-                    etf_bars = {}
-
-                # Defined once outside the loop — reused for both SPY and QQQ
-                class _EtfBar:
-                    __slots__ = ("high", "low", "close", "volume")
-
-                    def __init__(self, b: dict) -> None:
-                        self.high = Decimal(str(b["h"]))
-                        self.low = Decimal(str(b["l"]))
-                        self.close = Decimal(str(b["c"]))
-                        self.volume = int(b["v"])
-
-                for etf_sym in etf_floor_added:
-                    bars = etf_bars.get(etf_sym, [])
-                    atr_val = Decimal("7") if etf_sym == "SPY" else Decimal("8")
-                    prior_close = Decimal("550") if etf_sym == "SPY" else Decimal("480")
-                    adv_shares = Decimal("80000000") if etf_sym == "SPY" else Decimal("50000000")
-                    if len(bars) >= 15:
-                        try:
-                            bar_objs = [_EtfBar(b) for b in bars]
-                            prior_close = bar_objs[-1].close
-                            atr_val = alt_orb.atr14(bar_objs)
-                            lookback = bar_objs[-20:]
-                            adv_shares = Decimal(sum(b.volume for b in lookback)) / Decimal(
-                                len(lookback)
-                            )
-                        except Exception as exc:
-                            logger.debug("atr_adv_calc_failed err=%s — using defaults", exc)
-                    universe.append(
-                        {
-                            "symbol": etf_sym,
-                            "asset_id": etf_sym,
-                            "atr14": atr_val,
-                            "adv20": adv_shares * prior_close,
-                            "adv_shares": adv_shares,
-                            "prior_close": prior_close,
-                            "gap_pct": Decimal("0"),
-                            # tv_rvol=1.0 sets ETFs at the minimum qualifying threshold.
-                            # Rank-based sort places higher-RVOL individual stocks above them;
-                            # ETFs only appear in frozen candidates when slots remain.
-                            "tv_rvol": Decimal("1.0"),
-                            "from_scan": False,
-                            "is_etf_floor": True,
-                        }
-                    )
-                logger.info("etf_floor_added symbols=%s", etf_floor_added)
-
-            if not universe:
-                logger.warning("EMPTY_UNIVERSE session=%s", session_date)
+            _result = await _build_fresh_universe(session_date, executor)
+            if _result is None:
                 return
-
-            symbols = [u["symbol"] for u in universe]
-            baseline = await fetch_or_baseline(symbols, session_date, executor, feed=_session.resolved_feed)
-            # symbols_with_baseline: used for WebSocket stream tracking and stream finalization.
-            # TV RVOL candidates without IEX baseline are still included in OR collection
-            # via the REST batch fetch (which covers the full universe, not just baseline symbols).
-            # They are excluded from WebSocket tracking only — their OR data comes from REST batch.
-            symbols_with_baseline = [s for s in symbols if s in baseline]
-            # All universe symbols are eligible for OR data collection via REST batch.
-            # Symbols without 14-day IEX baseline use TV RVOL as their qualifying signal.
-            symbols_for_or = symbols
-            logger.info(
-                "universe=%d symbols_with_baseline=%d symbols_for_or=%d",
-                len(symbols),
-                len(symbols_with_baseline),
-                len(symbols_for_or),
+            universe, symbols_with_baseline, baseline = _result
+            finalized_at, stream_task = await _session_or_collection_branch(
+                session_date, executor, session_close,
+                universe, symbols_with_baseline, baseline,
             )
 
-            # Persist session to DB
-            async with _sessions.begin() as db:
-                _session.session_id = await persist_session(db, session_date, universe, _session.resolved_feed)
-
-            # Persist pre-market scan candidates (Gap 1 — dashboard data).
-            # Stored immediately after session creation so the UI can show the
-            # full 8 AM starting universe before any ATR/ADV/RVOL filtering.
-            if scan_candidates and _session.session_id:
-                try:
-                    scan_id = hashlib.sha256(f"premarket-scan:{_session.session_id}".encode()).hexdigest()[
-                        :32
-                    ]
-                    async with _sessions.begin() as db:
-                        await db.execute(
-                            text("""
-                                INSERT INTO orb_premarket_scans
-                                    (id, session_id, source, scanned_at, total_returned, candidates)
-                                VALUES (:id, :sid, 'tradingview', now(), :total, :cands)
-                                ON CONFLICT (id) DO NOTHING
-                            """),
-                            {
-                                "id": scan_id,
-                                "sid": _session.session_id,
-                                "total": len(scan_candidates),
-                                "cands": json.dumps(scan_candidates),
-                            },
-                        )
-                    logger.info(
-                        "premarket_scan_persisted session_id=%s total=%d",
-                        _session.session_id[:16],
-                        len(scan_candidates),
-                    )
-                except Exception as exc:
-                    logger.warning("premarket_scan_persist_failed err=%s", exc)
-
-            # Determine OR window times
-            or_start = _et(session_date, time(9, 30))
-            finalize_target = _et(session_date, time(9, 35, 30))
-
-            # Connect IEX stream
-            stream = None
-            try:
-                from app.brokers.orb_stream import ORBStream  # noqa: F401
-            except ImportError:
-                logger.warning("orb_stream unavailable — using REST polling for OR")
-                ORBStream = None
-
-            finalized_at: datetime | None = None
-
-            async def _on_breakout(event) -> None:
-                if not _session.new_entries_open or finalized_at is None:
-                    return
-                # No time-of-day blackout applied. Zarattini et al. (2024) finds no
-                # statistically significant dead zone in the 09:35–15:30 entry window.
-                cand = next((c for c in _session.candidates if c["symbol"] == event.symbol), None)
-                if not cand:
-                    return
-                # Intelligence gate: in active_paper mode, skip doubtful candidates entirely.
-                # In shadow/disabled, all candidates proceed (tier is recorded for research).
-                if _session.intel_consumer and _session.intel_consumer.gate_active:
-                    tier = _session.intel_tier.get(event.symbol, "unranked")
-                    if tier == "doubtful":
-                        logger.info(
-                            "intel_gate_blocked sym=%s tier=doubtful — skipping", event.symbol
-                        )
-                        return
-
-                # Sector rotation filter: skip individual stock entries when their sector
-                # ETF is below its 5-day SMA — macro headwind suppresses breakout win rate.
-                # ETF floor candidates (SPY/QQQ) are exempt from this check.
-                if not is_sector_allowed(cand, _session.sector_sma_state):
-                    return  # logged inside is_sector_allowed()
-
-                # Candle-close confirmation: buffer 60s before submitting entry
-                sym = cand["symbol"]
-                if sym not in _session.pending_confirmations and sym not in _session.session_entries:
-                    _session.pending_confirmations[sym] = asyncio.create_task(
-                        _confirm_and_enter(
-                            sym=sym,
-                            session_id=_session.session_id,
-                            candidate=cand,
-                            trigger_price=event.trigger_price,
-                            trigger_time=event.trigger_time,
-                            executor=executor,
-                            session_close=session_close,
-                            finalized_at=finalized_at,
-                        ),
-                        name=f"confirm-{sym}",
-                    )
-                    logger.info("confirmation_pending symbol=%s — waiting 60s", sym)
-
-            if ORBStream:
-                stream = ORBStream(
-                    symbols=symbols[:30],
-                    api_key=settings.ALPACA_KEY_ID,
-                    api_secret=settings.ALPACA_SECRET_KEY,
-                    on_breakout=_on_breakout,
-                )
-                stream_task = asyncio.create_task(stream.run(), name="orb-iex-stream")
-
-            # Wait for OR window to open (09:30 ET)
-            await _wait_until(or_start)
-            logger.info("or_window_open")
-
-            # Wait until finalize target (09:35:30 ET)
-            await _wait_until(finalize_target)
-            logger.info("or_window_closed — finalizing")
-
-            # ── REST batch OR fetch — covers symbols outside the 30-symbol WebSocket cap ──
-            # Fetches the first 5-min bar via REST for ALL universe symbols at 09:35.
-            # Supplements WebSocket OR data; never removes data already collected.
-            # Critical when PREMARKET_SCAN universe has 100-200 symbols.
-            # Uses _et() helper for DST-correct ET→UTC conversion (not hardcoded offset).
-            try:
-                _or_start_str = _et(session_date, time(9, 30)).isoformat()
-                _or_end_str = _et(session_date, time(9, 35)).isoformat()
-                _all_syms = [u["symbol"] for u in universe]
-                logger.info(
-                    "or_rest_batch: fetching first 5-min bar for %d symbols", len(_all_syms)
-                )
-                _batch_sz = 100
-                for _i in range(0, len(_all_syms), _batch_sz):
-                    _batch = _all_syms[_i : _i + _batch_sz]
-                    try:
-                        _bars = await executor.get_bars(
-                            _batch,
-                            _or_start_str,
-                            _or_end_str,
-                            timeframe="1Min",
-                            feed=_session.resolved_feed,
-                            limit=10,
-                        )
-                        for _sym, _sym_bars in _bars.items():
-                            if not _sym_bars:
-                                continue
-                            _opens = [Decimal(str(b["o"])) for b in _sym_bars]
-                            _highs = [Decimal(str(b["h"])) for b in _sym_bars]
-                            _lows = [Decimal(str(b["l"])) for b in _sym_bars]
-                            _closes = [Decimal(str(b["c"])) for b in _sym_bars]
-                            _vols = [int(b["v"]) for b in _sym_bars]
-                            _session.or_data[_sym] = {
-                                "or_open": _opens[0],
-                                "or_high": max(_highs),
-                                "or_low": min(_lows),
-                                "or_close": _closes[-1],
-                                "or_volume": sum(_vols),
-                                "is_bullish": _closes[-1] > _opens[0],
-                            }
-                    except Exception as _exc:
-                        logger.warning("or_rest_batch: failed batch_start=%d err=%s", _i, _exc)
-                    await asyncio.sleep(0.1)
-                logger.info(
-                    "or_rest_batch: got OR data for %d/%d symbols",
-                    sum(1 for s in _all_syms if s in _session.or_data),
-                    len(_all_syms),
-                )
-            except Exception as _exc:
-                logger.warning(
-                    "or_rest_batch: overall error err=%s — using WebSocket OR data only", _exc
-                )
-
-            # ── F1: correct finalization sequence ──────────────────────────
-            # Step 1: finalize_opening_range() first (moves _accum → _finalized)
-            #         For symbols missing from stream, attempt REST recovery
-            if stream:
-                from app.brokers.orb_stream import fetch_rest_opening_range
-
-                for sym in symbols_with_baseline:
-                    rest_snap = None
-                    if sym not in stream._accum:
-                        try:
-                            rest_snap = await fetch_rest_opening_range(
-                                sym,
-                                session_date,
-                                settings.ALPACA_KEY_ID,
-                                settings.ALPACA_SECRET_KEY,
-                                feed=_session.resolved_feed,
-                            )
-                        except Exception as exc:
-                            logger.debug("rest_or_recovery_failed sym=%s err=%s", sym, exc)
-                    stream.finalize_opening_range(sym, rest_snap)
-
-                # Step 2: NOW read finalized data
-                for sym in symbols_with_baseline:
-                    snap = stream.get_opening_range(sym)
-                    if snap:
-                        _session.or_data[sym] = {
-                            "or_open": snap.or_open,
-                            "or_high": snap.or_high,
-                            "or_low": snap.or_low,
-                            "or_close": snap.or_close,
-                            "or_volume": snap.or_volume,
-                            "is_bullish": snap.is_bullish,
-                        }
-            else:
-                # REST-only fallback
-                from app.brokers.orb_stream import fetch_rest_opening_range
-
-                for sym in symbols_with_baseline:
-                    try:
-                        snap = await fetch_rest_opening_range(
-                            sym,
-                            session_date,
-                            settings.ALPACA_KEY_ID,
-                            settings.ALPACA_SECRET_KEY,
-                            feed=_session.resolved_feed,
-                        )
-                        if snap:
-                            _session.or_data[sym] = {
-                                "or_open": snap.or_open,
-                                "or_high": snap.or_high,
-                                "or_low": snap.or_low,
-                                "or_close": snap.or_close,
-                                "or_volume": snap.or_volume,
-                                "is_bullish": snap.is_bullish,
-                            }
-                    except Exception as exc:
-                        logger.debug("rest_or_failed sym=%s err=%s", sym, exc)
-            # ── F1 end ──────────────────────────────────────────────────────
-
-            # Step 3: compute and persist candidates  (F2: no db.commit inside)
-            async with _sessions.begin() as db:
-                _session.candidates = await finalize_candidates(
-                    db,
-                    _session.session_id,
-                    _session.or_data,
-                    baseline,
-                    universe,
-                )
-            finalized_at = datetime.now(UTC)
-            # (do NOT call stream.finalize_opening_range again — already done above)
-
-            logger.info(
-                "or_collection_complete candidates=%d session=%s finalized_at=%s",
-                len(_session.candidates),
-                _session.session_id[:8] if _session.session_id else "none",
-                finalized_at.isoformat(),
-            )
-            logger.info("candidates_finalized count=%d", len(_session.candidates))
-            orb_candidates.set(len(_session.candidates))
-
-            # Fetch sector rotation filter state — once per session at OR close.
-            # Non-blocking: failure returns {} which means filter passes for all sectors.
-            try:
-                _session.sector_sma_state = await fetch_sector_sma_state(executor, session_date)
-                _sectors_above = sum(1 for v in _session.sector_sma_state.values() if v)
-                _sectors_total = len(_session.sector_sma_state)
-                logger.info(
-                    "sector_rotation_state sectors_above_sma=%d/%d",
-                    _sectors_above, _sectors_total,
-                )
-            except Exception as exc:
-                logger.warning("sector_rotation_fetch_failed err=%s — filter disabled", exc)
-                _session.sector_sma_state = {}
-
-            # Build canonical candidate snapshot identity from committed DB data
-            if _session.candidates and _session.session_id:
-                async with _sessions() as _snap_db:
-                    _frozen_at_committed = await _snap_db.scalar(
-                        text("SELECT frozen_at FROM orb_sessions WHERE id=:sid"),
-                        {"sid": _session.session_id},
-                    )
-                if _frozen_at_committed is None:
-                    logger.warning(
-                        "canonical_snap_id: orb_sessions.frozen_at is null — intel disabled"
-                    )
-                    _session.cand_snap_id = None
-                    _session.cand_digest = None
-                else:
-                    _session.cand_snap_id = candidate_snap_id(
-                        _session.session_id, _frozen_at_committed, alt_orb.config()["digest"]
-                    )
-                    _session.cand_digest = candidate_content_digest(
-                        _session.candidates, _session.session_id, alt_orb.config()["digest"]
-                    )
-                    logger.info(
-                        "canonical_snap_id=%s digest=%s", _session.cand_snap_id[:12], _session.cand_digest[:12]
-                    )
-
-            # Initial intelligence fetch at freeze time (09:35:30 ET).
-            # alt-agi's pipeline hasn't had time to import CANDIDATES + run ranking yet,
-            # so this call almost always returns all "unranked" (fail-open).
-            _tiers = await _fetch_intel_tiers_at_freeze(_session.candidates, _session.cand_snap_id or "")
-
-            # Delayed re-fetch: schedule a second tier refresh 4 minutes after freeze.
-            # By then alt-agi will have imported the CANDIDATES snapshot and completed
-            # the opportunity-ranking pipeline (~2-3 min total). The re-fetch updates
-            # _session.intel_tier so the intelligence gate is active for the rest of the session.
-            async def _delayed_tier_refresh(candidates, snap_id):
-                await asyncio.sleep(240)  # 4 minutes
-                if _session.new_entries_open and snap_id:
-                    logger.info(
-                        "intel_tier_refresh: re-fetching tiers (pipeline should be done by now)"
-                    )
-                    await _fetch_intel_tiers_at_freeze(candidates, snap_id)
-
-            if _session.cand_snap_id:
-                asyncio.create_task(
-                    _delayed_tier_refresh(list(_session.candidates), _session.cand_snap_id),
-                    name="intel-tier-refresh",
-                )
-
-        # Start trade-update listener, periodic REST reconciliation, and poll fallback.
-        # poll_task bridges the gap during WebSocket reconnects — catches fills that arrive
-        # while _listen_trade_updates is reconnecting (1-30s window per disconnect).
         trade_task = asyncio.create_task(
-            _listen_trade_updates(executor),
-            name="orb-trade-updates",
+            _listen_trade_updates(executor), name="orb-trade-updates"
         )
         recon_task = asyncio.create_task(
-            _periodic_reconciliation(executor),
-            name="orb-periodic-recon",
+            _periodic_reconciliation(executor), name="orb-periodic-recon"
         )
         poll_task = asyncio.create_task(
-            _poll_orders_fallback(executor),
-            name="orb-poll-fallback",
+            _poll_orders_fallback(executor), name="orb-poll-fallback"
         )
 
-        entry_cutoff = session_close - timedelta(minutes=30)
-        eod_liq_start = session_close - timedelta(minutes=15)
+        await _session_eod_phase(
+            executor, session_date, session_close,
+            trade_task, recon_task, poll_task, stream_task,
+        )
 
-        # Intraday rescan at 10:30 AM ET — refresh intelligence tiers for late breakouts.
-        # Zarattini (2024) finds ORB candidates emerge throughout the first 90 minutes.
-        # Candidates with updated catalyst scores are re-ranked at 10:30 AM.
-        intraday_rescan_time = _et(session_date, time(10, 30))
-        if datetime.now(UTC) < intraday_rescan_time:
-            await _wait_until(intraday_rescan_time)
-            if _session.new_entries_open and _session.intel_consumer:
-                try:
-                    tiers = await _fetch_intel_tiers_at_freeze(
-                        _session.candidates, _session.cand_snap_id or ""
-                    )
-                    if tiers:
-                        _session.intel_tier = tiers
-                        _approved = sum(1 for t in tiers.values() if t == "approved")
-                        logger.info(
-                            "intraday_rescan_complete approved=%d doubtful=%d",
-                            _approved,
-                            sum(1 for t in tiers.values() if t == "doubtful"),
-                        )
-                except Exception as exc:
-                    logger.warning("intraday_rescan_failed err=%s — using prior tiers", exc)
-
-        # Monitor until entry cutoff
-        await _wait_until(entry_cutoff)
-        _session.new_entries_open = False
-        logger.info("entry_window_closed — no new entries")
-
-        # EOD liquidation
-        await _wait_until(eod_liq_start)
-        await eod_liquidation(_session.session_id, executor)
-
-        # Wait for session close + 5 min reconciliation
-        await _wait_until(session_close + timedelta(minutes=5))
-
-        # Final reconcile
-        try:
-            strategy_syms = {
-                pos["symbol"]
-                for pos in _session.active_positions.values()
-                if not pos.is_terminal()
-            }
-            if strategy_syms:
-                all_positions = await executor.get_all_positions()
-                for p in all_positions:
-                    if p.get("symbol") in strategy_syms:
-                        logger.error(
-                            "RESIDUAL_POSITION_AFTER_CLOSE symbol=%s qty=%s",
-                            p["symbol"],
-                            p.get("qty"),
-                        )
-        except Exception as exc:
-            logger.warning("post_session_reconcile_error err=%s", exc)
-
-        # Cancel background tasks
-        for t in (trade_task, recon_task, poll_task):
-            t.cancel()
-            try:
-                await t
-            except asyncio.CancelledError:
-                pass
-        if stream_task is not None and not stream_task.done():
-            stream_task.cancel()
-            try:
-                await stream_task
-            except asyncio.CancelledError:
-                pass
-        # Cancel intelligence refresh
-        if _session.intel_refresh_task and not _session.intel_refresh_task.done():
-            _session.intel_refresh_task.cancel()
-            try:
-                await _session.intel_refresh_task
-            except asyncio.CancelledError:
-                pass
-
-    # Cancel any dangling candle-close confirmation tasks
-    for _sym, _task in list(_session.pending_confirmations.items()):
-        _task.cancel()
-    _session.pending_confirmations.clear()
-
-    logger.info(
-        "orb_session_summary date=%s entries_attempted=%d",
-        session_date,
-        _session.session_stats.get("attempted", 0),
-    )
-
-    # Persist session stats to DB (Gap 3 — dashboard data).
-    # Writes the in-memory _session.session_stats dict to orb_sessions.session_stats
-    # so the UI can query session-level performance without parsing logs.
-    if _session.session_id and _session.session_stats:
-        try:
-            async with _sessions.begin() as db:
-                await db.execute(
-                    text("""
-                        UPDATE orb_sessions
-                        SET session_stats = :stats
-                        WHERE id = :sid
-                    """),
-                    {
-                        "sid": _session.session_id,
-                        "stats": json.dumps(
-                            {
-                                k: str(v)
-                                if hasattr(v, "__class__") and v.__class__.__name__ == "Decimal"
-                                else v
-                                for k, v in _session.session_stats.items()
-                            }
-                        ),
-                    },
-                )
-            logger.info(
-                "session_stats_persisted session_id=%s stats=%s", _session.session_id[:16], _session.session_stats
-            )
-        except Exception as exc:
-            logger.warning("session_stats_persist_failed err=%s", exc)
-
-    logger.info("orb_session_complete date=%s", session_date)
+    await _session_post_cleanup(session_date)
 
 
 # ---------------------------------------------------------------------------
