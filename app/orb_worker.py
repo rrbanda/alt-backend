@@ -35,6 +35,7 @@ from typing import Any
 import httpx
 
 from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.database import async_session_factory as _sessions
@@ -232,7 +233,7 @@ async def build_universe_from_premarket_scan(
 
     end_dt = session_date.isoformat()
     start_dt = (session_date - timedelta(days=60)).isoformat()
-    bar_data: dict[str, list[dict[str, Any]]] = {}
+    bar_data: dict[str, Any] = {}  # {symbol: [Bar, ...]} — values are broker Bar objects
 
     batch_size = 100
     for i in range(0, len(symbols), batch_size):
@@ -268,7 +269,7 @@ async def build_universe_from_premarket_scan(
         class _ScanBar:
             __slots__ = ("high", "low", "close", "volume")
 
-            def __init__(self, b: dict[str, Any]) -> None:
+            def __init__(self, b: Any) -> None:
                 self.high = Decimal(str(b["h"]))
                 self.low = Decimal(str(b["l"]))
                 self.close = Decimal(str(b["c"]))
@@ -376,7 +377,7 @@ def _session_id_from(session_date: date, scope: str, version: str, config_digest
 
 
 async def persist_session(
-    db,
+    db: AsyncSession,
     session_date: date,
     universe: list[dict[str, Any]],
     feed: str,
@@ -487,7 +488,7 @@ def _compute_ranked_candidates(
             effective_rv = max(iex_rv or Decimal("0"), tv_rv)
             rvol_source = "tv" if tv_rv >= (iex_rv or Decimal("0")) else "iex"
         else:
-            effective_rv = iex_rv
+            effective_rv = iex_rv or Decimal("0")
             rvol_source = "iex"
 
         if effective_rv is None or effective_rv < threshold:
@@ -544,12 +545,13 @@ def _compute_ranked_candidates(
     top20 = candidates_raw[:20]
     for i, c in enumerate(top20):
         c["rvol_rank"] = i + 1
+    return top20
 
 
 
 
 async def finalize_candidates(
-    db,
+    db: AsyncSession,
     session_id: str,
     or_snapshots: dict[str, dict[str, Any]],
     baseline: dict[str, list[int]],
@@ -613,12 +615,14 @@ async def finalize_candidates(
 
 
 async def _query_live_exposure(
-    db,
+    db: AsyncSession,
     session_id: str,
     symbol: str,
 ) -> tuple[Decimal, Decimal, Decimal]:
     """Return (open_risk_usd, gross_used_usd, symbol_used_usd) from authoritative DB state.
+
     F8: replaces process-local _sess().active_positions scan that fails after restart.
+    Returns all Decimal values; 0 when no matching rows exist.
     """
     rows = (
         (
@@ -638,14 +642,18 @@ async def _query_live_exposure(
 
     with localcontext() as ctx:
         ctx.prec = 60
-        open_risk = sum(Decimal(str(r["planned_risk_usd"])) for r in rows)
+        open_risk = sum((Decimal(str(r["planned_risk_usd"])) for r in rows), Decimal("0"))
         gross_used = sum(
-            Decimal(str(r["planned_entry_price"])) * r["planned_quantity"] for r in rows
+            (Decimal(str(r["planned_entry_price"])) * int(r["planned_quantity"]) for r in rows),
+            Decimal("0"),
         )
         sym_used = sum(
-            Decimal(str(r["planned_entry_price"])) * r["planned_quantity"]
-            for r in rows
-            if r["symbol"] == symbol
+            (
+                Decimal(str(r["planned_entry_price"])) * int(r["planned_quantity"])
+                for r in rows
+                if r["symbol"] == symbol
+            ),
+            Decimal("0"),
         )
     return open_risk, gross_used, sym_used
 
@@ -836,14 +844,18 @@ async def _confirm_and_enter(
     # check would reject many legitimate catalyst stocks that are up 1.4% while SPY is +1.5%.
     # The 0.5% tolerance prevents this: only reject if the stock is clearly underperforming SPY.
     _RS_TOLERANCE = Decimal("0.005")  # 0.5% slack
-    if _sess().spy_prior_close and _sess().spy_prior_close > 0:
+    _spy_prior_close = _sess().spy_prior_close
+    if _spy_prior_close is not None and _spy_prior_close > 0:
         try:
             spy_qt = await executor.get_latest_quote("SPY", _sess().resolved_feed)
             spy_ask = Decimal(str(spy_qt.get("ap", 0) or 0))
             stock_prior = candidate.get("prior_close")
             if spy_ask > 0 and stock_prior and Decimal(str(stock_prior)) > 0:
                 stock_move = (latest_price - Decimal(str(stock_prior))) / Decimal(str(stock_prior))
-                spy_move = (spy_ask - _sess().spy_prior_close) / _sess().spy_prior_close
+                _spy_prior = _sess().spy_prior_close or Decimal("0")
+                if _spy_prior <= 0:
+                    return  # no SPY baseline — skip RS check
+                spy_move = (spy_ask - _spy_prior) / _spy_prior
                 if stock_move < spy_move - _RS_TOLERANCE:
                     logger.info(
                         "confirmation_rejected symbol=%s reason=RELATIVE_WEAKNESS "
@@ -2767,7 +2779,7 @@ async def _reconcile_broker_state(executor: Executor, session_id: str) -> None:
 # ---------------------------------------------------------------------------
 
 
-async def _fetch_intel_tiers_at_freeze(candidates: list[dict[str, Any]], cand_snap_id: str) -> dict[str, str]:
+async def _fetch_intel_tiers_at_freeze(candidates: list[dict[str, Any]], cand_snap_id: str) -> dict[str, Any]:
     """Fetch intelligence ranking at candidate freeze time and return tier map.
 
     This is the ONLY point where intelligence is fetched per session.
@@ -2786,12 +2798,18 @@ async def _fetch_intel_tiers_at_freeze(candidates: list[dict[str, Any]], cand_sn
         return {}
 
     try:
-        ranking = await getattr(_sess().intel_consumer, "fetch_candidate_ranking", None)(
+        _fetch_fn = getattr(_sess().intel_consumer, "fetch_candidate_ranking", None)
+        if _fetch_fn is None:
+            return {}
+        ranking = await _fetch_fn(
             candidate_snapshot_id=cand_snap_id,
             strategy_id=alt_orb.ID,
         )
         threshold = float(getattr(settings, "ALT_AGI_GATE_THRESHOLD", 0.5) or 0.5)
-        tiers = getattr(_sess().intel_consumer, "get_candidate_tiers", None)(candidates, ranking, threshold=threshold)
+        _tier_fn = getattr(_sess().intel_consumer, "get_candidate_tiers", None)
+        if _tier_fn is None:
+            return {}
+        tiers = _tier_fn(candidates, ranking, threshold=threshold)
         _sess().intel_tier = tiers
         _sess().intel_fetch_time = datetime.now(UTC)
 
@@ -2807,7 +2825,7 @@ async def _fetch_intel_tiers_at_freeze(candidates: list[dict[str, Any]], cand_sn
             getattr(settings, "ALT_AGI_CONSUMER_MODE", "disabled"),
             threshold,
         )
-        return tiers
+        return dict(tiers) if tiers else {}
     except Exception as exc:
         logger.warning("intel_tier_fetch_failed err=%s — all candidates proceed (fail-open)", exc)
         _sess().intel_tier = {}
@@ -2918,7 +2936,7 @@ async def _session_restore_branch(
                 _sess().session_stats["filled"] += 1
             if sr["state"] == "CLOSED" and sr.get("realized_pnl_usd") is not None:
                 pnl = Decimal(str(sr["realized_pnl_usd"]))
-                _sess().session_stats["gross_pnl"] += pnl
+                _sess().session_stats["gross_pnl"] = int(_sess().session_stats.get("gross_pnl", 0)) + int(pnl * 100)
                 if pnl < 0:
                     _sess().session_stats["stopped"] += 1
                 elif pnl > 0:
@@ -2956,12 +2974,12 @@ async def _session_restore_branch(
                 _sess().candidates, existing_sid, alt_orb.config()["digest"]
             )
             # Re-fetch intelligence tiers using the restored snapshot
-            await _fetch_intel_tiers_at_freeze(_sess().candidates, _sess().cand_snap_id)
+            await _fetch_intel_tiers_at_freeze(_sess().candidates, _sess().cand_snap_id or "")
 
     # F6-restart: define _on_breakout at session scope (available in both branches)
     finalized_at = datetime.now(UTC)
 
-    async def _on_breakout(event) -> None:  # type: ignore[misc]
+    async def _on_breakout(event: Any) -> None:
         if not _sess().new_entries_open or finalized_at is None:
             return
         # No time-of-day blackout applied. Zarattini et al. (2024) finds no
@@ -3038,7 +3056,7 @@ async def _session_restore_branch(
 async def _build_fresh_universe(
     session_date: date,
     executor: Executor,
-) -> "tuple[list, list, list] | None":
+) -> "tuple[list[dict[str, Any]], list[Any], dict[str, list[int]]] | None":
     """Build the ORB universe from pre-market scan or ADV fallback.
 
     Returns (universe, symbols_with_baseline, baseline) or None if empty.
@@ -3094,7 +3112,7 @@ async def _build_fresh_universe(
         class _EtfBar:
             __slots__ = ("high", "low", "close", "volume")
 
-            def __init__(self, b: dict[str, Any]) -> None:
+            def __init__(self, b: Any) -> None:
                 self.high = Decimal(str(b["h"]))
                 self.low = Decimal(str(b["l"]))
                 self.close = Decimal(str(b["c"]))
@@ -3137,7 +3155,7 @@ async def _build_fresh_universe(
 
     if not universe:
         logger.warning("EMPTY_UNIVERSE session=%s", session_date)
-        return
+        return None
 
     symbols = [u["symbol"] for u in universe]
     baseline = await fetch_or_baseline(symbols, session_date, executor, feed=_sess().resolved_feed)
@@ -3198,8 +3216,8 @@ async def _session_or_collection_branch(
     session_date: date,
     executor: Executor,
     session_close: datetime,
-    universe: list,
-    symbols_with_baseline: list,
+    universe: list[dict[str, Any]],
+    symbols_with_baseline: list[Any],
     baseline: dict[str, Any],
 ) -> "tuple[datetime, asyncio.Task[None] | None]":
     """Collect OR, finalize candidates, fetch intel. Returns (finalized_at, stream_task)."""
@@ -3219,7 +3237,7 @@ async def _session_or_collection_branch(
 
     finalized_at: datetime | None = None
 
-    async def _on_breakout(event) -> None:
+    async def _on_breakout(event: Any) -> None:
         if not _sess().new_entries_open or finalized_at is None:
             return
         # No time-of-day blackout applied. Zarattini et al. (2024) finds no
@@ -3446,7 +3464,9 @@ async def _session_or_collection_branch(
                 _sess().candidates, _sess().session_id, alt_orb.config()["digest"]
             )
             logger.info(
-                "canonical_snap_id=%s digest=%s", _sess().cand_snap_id[:12], _sess().cand_digest[:12]
+                "canonical_snap_id=%s digest=%s",
+                (_sess().cand_snap_id or "")[:12],
+                (_sess().cand_digest or "")[:12],
             )
 
     # Initial intelligence fetch at freeze time (09:35:30 ET).
@@ -3468,7 +3488,7 @@ async def _session_or_collection_branch(
 
     if _sess().cand_snap_id:
         asyncio.create_task(
-            _delayed_tier_refresh(list(_sess().candidates), _sess().cand_snap_id),
+            _delayed_tier_refresh(list(_sess().candidates), _sess().cand_snap_id or ""),
             name="intel-tier-refresh",
         )
 
@@ -3555,10 +3575,11 @@ async def _session_eod_phase(
         except asyncio.CancelledError:
             pass
     # Cancel intelligence refresh
-    if _sess().intel_refresh_task and not _sess().intel_refresh_task.done():
-        _sess().intel_refresh_task.cancel()
+    _refresh = _sess().intel_refresh_task
+    if _refresh is not None and not _refresh.done():
+        _refresh.cancel()
         try:
-            await _sess().intel_refresh_task
+            await _refresh
         except asyncio.CancelledError:
             pass
 
@@ -3694,7 +3715,7 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
             "stopped": 0,
             "target_hit": 0,
             "eod": 0,
-            "gross_pnl": Decimal("0"),
+            "gross_pnl": 0,  # stored as int (cents * 100) to avoid Decimal in dict[str, int]
         }
 
         # F9: Restart recovery — check for existing frozen session in DB
