@@ -149,10 +149,12 @@ def _filter_scan_candidates_by_tv_data(scan_candidates: list[dict[str, Any]]) ->
             adv_shares = Decimal(str(adv_raw)) if adv_raw else Decimal("0")
             adv_dollar = adv_shares * prior_close
             tv_rvol = Decimal(str(tv_rvol_raw)) if tv_rvol_raw is not None else None
+            min_rvol = alt_orb.RULE_MANIFEST["rvol_threshold"][0]
             if (
                 prior_close <= Decimal("5")
                 or adv_shares < Decimal("300000")
                 or atr_val <= Decimal("0.10")
+                or (tv_rvol is not None and tv_rvol < min_rvol)
             ):
                 continue
             tv_filtered.append({
@@ -2008,9 +2010,13 @@ async def reconcile_position(position_id: str, executor: Executor) -> None:
             position_id, sym, cum_buy_qty, avg_entry, pnl_gross,
             pos_row, _sess().active_positions, executor,
         )
-        # Accumulate session P&L here (not inside sub-function — _session access stays in reconcile)
+        # Accumulate session P&L (realized_pnl for loss limit; gross_pnl for dashboard)
         _sess().realized_pnl += pnl_gross
         orb_session_pnl.set(float(_sess().realized_pnl))
+        # Also update gross_pnl in session_stats (int cents) so EOD summary is correct
+        _sess().session_stats["gross_pnl"] = (
+            _sess().session_stats.get("gross_pnl", 0) + int(pnl_gross * 100)
+        )
         logger.info(
             "session_pnl_update symbol=%s trade_pnl=%s cumulative=%s",
             sym, pnl_gross, _sess().realized_pnl,
@@ -2996,6 +3002,11 @@ async def _session_restore_branch(
                     event.symbol,
                 )
                 return
+
+        # Sector rotation filter — same gate as fresh-session path
+        if not is_sector_allowed(cand, _sess().sector_sma_state):
+            return  # logged inside is_sector_allowed()
+
         # Candle-close confirmation: buffer 60s before submitting entry
         sym = cand["symbol"]
         if sym not in _sess().pending_confirmations and sym not in _sess().session_entries:
@@ -3418,20 +3429,9 @@ async def _session_or_collection_branch(
             baseline,
             universe,
         )
-    finalized_at = datetime.now(UTC)
-    # (do NOT call stream.finalize_opening_range again — already done above)
-
-    logger.info(
-        "or_collection_complete candidates=%d session=%s finalized_at=%s",
-        len(_sess().candidates),
-        _sess().session_id[:8] if _sess().session_id else "none",
-        finalized_at.isoformat(),
-    )
-    logger.info("candidates_finalized count=%d", len(_sess().candidates))
-    orb_candidates.set(len(_sess().candidates))
-
-    # Fetch sector rotation filter state — once per session at OR close.
-    # Non-blocking: failure returns {} which means filter passes for all sectors.
+    # Fetch sector rotation filter state BEFORE setting finalized_at so the
+    # very first breakout processed by _on_breakout already has sector state.
+    # Non-blocking: failure returns {} which means filter passes (fail-open).
     try:
         _sess().sector_sma_state = await fetch_sector_sma_state(executor, session_date)
         _sectors_above = sum(1 for v in _sess().sector_sma_state.values() if v)
@@ -3443,6 +3443,18 @@ async def _session_or_collection_branch(
     except Exception as exc:
         logger.warning("sector_rotation_fetch_failed err=%s — filter disabled", exc)
         _sess().sector_sma_state = {}
+
+    finalized_at = datetime.now(UTC)
+    # (do NOT call stream.finalize_opening_range again — already done above)
+
+    logger.info(
+        "or_collection_complete candidates=%d session=%s finalized_at=%s",
+        len(_sess().candidates),
+        _sess().session_id[:8] if _sess().session_id else "none",
+        finalized_at.isoformat(),
+    )
+    logger.info("candidates_finalized count=%d", len(_sess().candidates))
+    orb_candidates.set(len(_sess().candidates))
 
     # Build canonical candidate snapshot identity from committed DB data
     if _sess().candidates and _sess().session_id:
@@ -3630,6 +3642,10 @@ async def _session_post_cleanup(session_date: date) -> None:
 
     logger.info("orb_session_complete date=%s", session_date)
 
+    # Clear module-level session state so stale state is never accessible
+    # between sessions. The assert in _sess() catches any post-session access.
+    global _session
+    _session = None
 
 
 async def run_session(  # noqa: C901 (complexity OK for orchestrator)
