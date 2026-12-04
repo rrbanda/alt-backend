@@ -137,8 +137,12 @@ async def _accumulate_fill_data(
             if (
                 not is_terminal
                 and ctype != "TARGET"
-                and status in ("new", "partially_filled", "accepted", "pending_new")
+                and status in ("new", "partially_filled", "accepted", "pending_new", "held")
             ):
+                # "held" is the status Alpaca assigns to bracket stop/target legs
+                # before the bracket entry order fills. Recognising it as active
+                # prevents _place_or_restore_stop from firing in the narrow window
+                # between entry fill and bracket leg activation (which caused 403 storms).
                 has_active_stop = True
                 active_stop_broker_id = os.broker_order_id
 
@@ -393,6 +397,18 @@ async def _place_or_restore_stop(
         actual_stop_price = Decimal(str(pos_row["actual_stop_price"]))
     elif pos_row.get("planned_stop_price"):
         actual_stop_price = Decimal(str(pos_row["planned_stop_price"]))
+
+    # Verify broker actually holds shares before placing a stop — prevents 403 storm
+    # when the bracket stop has already closed the position but the DB hasn't caught up yet.
+    try:
+        held = await executor.get_symbol_holding(sym)
+        if held is not None and held <= 0:
+            logger.warning(
+                "protection_skip symbol=%s — broker holds 0 shares, position already flat", sym
+            )
+            return
+    except Exception as exc:
+        logger.debug("holding_check_failed symbol=%s err=%s — proceeding with stop", sym, exc)
 
     if not actual_stop_price or actual_stop_price <= 0:
         logger.error("cannot_protect symbol=%s no_valid_stop_price", sym)
@@ -912,29 +928,9 @@ async def _check_and_move_breakeven(
             float(one_r_target),
         )
 
-        # Cancel existing stop, then resubmit at breakeven (avg_entry).
-        try:
-            await executor.cancel_order(stop_oid)
-            for _ in range(5):
-                await asyncio.sleep(1)
-                os_state = await executor.get_order_state_by_broker_id(stop_oid)
-                if os_state is None or os_state.status in (
-                    "canceled",
-                    "expired",
-                    "rejected",
-                    "filled",
-                ):
-                    if os_state and os_state.status == "filled":
-                        logger.info(
-                            "breakeven_stop_filled symbol=%s — position already closed", sym
-                        )
-                        return
-                    break
-        except Exception as exc:
-            logger.warning("breakeven_cancel_failed symbol=%s err=%s — stop unchanged", sym, exc)
-            return
-
-        # Submit new breakeven stop
+        # Submit new breakeven stop BEFORE cancelling the old one — avoids the
+        # unprotected window that caused 403 storms when cancel succeeded but
+        # resubmit failed (position exposed with no stop for the rest of session).
         be_cmd_id = hashlib.sha256(f"be:{position_id}:{actual_qty}".encode()).hexdigest()[:32]
         try:
             be_result = await executor.submit_stop(
@@ -976,8 +972,18 @@ async def _check_and_move_breakeven(
                 actual_qty,
                 be_result.broker_order_id[:8] if be_result.broker_order_id else "?",
             )
+            # Cancel old stop only after new one is confirmed placed — avoids
+            # the unprotected window if cancel succeeded but resubmit failed.
+            try:
+                await executor.cancel_order(stop_oid)
+                logger.info("breakeven_old_stop_cancelled symbol=%s broker_id=%s", sym, stop_oid[:8])
+            except Exception as cancel_exc:
+                logger.warning(
+                    "breakeven_old_stop_cancel_failed symbol=%s err=%s — both stops may be live",
+                    sym, cancel_exc,
+                )
         except Exception as exc:
-            logger.error("breakeven_resubmit_failed symbol=%s err=%s", sym, exc)
+            logger.error("breakeven_resubmit_failed symbol=%s err=%s — original stop unchanged", sym, exc)
 
     except Exception as exc:
         logger.debug("breakeven_check_error pos=%s err=%s", position_id[:8], exc)
