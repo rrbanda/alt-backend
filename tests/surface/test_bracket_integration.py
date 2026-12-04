@@ -233,23 +233,33 @@ async def test_reconcile_skips_stop_when_bracket_command_exists(db):
     mock_executor.get_order_state = AsyncMock(return_value=mock_order_state)
     mock_executor.submit_stop = AsyncMock()
 
-    # Patch _sessions with a context manager that returns our test db session
-    from contextlib import asynccontextmanager
-
-    @asynccontextmanager
-    async def _test_sessions():
-        yield db
-
     # Provide a mock _session so _sess() doesn't fail
     from app.execution.intents import ORBPosition, ORBPositionState, ORBSessionState
+    from contextlib import asynccontextmanager
+
     mock_session = ORBSessionState(session_id=sid, session_date=session_date)
     mock_session.active_positions[pid] = ORBPosition(
         position_id=pid, symbol="SPY", state=ORBPositionState.PROTECTED,
         stop_order_id="stop-bracket-leg", session_id=sid,
     )
 
-    with patch("app.orb_worker._sessions", _test_sessions):
-        with patch("app.orb_monitor._sessions", _test_sessions):
+    # Create a session factory mock that supports both _sessions() and _sessions.begin()
+    class _TestSessionFactory:
+        """Mimics SQLAlchemy async_sessionmaker supporting both __call__ and begin()."""
+        def __call__(self):
+            return self._ctx()
+
+        def begin(self):
+            return self._ctx()
+
+        @asynccontextmanager
+        async def _ctx(self):
+            yield db
+
+    factory = _TestSessionFactory()
+
+    with patch("app.orb_worker._sessions", factory):
+        with patch("app.orb_monitor._sessions", factory):
             with patch("app.orb_worker._session", mock_session):
                 await reconcile_position(pid, mock_executor)
 
