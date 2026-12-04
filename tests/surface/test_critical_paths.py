@@ -369,7 +369,7 @@ def test_daily_loss_limit_no_config():
     from app.orb_worker import _check_daily_loss_limit
     from decimal import Decimal
     from unittest.mock import patch
-    with patch("app.orb_worker.settings") as mock_settings:
+    with patch("app.orb_entry.settings") as mock_settings:
         mock_settings.ALTOGUARDA_ORB_MAX_DAILY_LOSS_USD = "NONE"
         result = _check_daily_loss_limit(Decimal("-999"))
     assert result is None
@@ -380,7 +380,7 @@ def test_daily_loss_limit_not_reached():
     from app.orb_worker import _check_daily_loss_limit
     from decimal import Decimal
     from unittest.mock import patch
-    with patch("app.orb_worker.settings") as mock_settings:
+    with patch("app.orb_entry.settings") as mock_settings:
         mock_settings.ALTOGUARDA_ORB_MAX_DAILY_LOSS_USD = "500"
         result = _check_daily_loss_limit(Decimal("-200"))
     assert result is None
@@ -391,7 +391,7 @@ def test_daily_loss_limit_reached():
     from app.orb_worker import _check_daily_loss_limit
     from decimal import Decimal
     from unittest.mock import patch
-    with patch("app.orb_worker.settings") as mock_settings:
+    with patch("app.orb_entry.settings") as mock_settings:
         mock_settings.ALTOGUARDA_ORB_MAX_DAILY_LOSS_USD = "500"
         result = _check_daily_loss_limit(Decimal("-500"))
     assert result == "DAILY_LOSS_LIMIT_REACHED"
@@ -401,7 +401,7 @@ def test_daily_loss_limit_exceeded():
     from app.orb_worker import _check_daily_loss_limit
     from decimal import Decimal
     from unittest.mock import patch
-    with patch("app.orb_worker.settings") as mock_settings:
+    with patch("app.orb_entry.settings") as mock_settings:
         mock_settings.ALTOGUARDA_ORB_MAX_DAILY_LOSS_USD = "500"
         result = _check_daily_loss_limit(Decimal("-600"))
     assert result == "DAILY_LOSS_LIMIT_REACHED"
