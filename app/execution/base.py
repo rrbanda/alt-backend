@@ -82,6 +82,28 @@ class Executor:
         """Return orders as raw dicts (for polling fallback)."""
         raise NotImplementedError
 
+    async def get_bars(
+        self,
+        symbols: list[str],
+        start: str,
+        end: str,
+        timeframe: str = "1Min",
+        feed: str = "iex",
+        limit: int = 500,
+    ) -> dict[str, Any]:
+        """Return OHLCV bars for symbols between start and end (ISO strings).
+        Result is {symbol: [Bar, ...]} — Bar objects have .open/.high/.low/.close/.volume.
+        """
+        raise NotImplementedError
+
+    async def get_latest_quote(self, symbol: str, feed: str = "iex") -> dict[str, Any]:
+        """Return latest NBBO quote for symbol as {bp: bid_price, ap: ask_price, ...}."""
+        raise NotImplementedError
+
+    async def get_assets(self, **params: Any) -> list[dict[str, Any]]:
+        """Return asset metadata dicts filtered by params."""
+        raise NotImplementedError
+
     # ── Event subscriptions ─────────────────────────────────────────────────
     async def subscribe_trade_updates(
         self,

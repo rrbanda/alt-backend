@@ -129,7 +129,7 @@ class ORBSessionState:
     sector_sma_state: dict[str, bool] = field(default_factory=dict)
 
     # Aggregated counters for metrics/dashboard
-    session_stats: dict[str, int] = field(default_factory=dict)
+    session_stats: dict[str, Any] = field(default_factory=dict)
 
     def reset(self) -> None:
         """Clear all mutable state for a new session. Call at session start."""
