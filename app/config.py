@@ -121,8 +121,12 @@ class Settings(BaseSettings):
     ALPACA_CALENDAR_WINDOW_DAYS: int = Field(default=30, ge=1, le=365)
     DISPLAY_QUOTE_MAX_AGE_SECONDS: int = Field(default=60, ge=1, le=60)
 
+    # --- Interactive Brokers Gateway (future live trading path) ---
     IBKR_GATEWAY_HOST: str = "localhost"
-    IBKR_GATEWAY_PORT_LIVE: int = 5000
+    IBKR_GATEWAY_PORT_LIVE: int = 7497   # IB Gateway live port (TWS uses 7496)
+    IBKR_GATEWAY_PORT_PAPER: int = 7498  # IB Gateway paper port (TWS paper uses 7497)
+    IBKR_CLIENT_ID: int = 1              # Must be unique per simultaneous connection
+    IBKR_ACCOUNT_ID: str = ""            # IB account number (DU... for paper, U... for live)
 
     # --- ALT-ORB-01 Paper authorization (§17) — env is the standing authorization source ---
     # Only deployment administrators can set these; no user API or strategy agent grants itself authority.
