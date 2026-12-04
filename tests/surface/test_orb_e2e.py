@@ -373,10 +373,12 @@ def test_handle_fill_fetches_order_from_broker():
     import app.orb_monitor as orb_monitor
     fill_src = inspect.getsource(orb_monitor.handle_fill)
     recon_src = inspect.getsource(orb_monitor.reconcile_position)
+    # _accumulate_fill_data handles the actual broker fetch (extracted helper)
+    accum_src = inspect.getsource(orb_monitor._accumulate_fill_data)
     assert "reconcile_position" in fill_src, "handle_fill must route to reconcile_position"
-    # reconcile_position does the authoritative order fetch
-    assert "get_order_state" in recon_src, "reconcile_position must fetch order state from broker via executor"
-    assert "filled_qty" in recon_src, "reconcile_position must reference cumulative filled_qty"
+    # _accumulate_fill_data does the authoritative order fetch (called by reconcile_position)
+    assert "get_order_state" in accum_src, "reconcile path must fetch order state from broker via executor"
+    assert "filled_qty" in accum_src, "reconcile path must reference cumulative filled_qty"
     # Verify handle_fill does NOT early-return for PROTECTED state
     assert '"PROTECTED"' not in fill_src or "return" not in fill_src.split('"PROTECTED"')[0].split('\n')[-1], \
         "handle_fill must not early-return for PROTECTED — partial fills after protection must be handled"
@@ -385,12 +387,14 @@ def test_handle_fill_fetches_order_from_broker():
 def test_restart_recovery_creates_stream():
     """run_session restart branch must create ORBStream for restored candidates."""
     import inspect, app.orb_worker as w
+    import app.orb_restore as orb_restore
     src = inspect.getsource(w.run_session)
-    # Find the section after "existing_sid" branch
-    # It must reference ORBStream creation
-    assert "ORBStream" in src, "run_session must create ORBStream in recovery branch"
-    # Check that finalize_opening_range is called with rest_snap in recovery
-    assert "_reconcile_broker_state" in src or "reconcile" in src.lower(), \
+    restore_src = inspect.getsource(orb_restore._session_restore_branch)
+    # ORBStream creation moved to _session_restore_branch in orb_restore.py
+    assert "ORBStream" in src or "ORBStream" in restore_src, \
+        "run_session must create ORBStream in recovery branch"
+    # _reconcile_broker_state must be called in the restore path
+    assert "_reconcile_broker_state" in restore_src or "_reconcile_broker_state" in src, \
         "run_session must reconcile broker state on restart"
 
 

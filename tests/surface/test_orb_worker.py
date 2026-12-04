@@ -172,7 +172,13 @@ async def test_or_finalization_produces_candidates(db):
          "adv20": Decimal("3000000"), "prior_close": Decimal("400.00")},
     ]
 
-    candidates = await finalize_candidates(db, sid, or_snapshots, baseline, universe)
+    # Provide _session so finalize_candidates doesn't fail on _sess()
+    from app.execution.intents import ORBSessionState
+    mock_session = ORBSessionState(session_id=sid, session_date=session_date)
+    import app.orb_worker as _ow
+    from unittest.mock import patch
+    with patch.object(_ow, "_session", mock_session):
+        candidates = await finalize_candidates(db, sid, or_snapshots, baseline, universe)
 
     assert len(candidates) > 0, "Expected nonzero candidates from valid OR data"
     # Ranked by RVOL descending

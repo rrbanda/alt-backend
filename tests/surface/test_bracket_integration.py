@@ -128,7 +128,7 @@ async def _insert_bracket_commands(
                 id=cmd_id,
                 pid=position_id,
                 ctype=ctype,
-                payload=json.dumps({price_field: price_val, "broker_id": broker_id}),
+                payload={price_field: price_val, "broker_id": broker_id},
             ),
         )
     await db.flush()
@@ -239,8 +239,18 @@ async def test_reconcile_skips_stop_when_bracket_command_exists(db):
     engine = db.get_bind()
     factory = async_sessionmaker(engine, expire_on_commit=False)
 
+    # Provide a mock _session so _sess() doesn't fail
+    from app.execution.intents import ORBPosition, ORBPositionState, ORBSessionState
+    mock_session = ORBSessionState(session_id=sid, session_date=session_date)
+    mock_session.active_positions[pid] = ORBPosition(
+        position_id=pid, symbol="SPY", state=ORBPositionState.PROTECTED,
+        stop_order_id="stop-bracket-leg", session_id=sid,
+    )
+
     with patch("app.orb_worker._sessions", factory):
-        await reconcile_position(pid, mock_executor)
+        with patch("app.orb_monitor._sessions", factory):
+            with patch("app.orb_worker._session", mock_session):
+                await reconcile_position(pid, mock_executor)
 
     # The critical assertion: submit_stop must NOT be called
     mock_executor.submit_stop.assert_not_called(), (
