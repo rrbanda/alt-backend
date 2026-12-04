@@ -271,7 +271,7 @@ async def test_persist_signal_rejection_does_not_raise_on_db_error():
     candidate = {"symbol": "SPY", "or_high": Decimal("738"), "asset_id": "spy"}
 
     with patch.object(_ow, "_session", sess):
-        with patch("app.orb_entry._sessions") as mock_sessions:
+        with patch("app.orb_persist_entry._sessions") as mock_sessions:
             # Simulate DB failure
             mock_sessions.return_value.__aenter__ = AsyncMock(side_effect=Exception("DB error"))
             mock_sessions.return_value.__aexit__ = AsyncMock(return_value=False)

@@ -98,7 +98,7 @@ def test_preconditions_price_exceeds_limit():
 
 def test_daily_loss_limit_no_limit_configured():
     from app.orb_entry import _check_daily_loss_limit
-    with patch("app.orb_entry.settings") as mock_settings:
+    with patch("app.orb_signal.settings") as mock_settings:
         mock_settings.ALTOGUARDA_ORB_MAX_DAILY_LOSS_USD = "NONE"
         result = _check_daily_loss_limit(Decimal("-999"))
     assert result is None   # no limit configured → allow
@@ -106,7 +106,7 @@ def test_daily_loss_limit_no_limit_configured():
 
 def test_daily_loss_limit_below_threshold_passes():
     from app.orb_entry import _check_daily_loss_limit
-    with patch("app.orb_entry.settings") as mock_settings:
+    with patch("app.orb_signal.settings") as mock_settings:
         mock_settings.ALTOGUARDA_ORB_MAX_DAILY_LOSS_USD = "500"
         result = _check_daily_loss_limit(Decimal("-200"))
     assert result is None
@@ -114,7 +114,7 @@ def test_daily_loss_limit_below_threshold_passes():
 
 def test_daily_loss_limit_at_threshold_blocks():
     from app.orb_entry import _check_daily_loss_limit
-    with patch("app.orb_entry.settings") as mock_settings:
+    with patch("app.orb_signal.settings") as mock_settings:
         mock_settings.ALTOGUARDA_ORB_MAX_DAILY_LOSS_USD = "500"
         result = _check_daily_loss_limit(Decimal("-500"))
     assert result is not None
@@ -123,7 +123,7 @@ def test_daily_loss_limit_at_threshold_blocks():
 
 def test_daily_loss_limit_above_threshold_blocks():
     from app.orb_entry import _check_daily_loss_limit
-    with patch("app.orb_entry.settings") as mock_settings:
+    with patch("app.orb_signal.settings") as mock_settings:
         mock_settings.ALTOGUARDA_ORB_MAX_DAILY_LOSS_USD = "500"
         result = _check_daily_loss_limit(Decimal("-600"))
     assert result is not None
@@ -131,7 +131,7 @@ def test_daily_loss_limit_above_threshold_blocks():
 
 def test_daily_loss_limit_positive_pnl_always_passes():
     from app.orb_entry import _check_daily_loss_limit
-    with patch("app.orb_entry.settings") as mock_settings:
+    with patch("app.orb_signal.settings") as mock_settings:
         mock_settings.ALTOGUARDA_ORB_MAX_DAILY_LOSS_USD = "500"
         result = _check_daily_loss_limit(Decimal("100"))
     assert result is None
@@ -225,7 +225,7 @@ async def test_symbol_exclusion_unrelated_holding_blocks():
     mock_ctx.__aenter__ = AsyncMock(return_value=mock_db)
     mock_ctx.__aexit__ = AsyncMock(return_value=False)
 
-    with patch("app.orb_entry._sessions", return_value=mock_ctx):
+    with patch("app.orb_signal._sessions", return_value=mock_ctx):
         result = await _check_symbol_exclusion("SPY", "sess-abc", mock_executor)
     assert result is False
 
@@ -242,7 +242,7 @@ async def test_symbol_exclusion_orb_owned_allows():
     mock_ctx.__aenter__ = AsyncMock(return_value=mock_db)
     mock_ctx.__aexit__ = AsyncMock(return_value=False)
 
-    with patch("app.orb_entry._sessions", return_value=mock_ctx):
+    with patch("app.orb_signal._sessions", return_value=mock_ctx):
         result = await _check_symbol_exclusion("SPY", "sess-abc", mock_executor)
     assert result is True
 
