@@ -1,0 +1,57 @@
+# ORB database retention CronJob
+# Runs every Monday at 05:00 UTC — chosen for two reasons:
+#   1. Weekend catch-up: any sessions from the previous week that crossed the
+#      90-day threshold are archived before Monday's trading session starts.
+#   2. Low-traffic window: no live market data, no active positions, minimal
+#      DB load. The DELETE ... RETURNING pattern avoids long table locks.
+#
+# The job calls orb_archive_old_sessions(90) which moves sessions+positions+commands
+# older than 90 days to archive tables. See migration 0074 for the function definition.
+# Check progress via: SELECT * FROM orb_retention_summary;
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: orb-db-retention
+  namespace: altoguarda
+  labels:
+    app: alt-backend
+    role: maintenance
+spec:
+  schedule: "0 5 * * 1"  # Monday 05:00 UTC
+  concurrencyPolicy: Forbid  # never run two retention jobs simultaneously
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 1
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      template:
+        metadata:
+          labels:
+            job: orb-db-retention
+        spec:
+          restartPolicy: OnFailure
+          containers:
+            - name: retention
+              image: postgres:16-alpine
+              command:
+                - sh
+                - -c
+                - |
+                  echo "Starting ORB retention job: archiving sessions older than 90 days"
+                  psql "$DATABASE_URL" -c "SELECT * FROM orb_archive_old_sessions(90);"
+                  echo "Retention complete. Current DB state:"
+                  psql "$DATABASE_URL" -c "SELECT * FROM orb_retention_summary;"
+              env:
+                - name: DATABASE_URL
+                  valueFrom:
+                    secretKeyRef:
+                      name: altoguarda-db-env
+                      key: POSTGRES_URL
+              resources:
+                requests:
+                  cpu: 50m
+                  memory: 64Mi
+                limits:
+                  cpu: 200m
+                  memory: 128Mi
