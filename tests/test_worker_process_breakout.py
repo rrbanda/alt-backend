@@ -241,11 +241,18 @@ def test_case_c_malformed_typed_output_all_unranked():
 @pytest.mark.asyncio
 async def test_case_d_attribution_failure_does_not_abort():
     """Case D: attribution persistence failure must not propagate to caller."""
-    from app.orb_worker import _persist_attribution_safe
+    from app.orb_entry import _persist_attribution_safe
+    from app.execution.intents import ORBSessionState
+    from datetime import date
+    from unittest.mock import patch
+    import app.orb_worker as _ow
 
-    # Call with nonexistent session — will trigger FK violation or similar
-    # The function must catch the exception and log it, not raise
-    await _persist_attribution_safe(
+    # _persist_attribution_safe calls _sess() internally — provide a session
+    mock_sess = ORBSessionState(session_id="nonexistent-session", session_date=date.today())
+    with patch.object(_ow, "_session", mock_sess):
+        # Call with nonexistent session — will trigger FK violation or similar
+        # The function must catch the exception and log it, not raise
+        await _persist_attribution_safe(
         session_id="nonexistent-session",
         signal_id="nonexistent-signal",
         account_id="test",
