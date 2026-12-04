@@ -124,6 +124,10 @@ class ORBSessionState:
     # Confirmation tasks
     pending_confirmations: dict[str, asyncio.Task] = field(default_factory=dict)  # type: ignore[type-arg]
 
+    # Sector rotation filter state — fetched once at OR finalization
+    # Maps sector ETF symbol → True if ETF is above its N-day SMA (trading allowed)
+    sector_sma_state: dict[str, bool] = field(default_factory=dict)
+
     # Aggregated counters for metrics/dashboard
     session_stats: dict[str, int] = field(default_factory=dict)
 
@@ -137,6 +141,7 @@ class ORBSessionState:
         self.pending_confirmations.clear()
         self.session_rearm_count.clear()
         self.session_stats.clear()
+        self.sector_sma_state.clear()
         self.new_entries_open = True
         self.realized_pnl = Decimal("0")
         self.spy_prior_close = None

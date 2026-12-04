@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
+from typing import TYPE_CHECKING, Any
 
 import httpx
 import structlog
@@ -18,10 +19,110 @@ from app.execution.base import Executor
 from app.orb_utilities import ET, _et
 from app.research import alt_orb
 
+if TYPE_CHECKING:
+    from app.execution.alpaca import AlpacaExecutor
+
 logger = structlog.get_logger(__name__)
 
+# ---------------------------------------------------------------------------
+# Sector rotation filter
+# ---------------------------------------------------------------------------
+# Maps GICS sector names (from TradingView scan) to their SPDR sector ETFs.
+# Used to block ORB entries when a sector ETF is below its 5-day SMA — a sign
+# that the sector has macro headwind that will suppress individual stock breakouts.
+_SECTOR_ETF_MAP: dict[str, str] = {
+    "Technology": "XLK",
+    "Financial Services": "XLF",
+    "Healthcare": "XLV",
+    "Consumer Cyclical": "XLY",
+    "Consumer Defensive": "XLP",
+    "Energy": "XLE",
+    "Industrials": "XLI",
+    "Basic Materials": "XLB",
+    "Real Estate": "XLRE",
+    "Utilities": "XLU",
+    "Communication Services": "XLC",
+}
 
-async def _fetch_premarket_scan_symbols(session_date: str) -> list[dict]:
+
+async def fetch_sector_sma_state(
+    executor: Any,  # AlpacaExecutor at runtime
+    session_date: date,
+    sma_days: int = 5,
+) -> dict[str, bool]:
+    """Return a dict mapping sector ETF symbol → True if ETF is above its N-day SMA.
+
+    Fetches the last N+1 daily bars for each sector ETF. Returns True when the
+    latest close is above the N-day simple moving average of closes.
+    Returns {} on any error (caller treats missing sector as allowed — fail-open).
+    """
+    cfg = alt_orb.config()
+    enabled = cfg["rules"].get("sector_rotation_filter_enabled", {}).get("value", "False")
+    if enabled.lower() != "true":
+        return {}
+
+    etf_symbols = list(set(_SECTOR_ETF_MAP.values()))
+    start = (session_date - timedelta(days=sma_days * 2)).isoformat()  # extra buffer for holidays
+    end = session_date.isoformat()
+
+    try:
+        bars = await executor.get_bars(etf_symbols, start, end)
+    except Exception as exc:
+        logger.warning("sector_sma_fetch_failed err=%s — skipping sector filter", exc)
+        return {}
+
+    result: dict[str, bool] = {}
+    for sym in etf_symbols:
+        sym_bars = sorted(
+            [b for b in (bars.get(sym) or [])],
+            key=lambda b: getattr(b, "timestamp", b) if hasattr(b, "timestamp") else b,
+        )
+        if len(sym_bars) < sma_days + 1:
+            result[sym] = True  # insufficient data → allow (fail-open)
+            continue
+        recent = sym_bars[-sma_days - 1:]  # last N+1 bars
+        closes = [float(getattr(b, "close", 0)) for b in recent]
+        sma = sum(closes[:-1]) / sma_days  # SMA of the N bars before today
+        latest_close = closes[-1]
+        result[sym] = latest_close >= sma
+        logger.debug(
+            "sector_sma sym=%s close=%.2f sma=%.2f above_sma=%s",
+            sym, latest_close, sma, result[sym],
+        )
+
+    return result
+
+
+def is_sector_allowed(
+    candidate: dict[str, Any],
+    sector_sma_state: dict[str, bool],
+) -> bool:
+    """Return True if the candidate's sector ETF is above its SMA (or no data).
+
+    ETF floor candidates (SPY, QQQ) are always allowed — they ARE the market.
+    Returns True (allow) when sector is unknown or filter is disabled.
+    """
+    if candidate.get("is_etf_floor"):
+        return True  # ETF floor always allowed
+
+    if not sector_sma_state:
+        return True  # filter disabled or fetch failed — fail-open
+
+    sector = candidate.get("sector", "")
+    etf = _SECTOR_ETF_MAP.get(sector)
+    if not etf:
+        return True  # unknown sector → allow
+
+    allowed = sector_sma_state.get(etf, True)
+    if not allowed:
+        logger.info(
+            "sector_rotation_blocked symbol=%s sector=%s etf=%s — below 5-day SMA",
+            candidate.get("symbol"), sector, etf,
+        )
+    return allowed
+
+
+async def _fetch_premarket_scan_symbols(session_date: str) -> list[dict[str, Any]]:
     """Fetch pre-market scan candidates from alt-agi /v1/premarket-scan.
 
     Returns list of candidate dicts (symbol, gap_pct, relative_volume, …)
@@ -54,7 +155,7 @@ async def _fetch_premarket_scan_symbols(session_date: str) -> list[dict]:
         logger.info(
             "premarket_scan: fetched %d candidates session=%s", len(candidates), session_date
         )
-        return candidates
+        return list(candidates)
     except Exception as exc:
         logger.debug("premarket_scan: fetch failed err=%s — using ADV fallback", exc)
         return []
@@ -62,9 +163,9 @@ async def _fetch_premarket_scan_symbols(session_date: str) -> list[dict]:
 
 async def build_universe(
     session_date: date,
-    executor: Executor,
+    executor: Any,  # AlpacaExecutor at runtime; get_assets/get_bars not on base Executor
     feed: str = "iex",
-) -> list[dict]:
+) -> list[dict[str, Any]]:
     """Build premarket universe: top-30 US common stocks by ADV.
 
     Filters: prior_close > $5, adv_shares >= 1_000_000, atr14 > $0.50.
@@ -95,7 +196,7 @@ async def build_universe(
     syms = [a["symbol"] for a in common]
     end_dt = session_date.isoformat()
     start_dt = (session_date - timedelta(days=45)).isoformat()
-    bar_data: dict[str, list[dict]] = {}
+    bar_data: dict[str, list[dict[str, Any]]] = {}
 
     batch_size = 100  # Alpaca allows up to 100 symbols per bars request
     for i in range(0, len(syms), batch_size):
@@ -115,7 +216,7 @@ async def build_universe(
         await asyncio.sleep(0.12)  # ~8 req/s — stay within rate limits
 
     asset_by_symbol = {a["symbol"]: a for a in common}
-    universe: list[dict] = []
+    universe: list[dict[str, Any]] = []
 
     for sym, bars in bar_data.items():
         if len(bars) < 15:
@@ -125,7 +226,7 @@ async def build_universe(
             class _Bar:
                 __slots__ = ("high", "low", "close", "volume")
 
-                def __init__(self, b: dict) -> None:
+                def __init__(self, b: dict[str, Any]) -> None:
                     self.high = Decimal(str(b["h"]))
                     self.low = Decimal(str(b["l"]))
                     self.close = Decimal(str(b["c"]))
@@ -229,7 +330,7 @@ async def build_universe(
 async def fetch_or_baseline(
     symbols: list[str],
     session_date: date,
-    executor: Executor,
+    executor: Any,  # AlpacaExecutor at runtime; get_bars not on base Executor
     feed: str = "iex",
 ) -> dict[str, list[int]]:
     """Fetch 14 prior sessions of 09:30–09:35 opening volume per symbol."""

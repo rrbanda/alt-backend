@@ -125,6 +125,23 @@ RULE_MANIFEST: dict[str, tuple] = {
         "10AM dead zone start — lowest ORB win rate window",
     ),
     "dead_zone_end_et": ("10:30", ALT_ADAPTATION, "10AM dead zone end"),
+    # ── Sector rotation filter (ALT_ADAPTATION) ──────────────────────────────
+    # Block individual stock entries when their sector ETF is below its 5-day SMA.
+    # Rationale: ORB breakouts in stocks within weak sectors have significantly lower
+    # win rates (sector headwind overwhelms stock-specific catalyst). SPY/QQQ ETF floor
+    # entries are exempt — they represent the market itself, not a sector bet.
+    # Sources: Relative strength studies in Kirkpatrick & Dahlquist (2010), Ch. 18;
+    # sector breadth as ORB filter confirmed by TradingView community back-tests.
+    "sector_rotation_filter_enabled": (
+        True,
+        ALT_ADAPTATION,
+        "Block stock entries when sector ETF < 5-day SMA. ETF floor (SPY/QQQ) exempt.",
+    ),
+    "sector_sma_period_days": (
+        5,
+        ALT_ADAPTATION,
+        "5-day SMA period for sector ETF rotation filter",
+    ),
 }
 
 # Opening range window: [OR_START, OR_END)

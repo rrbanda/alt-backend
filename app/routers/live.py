@@ -9,14 +9,18 @@ Authentication: same AGENT_API_KEY as intelligence-export.
 
 from __future__ import annotations
 
+import asyncio
+import json
 import secrets
+import time as _time_module
 from datetime import UTC, date, datetime, timedelta
-from typing import Any
+from typing import Any, AsyncGenerator
 from zoneinfo import ZoneInfo
 
 import httpx
 import structlog
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
+from fastapi.responses import StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import bindparam, text
 
@@ -364,3 +368,113 @@ async def get_worker_status() -> dict[str, Any]:
         "next_event_at": next_event_at,
         "as_of": _now_utc(),
     }
+
+
+# ---------------------------------------------------------------------------
+# GET /api/v1/live/stream — Server-Sent Events push channel
+# ---------------------------------------------------------------------------
+
+async def _sse_event(data: dict[str, Any], event: str = "update") -> str:
+    """Format a dict as an SSE frame."""
+    return f"event: {event}\ndata: {json.dumps(data)}\n\n"
+
+
+async def _stream_live_data(
+    request: Request,
+    interval_seconds: int,
+) -> AsyncGenerator[str, None]:
+    """Generator that pushes account + positions + worker-status every interval_seconds.
+
+    Yields SSE frames. Stops when the client disconnects (request.is_disconnected).
+    Each frame is a JSON object with keys: account, positions, worker_status, as_of.
+    """
+    headers = _alpaca_headers()
+    base = _base()
+
+    while True:
+        if await request.is_disconnected():
+            break
+
+        try:
+            async with httpx.AsyncClient(timeout=4) as c:
+                acct_r, pos_r = await asyncio.gather(
+                    c.get(f"{base}/v2/account", headers=headers),
+                    c.get(f"{base}/v2/positions", headers=headers),
+                )
+
+            account_data: dict[str, Any] = {}
+            if acct_r.status_code == 200:
+                a = acct_r.json()
+                equity = float(a.get("equity") or 0)
+                last_eq = float(a.get("last_equity") or equity)
+                account_data = {
+                    "equity": round(equity, 2),
+                    "cash": round(float(a.get("cash") or 0), 2),
+                    "day_pnl": round(equity - last_eq, 2),
+                    "buying_power": round(float(a.get("buying_power") or 0), 2),
+                }
+
+            positions_data: list[dict[str, Any]] = []
+            if pos_r.status_code == 200 and isinstance(pos_r.json(), list):
+                for p in pos_r.json():
+                    positions_data.append({
+                        "symbol": p.get("symbol"),
+                        "qty": int(float(p.get("qty") or 0)),
+                        "current_price": round(float(p.get("current_price") or 0), 4),
+                        "unrealized_pnl": round(float(p.get("unrealized_pl") or 0), 2),
+                        "unrealized_pnl_pct": round(float(p.get("unrealized_plpc") or 0) * 100, 3),
+                    })
+
+            payload = {
+                "account": account_data,
+                "positions": positions_data,
+                "positions_count": len(positions_data),
+                "total_unrealized_pnl": round(sum(p["unrealized_pnl"] for p in positions_data), 2),
+                "as_of": _now_utc(),
+            }
+            yield await _sse_event(payload)
+
+        except Exception as exc:
+            yield await _sse_event({"error": str(exc)[:100]}, event="error")
+
+        await asyncio.sleep(interval_seconds)
+
+    yield await _sse_event({}, event="close")
+
+
+@router.get(
+    "/stream",
+    dependencies=[Depends(_require_reader)],
+    response_class=StreamingResponse,
+    include_in_schema=True,
+)
+async def live_stream(
+    request: Request,
+    interval: int = 5,
+) -> StreamingResponse:
+    """Server-Sent Events stream — pushes account + positions every `interval` seconds.
+
+    Connect once; the server pushes updates without the client polling.
+    Each event is JSON with keys: account, positions, positions_count,
+    total_unrealized_pnl, as_of.
+
+    Recommended interval: 5s for positions table, 10s for account header.
+    Max interval: 30s. Min interval: 2s (rate-limited below that).
+
+    Usage:
+        const es = new EventSource('/api/v1/live/stream?interval=5', {
+            headers: { 'X-API-Key': apiKey }
+        });
+        es.addEventListener('update', e => render(JSON.parse(e.data)));
+        es.addEventListener('error', e => console.error(e));
+    """
+    interval = max(2, min(30, interval))  # clamp to [2, 30]
+    return StreamingResponse(
+        _stream_live_data(request, interval),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",   # disable nginx buffering
+            "Connection": "keep-alive",
+        },
+    )

@@ -3210,6 +3210,13 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
                             "intel_gate_blocked sym=%s tier=doubtful — skipping", event.symbol
                         )
                         return
+
+                # Sector rotation filter: skip individual stock entries when their sector
+                # ETF is below its 5-day SMA — macro headwind suppresses breakout win rate.
+                # ETF floor candidates (SPY/QQQ) are exempt from this check.
+                if not is_sector_allowed(cand, _session.sector_sma_state):
+                    return  # logged inside is_sector_allowed()
+
                 # Candle-close confirmation: buffer 60s before submitting entry
                 sym = cand["symbol"]
                 if sym not in _session.pending_confirmations and sym not in _session.session_entries:
@@ -3377,6 +3384,20 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
             )
             logger.info("candidates_finalized count=%d", len(_session.candidates))
             orb_candidates.set(len(_session.candidates))
+
+            # Fetch sector rotation filter state — once per session at OR close.
+            # Non-blocking: failure returns {} which means filter passes for all sectors.
+            try:
+                _session.sector_sma_state = await fetch_sector_sma_state(executor, session_date)
+                _sectors_above = sum(1 for v in _session.sector_sma_state.values() if v)
+                _sectors_total = len(_session.sector_sma_state)
+                logger.info(
+                    "sector_rotation_state sectors_above_sma=%d/%d",
+                    _sectors_above, _sectors_total,
+                )
+            except Exception as exc:
+                logger.warning("sector_rotation_fetch_failed err=%s — filter disabled", exc)
+                _session.sector_sma_state = {}
 
             # Build canonical candidate snapshot identity from committed DB data
             if _session.candidates and _session.session_id:
