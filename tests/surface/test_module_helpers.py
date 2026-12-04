@@ -127,9 +127,10 @@ async def test_handle_fill_routes_to_reconcile():
     mock_executor = AsyncMock()
 
     with patch.object(_ow, "_session", sess):
-        with patch("app.orb_monitor.reconcile_position") as mock_reconcile:
+        # handle_fill lives in orb_fills and calls its own reconcile_position forwarder
+        with patch("app.orb_fills.reconcile_position") as mock_reconcile:
             mock_reconcile.return_value = None
-            with patch("app.orb_monitor._sessions") as mock_sessions:
+            with patch("app.orb_fills._sessions") as mock_sessions:
                 mock_db = AsyncMock()
                 mock_ctx = MagicMock()
                 mock_ctx.__aenter__ = AsyncMock(return_value=mock_db)
@@ -167,9 +168,10 @@ async def test_handle_order_terminal_calls_reconcile():
     mock_executor = AsyncMock()
 
     with patch.object(_ow, "_session", sess):
-        with patch("app.orb_monitor.reconcile_position") as mock_reconcile:
+        # _handle_order_terminal lives in orb_fills and calls its own reconcile_position forwarder
+        with patch("app.orb_fills.reconcile_position") as mock_reconcile:
             mock_reconcile.return_value = None
-            with patch("app.orb_monitor._sessions") as mock_sessions:
+            with patch("app.orb_fills._sessions") as mock_sessions:
                 mock_db = AsyncMock()
                 mock_ctx = MagicMock()
                 mock_ctx.__aenter__ = AsyncMock(return_value=mock_db)
