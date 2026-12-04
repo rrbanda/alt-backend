@@ -361,3 +361,47 @@ async def test_restore_session_state_populates_candidates():
     assert sess.candidates[0]["symbol"] == "SPY"
     assert "pid-001" in sess.active_positions
     assert sess.active_positions["pid-001"].state == ORBPositionState.PROTECTED
+
+
+# ---------------------------------------------------------------------------
+# orb_restore: actual_avg_entry and actual_stop_price restoration
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_restore_actual_prices_from_db():
+    """actual_avg_entry and actual_stop_price must be restored on F9 so breakeven check works."""
+    from app.orb_restore import _restore_session_state_from_db
+    import app.orb_worker as _ow
+
+    sess = _make_session()
+    mock_db = AsyncMock()
+
+    pos_rows = [{
+        "id": "p1", "symbol": "SPY", "state": "PROTECTED",
+        "broker_order_id": "broker-123", "stop_order_id": "stop-456",
+        "actual_quantity": 13,
+        "actual_avg_entry": "738.77",   # new field — must be restored
+        "actual_stop_price": "733.00",  # new field — must be restored
+    }]
+
+    results = [
+        MagicMock(mappings=MagicMock(return_value=MagicMock(all=MagicMock(return_value=[])))),
+        MagicMock(mappings=MagicMock(return_value=MagicMock(all=MagicMock(return_value=pos_rows)))),
+        MagicMock(mappings=MagicMock(return_value=MagicMock(all=MagicMock(return_value=[])))),
+    ]
+    mock_db.execute = AsyncMock(side_effect=results)
+
+    mock_ctx = MagicMock()
+    mock_ctx.__aenter__ = AsyncMock(return_value=mock_db)
+    mock_ctx.__aexit__ = AsyncMock(return_value=False)
+
+    with patch.object(_ow, "_session", sess):
+        with patch("app.orb_restore._sessions", return_value=mock_ctx):
+            await _restore_session_state_from_db("existing-sid")
+
+    pos = sess.active_positions["p1"]
+    # The critical assertion: avg_entry must NOT be Decimal("0") after restore
+    assert pos.actual_avg_entry == Decimal("738.77"), \
+        f"actual_avg_entry should be 738.77 after restore, got {pos.actual_avg_entry}"
+    assert pos.actual_stop_price == Decimal("733.00"), \
+        f"actual_stop_price should be 733.00 after restore, got {pos.actual_stop_price}"
