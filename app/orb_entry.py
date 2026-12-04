@@ -705,6 +705,43 @@ async def _record_bracket_submission(
     )
 
 
+async def _fetch_and_classify_quote(
+    sym: str,
+    entry_limit: Decimal,
+    is_etf_floor: bool,
+    resolved_feed: str,
+    executor: Executor,
+) -> tuple[bool, str, Decimal] | None:
+    """Fetch the current ask and classify the entry type.
+
+    Returns (is_retest_entry, order_type, ask) or None if the quote is invalid
+    (ask == 0 or bad data). Logs staleness and retest classification.
+
+    Fails open on network errors — a missing quote is not a reason to skip
+    the entry; the limit order itself caps the fill price regardless.
+    """
+    order_type = "market" if is_etf_floor else "limit"
+    try:
+        qt = await executor.get_latest_quote(sym, resolved_feed)
+        ask = Decimal(str(qt.get("ap", 0) or 0))
+        if ask <= 0:
+            logger.info("signal_rejected symbol=%s reason=INVALID_QUOTE ask=%s", sym, ask)
+            return None
+        is_retest = ask > entry_limit
+        if is_retest:
+            logger.info("quote_above_limit symbol=%s ask=%s limit=%s — retest entry, ttl=10min",
+                        sym, ask, entry_limit)
+        qt_ts = qt.get("t", "")
+        if qt_ts:
+            age = (datetime.now(UTC) - datetime.fromisoformat(qt_ts.replace("Z", "+00:00"))).total_seconds()
+            if age > 30:
+                logger.info("quote_stale symbol=%s age=%.1fs — proceeding", sym, age)
+        return is_retest, order_type, ask
+    except Exception as exc:
+        logger.warning("quote_fetch_failed symbol=%s err=%s — proceeding (fail open)", sym, exc)
+        return False, order_type, entry_limit  # fail open with entry_limit as ask
+
+
 async def process_breakout_signal(
     session_id: str,
     candidate: dict[str, Any],
