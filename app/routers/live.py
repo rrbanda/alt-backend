@@ -85,7 +85,8 @@ async def get_live_account() -> dict[str, Any]:
     async with httpx.AsyncClient(timeout=8) as c:
         r = await c.get(f"{_base()}/v2/account", headers=headers)
     if r.status_code != 200:
-        raise HTTPException(502, {"error": "ALPACA_ERROR", "detail": r.text[:200]})
+        logger.warning("alpaca_error status=%d body=%s", r.status_code, r.text[:200])
+        raise HTTPException(502, {"error": "ALPACA_UPSTREAM_ERROR", "detail": "Alpaca API returned an error. Check server logs."})
     a = r.json()
     equity = float(a.get("equity") or 0)
     last_equity = float(a.get("last_equity") or equity)
@@ -118,10 +119,12 @@ async def get_live_positions() -> dict[str, Any]:
     async with httpx.AsyncClient(timeout=8) as c:
         r = await c.get(f"{_base()}/v2/positions", headers=headers)
     if r.status_code != 200:
-        raise HTTPException(502, {"error": "ALPACA_ERROR", "detail": r.text[:200]})
+        logger.warning("alpaca_error status=%d body=%s", r.status_code, r.text[:200])
+        raise HTTPException(502, {"error": "ALPACA_UPSTREAM_ERROR", "detail": "Alpaca API returned an error. Check server logs."})
     broker_positions = r.json()
     if not isinstance(broker_positions, list):
-        raise HTTPException(502, {"error": "ALPACA_ERROR", "detail": str(broker_positions)[:200]})
+        logger.warning("alpaca_positions_unexpected_format body=%s", str(broker_positions)[:200])
+        raise HTTPException(502, {"error": "ALPACA_UPSTREAM_ERROR", "detail": "Alpaca API returned an error. Check server logs."})
 
     # Enrich with ORB DB context (stop price, state, session date)
     symbols = [p.get("symbol") for p in broker_positions if p.get("symbol")]
@@ -209,10 +212,10 @@ _EOD_EXIT_ET = (15, 45)
 _MARKET_CLOSE_ET = (16, 0)
 
 
-def _et_hm(h: int, m: int) -> datetime:
-    """Today's ET datetime at hour:minute."""
-    now_et = _now_et()
-    return now_et.replace(hour=h, minute=m, second=0, microsecond=0)
+def _et_hm(h: int, m: int, ref: datetime | None = None) -> datetime:
+    """ET datetime at hour:minute on the same date as ref (or today if ref is None)."""
+    base = ref if ref is not None else _now_et()
+    return base.replace(hour=h, minute=m, second=0, microsecond=0)
 
 
 def _phase_and_next(now_et: datetime, positions_open: int) -> tuple[str, str, int]:
@@ -220,24 +223,24 @@ def _phase_and_next(now_et: datetime, positions_open: int) -> tuple[str, str, in
     t = (now_et.hour, now_et.minute)
 
     if t < _MARKET_OPEN_ET:
-        nxt = _et_hm(*_MARKET_OPEN_ET)
+        nxt = _et_hm(*_MARKET_OPEN_ET, ref=now_et)
         return "pre_market", "market_open", max(0, int((nxt - now_et).total_seconds()))
 
     if t < _OR_END_ET:
-        nxt = _et_hm(*_OR_END_ET)
+        nxt = _et_hm(*_OR_END_ET, ref=now_et)
         return "or_collection", "or_complete", max(0, int((nxt - now_et).total_seconds()))
 
     if t < _EOD_EXIT_ET:
-        nxt = _et_hm(*_EOD_EXIT_ET)
+        nxt = _et_hm(*_EOD_EXIT_ET, ref=now_et)
         phase = "monitoring" if positions_open > 0 else "awaiting_breakout"
         return phase, "eod_liquidation", max(0, int((nxt - now_et).total_seconds()))
 
     if t < _MARKET_CLOSE_ET:
-        nxt = _et_hm(*_MARKET_CLOSE_ET)
+        nxt = _et_hm(*_MARKET_CLOSE_ET, ref=now_et)
         return "eod_liquidation", "market_close", max(0, int((nxt - now_et).total_seconds()))
 
     # After market close — next event is tomorrow's open (approximate)
-    tomorrow_open = _et_hm(*_MARKET_OPEN_ET) + timedelta(days=1)
+    tomorrow_open = _et_hm(*_MARKET_OPEN_ET, ref=now_et) + timedelta(days=1)
     return (
         "session_closed",
         "next_session_open",

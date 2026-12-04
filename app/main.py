@@ -14,9 +14,12 @@ import uuid
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 
+import os
+
 import structlog
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException
 
@@ -26,7 +29,7 @@ from starlette.exceptions import HTTPException
 # Existing logging.getLogger(__name__) calls are captured automatically
 # via structlog.stdlib.LoggerFactory — zero changes needed to existing code.
 # ---------------------------------------------------------------------------
-_IS_DEV = True  # flip to False or read from settings for JSON in production
+_IS_DEV = os.getenv("ENVIRONMENT", "paper") == "development"
 
 structlog.configure(
     processors=[
@@ -82,12 +85,26 @@ _log = structlog.get_logger(__name__)
 
 
 def create_app() -> FastAPI:
+    _is_dev = os.getenv("ENVIRONMENT", "paper") == "development"
     app = FastAPI(
         title="alt-backend",
         version="0.27.0",
         lifespan=lifespan,
-        docs_url="/docs",
-        redoc_url=None,
+        docs_url="/docs" if _is_dev else None,
+        redoc_url="/redoc" if _is_dev else None,
+    )
+
+    _cors_origins = [
+        o.strip()
+        for o in os.getenv("CORS_ALLOW_ORIGINS", "http://localhost:3000").split(",")
+        if o.strip()
+    ]
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=_cors_origins,
+        allow_credentials=True,
+        allow_methods=["GET", "OPTIONS"],
+        allow_headers=["X-API-Key", "Authorization", "Content-Type"],
     )
 
     @app.middleware("http")
@@ -131,6 +148,14 @@ def create_app() -> FastAPI:
         return JSONResponse(
             status_code=400,
             content={"error": "VALIDATION_ERROR", "message": "Invalid request fields."},
+        )
+
+    @app.exception_handler(Exception)
+    async def _unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+        _log.exception("unhandled_error path=%s", request.url.path)
+        return JSONResponse(
+            status_code=500,
+            content={"error": "INTERNAL_ERROR", "detail": "An unexpected error occurred"},
         )
 
     # All authenticated routes under /api/v1

@@ -55,9 +55,9 @@ class Settings(BaseSettings):
     REDIS_URL: str = "redis://localhost:6379/0"
 
     # --- Auth ---
-    NEXTAUTH_SECRET: str = ""  # required for authenticated routes; liveness exempt
-    DESK_ASSERTION_SECRET: str = ""
-    AGENT_API_KEY: str = ""
+    NEXTAUTH_SECRET: str = Field(default="", repr=False)  # required for authenticated routes; liveness exempt
+    DESK_ASSERTION_SECRET: str = Field(default="", repr=False)
+    AGENT_API_KEY: str = Field(default="", repr=False)
     OWNER_SUBJECT: str = ""
     DESK_ISSUER: str = "alpharadar-desk"
     DESK_AUDIENCE: str = "alt-backend"
@@ -72,8 +72,8 @@ class Settings(BaseSettings):
     ENVIRONMENT: Literal["paper", "live", "test"] = "paper"
 
     # --- Broker config (absence ⇒ unavailable; never infer mode from key text) ---
-    ALPACA_KEY_ID: str = ""
-    ALPACA_SECRET_KEY: str = ""
+    ALPACA_KEY_ID: str = Field(default="", repr=False)
+    ALPACA_SECRET_KEY: str = Field(default="", repr=False)
     ALPACA_BASE_URL: str = "https://paper-api.alpaca.markets"
     ALPACA_EXPECTED_ACCOUNT_NUMBER: str = ""
     # Dedicated operator-only paper conformance deployment. Zero disables submission.

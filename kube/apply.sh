@@ -155,12 +155,13 @@ docs = [
                    'ALT_AGI_MARKETAUX_API_TOKEN':os.environ.get('MARKETAUX_TOKEN',''),
                    'ALT_AGI_SEC_EDGAR_USER_AGENT':os.environ.get('SEC_EDGAR_USER_AGENT','altagi/1.0 contact@altoguarda.com')}},
 ]
-with open(os.environ['SCRIPT_DIR']+'/secrets.yaml','w') as f:
+with open('/tmp/altoguarda_secrets.yaml','w') as f:
     yaml.dump_all(docs,f,default_flow_style=False,allow_unicode=True)
-print('kube/secrets.yaml written — 6 secrets')
+os.chmod('/tmp/altoguarda_secrets.yaml', 0o600)
+print('secrets written to /tmp/altoguarda_secrets.yaml (outside repo, mode 0600) — 6 secrets')
 PYEOF
 
-podman kube play "$SCRIPT_DIR/secrets.yaml"
+podman kube play "/tmp/altoguarda_secrets.yaml"
 info "Secrets applied"
 
 # ── 4. alt-agi pod (no DB dependency — start first) ───────────────────────────

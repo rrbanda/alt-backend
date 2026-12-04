@@ -58,8 +58,10 @@ def test_phase_monitoring_requires_positions():
 
 def test_phase_eod_countdown_decreases():
     """Seconds to eod_liquidation decreases as time approaches 15:45."""
-    now_early = datetime.now(timezone.utc).replace(hour=14, minute=0, second=0)
-    now_late = datetime.now(timezone.utc).replace(hour=15, minute=0, second=0)
+    # Use fixed datetimes — not now() — so the test is not time-of-day dependent.
+    base = datetime(2026, 12, 4, 10, 0, 0, tzinfo=timezone.utc)
+    now_early = base.replace(hour=11, minute=0)
+    now_late = base.replace(hour=14, minute=0)
     _, _, secs_early = _phase_and_next(now_early, 1)
     _, _, secs_late = _phase_and_next(now_late, 1)
     assert secs_early > secs_late
