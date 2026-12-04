@@ -13,6 +13,7 @@ from decimal import Decimal, localcontext
 from typing import Any
 
 from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.database import async_session_factory as _sessions
@@ -210,6 +211,140 @@ async def _confirm_and_enter(
     )
 
 
+async def _compute_entry_allocation(
+    db: AsyncSession,
+    session_id: str,
+    sym: str,
+    entry_limit: Decimal,
+    stop_ref: Decimal,
+    candidate: dict[str, Any],
+    account: AccountState,
+    trigger_price: Decimal,
+    trigger_time: datetime,
+    sess: ORBSessionState,
+) -> tuple[Any, Decimal] | None:
+    """Compute position size and validate trading guards inside the advisory lock.
+
+    Queries live exposure, runs capital allocation, enforces zero-quantity and live
+    trading guards. Persists a signal rejection and returns None on any failure so
+    the caller can return immediately without further processing.
+
+    Returns (alloc, planned_risk) on success; None if the signal was rejected.
+    Must be called inside an open DB transaction (advisory lock is already held).
+    """
+    open_risk, gross_used, sym_used = await _query_live_exposure(db, session_id, sym)
+
+    with localcontext() as ctx:
+        ctx.prec = 60
+        alloc = orb_portfolio.allocate(
+            equity=account.equity,
+            cash_free=account.cash,
+            open_risk_usd=open_risk,
+            symbol_used_usd=sym_used,
+            gross_used_usd=gross_used,
+            worst_entry_price=entry_limit,
+            stop_price=stop_ref,
+            or_volume=candidate["or_volume"],
+            capital_ceiling=settings.ALTOGUARDA_PAPER_MAX_ALLOCATED_CAPITAL_USD,
+        )
+
+    if alloc.quantity <= 0:
+        logger.info(
+            "signal_rejected symbol=%s reason=ZERO_QUANTITY binding=%s",
+            sym,
+            alloc.binding_constraint,
+        )
+        await _persist_signal_rejection(
+            session_id, candidate, trigger_price, trigger_time,
+            f"ZERO_QUANTITY:{alloc.binding_constraint}",
+        )
+        return None
+
+    planned_risk = (entry_limit - stop_ref) * alloc.quantity
+
+    if settings.TRADING_MODE.value == "LIVE":
+        import pytz
+
+        from app.services.live_trading_guards import run_all_live_guards
+        _now_et = __import__("datetime").datetime.now(pytz.timezone("America/New_York"))
+        _live_rejection = run_all_live_guards(
+            equity=account.equity,
+            planned_notional=entry_limit * alloc.quantity,
+            planned_risk=planned_risk,
+            daytrades_last_5_days=getattr(account, "daytrade_count", 0),
+            consecutive_losses=sess.session_stats.get("stopped", 0),
+            session_realized_pnl=sess.realized_pnl,
+            now_et=_now_et,
+        )
+        if _live_rejection:
+            await _persist_signal_rejection(
+                session_id, candidate, trigger_price, trigger_time,
+                f"LIVE_GUARD:{_live_rejection[:50]}",
+            )
+            return None
+
+    return alloc, planned_risk
+
+
+async def _submit_bracket_with_recovery(
+    position_id: str,
+    sym: str,
+    actual_qty: int,
+    submitted_limit: Decimal,
+    order_type: str,
+    stop_ref: Decimal,
+    target_price: Decimal | None,
+    entry_limit: Decimal,
+    is_retest: bool,
+    executor: Executor,
+    sess: ORBSessionState,
+) -> None:
+    """Submit the bracket entry order and record its broker leg IDs.
+
+    On submission failure: marks the position RECOVERING and schedules
+    reconcile_position to recover via the deterministic client_order_id.
+    Does NOT discard sess.session_entries on failure — the order may have
+    been accepted by the broker even if the HTTP acknowledgment was lost.
+    """
+    try:
+        result = await executor.submit_entry(
+            BuyIntent(
+                symbol=sym,
+                quantity=actual_qty,
+                limit_price=submitted_limit,
+                client_order_id=position_id,
+                order_type=order_type,
+                stop_price=stop_ref if stop_ref and stop_ref > 0 else None,
+                take_profit_price=target_price,
+            )
+        )
+        await _record_bracket_submission(
+            position_id=position_id,
+            sym=sym,
+            broker_order_id=result.broker_order_id,
+            stop_broker_id=getattr(result, "stop_broker_id", ""),
+            target_broker_id=getattr(result, "target_broker_id", ""),
+            stop_ref=stop_ref,
+            target_price=target_price,
+            qty=actual_qty,
+            entry_limit=entry_limit,
+            order_type=order_type,
+            is_retest=is_retest,
+            executor=executor,
+        )
+    except Exception as exc:
+        logger.error("order_submit_failed symbol=%s err=%s", sym, exc)
+        async with _sessions.begin() as db:
+            await db.execute(
+                text("UPDATE orb_positions SET state='RECOVERING' WHERE id=:pid"),
+                {"pid": position_id},
+            )
+        asyncio.create_task(
+            reconcile_position(position_id, executor, session=sess),
+            name=f"lost-ack-recover-{sym}",
+        )
+
+
 async def process_breakout_signal(
     session_id: str,
     candidate: dict[str, Any],
@@ -324,64 +459,22 @@ async def process_breakout_signal(
             logger.info("signal_duplicate symbol=%s existing_state=%s", sym, existing)
             return
 
-        # F8: live exposure from DB
-        open_risk, gross_used, sym_used = await _query_live_exposure(db, session_id, sym)
-
-        with localcontext() as ctx:
-            ctx.prec = 60
-            equity = account.equity
-            cash_free = account.cash
-            alloc = orb_portfolio.allocate(
-                equity=equity,
-                cash_free=cash_free,
-                open_risk_usd=open_risk,
-                symbol_used_usd=sym_used,
-                gross_used_usd=gross_used,
-                worst_entry_price=entry_limit,
-                stop_price=stop_ref,
-                or_volume=candidate["or_volume"],
-                capital_ceiling=settings.ALTOGUARDA_PAPER_MAX_ALLOCATED_CAPITAL_USD,
-            )
-
-        if alloc.quantity <= 0:
-            logger.info(
-                "signal_rejected symbol=%s reason=ZERO_QUANTITY binding=%s",
-                sym,
-                alloc.binding_constraint,
-            )
-            await _persist_signal_rejection(
-                session_id,
-                candidate,
-                trigger_price,
-                trigger_time,
-                f"ZERO_QUANTITY:{alloc.binding_constraint}",
-            )
+        # F8: allocate position size + enforce live guards inside the advisory lock
+        _alloc_result = await _compute_entry_allocation(
+            db=db,
+            session_id=session_id,
+            sym=sym,
+            entry_limit=entry_limit,
+            stop_ref=stop_ref,
+            candidate=candidate,
+            account=account,
+            trigger_price=trigger_price,
+            trigger_time=trigger_time,
+            sess=sess,
+        )
+        if _alloc_result is None:
             return
-
-        planned_risk = (entry_limit - stop_ref) * alloc.quantity
-
-        # ── Live trading safety guards (LIVE mode only) ─────────────────────
-        if settings.TRADING_MODE.value == "LIVE":
-            import pytz
-
-            from app.services.live_trading_guards import run_all_live_guards
-            _now_et = __import__("datetime").datetime.now(pytz.timezone("America/New_York"))
-            _live_rejection = run_all_live_guards(
-                equity=account.equity,
-                planned_notional=entry_limit * alloc.quantity,
-                planned_risk=planned_risk,
-                daytrades_last_5_days=getattr(account, "daytrade_count", 0),
-                consecutive_losses=sess.session_stats.get("stopped", 0),
-                session_realized_pnl=sess.realized_pnl,
-                now_et=_now_et,
-            )
-            if _live_rejection:
-                await _persist_signal_rejection(
-                    session_id, candidate, trigger_price, trigger_time,
-                    f"LIVE_GUARD:{_live_rejection[:50]}"
-                )
-                return
-
+        alloc, planned_risk = _alloc_result
 
         # Record intelligence tier for attribution (no quantity modification)
         _intel_tier_for_sym = sess.intel_tier.get(sym, "unranked")
@@ -465,53 +558,19 @@ async def process_breakout_signal(
         sym=sym,
     )
 
-    # Submit order via executor
-    try:
-        result = await executor.submit_entry(
-            BuyIntent(
-                symbol=sym,
-                quantity=_actual_qty,
-                limit_price=_submitted_limit,
-                client_order_id=position_id,
-                order_type=_order_type,
-                stop_price=stop_ref if stop_ref and stop_ref > 0 else None,
-                take_profit_price=_target_price,
-            )
-        )
-        broker_order_id = result.broker_order_id
-        stop_broker_id = getattr(result, "stop_broker_id", "")
-        target_broker_id = getattr(result, "target_broker_id", "")
-        await _record_bracket_submission(
-            position_id=position_id,
-            sym=sym,
-            broker_order_id=broker_order_id,
-            stop_broker_id=stop_broker_id,
-            target_broker_id=target_broker_id,
-            stop_ref=stop_ref,
-            target_price=_target_price,
-            qty=alloc.quantity,
-            entry_limit=entry_limit,
-            order_type=_order_type,
-            is_retest=_is_retest_entry,
-            executor=executor,
-        )
-
-    except Exception as exc:
-        logger.error("order_submit_failed symbol=%s err=%s", sym, exc)
-        # Keep sym in sess.session_entries — the order may have been accepted by the broker
-        # even if the HTTP acknowledgment was lost. reconcile_position() will recover it
-        # via the deterministic client_order_id. Removing the guard would allow a
-        # duplicate submission if a new breakout fires before reconciliation completes.
-        # sess.session_entries intentionally NOT discarded here.
-        async with _sessions.begin() as db:
-            await db.execute(
-                text("UPDATE orb_positions SET state='RECOVERING' WHERE id=:pid"),
-                {"pid": position_id},
-            )
-        # Schedule reconciliation to recover via client_order_id
-        asyncio.create_task(
-            reconcile_position(position_id, executor, session=sess), name=f"lost-ack-recover-{sym}"
-        )
+    await _submit_bracket_with_recovery(
+        position_id=position_id,
+        sym=sym,
+        actual_qty=_actual_qty,
+        submitted_limit=_submitted_limit,
+        order_type=_order_type,
+        stop_ref=stop_ref,
+        target_price=_target_price,
+        entry_limit=entry_limit,
+        is_retest=_is_retest_entry,
+        executor=executor,
+        sess=sess,
+    )
 
 
 async def _cancel_if_unfilled(
