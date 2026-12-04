@@ -220,7 +220,7 @@ async def _tick(
                     preflight=approval["preflight"],
                 )
                 won = await db.scalar(
-                    text("""insert into mechanical_claims_v2(successor,kind,client,command,preflight)  # noqa: E501
+                    text("""insert into mechanical_claims_v2(successor,kind,client,command,preflight)
                     values(:s,'ENTRY',:c,cast(:cmd as jsonb),:p) on conflict do nothing returning successor"""),  # noqa: E501
                     dict(s=successor, c=client, cmd=json.dumps(command), p=approval["preflight"]),
                 )

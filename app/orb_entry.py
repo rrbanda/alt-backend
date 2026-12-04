@@ -646,7 +646,7 @@ async def _record_bracket_submission(
                 (target_cid, "TARGET", target_broker_id, "limit_price", str(target_price)),
             ]:
                 await db.execute(
-                    text("""INSERT INTO orb_commands (id, position_id, command_type, payload, submitted_at)  # noqa: E501
+                    text("""INSERT INTO orb_commands (id, position_id, command_type, payload, submitted_at)
                             VALUES (:id, :pid, :ctype, :payload, now()) ON CONFLICT (id) DO NOTHING"""),  # noqa: E501
                     dict(
                         id=cid,

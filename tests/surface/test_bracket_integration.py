@@ -80,13 +80,13 @@ async def _insert_position(
     await db.execute(
         text("""
             INSERT INTO orb_positions
-                (id, session_id, scope, account_id, symbol, state,
+                (id, session_id, scope, account_id, symbol, asset_id, state,
                  planned_quantity, planned_entry_price, planned_stop_price,
                  planned_risk_usd, broker_order_id, stop_order_id,
                  strategy_version, config_digest)
             VALUES
                 (:id, :sid, 'paper:local-strategy-shadow', 'PA3OGNLCU',
-                 :sym, :state, 10, '738.00', '733.00', '50.00',
+                 :sym, :sym, :state, 10, '738.00', '733.00', '50.00',
                  :broker_oid, :stop_oid, :version, :digest)
             ON CONFLICT (id) DO NOTHING
         """),

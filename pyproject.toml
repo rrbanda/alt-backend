@@ -87,6 +87,8 @@ select = ["E", "F", "I", "UP"]
 "app/orb_restore.py" = ["E501"]
 "app/orb_worker.py" = ["E501"]
 "app/orb_entry.py" = ["E501"]
+"app/services/mechanical_successor_entry.py" = ["E501"]
+"app/services/mechanical_successor_exit.py" = ["E501"]
 
 [tool.mypy]
 explicit_package_bases = true

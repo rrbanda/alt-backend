@@ -156,7 +156,7 @@ async def _tick(
                         client="vx-" + ref(successor, "CANCEL_PARENT")[:40],
                     )
                     won = await db.scalar(
-                        text("""insert into mechanical_claims_v2(successor,kind,client,command,preflight)  # noqa: E501
+                        text("""insert into mechanical_claims_v2(successor,kind,client,command,preflight)
                         values(:s,'CANCEL_PARENT',:c,cast(:cmd as jsonb),:p) on conflict do nothing returning successor"""),  # noqa: E501
                         dict(
                             s=successor,
@@ -217,7 +217,7 @@ async def _tick(
                             return result
                 pre = data["rows"][0]["preflight"]
                 won = await db.scalar(
-                    text("""insert into mechanical_claims_v2(successor,kind,client,command,preflight)  # noqa: E501
+                    text("""insert into mechanical_claims_v2(successor,kind,client,command,preflight)
                     values(:s,:k,:c,cast(:cmd as jsonb),:p) on conflict do nothing returning successor"""),  # noqa: E501
                     dict(s=successor, k=cmd["kind"], c=cmd["client"], cmd=json.dumps(cmd), p=pre),
                 )

@@ -269,7 +269,8 @@ async def _insert_opening_range(db, session_id: str, symbol: str,
 def test_recovering_excluded_from_exposure_query_check():
     """RECOVERING must NOT be in the exclusion list of _query_live_exposure."""
     import inspect, app.orb_worker as w
-    src = inspect.getsource(w._query_live_exposure)
+    import app.orb_entry as orb_entry
+    src = inspect.getsource(orb_entry._query_live_exposure)
     # The fix is to include RECOVERING in exposure; it must NOT appear after NOT IN
     # i.e., the query must include RECOVERING positions
     assert "RECOVERING" not in src or \
@@ -289,7 +290,8 @@ def test_eod_queries_db_for_actual_qty():
 def test_cancel_does_rest_get_after_delete():
     """_cancel_if_unfilled must cancel an order then confirm terminal state via a broker fetch."""
     import inspect, app.orb_worker as w
-    src = inspect.getsource(w._cancel_if_unfilled)
+    import app.orb_entry as orb_entry
+    src = inspect.getsource(orb_entry._cancel_if_unfilled)
     # cancel_order wraps the DELETE; get_order_state_by_broker_id wraps the confirming GET
     assert "cancel_order" in src, "_cancel_if_unfilled must call executor.cancel_order (DELETE)"
     assert "get_order_state" in src, "_cancel_if_unfilled must fetch order state to confirm cancel (GET)"
@@ -319,12 +321,13 @@ def test_live_flag_permanently_blocked():
 
 def test_session_entries_prevents_duplicate():
     from app import orb_worker as w
-    old = w._session_entries.copy()
-    try:
-        w._session_entries = {"AAPL"}
-        assert "AAPL" in w._session_entries
-    finally:
-        w._session_entries = old
+    from app.execution.intents import ORBSessionState
+    from datetime import date
+    from unittest.mock import patch
+    mock_sess = ORBSessionState(session_id="test", session_date=date.today())
+    with patch.object(w, "_session", mock_sess):
+        w._session.session_entries.add("AAPL")
+        assert "AAPL" in w._session.session_entries
 
 
 def test_multi_stock_allocation_reduces_capacity():
@@ -367,8 +370,9 @@ def test_handle_fill_fetches_order_from_broker():
     """handle_fill routes to reconcile_position which fetches cumulative order state."""
     import inspect, app.orb_worker as w
     # handle_fill now delegates to reconcile_position for authoritative cumulative state
-    fill_src = inspect.getsource(w.handle_fill)
-    recon_src = inspect.getsource(w.reconcile_position)
+    import app.orb_monitor as orb_monitor
+    fill_src = inspect.getsource(orb_monitor.handle_fill)
+    recon_src = inspect.getsource(orb_monitor.reconcile_position)
     assert "reconcile_position" in fill_src, "handle_fill must route to reconcile_position"
     # reconcile_position does the authoritative order fetch
     assert "get_order_state" in recon_src, "reconcile_position must fetch order state from broker via executor"
