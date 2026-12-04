@@ -454,25 +454,23 @@ def test_session_close_not_hardcoded_16():
 # Group 8 — Duplicate entry prevention
 # ---------------------------------------------------------------------------
 
-def test_session_entries_is_a_set():
-    """_session_entries module-level state is a set."""
-    from app.orb_worker import _session_entries
-    assert isinstance(_session_entries, set)
+def test_session_state_entries_is_a_set():
+    """ORBSessionState.session_entries is a set (after _session init)."""
+    from app.execution.intents import ORBSessionState
+    from datetime import date
+    state = ORBSessionState(session_id="test", session_date=date.today())
+    assert isinstance(state.session_entries, set)
 
 
 def test_symbol_in_session_entries_blocks_duplicate():
-    """Once a symbol is in _session_entries, the guard should short-circuit."""
-    import app.orb_worker as worker
-    original = set(worker._session_entries)
-    try:
-        worker._session_entries.add("TEST_SYM")
-        # The guard at the top of process_breakout_signal checks:
-        # if sym in _session_entries: return
-        # We verify this logic holds
-        assert "TEST_SYM" in worker._session_entries
-    finally:
-        worker._session_entries.clear()
-        worker._session_entries.update(original)
+    """Once a symbol is in session_entries, the guard should short-circuit."""
+    from app.execution.intents import ORBSessionState
+    from datetime import date
+    state = ORBSessionState(session_id="test", session_date=date.today())
+    state.session_entries.add("TEST_SYM")
+    assert "TEST_SYM" in state.session_entries
+    state.session_entries.discard("TEST_SYM")
+    assert "TEST_SYM" not in state.session_entries
 
 
 # ---------------------------------------------------------------------------

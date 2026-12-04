@@ -91,10 +91,12 @@ source = ["app"]
 omit = ["app/migrations/*", "*/tests/*"]
 
 [tool.coverage.report]
-fail_under = 60
+fail_under = 65
 show_missing = true
 exclude_lines = [
     "pragma: no cover",
     "if TYPE_CHECKING:",
     "raise NotImplementedError",
+    "def __repr__",
+    "if __name__ == .__main__.:",
 ]

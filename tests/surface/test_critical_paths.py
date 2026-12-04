@@ -169,8 +169,11 @@ async def test_reconcile_no_op_when_position_not_found():
 
 @pytest.mark.asyncio
 async def test_reconcile_eod_guard_in_memory():
-    """When eod_exit_attempted=True in _active_positions, skip stop re-placement."""
-    from app.orb_worker import _active_positions, reconcile_position
+    """When eod_exit_attempted=True in active_positions, skip stop re-placement."""
+    import app.orb_worker as worker
+    from app.orb_worker import reconcile_position
+    from app.execution.intents import ORBSessionState
+    from datetime import date
 
     pid = "test-pid-eod-guard"
     pos = ORBPosition(
@@ -182,7 +185,8 @@ async def test_reconcile_eod_guard_in_memory():
         stop_order_id="stop-456",
         actual_quantity=13,
     )
-    _active_positions[pid] = pos
+    mock_session = ORBSessionState(session_id="test-sess", session_date=date.today())
+    mock_session.active_positions[pid] = pos
 
     mock_executor = AsyncMock()
     # Simulate: 13 shares filled, no active stop (all_entries_terminal=True, has_active_stop=False)
@@ -217,25 +221,28 @@ async def test_reconcile_eod_guard_in_memory():
     ]
     mock_ctx = _make_db_mock(pos_row=pos_row, cmd_rows=cmd_rows)
 
-    with patch("app.orb_worker._sessions", return_value=mock_ctx):
+    with (
+        patch("app.orb_worker._sessions", return_value=mock_ctx),
+        patch.object(worker, "_session", mock_session),
+    ):
         await reconcile_position(pid, mock_executor)
 
     # EOD guard must prevent stop submission
     mock_executor.submit_stop.assert_not_called(), \
         "submit_stop must not be called when eod_exit_attempted=True"
 
-    # Cleanup
-    _active_positions.pop(pid, None)
-
 
 @pytest.mark.asyncio
 async def test_reconcile_eod_guard_db_state():
     """When DB state='EXITING', skip stop re-placement even without in-memory flag."""
-    from app.orb_worker import _active_positions, reconcile_position
+    import app.orb_worker as worker
+    from app.orb_worker import reconcile_position
+    from app.execution.intents import ORBSessionState
+    from datetime import date
 
     pid = "test-pid-exiting-db"
-    # No in-memory position (simulates post-restart scenario)
-    _active_positions.pop(pid, None)
+    # Empty in-memory session (no position for this pid)
+    mock_session = ORBSessionState(session_id="test-sess", session_date=date.today())
 
     mock_executor = AsyncMock()
     entry_state = MagicMock()
@@ -269,7 +276,10 @@ async def test_reconcile_eod_guard_db_state():
     ]
     mock_ctx = _make_db_mock(pos_row=pos_row, cmd_rows=cmd_rows)
 
-    with patch("app.orb_worker._sessions", return_value=mock_ctx):
+    with (
+        patch("app.orb_worker._sessions", return_value=mock_ctx),
+        patch.object(worker, "_session", mock_session),
+    ):
         await reconcile_position(pid, mock_executor)
 
     mock_executor.submit_stop.assert_not_called(), \
