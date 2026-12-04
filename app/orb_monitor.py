@@ -195,6 +195,109 @@ async def _process_position_close(
         )
 
 
+async def _submit_stop_and_persist(
+    position_id: str,
+    sym: str,
+    remaining_shares: int,
+    cum_buy_qty: int,
+    avg_entry: Decimal,
+    actual_stop_price: Decimal,
+    stop_cmd_id: str,
+    oca_group_id: str,
+    active_positions: dict[str, Any],
+    executor: Executor,
+) -> str | None:
+    """Submit stop-loss to broker, persist command + position update. Returns broker_stop_id or None."""
+    stop_result = await executor.submit_stop(
+        StopIntent(
+            symbol=sym,
+            quantity=remaining_shares,
+            stop_price=actual_stop_price,
+            client_order_id=stop_cmd_id,
+            oca_group=oca_group_id,
+        )
+    )
+    broker_stop_id = stop_result.broker_order_id
+    if not broker_stop_id:
+        logger.error("stop_submit_failed symbol=%s — no broker_order_id", sym)
+        return None
+
+    async with _sessions.begin() as db:
+        await db.execute(
+            text("""INSERT INTO orb_commands (id, position_id, command_type, payload, submitted_at)
+                    VALUES (:id, :pid, 'STOP', :payload, now())
+                    ON CONFLICT (id) DO UPDATE SET terminal_state=NULL"""),
+            dict(
+                id=stop_cmd_id,
+                pid=position_id,
+                payload=json.dumps({
+                    "symbol": sym, "qty": remaining_shares,
+                    "stop_price": str(actual_stop_price), "broker_order_id": broker_stop_id,
+                }),
+            ),
+        )
+        await db.execute(
+            text("""UPDATE orb_positions
+                    SET state='PROTECTED', stop_order_id=:soid,
+                        actual_quantity=:qty, actual_avg_entry=:entry,
+                        actual_stop_price=:stop,
+                        filled_at=coalesce(filled_at, now()),
+                        protected_at=coalesce(protected_at, now())
+                    WHERE id=:pid"""),
+            dict(soid=broker_stop_id, qty=cum_buy_qty, entry=str(avg_entry),
+                 stop=str(actual_stop_price), pid=position_id),
+        )
+        await db.execute(
+            text("UPDATE orb_reservations SET state='CONSUMED' WHERE position_id=:pid AND state='PENDING'"),  # noqa: E501
+            {"pid": position_id},
+        )
+    if position_id in active_positions:
+        pos_obj = active_positions[position_id]
+        pos_obj.transition(ORBPositionState.PROTECTED)
+        pos_obj.stop_order_id = broker_stop_id
+        pos_obj.actual_quantity = cum_buy_qty
+    orb_positions_open.inc()
+    logger.info("protection_placed symbol=%s qty=%d stop=%s broker_id=%s",
+                sym, remaining_shares, actual_stop_price, broker_stop_id[:8])
+    return broker_stop_id
+
+
+async def _submit_profit_target(
+    position_id: str,
+    sym: str,
+    remaining_shares: int,
+    avg_entry: Decimal,
+    actual_stop_price: Decimal,
+    oca_group_id: str,
+    executor: Executor,
+) -> None:
+    """Submit 2R profit-target limit sell alongside the protective stop. Non-fatal on failure."""
+    target_r = alt_orb.RULE_MANIFEST["profit_target_r"][0]
+    if not (actual_stop_price and avg_entry > actual_stop_price):
+        return
+    risk_per_share_val = avg_entry - actual_stop_price
+    target_price = alt_orb.tick_round_down(avg_entry + target_r * risk_per_share_val)
+    target_cmd_id = hashlib.sha256(f"target:{position_id}:{remaining_shares}".encode()).hexdigest()[:32]
+    try:
+        async with _sessions.begin() as db:
+            await db.execute(
+                text("""INSERT INTO orb_commands (id, position_id, command_type, payload, submitted_at)
+                        VALUES (:id, :pid, 'TARGET', :payload, now()) ON CONFLICT (id) DO NOTHING"""),
+                dict(id=target_cmd_id, pid=position_id,
+                     payload=json.dumps({"symbol": sym, "qty": remaining_shares,
+                                         "limit_price": str(target_price), "client_order_id": target_cmd_id})),
+            )
+        target_result = await executor.submit_target(
+            TargetIntent(symbol=sym, quantity=remaining_shares, limit_price=target_price,
+                         client_order_id=target_cmd_id, oca_group=oca_group_id)
+        )
+        logger.info("target_placed symbol=%s qty=%d target=%s broker_id=%s",
+                    sym, remaining_shares, target_price,
+                    target_result.broker_order_id[:8] if target_result.broker_order_id else "?")
+    except Exception as target_exc:
+        logger.warning("target_submit_failed symbol=%s err=%s — stop remains", sym, target_exc)
+
+
 async def _place_or_restore_stop(
     position_id: str,
     sym: str,
@@ -207,8 +310,8 @@ async def _place_or_restore_stop(
 ) -> None:
     """Place or restore a protective stop when no active stop exists.
 
-    Submits the stop-loss order, persists it, and also submits a 2R profit
-    target. Guards against EOD-exit race (eod_exit_attempted / EXITING state).
+    Guards against EOD-exit race. Delegates stop submission to
+    _submit_stop_and_persist and target submission to _submit_profit_target.
     """
     if active_positions.get(position_id) and active_positions[position_id].eod_exit_attempted:
         logger.debug("reconcile_skip_protection pos=%s — eod_exit_attempted", position_id[:8])
@@ -231,123 +334,20 @@ async def _place_or_restore_stop(
     stop_cmd_id = hashlib.sha256(f"stop:{position_id}:{remaining_shares}".encode()).hexdigest()[:32]
     oca_group_id = f"oca-{position_id[:24]}"
     try:
-        stop_result = await executor.submit_stop(
-            StopIntent(
-                symbol=sym,
-                quantity=remaining_shares,
-                stop_price=actual_stop_price,
-                client_order_id=stop_cmd_id,
-                oca_group=oca_group_id,
-            )
+        broker_stop_id = await _submit_stop_and_persist(
+            position_id=position_id, sym=sym, remaining_shares=remaining_shares,
+            cum_buy_qty=cum_buy_qty, avg_entry=avg_entry, actual_stop_price=actual_stop_price,
+            stop_cmd_id=stop_cmd_id, oca_group_id=oca_group_id,
+            active_positions=active_positions, executor=executor,
         )
-        broker_stop_id = stop_result.broker_order_id
         if not broker_stop_id:
-            logger.error("stop_submit_failed symbol=%s — no broker_order_id", sym)
             asyncio.create_task(_emergency_close(position_id, sym, remaining_shares, executor))
             return
-
-        async with _sessions.begin() as db:
-            await db.execute(
-                text("""INSERT INTO orb_commands (id, position_id, command_type, payload, submitted_at)
-                        VALUES (:id, :pid, 'STOP', :payload, now())
-                        ON CONFLICT (id) DO UPDATE SET terminal_state=NULL"""),
-                dict(
-                    id=stop_cmd_id,
-                    pid=position_id,
-                    payload=json.dumps(
-                        {
-                            "symbol": sym,
-                            "qty": remaining_shares,
-                            "stop_price": str(actual_stop_price),
-                            "broker_order_id": broker_stop_id,
-                        }
-                    ),
-                ),
-            )
-            await db.execute(
-                text("""UPDATE orb_positions
-                        SET state='PROTECTED', stop_order_id=:soid,
-                            actual_quantity=:qty, actual_avg_entry=:entry,
-                            actual_stop_price=:stop,
-                            filled_at=coalesce(filled_at, now()),
-                            protected_at=coalesce(protected_at, now())
-                        WHERE id=:pid"""),
-                dict(
-                    soid=broker_stop_id,
-                    qty=cum_buy_qty,
-                    entry=str(avg_entry),
-                    stop=str(actual_stop_price),
-                    pid=position_id,
-                ),
-            )
-            await db.execute(
-                text(
-                    "UPDATE orb_reservations SET state='CONSUMED' WHERE position_id=:pid AND state='PENDING'"  # noqa: E501
-                ),
-                {"pid": position_id},
-            )
-        if position_id in active_positions:
-            pos_obj = active_positions[position_id]
-            pos_obj.transition(ORBPositionState.PROTECTED)
-            pos_obj.stop_order_id = broker_stop_id
-            pos_obj.actual_quantity = cum_buy_qty
-        orb_positions_open.inc()
-        logger.info(
-            "protection_placed symbol=%s qty=%d stop=%s broker_id=%s",
-            sym,
-            remaining_shares,
-            actual_stop_price,
-            broker_stop_id[:8] if broker_stop_id else "?",
+        await _submit_profit_target(
+            position_id=position_id, sym=sym, remaining_shares=remaining_shares,
+            avg_entry=avg_entry, actual_stop_price=actual_stop_price,
+            oca_group_id=oca_group_id, executor=executor,
         )
-        # Submit 2R profit target alongside the stop
-        target_r = alt_orb.RULE_MANIFEST["profit_target_r"][0]
-        if actual_stop_price and avg_entry > actual_stop_price:
-            risk_per_share_val = avg_entry - actual_stop_price
-            target_price_raw = avg_entry + target_r * risk_per_share_val
-            target_price = alt_orb.tick_round_down(target_price_raw)
-            target_cmd_id = hashlib.sha256(
-                f"target:{position_id}:{remaining_shares}".encode()
-            ).hexdigest()[:32]
-            try:
-                async with _sessions.begin() as db:
-                    await db.execute(
-                        text("""INSERT INTO orb_commands
-                                (id, position_id, command_type, payload, submitted_at)
-                                VALUES (:id, :pid, 'TARGET', :payload, now())
-                                ON CONFLICT (id) DO NOTHING"""),
-                        dict(
-                            id=target_cmd_id,
-                            pid=position_id,
-                            payload=json.dumps(
-                                {
-                                    "symbol": sym,
-                                    "qty": remaining_shares,
-                                    "limit_price": str(target_price),
-                                    "client_order_id": target_cmd_id,
-                                }
-                            ),
-                        ),
-                    )
-                target_result = await executor.submit_target(
-                    TargetIntent(
-                        symbol=sym,
-                        quantity=remaining_shares,
-                        limit_price=target_price,
-                        client_order_id=target_cmd_id,
-                        oca_group=oca_group_id,
-                    )
-                )
-                logger.info(
-                    "target_placed symbol=%s qty=%d target=%s broker_id=%s",
-                    sym,
-                    remaining_shares,
-                    target_price,
-                    target_result.broker_order_id[:8] if target_result.broker_order_id else "?",
-                )
-            except Exception as target_exc:
-                logger.warning(
-                    "target_submit_failed symbol=%s err=%s — stop remains", sym, target_exc
-                )
     except Exception as exc:
         logger.error("protection_failed symbol=%s err=%s", sym, exc)
         asyncio.create_task(_emergency_close(position_id, sym, remaining_shares, executor))
