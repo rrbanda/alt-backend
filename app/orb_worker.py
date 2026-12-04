@@ -36,7 +36,17 @@ from sqlalchemy import text
 from app.config import settings
 from app.database import async_session_factory as _sessions
 from app.execution.base import Executor
-from app.execution.intents import AccountState, BuyIntent, ExitIntent, StopIntent, TargetIntent
+from app.execution.intents import (
+    AccountState,
+    BuyIntent,
+    ExitIntent,
+    ORBPosition,
+    ORBPositionState,
+    ORBSessionState,
+    StopIntent,
+    TargetIntent,
+    TERMINAL_STATES,
+)
 from app.orb_cleanup import (
     _cancel_residual_order,
     _close_prior_session_residuals,
@@ -81,9 +91,14 @@ logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Per-session mutable state  (reset at start of each session)
+#
+# Phase 1 of typed refactor: _active_positions now uses ORBPosition dataclass.
+# Phase 1.3 (ORBSessionState) will encapsulate all these globals into a single
+# typed container passed explicitly to functions — eliminating implicit global
+# dependency and enabling unit testing without global teardown.
 # ---------------------------------------------------------------------------
 _session_entries: set[str] = set()  # symbols with an accepted entry
-_active_positions: dict[str, dict] = {}  # position_id → position dict (local mirror)
+_active_positions: dict[str, ORBPosition] = {}  # position_id → typed ORBPosition
 _or_data: dict[str, dict] = {}  # symbol → finalized OR snapshot
 _candidates: list[dict] = []  # top-20 frozen list
 _session_id: str | None = None
@@ -103,7 +118,7 @@ _intel_refresh_task: asyncio.Task | None = None  # placeholder for future period
 # ---------------------------------------------------------------------------
 # _regime_long_ok removed — SPY SMA200 is logged for context, never used as an entry gate.
 _pending_confirmations: dict[str, asyncio.Task] = {}  # symbol → candle-close confirmation task
-_session_stats: dict = {}  # per-session summary counters
+_session_stats: dict[str, int] = {}  # per-session summary counters
 _session_realized_pnl: Decimal = Decimal("0")  # cumulative realized P&L this session
 _spy_prior_close: Decimal | None = None  # SPY prior close for relative strength
 _session_rearm_count: dict[str, int] = {}  # symbol → re-arm attempts this session
@@ -1238,17 +1253,13 @@ async def process_breakout_signal(
 
     # Mark symbol in-flight locally BEFORE broker POST
     _session_entries.add(sym)
-    _active_positions[position_id] = {
-        "symbol": sym,
-        "asset_id": candidate["asset_id"],
-        "state": "SUBMITTED",
-        "planned_quantity": _actual_qty,
-        "planned_entry_price": float(_submitted_limit),
-        "planned_stop_price": float(stop_ref),
-        "planned_risk_usd": float(planned_risk),
-        "atr14": float(candidate["atr14"]),
-        "broker_order_id": None,
-    }
+    _active_positions[position_id] = ORBPosition(
+        position_id=position_id,
+        symbol=sym,
+        state=ORBPositionState.SUBMITTED,
+        session_id=session_id,
+        is_etf_floor=_is_etf_floor,
+    )
 
     # Refine submitted price for retest entries (ask > entry_limit).
     # _is_etf_floor, _submitted_limit, _order_type already initialized above.
@@ -1350,8 +1361,8 @@ async def process_breakout_signal(
                              WHERE id=:pid AND state='SUBMITTED'"""),
                     {"soid": stop_broker_id, "stop": str(stop_ref), "pid": position_id},
                 )
-                _active_positions[position_id]["state"] = "PROTECTED"
-                _active_positions[position_id]["stop_order_id"] = stop_broker_id
+                _active_positions[position_id].transition(ORBPositionState.PROTECTED)
+                _active_positions[position_id].stop_order_id = stop_broker_id
                 orb_positions_open.inc()
                 logger.info(
                     "bracket_legs_recorded symbol=%s stop=%s target=%s",
@@ -1360,9 +1371,9 @@ async def process_breakout_signal(
                     target_broker_id[:8],
                 )
 
-        _active_positions[position_id]["broker_order_id"] = broker_order_id
+        _active_positions[position_id].broker_order_id = broker_order_id
         if not is_bracket_order:
-            _active_positions[position_id]["state"] = "SUBMITTED"
+            _active_positions[position_id].transition(ORBPositionState.SUBMITTED)
         logger.info(
             "order_submitted symbol=%s qty=%d limit=%s broker_id=%s%s",
             sym,
@@ -1427,12 +1438,15 @@ async def _cancel_if_unfilled(
         ttl = int(alt_orb.RULE_MANIFEST["entry_ttl_seconds"][0])
     await asyncio.sleep(ttl)
     pos = _active_positions.get(position_id, {})
-    if pos.get("state") not in ("SUBMITTED",):
+    if pos.state != ORBPositionState.SUBMITTED:
         return
 
     # Request cancellation
     try:
-        await executor.cancel_order(broker_order_id)
+        cancelled = await executor.cancel_order(broker_order_id)
+        if not cancelled:
+            logger.warning("cancel_order_failed symbol=%s broker_id=%s — may already be terminal",
+                           sym, broker_order_id[:8])
     except Exception as exc:
         logger.warning("cancel_request_failed symbol=%s err=%s", sym, exc)
         return
@@ -1489,7 +1503,7 @@ async def _cancel_if_unfilled(
                             {"pid": position_id},
                         )
                     if position_id in _active_positions:
-                        _active_positions[position_id]["state"] = "CANCELED"
+                        _active_positions[position_id].transition(ORBPositionState.CANCELED)
                     logger.info(
                         "entry_canceled_confirmed symbol=%s broker_id=%s", sym, broker_order_id[:8]
                     )
@@ -1661,7 +1675,7 @@ async def reconcile_position(position_id: str, executor: Executor) -> None:
                 {"pid": position_id},
             )
         if position_id in _active_positions:
-            _active_positions[position_id]["state"] = "CLOSED"
+            _active_positions[position_id].transition(ORBPositionState.CLOSED)
         logger.info("position_closed symbol=%s qty=%d pnl=%s", sym, cum_buy_qty, pnl_gross)
         orb_fills.labels(symbol=sym, fill_type="stop_or_target").inc()
         orb_positions_open.dec()
@@ -1695,7 +1709,7 @@ async def reconcile_position(position_id: str, executor: Executor) -> None:
         # 1. In-memory flag (fast path — set before EOD starts cancelling).
         # 2. DB state='EXITING' (durable — survives a restart mid-EOD even if
         #    the EXIT command insert failed before orb_commands was written).
-        if _active_positions.get(position_id, {}).get("eod_exit_attempted"):
+        if _active_positions.get(position_id) and _active_positions[position_id].eod_exit_attempted:
             logger.debug("reconcile_skip_protection pos=%s — eod_exit_attempted", position_id[:8])
             return
         if pos_row.get("state") == "EXITING":
@@ -1778,14 +1792,11 @@ async def reconcile_position(position_id: str, executor: Executor) -> None:
                     ),
                     {"pid": position_id},
                 )
-            _active_positions.get(position_id, {}).update(
-                {
-                    "state": "PROTECTED",
-                    "stop_order_id": broker_stop_id,
-                    "actual_quantity": cum_buy_qty,
-                    "recovering_since": None,  # clear watchdog timer if transitioning from RECOVERING
-                }
-            )
+            if position_id in _active_positions:
+                pos_obj = _active_positions[position_id]
+                pos_obj.transition(ORBPositionState.PROTECTED)
+                pos_obj.stop_order_id = broker_stop_id
+                pos_obj.actual_quantity = cum_buy_qty
             orb_positions_open.inc()
             logger.info(
                 "protection_placed symbol=%s qty=%d stop=%s broker_id=%s",
@@ -1990,8 +2001,8 @@ async def handle_fill(fill_event: dict, executor: Executor) -> None:
     position_id: str | None = None
     for pid, pos in _active_positions.items():
         if (
-            pos.get("broker_order_id") == broker_order_id
-            or pos.get("stop_order_id") == broker_order_id
+            pos.broker_order_id == broker_order_id
+            or pos.stop_order_id == broker_order_id
         ):
             position_id = pid
             break
@@ -2014,11 +2025,7 @@ async def handle_fill(fill_event: dict, executor: Executor) -> None:
             broker_order_id[:8] if broker_order_id else "?",
         )
         for pid in list(_active_positions.keys()):
-            if _active_positions.get(pid, {}).get("state") not in (
-                "CLOSED",
-                "CANCELED",
-                "REJECTED",
-            ):
+            if not _active_positions[pid].is_terminal():
                 asyncio.create_task(reconcile_position(pid, executor), name=f"reconcile-{pid[:8]}")
         return
 
@@ -2040,8 +2047,8 @@ async def _handle_order_terminal(
     position_id = None
     for pid, pos in list(_active_positions.items()):
         if (
-            pos.get("broker_order_id") == broker_order_id
-            or pos.get("stop_order_id") == broker_order_id
+            pos.broker_order_id == broker_order_id
+            or pos.stop_order_id == broker_order_id
         ):
             position_id = pid
             break
@@ -2163,11 +2170,11 @@ async def _poll_orders_fallback(executor: Executor) -> None:
             order_map = {o.get("id", ""): o for o in orders}
 
             for pid, pos in list(_active_positions.items()):
-                pos_state = pos.get("state", "")
+                pos_state = pos.state
 
                 # --- Entry fill check (SUBMITTED positions) ---
                 if pos_state == "SUBMITTED":
-                    oid = pos.get("broker_order_id", "")
+                    oid = pos.broker_order_id
                     order = order_map.get(oid)
                     if order:
                         status = order.get("status", "")
@@ -2187,7 +2194,7 @@ async def _poll_orders_fallback(executor: Executor) -> None:
                 # --- Stop fill check (PROTECTED positions) ---
                 # Catches stop fills that arrived during a WebSocket reconnect gap.
                 elif pos_state == "PROTECTED":
-                    stop_oid = pos.get("stop_order_id", "")
+                    stop_oid = pos.stop_order_id
                     if stop_oid and stop_oid in order_map:
                         stop_order = order_map[stop_oid]
                         stop_status = stop_order.get("status", "")
@@ -2236,7 +2243,7 @@ async def _check_and_move_breakeven(position_id: str, executor: Executor) -> Non
                 .one_or_none()
             )
 
-        if not pos or pos["state"] != "PROTECTED":
+        if not pos or pos.state != ORBPositionState.PROTECTED:
             return
         avg_entry = Decimal(str(pos["actual_avg_entry"] or 0))
         actual_stop = Decimal(str(pos["actual_stop_price"] or 0))
@@ -2330,7 +2337,7 @@ async def _check_and_move_breakeven(position_id: str, executor: Executor) -> Non
                     ),
                 )
             if position_id in _active_positions:
-                _active_positions[position_id]["stop_order_id"] = be_result.broker_order_id
+                _active_positions[position_id].stop_order_id = be_result.broker_order_id
             logger.info(
                 "breakeven_set symbol=%s stop=%.4f qty=%d broker_id=%s",
                 sym,
@@ -2358,7 +2365,7 @@ async def _periodic_reconciliation(executor: Executor) -> None:
             active_pids = [
                 pid
                 for pid, pos in list(_active_positions.items())
-                if pos.get("state") not in ("CLOSED", "CANCELED", "REJECTED")
+                if not pos.is_terminal()
             ]
             for pid in active_pids:
                 try:
@@ -2369,7 +2376,7 @@ async def _periodic_reconciliation(executor: Executor) -> None:
                     logger.debug("periodic_reconcile_error pid=%s err=%s", pid[:8], exc)
                     orb_reconcile_errors.inc()
                 # Breakeven check: move stop to entry price after 1R profit
-                if _active_positions.get(pid, {}).get("state") == "PROTECTED":
+                if _active_positions[pid].state == ORBPositionState.PROTECTED:
                     try:
                         await _check_and_move_breakeven(pid, executor)
                     except asyncio.CancelledError:
@@ -2378,19 +2385,23 @@ async def _periodic_reconciliation(executor: Executor) -> None:
                         logger.debug("breakeven_check_failed pid=%s err=%s", pid[:8], exc)
 
                 # RECOVERING watchdog: alert if position stuck in RECOVERING > 2 minutes
-                pos = _active_positions.get(pid, {})
-                if pos.get("state") == "RECOVERING":
-                    recovering_since = pos.get("recovering_since")
+                pos = _active_positions.get(pid)
+                if pos and pos.state == ORBPositionState.RECOVERING:
+                    recovering_since = pos.recovering_since
                     if recovering_since is None:
-                        _active_positions[pid]["recovering_since"] = datetime.now(UTC)
+                        _active_positions[pid].recovering_since = datetime.now(UTC)
                     elif (datetime.now(UTC) - recovering_since).total_seconds() > 120:
                         logger.error(
                             "recovering_watchdog_alert pid=%s symbol=%s — RECOVERING for >2min,"
                             " no stop placed, manual check required",
                             pid[:8],
-                            pos.get("symbol", "?"),
+                            pos.symbol,
                         )
                         orb_reconcile_errors.inc()
+
+                # Stagger positions: spread DB round-trips across the 30s cycle
+                # to avoid N simultaneous sessions exhausting the connection pool.
+                await asyncio.sleep(0.1)
 
         except asyncio.CancelledError:
             break
@@ -2440,8 +2451,11 @@ async def eod_liquidation(session_id: str, executor: Executor) -> None:
             bid = p.get("broker_order_id")
             if bid:
                 try:
-                    await executor.cancel_order(bid)
-                    logger.info("eod_cancel_entry symbol=%s", sym)
+                    cancelled = await executor.cancel_order(bid)
+                    if cancelled:
+                        logger.info("eod_cancel_entry symbol=%s", sym)
+                    else:
+                        logger.debug("eod_cancel_entry_already_terminal symbol=%s", sym)
                 except Exception as exc:
                     logger.warning("eod_cancel_failed symbol=%s err=%s", sym, exc)
 
@@ -2466,8 +2480,8 @@ async def eod_liquidation(session_id: str, executor: Executor) -> None:
                     held = await executor.get_symbol_holding(sym)
                     if held is not None:
                         qty = held
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.warning("eod_holding_check_failed symbol=%s err=%s — using DB qty", sym, exc)
             if not qty or qty <= 0:
                 logger.warning(
                     "eod_skip symbol=%s reason=UNKNOWN_ACTUAL_QUANTITY state=%s", sym, state
@@ -2479,7 +2493,7 @@ async def eod_liquidation(session_id: str, executor: Executor) -> None:
             # cause the market exit to 403 (Alpaca rejects sell when a competing
             # stop still covers the same shares).
             if position_id in _active_positions:
-                _active_positions[position_id]["eod_exit_attempted"] = True
+                _active_positions[position_id].eod_exit_attempted = True
 
             # Step 1: cancel TARGET first — eliminates one sell-order source
             # before we touch the stop, keeping total sell exposure at ≤ 1×qty.
@@ -2506,10 +2520,13 @@ async def eod_liquidation(session_id: str, executor: Executor) -> None:
                             "rejected",
                             "filled",
                         ):
-                            await executor.cancel_order(t_state.broker_order_id)
-                            logger.info("eod_target_cancelled symbol=%s", sym)
-                    except Exception:
-                        pass
+                            cancelled = await executor.cancel_order(t_state.broker_order_id)
+                            if cancelled:
+                                logger.info("eod_target_cancelled symbol=%s", sym)
+                            else:
+                                logger.debug("eod_target_already_terminal symbol=%s", sym)
+                    except Exception as exc:
+                        logger.debug("eod_target_cancel_failed symbol=%s err=%s", sym, exc)
             except Exception as exc:
                 logger.debug("eod_target_cancel_error symbol=%s err=%s", sym, exc)
 
@@ -2582,7 +2599,7 @@ async def eod_liquidation(session_id: str, executor: Executor) -> None:
                     ExitIntent(symbol=sym, quantity=qty, client_order_id=exit_id)
                 )
                 if position_id in _active_positions:
-                    _active_positions[position_id]["state"] = "EXITING"
+                    _active_positions[position_id].transition(ORBPositionState.EXITING)
                 logger.info("eod_exit_submitted symbol=%s qty=%d", sym, qty)
             except Exception as exc:
                 logger.error("eod_exit_failed symbol=%s err=%s", sym, exc)
@@ -2622,6 +2639,8 @@ async def _reconcile_broker_state(executor: Executor, session_id: str) -> None:
             .all()
         )
 
+    default_ttl = int(alt_orb.RULE_MANIFEST["entry_ttl_seconds"][0])
+
     for p in rows:
         bid = p.get("broker_order_id")
         if not bid:
@@ -2641,6 +2660,25 @@ async def _reconcile_broker_state(executor: Executor, session_id: str) -> None:
                 )
             elif os.status in ("canceled", "expired", "rejected"):
                 await _handle_order_terminal(bid, os.status, executor)
+            elif os.status == "new" and p.get("state") == "SUBMITTED":
+                # Still pending at restart — re-arm the cancel TTL task.
+                # If TTL already elapsed, cancel immediately; otherwise schedule for remainder.
+                submitted_at = p.get("submitted_at")
+                elapsed = (
+                    (datetime.now(UTC) - submitted_at).total_seconds()
+                    if submitted_at else default_ttl + 1
+                )
+                remaining_ttl = max(0, int(default_ttl - elapsed))
+                position_id = p["id"]
+                sym = p["symbol"]
+                asyncio.create_task(
+                    _cancel_if_unfilled(position_id, bid, sym, executor, ttl=remaining_ttl),
+                    name=f"restart-ttl-{position_id[:8]}",
+                )
+                logger.info(
+                    "restart_rearm_cancel symbol=%s elapsed=%.0fs remaining_ttl=%ds",
+                    sym, elapsed, remaining_ttl,
+                )
         except Exception as exc:
             logger.warning("reconcile_failed symbol=%s err=%s", p["symbol"], exc)
 
@@ -2722,7 +2760,7 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
     # F6: resolve feed once per session
     _resolved_feed = _resolve_feed()
 
-    # Reset per-session state
+    # Reset per-session state — typed globals, cleared for a fresh session
     _session_entries = set()
     _active_positions = {}
     _or_data = {}
@@ -2879,18 +2917,15 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
                     if p["state"] not in ("CANDIDATE",):
                         _session_entries.add(p["symbol"])
                     if p["state"] not in ("CLOSED", "CANCELED", "REJECTED"):
-                        _active_positions[p["id"]] = {
-                            "symbol": p["symbol"],
-                            "broker_order_id": p["broker_order_id"],
-                            "state": p["state"],
-                            "planned_quantity": p["planned_quantity"],
-                            "planned_entry_price": float(p["planned_entry_price"] or 0),
-                            "planned_stop_price": float(p["planned_stop_price"] or 0),
-                            "planned_risk_usd": float(p["planned_risk_usd"] or 0),
-                            "actual_quantity": p["actual_quantity"],
-                            "stop_order_id": p["stop_order_id"],
-                            "atr14": 0.0,  # fetched on demand
-                        }
+                        _active_positions[p["id"]] = ORBPosition(
+                            position_id=p["id"],
+                            symbol=p["symbol"],
+                            state=ORBPositionState(p["state"]),
+                            broker_order_id=p["broker_order_id"] or "",
+                            stop_order_id=p["stop_order_id"] or "",
+                            actual_quantity=int(p["actual_quantity"] or 0),
+                            session_id=existing_sid,
+                        )
                 # Restore session stats from DB — inside the same session so db is not closed.
                 stat_rows = (
                     (
@@ -3453,7 +3488,7 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
             strategy_syms = {
                 pos["symbol"]
                 for pos in _active_positions.values()
-                if pos.get("state") not in ("CLOSED", "CANCELED", "REJECTED")
+                if not pos.is_terminal()
             }
             if strategy_syms:
                 all_positions = await executor.get_all_positions()
@@ -3627,7 +3662,8 @@ async def main() -> None:
                 # Market closed today; wait until next open
                 try:
                     next_open = await probe.get_next_market_open(datetime.now(UTC))
-                except Exception:
+                except Exception as exc:
+                    logger.warning("next_session_schedule_failed err=%s — using 1-day fallback", exc)
                     next_open = _et(today + timedelta(days=1), time(8, 0))
                 wakeup = next_open - timedelta(hours=1)
                 wait_secs = max((wakeup - datetime.now(UTC)).total_seconds(), 60)
@@ -3644,7 +3680,8 @@ async def main() -> None:
             if datetime.now(UTC) >= market_close + timedelta(minutes=10):
                 try:
                     next_open = await probe.get_next_market_open(datetime.now(UTC))
-                except Exception:
+                except Exception as exc:
+                    logger.warning("next_session_schedule_failed err=%s — using 1-day fallback", exc)
                     next_open = _et(today + timedelta(days=1), time(8, 0))
                 wakeup = next_open - timedelta(hours=1)
                 wait_secs = max((wakeup - datetime.now(UTC)).total_seconds(), 60)

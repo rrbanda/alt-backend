@@ -43,8 +43,8 @@ dependencies = [
     "prometheus-fastapi-instrumentator>=7.0",
     "prometheus-client>=0.20",
 
-    # Rate limiting — protects live Alpaca-proxy endpoints from client abuse
-    "slowapi>=0.1.9",
+    # Rate limiting is implemented in app/routers/live.py as a pure-Python sliding window
+    # (no external dep needed — 30 req/min per IP, in-process dict)
 
     # Utilities
     "python-multipart>=0.0.9",
