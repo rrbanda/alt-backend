@@ -254,3 +254,160 @@ async def test_eod_liquidation_no_rows_is_noop():
 
     mock_executor.submit_exit.assert_not_called()
     mock_executor.cancel_order.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# _check_and_move_breakeven — stop-to-breakeven logic
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_breakeven_not_triggered_below_1r():
+    """_check_and_move_breakeven does not move stop when bid < entry + risk."""
+    from app.orb_monitor import _check_and_move_breakeven
+
+    pos_row = MagicMock()
+    pos_row.__getitem__ = lambda self, k: {
+        "symbol": "SPY", "actual_avg_entry": "500.00", "actual_stop_price": "495.00",
+        "actual_quantity": 10, "stop_order_id": "stop-abc", "state": "PROTECTED",
+    }[k]
+    pos_row.state = ORBPositionState.PROTECTED
+
+    mock_sessions = _mock_sessions_ctx(pos_row=pos_row)
+    session = _make_session()
+    mock_executor = AsyncMock()
+    mock_executor.get_latest_quote = AsyncMock(return_value={"bp": "502.00"})  # below 505.00 (1R)
+
+    with patch("app.orb_monitor._sessions", mock_sessions), \
+         patch("app.orb_worker._session", session):
+        await _check_and_move_breakeven("pos-123", mock_executor, session=session)
+
+    mock_executor.cancel_order.assert_not_called()
+    mock_executor.submit_stop.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_breakeven_no_stop_order_id_skips():
+    """_check_and_move_breakeven is a no-op when stop_order_id is None."""
+    from app.orb_monitor import _check_and_move_breakeven
+
+    pos_row = MagicMock()
+    pos_row.__getitem__ = lambda self, k: {
+        "symbol": "SPY", "actual_avg_entry": "500.00", "actual_stop_price": "495.00",
+        "actual_quantity": 10, "stop_order_id": None, "state": "PROTECTED",
+    }[k]
+    pos_row.state = ORBPositionState.PROTECTED
+
+    mock_sessions = _mock_sessions_ctx(pos_row=pos_row)
+    session = _make_session()
+    mock_executor = AsyncMock()
+
+    with patch("app.orb_monitor._sessions", mock_sessions), \
+         patch("app.orb_worker._session", session):
+        await _check_and_move_breakeven("pos-123", mock_executor, session=session)
+
+    mock_executor.get_latest_quote.assert_not_called()
+    mock_executor.submit_stop.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_breakeven_already_at_breakeven_skips():
+    """_check_and_move_breakeven is a no-op when stop >= entry (already at breakeven)."""
+    from app.orb_monitor import _check_and_move_breakeven
+
+    pos_row = MagicMock()
+    pos_row.__getitem__ = lambda self, k: {
+        "symbol": "QQQ", "actual_avg_entry": "500.00", "actual_stop_price": "500.00",
+        "actual_quantity": 5, "stop_order_id": "stop-xyz", "state": "PROTECTED",
+    }[k]
+    pos_row.state = ORBPositionState.PROTECTED
+
+    mock_sessions = _mock_sessions_ctx(pos_row=pos_row)
+    session = _make_session()
+    mock_executor = AsyncMock()
+    mock_executor.get_latest_quote = AsyncMock(return_value={"bp": "510.00"})
+
+    with patch("app.orb_monitor._sessions", mock_sessions), \
+         patch("app.orb_worker._session", session):
+        await _check_and_move_breakeven("pos-456", mock_executor, session=session)
+
+    mock_executor.cancel_order.assert_not_called()
+    mock_executor.submit_stop.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# _reconcile_broker_state — restart reconciliation (orb_restore)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_reconcile_broker_state_skips_no_broker_id():
+    """_reconcile_broker_state skips positions with no broker_order_id."""
+    from app.orb_restore import _reconcile_broker_state
+
+    rows = [{"id": "pos-1", "symbol": "SPY", "broker_order_id": None,
+              "stop_order_id": None, "state": "SUBMITTED"}]
+    mock_sessions = _mock_sessions_ctx(rows=rows)
+    session = _make_session()
+    mock_executor = AsyncMock()
+
+    with patch("app.orb_restore._sessions", mock_sessions), \
+         patch("app.orb_worker._session", session):
+        await _reconcile_broker_state(mock_executor, "sess-abc", session=session)
+
+    mock_executor.get_order_state_by_broker_id.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_reconcile_broker_state_dispatches_handle_fill_on_filled():
+    """_reconcile_broker_state calls handle_fill when entry order is filled."""
+    from app.orb_restore import _reconcile_broker_state
+
+    rows = [{"id": "pos-2", "symbol": "AAPL", "broker_order_id": "broker-111",
+              "stop_order_id": None, "state": "SUBMITTED"}]
+    mock_sessions = _mock_sessions_ctx(rows=rows)
+    session = _make_session()
+
+    mock_os = MagicMock()
+    mock_os.status = "filled"
+    mock_os.filled_qty = 10
+    mock_os.avg_price = Decimal("150.00")
+
+    mock_executor = AsyncMock()
+    mock_executor.get_order_state_by_broker_id = AsyncMock(return_value=mock_os)
+
+    with patch("app.orb_restore._sessions", mock_sessions), \
+         patch("app.orb_restore.handle_fill", AsyncMock()) as mock_hf, \
+         patch("app.orb_worker._session", session):
+        await _reconcile_broker_state(mock_executor, "sess-abc", session=session)
+
+    mock_hf.assert_called_once()
+    call_args = mock_hf.call_args[0]
+    assert call_args[0]["qty"] == "10"
+    assert call_args[0]["price"] == "150.00"
+
+
+@pytest.mark.asyncio
+async def test_reconcile_broker_state_calls_terminal_on_canceled():
+    """_reconcile_broker_state calls _handle_order_terminal for canceled orders."""
+    from app.orb_restore import _reconcile_broker_state
+
+    rows = [{"id": "pos-3", "symbol": "TSLA", "broker_order_id": "broker-222",
+              "stop_order_id": None, "state": "SUBMITTED"}]
+    mock_sessions = _mock_sessions_ctx(rows=rows)
+    session = _make_session()
+
+    mock_os = MagicMock()
+    mock_os.status = "canceled"
+    mock_os.filled_qty = 0
+    mock_os.avg_price = None
+
+    mock_executor = AsyncMock()
+    mock_executor.get_order_state_by_broker_id = AsyncMock(return_value=mock_os)
+
+    with patch("app.orb_restore._sessions", mock_sessions), \
+         patch("app.orb_restore._handle_order_terminal", AsyncMock()) as mock_term, \
+         patch("app.orb_worker._session", session):
+        await _reconcile_broker_state(mock_executor, "sess-abc", session=session)
+
+    mock_term.assert_called_once_with("broker-222", "canceled", mock_executor)

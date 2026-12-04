@@ -337,7 +337,9 @@ async def build_universe_from_premarket_scan(
 # ---------------------------------------------------------------------------
 
 
-async def _check_spy_regime(executor: Executor, session_date: date) -> None:
+async def _check_spy_regime(
+    executor: Executor, session_date: date, session: ORBSessionState | None = None
+) -> None:
     """Fetch SPY prior close and log the 200-day SMA context for observability.
 
     Day traders care about today's price action, not a 200-day lagging average.
@@ -346,10 +348,11 @@ async def _check_spy_regime(executor: Executor, session_date: date) -> None:
     The RVOL ≥ 1.5 filter and catalyst filters already handle directionless days.
 
     This function:
-      - Sets _sess().spy_prior_close for the relative-strength-vs-SPY check
+      - Sets sess.spy_prior_close for the relative-strength-vs-SPY check
       - Logs the SMA200 position for analytics and observability
       - Never blocks entries (always returns None)
     """
+    sess = session if session is not None else _sess()
     try:
         end_dt = session_date.isoformat()
         start_dt = (session_date - timedelta(days=310)).isoformat()
@@ -362,7 +365,7 @@ async def _check_spy_regime(executor: Executor, session_date: date) -> None:
             return
         closes = [float(b["c"]) for b in spy_bars]
         last_close = closes[-1]
-        _sess().spy_prior_close = Decimal(str(last_close))
+        sess.spy_prior_close = Decimal(str(last_close))
         if len(closes) >= 200:
             sma200 = sum(closes[-200:]) / 200
             context = "below_sma200" if last_close < sma200 else "above_sma200"
@@ -376,7 +379,7 @@ async def _check_spy_regime(executor: Executor, session_date: date) -> None:
         else:
             logger.info("spy_context: prior_close=%.2f (< 200 bars for SMA)", last_close)
     except Exception as exc:
-        logger.debug("spy_context fetch failed err=%s — _sess().spy_prior_close not set", exc)
+        logger.debug("spy_context fetch failed err=%s — spy_prior_close not set", exc)
 
 
 # ---------------------------------------------------------------------------
@@ -505,6 +508,7 @@ async def _emergency_close(
     sym: str,
     qty: int,
     executor: Executor,
+    session: ORBSessionState | None = None,
 ) -> None:
     """Emergency market close when stop submission fails.
 
@@ -512,6 +516,7 @@ async def _emergency_close(
     Uses client_order_id to recover ambiguous submissions without duplicates.
     Routes through reconcile_position() after submission to verify closure.
     """
+    sess = session if session is not None else _sess()
     exit_cmd_id = hashlib.sha256(f"emergency:{position_id}:{qty}".encode()).hexdigest()[:32]
 
     for attempt in range(3):
@@ -548,7 +553,7 @@ async def _emergency_close(
             logger.warning("emergency_close_submitted symbol=%s attempt=%d", sym, attempt)
             # Route through reconcile to verify actual closure
             asyncio.create_task(
-                reconcile_position(position_id, executor, session=_sess()),
+                reconcile_position(position_id, executor, session=sess),
                 name=f"emergency-reconcile-{position_id[:8]}",
             )
             return
@@ -561,17 +566,20 @@ async def _emergency_close(
 # ---------------------------------------------------------------------------
 
 
-async def _listen_trade_updates(executor: Executor) -> None:
+async def _listen_trade_updates(
+    executor: Executor, session: ORBSessionState | None = None
+) -> None:
     """Subscribe to broker trade_updates and dispatch fills to handle_fill().
     F4: connects the existing handle_fill() to the running session.
     Wraps executor.subscribe_trade_updates as a create_task-compatible coroutine.
     """
+    sess = session if session is not None else _sess()
 
     async def on_fill(fill_event: dict[str, Any]) -> None:
-        await handle_fill(fill_event, executor, session=_sess())
+        await handle_fill(fill_event, executor, session=sess)
 
     async def on_terminal(broker_order_id: str, event: str, _exec: Executor) -> None:
-        await _handle_order_terminal(broker_order_id, event, executor, session=_sess())
+        await _handle_order_terminal(broker_order_id, event, executor, session=sess)
 
     try:
         await executor.subscribe_trade_updates(on_fill, on_terminal)
@@ -616,15 +624,18 @@ async def _eod_cancel_entry_order(sym: str, broker_id: str, executor: Executor) 
         logger.warning("eod_cancel_failed symbol=%s err=%s", sym, exc)
 
 
-async def eod_liquidation(session_id: str, executor: Executor) -> None:
+async def eod_liquidation(
+    session_id: str, executor: Executor, session: ORBSessionState | None = None
+) -> None:
     """Cancel outstanding entries; market-close all strategy-owned positions.
 
     Always queries the DB for position state — never relies on process-local
-    _sess().active_positions which may be stale or incomplete after restart.
+    active_positions which may be stale or incomplete after restart.
     Uses actual_quantity from DB for sell orders; never uses planned_quantity
     as a substitute for unknown actual ownership.
     Does not sell unrelated account holdings.
     """
+    sess = session if session is not None else _sess()
     logger.info("eod_liquidation_start session_id=%s", session_id[:16])
 
     # Authoritative position list from DB (not process-local dict)
@@ -663,7 +674,7 @@ async def eod_liquidation(session_id: str, executor: Executor) -> None:
                 stop_order_id=p.get("stop_order_id"),
                 db_actual_qty=int(p.get("actual_quantity") or 0),
                 executor=executor,
-                session=_sess(),
+                session=sess,
             )
 
     logger.info("eod_liquidation_complete session_id=%s", session_id[:16])
@@ -760,21 +771,23 @@ async def _persist_session_and_scan(
     session_date: date,
     universe: list[dict[str, Any]],
     scan_candidates: list[dict[str, Any]],
+    session: ORBSessionState | None = None,
 ) -> None:
     """Persist the new session row and pre-market scan candidates to DB.
 
     Writes orb_sessions (via persist_session) and orb_premarket_scans.
-    Updates _sess().session_id. Non-fatal on scan persist failure — trading
+    Updates sess.session_id. Non-fatal on scan persist failure — trading
     continues with a missing scan record (dashboard gap only, not execution gap).
     """
+    sess = session if session is not None else _sess()
     async with _sessions.begin() as db:
-        _sess().session_id = await persist_session(
-            db, session_date, universe, _sess().resolved_feed
+        sess.session_id = await persist_session(
+            db, session_date, universe, sess.resolved_feed
         )
 
-    if scan_candidates and _sess().session_id:
+    if scan_candidates and sess.session_id:
         try:
-            scan_id = hashlib.sha256(f"premarket-scan:{_sess().session_id}".encode()).hexdigest()[
+            scan_id = hashlib.sha256(f"premarket-scan:{sess.session_id}".encode()).hexdigest()[
                 :32
             ]
             async with _sessions.begin() as db:
@@ -787,14 +800,14 @@ async def _persist_session_and_scan(
                     """),
                     {
                         "id": scan_id,
-                        "sid": _sess().session_id,
+                        "sid": sess.session_id,
                         "total": len(scan_candidates),
                         "cands": json.dumps(scan_candidates),
                     },
                 )
             logger.info(
                 "premarket_scan_persisted session_id=%s total=%d",
-                _sess().session_id[:16],
+                sess.session_id[:16],
                 len(scan_candidates),
             )
         except Exception as exc:
@@ -804,13 +817,15 @@ async def _persist_session_and_scan(
 async def _build_fresh_universe(
     session_date: date,
     executor: Executor,
+    session: ORBSessionState | None = None,
 ) -> tuple[list[dict[str, Any]], list[Any], dict[str, list[int]]] | None:
     """Build the ORB universe from pre-market scan or ADV fallback.
 
     Returns (universe, symbols_with_baseline, baseline) or None if empty.
     Also persists session and pre-market scan to DB via helper functions.
     """
-    feed = _sess().resolved_feed
+    sess = session if session is not None else _sess()
+    feed = sess.resolved_feed
 
     # PRE-MARKET: try catalyst-first universe from alt-agi; fall back to ADV.
     scan_candidates = await _fetch_premarket_scan_symbols(session_date.isoformat())
@@ -844,7 +859,7 @@ async def _build_fresh_universe(
     )
 
     # Persist session + pre-market scan to DB
-    await _persist_session_and_scan(session_date, universe, scan_candidates)
+    await _persist_session_and_scan(session_date, universe, scan_candidates, session=sess)
 
     return universe, symbols_with_baseline, baseline
 
@@ -856,8 +871,10 @@ async def _session_or_collection_branch(
     universe: list[dict[str, Any]],
     symbols_with_baseline: list[Any],
     baseline: dict[str, Any],
+    session: ORBSessionState | None = None,
 ) -> tuple[datetime, asyncio.Task[None] | None]:
     """Collect OR, finalize candidates, fetch intel. Returns (finalized_at, stream_task)."""
+    sess = session if session is not None else _sess()
     stream_task: asyncio.Task[None] | None = None
     # Determine OR window times
     or_start = _et(session_date, time(9, 30))
@@ -865,7 +882,7 @@ async def _session_or_collection_branch(
 
     # Connect IEX stream using BreakoutCallback — replaces the former _on_breakout closure.
     # finalized_at starts None; set_finalized() is called after OR collection is complete.
-    _brk_ctx = BreakoutCallback(session=_sess(), executor=executor, session_close=session_close)
+    _brk_ctx = BreakoutCallback(session=sess, executor=executor, session_close=session_close)
     # finalized_at is a property of _brk_ctx — will be set after finalize_candidates()
     stream = None
     _ORBStream: type | None = None
@@ -894,26 +911,26 @@ async def _session_or_collection_branch(
     logger.info("or_window_closed — finalizing")
 
     # Collect OR data via REST batch + finalize from stream (or REST fallback)
-    await _collect_or_rest_batch(session_date, universe, executor, session=_sess())
-    await _finalize_or_from_stream(stream, symbols_with_baseline, session_date, session=_sess())
+    await _collect_or_rest_batch(session_date, universe, executor, session=sess)
+    await _finalize_or_from_stream(stream, symbols_with_baseline, session_date, session=sess)
 
     # Step 3: compute and persist candidates  (F2: no db.commit inside)
     async with _sessions.begin() as db:
-        _sess().candidates = await finalize_candidates(
+        sess.candidates = await finalize_candidates(
             db,
-            _sess().session_id,
-            _sess().or_data,
+            sess.session_id,
+            sess.or_data,
             baseline,
             universe,
-            session=_sess(),
+            session=sess,
         )
     # Fetch sector rotation filter state BEFORE setting finalized_at so the
-    # very first breakout processed by _on_breakout already has sector state.
+    # very first breakout processed by on_breakout_handler already has sector state.
     # Non-blocking: failure returns {} which means filter passes (fail-open).
     try:
-        _sess().sector_sma_state = await fetch_sector_sma_state(executor, session_date)
-        _sectors_above = sum(1 for v in _sess().sector_sma_state.values() if v)
-        _sectors_total = len(_sess().sector_sma_state)
+        sess.sector_sma_state = await fetch_sector_sma_state(executor, session_date)
+        _sectors_above = sum(1 for v in sess.sector_sma_state.values() if v)
+        _sectors_total = len(sess.sector_sma_state)
         logger.info(
             "sector_rotation_state sectors_above_sma=%d/%d",
             _sectors_above,
@@ -921,7 +938,7 @@ async def _session_or_collection_branch(
         )
     except Exception as exc:
         logger.warning("sector_rotation_fetch_failed err=%s — filter disabled", exc)
-        _sess().sector_sma_state = {}
+        sess.sector_sma_state = {}
 
     # Open the entry window — BreakoutCallback becomes active from this point
     _brk_ctx.set_finalized(datetime.now(UTC))
@@ -930,61 +947,61 @@ async def _session_or_collection_branch(
 
     logger.info(
         "or_collection_complete candidates=%d session=%s finalized_at=%s",
-        len(_sess().candidates),
-        _sess().session_id[:8] if _sess().session_id else "none",
+        len(sess.candidates),
+        sess.session_id[:8] if sess.session_id else "none",
         (finalized_at or datetime.now(UTC)).isoformat(),
     )
-    logger.info("candidates_finalized count=%d", len(_sess().candidates))
-    orb_candidates.set(len(_sess().candidates))
+    logger.info("candidates_finalized count=%d", len(sess.candidates))
+    orb_candidates.set(len(sess.candidates))
 
     # Build canonical candidate snapshot identity from committed DB data
-    if _sess().candidates and _sess().session_id:
+    if sess.candidates and sess.session_id:
         async with _sessions() as _snap_db:
             _frozen_at_committed = await _snap_db.scalar(
                 text("SELECT frozen_at FROM orb_sessions WHERE id=:sid"),
-                {"sid": _sess().session_id},
+                {"sid": sess.session_id},
             )
         if _frozen_at_committed is None:
             logger.warning("canonical_snap_id: orb_sessions.frozen_at is null — intel disabled")
-            _sess().cand_snap_id = None
-            _sess().cand_digest = None
+            sess.cand_snap_id = None
+            sess.cand_digest = None
         else:
-            _sess().cand_snap_id = candidate_snap_id(
-                _sess().session_id, _frozen_at_committed, alt_orb.config()["digest"]
+            sess.cand_snap_id = candidate_snap_id(
+                sess.session_id, _frozen_at_committed, alt_orb.config()["digest"]
             )
-            _sess().cand_digest = candidate_content_digest(
-                _sess().candidates, _sess().session_id, alt_orb.config()["digest"]
+            sess.cand_digest = candidate_content_digest(
+                sess.candidates, sess.session_id, alt_orb.config()["digest"]
             )
             logger.info(
                 "canonical_snap_id=%s digest=%s",
-                (_sess().cand_snap_id or "")[:12],
-                (_sess().cand_digest or "")[:12],
+                (sess.cand_snap_id or "")[:12],
+                (sess.cand_digest or "")[:12],
             )
 
     # Initial intelligence fetch at freeze time (09:35:30 ET).
     # alt-agi's pipeline hasn't had time to import CANDIDATES + run ranking yet,
     # so this call almost always returns all "unranked" (fail-open).
     _tiers = await _fetch_intel_tiers_at_freeze(
-        _sess().candidates, _sess().cand_snap_id or "", session=_sess()
+        sess.candidates, sess.cand_snap_id or "", session=sess
     )
 
     # Delayed re-fetch: schedule a second tier refresh 4 minutes after freeze.
     # By then alt-agi will have imported the CANDIDATES snapshot and completed
     # the opportunity-ranking pipeline (~2-3 min total). The re-fetch updates
-    # _sess().intel_tier so the intelligence gate is active for the rest of the session.
+    # sess.intel_tier so the intelligence gate is active for the rest of the session.
     async def _delayed_tier_refresh(candidates: list[dict[str, Any]], snap_id: str) -> None:
         await asyncio.sleep(240)  # 4 minutes
-        if _sess().new_entries_open and snap_id:
+        if sess.new_entries_open and snap_id:
             logger.info("intel_tier_refresh: re-fetching tiers (pipeline should be done by now)")
-            await _fetch_intel_tiers_at_freeze(candidates, snap_id)
+            await _fetch_intel_tiers_at_freeze(candidates, snap_id, session=sess)
 
-    if _sess().cand_snap_id:
+    if sess.cand_snap_id:
         # Cancel any prior refresh task before scheduling a new one (e.g. intraday rescan)
-        _prior_refresh = _sess().intel_refresh_task
+        _prior_refresh = sess.intel_refresh_task
         if _prior_refresh is not None and not _prior_refresh.done():
             _prior_refresh.cancel()
-        _sess().intel_refresh_task = asyncio.create_task(
-            _delayed_tier_refresh(list(_sess().candidates), _sess().cand_snap_id or ""),
+        sess.intel_refresh_task = asyncio.create_task(
+            _delayed_tier_refresh(list(sess.candidates), sess.cand_snap_id or ""),
             name="intel-tier-refresh",
         )
 
@@ -1015,6 +1032,7 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
         resolved_feed=_resolve_feed(),
         intel_consumer=build_consumer_from_settings(),
     )
+    sess = _session  # explicit local reference — thread through all sub-calls
 
     _created_executor = executor is None
     if _created_executor:
@@ -1029,7 +1047,7 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
         _sl.contextvars.clear_contextvars()
         _sl.contextvars.bind_contextvars(
             session_date=str(session_date),
-            feed=_sess().resolved_feed,
+            feed=sess.resolved_feed,
             environment=settings.ENVIRONMENT,
         )
     except Exception:
@@ -1038,8 +1056,8 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
     logger.info(
         "orb_session_start date=%s feed=%s intel_mode=%s executor=%s",
         session_date,
-        _sess().resolved_feed,
-        getattr(_sess().intel_consumer, "_mode", None) if _sess().intel_consumer else "disabled",
+        sess.resolved_feed,
+        getattr(sess.intel_consumer, "_mode", None) if sess.intel_consumer else "disabled",
         type(executor).__name__,
     )
 
@@ -1066,8 +1084,8 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
 
         # Fetch SPY prior close for relative-strength check + log SMA200 context.
         # Does NOT block entries — RVOL and catalyst filters handle directionless days.
-        await _check_spy_regime(executor, session_date)
-        _sess().session_stats = {
+        await _check_spy_regime(executor, session_date, session=sess)
+        sess.session_stats = {
             "attempted": 0,
             "filled": 0,
             "stopped": 0,
@@ -1088,10 +1106,10 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
 
         if existing_sid:
             finalized_at, stream_task = await _session_restore_branch(
-                session_date, executor, session_close, existing_sid
+                session_date, executor, session_close, existing_sid, session=sess
             )
         else:
-            _result = await _build_fresh_universe(session_date, executor)
+            _result = await _build_fresh_universe(session_date, executor, session=sess)
             if _result is None:
                 return
             universe, symbols_with_baseline, baseline = _result
@@ -1102,14 +1120,17 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
                 universe,
                 symbols_with_baseline,
                 baseline,
+                session=sess,
             )
 
-        trade_task = asyncio.create_task(_listen_trade_updates(executor), name="orb-trade-updates")
+        trade_task = asyncio.create_task(
+            _listen_trade_updates(executor, session=sess), name="orb-trade-updates"
+        )
         recon_task = asyncio.create_task(
-            _periodic_reconciliation(executor, session=_sess()), name="orb-periodic-recon"
+            _periodic_reconciliation(executor, session=sess), name="orb-periodic-recon"
         )
         poll_task = asyncio.create_task(
-            _poll_orders_fallback(executor, session=_sess()), name="orb-poll-fallback"
+            _poll_orders_fallback(executor, session=sess), name="orb-poll-fallback"
         )
 
         await _session_eod_phase(
@@ -1120,10 +1141,10 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
             recon_task,
             poll_task,
             stream_task,
-            session=_sess(),
+            session=sess,
         )
 
-    await _session_post_cleanup(session_date, session=_sess())
+    await _session_post_cleanup(session_date, session=sess)
 
 
 # ---------------------------------------------------------------------------

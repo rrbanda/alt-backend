@@ -36,13 +36,16 @@ def _sess() -> ORBSessionState:
     return _worker_sess()
 
 
-async def _reconcile_broker_state(executor: Executor, session_id: str) -> None:
+async def _reconcile_broker_state(
+    executor: Executor, session_id: str, session: ORBSessionState | None = None
+) -> None:
     """On container restart, reconcile each active position against the broker.
 
     For every orb_position not yet closed/canceled/rejected, fetch the entry order.
     If it filled (fully or partially), trigger handle_fill() to ensure
     the stop-market is submitted.  This guarantees protection is not lost across restarts.
     """
+    sess = session if session is not None else _sess()
     async with _sessions() as db:
         rows = (
             (
@@ -93,7 +96,7 @@ async def _reconcile_broker_state(executor: Executor, session_id: str) -> None:
                 sym = p["symbol"]
                 asyncio.create_task(
                     _cancel_if_unfilled(
-                        position_id, bid, sym, executor, ttl=remaining_ttl, session=_sess()
+                        position_id, bid, sym, executor, ttl=remaining_ttl, session=sess
                     ),
                     name=f"restart-ttl-{position_id[:8]}",
                 )
@@ -251,7 +254,7 @@ async def _session_restore_branch(
     sess.session_id = existing_sid
     logger.info("session_restored session_id=%s — skipping OR collection", existing_sid[:16])
 
-    await _restore_session_state_from_db(existing_sid)
+    await _restore_session_state_from_db(existing_sid, session=sess)
     logger.info(
         "session_restored candidates=%d active_positions=%d session_entries=%d",
         len(sess.candidates),
@@ -259,7 +262,7 @@ async def _session_restore_branch(
         len(sess.session_entries),
     )
 
-    await _restore_snap_id_and_intel(existing_sid)
+    await _restore_snap_id_and_intel(existing_sid, session=sess)
 
     # Restore sector rotation filter state so the restart session uses the same
     # filter as a fresh session. Without this, all sectors pass (fail-open) after
@@ -278,7 +281,7 @@ async def _session_restore_branch(
 
     # F6-restart: build BreakoutCallback replacing the former _on_breakout closure.
     # finalized_at starts at now (session already finalized before restart).
-    _brk_ctx = BreakoutCallback(session=_sess(), executor=executor, session_close=session_close)
+    _brk_ctx = BreakoutCallback(session=sess, executor=executor, session_close=session_close)
     _brk_ctx.set_finalized(datetime.now(UTC))
     finalized_at = _brk_ctx.finalized_at  # for _confirm_and_enter compatibility
 
@@ -318,5 +321,5 @@ async def _session_restore_branch(
             logger.warning("restart_stream_failed err=%s — no live breakout detection", exc)
 
     # Reconcile broker state before resuming (ensures stops are placed)
-    await _reconcile_broker_state(executor, existing_sid)
+    await _reconcile_broker_state(executor, existing_sid, session=sess)
     return finalized_at or datetime.now(UTC), stream_task  # always set via _brk_ctx
