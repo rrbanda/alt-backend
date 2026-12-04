@@ -164,7 +164,7 @@ def _make_db_mock(pos_row=None, cmd_rows=None):
 async def test_reconcile_no_op_when_position_not_found():
     """reconcile_position is a no-op when position_id has no DB row."""
     import app.orb_worker as worker
-    from app.orb_worker import reconcile_position
+    from app.orb_monitor import reconcile_position
     from app.execution.intents import ORBSessionState
     from datetime import date
 
@@ -172,7 +172,7 @@ async def test_reconcile_no_op_when_position_not_found():
     mock_ctx = _make_db_mock(pos_row=None, cmd_rows=[])
     mock_session = ORBSessionState(session_id="test", session_date=date.today())
 
-    with patch("app.orb_worker._sessions", return_value=mock_ctx):
+    with patch("app.orb_monitor._sessions", return_value=mock_ctx):
         with patch.object(worker, "_session", mock_session):
             await reconcile_position("nonexistent-pid", mock_executor)
 
@@ -185,7 +185,7 @@ async def test_reconcile_no_op_when_position_not_found():
 async def test_reconcile_eod_guard_in_memory():
     """When eod_exit_attempted=True in active_positions, skip stop re-placement."""
     import app.orb_worker as worker
-    from app.orb_worker import reconcile_position
+    from app.orb_monitor import reconcile_position
     from app.execution.intents import ORBSessionState
     from datetime import date
 
@@ -236,7 +236,7 @@ async def test_reconcile_eod_guard_in_memory():
     mock_ctx = _make_db_mock(pos_row=pos_row, cmd_rows=cmd_rows)
 
     with (
-        patch("app.orb_worker._sessions", return_value=mock_ctx),
+        patch("app.orb_monitor._sessions", return_value=mock_ctx),
         patch.object(worker, "_session", mock_session),
     ):
         await reconcile_position(pid, mock_executor)
@@ -250,7 +250,7 @@ async def test_reconcile_eod_guard_in_memory():
 async def test_reconcile_eod_guard_db_state():
     """When DB state='EXITING', skip stop re-placement even without in-memory flag."""
     import app.orb_worker as worker
-    from app.orb_worker import reconcile_position
+    from app.orb_monitor import reconcile_position
     from app.execution.intents import ORBSessionState
     from datetime import date
 
@@ -291,7 +291,7 @@ async def test_reconcile_eod_guard_db_state():
     mock_ctx = _make_db_mock(pos_row=pos_row, cmd_rows=cmd_rows)
 
     with (
-        patch("app.orb_worker._sessions", return_value=mock_ctx),
+        patch("app.orb_monitor._sessions", return_value=mock_ctx),
         patch.object(worker, "_session", mock_session),
     ):
         await reconcile_position(pid, mock_executor)
