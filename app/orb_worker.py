@@ -634,12 +634,14 @@ async def _query_live_exposure(
     db: AsyncSession,
     session_id: str,
     symbol: str,
+    session: "ORBSessionState | None" = None,
 ) -> tuple[Decimal, Decimal, Decimal]:
     """Return (open_risk_usd, gross_used_usd, symbol_used_usd) from authoritative DB state.
 
-    F8: replaces process-local _sess().active_positions scan that fails after restart.
+    F8: replaces process-local sess.active_positions scan that fails after restart.
     Returns all Decimal values; 0 when no matching rows exist.
     """
+    sess = session if session is not None else _sess()
     rows = (
         (
             await db.execute(
@@ -685,14 +687,16 @@ async def _persist_signal_rejection(
     trigger_price: Decimal,
     trigger_time: datetime,
     reason: str,
+    session: "ORBSessionState | None" = None,
 ) -> None:
     """Persist a rejected signal for observability."""
+    sess = session if session is not None else _sess()
     sig_id = alt_orb.signal_id(
         trigger_time.date(),
         candidate["symbol"],
         trigger_time,
         candidate["or_high"],
-        _sess().resolved_feed,
+        sess.resolved_feed,
     )
     try:
         async with _sessions.begin() as db:
@@ -732,6 +736,7 @@ async def _persist_attribution_safe(
     actual_quantity: int,
     candidate_snapshot_id: str | None,
     candidate_content_digest: str | None,
+    session: "ORBSessionState | None" = None,
 ) -> None:
     """Persist decision attribution in a SEPARATE transaction.
 
@@ -742,6 +747,7 @@ async def _persist_attribution_safe(
     Failure here MUST NOT abort or interrupt the trading transaction.
     Uses its own DB session so a rollback cannot affect orb_positions/commands.
     """
+    sess = session if session is not None else _sess()
     import uuid as _uuid
 
     from app.services.intelligence_consumer import POLICY_ID, POLICY_VERSION
@@ -779,7 +785,7 @@ async def _persist_attribution_safe(
                     "cand_digest": candidate_content_digest,
                     "intel_considered": [],
                     "intel_applied": [],
-                    "receipt_time": _sess().intel_fetch_time if _sess().intel_fetch_time else None,
+                    "receipt_time": sess.intel_fetch_time if sess.intel_fetch_time else None,
                     "policy_id": POLICY_ID,
                     "policy_version": POLICY_VERSION,
                     "baseline_qty": baseline_quantity,
@@ -814,17 +820,19 @@ async def _confirm_and_enter(
     executor: Executor,
     session_close: datetime,
     finalized_at: datetime,
+    session: "ORBSessionState | None" = None,
 ) -> None:
     """Wait 60 seconds then confirm price is still above OR high before entering.
 
     If price drops back to or below the OR high within the confirmation window,
     the signal is discarded as a false breakout.
     """
+    sess = session if session is not None else _sess()
     confirm_secs = int(alt_orb.RULE_MANIFEST["candle_confirm_seconds"][0])
     await asyncio.sleep(confirm_secs)
-    _sess().pending_confirmations.pop(sym, None)
+    sess.pending_confirmations.pop(sym, None)
 
-    if not _sess().new_entries_open:
+    if not sess.new_entries_open:
         logger.info("confirmation_expired symbol=%s reason=ENTRY_WINDOW_CLOSED", sym)
         return
 
@@ -834,7 +842,7 @@ async def _confirm_and_enter(
     or_high = candidate["or_high"]
     latest_price = Decimal("0")
     try:
-        qt = await executor.get_latest_quote(sym, _sess().resolved_feed)
+        qt = await executor.get_latest_quote(sym, sess.resolved_feed)
         latest_price = Decimal(str(qt.get("ap", 0) or 0))
     except Exception as exc:
         logger.warning(
@@ -860,10 +868,10 @@ async def _confirm_and_enter(
     # check would reject many legitimate catalyst stocks that are up 1.4% while SPY is +1.5%.
     # The 0.5% tolerance prevents this: only reject if the stock is clearly underperforming SPY.
     _RS_TOLERANCE = Decimal("0.005")  # 0.5% slack
-    _spy_prior_close = _sess().spy_prior_close
+    _spy_prior_close = sess.spy_prior_close
     if _spy_prior_close is not None and _spy_prior_close > 0:
         try:
-            spy_qt = await executor.get_latest_quote("SPY", _sess().resolved_feed)
+            spy_qt = await executor.get_latest_quote("SPY", sess.resolved_feed)
             spy_ask = Decimal(str(spy_qt.get("ap", 0) or 0))
             stock_prior = candidate.get("prior_close")
             if spy_ask > 0 and stock_prior and Decimal(str(stock_prior)) > 0:
@@ -1055,14 +1063,16 @@ async def _insert_entry_to_db(
     actual_qty: int,
     submitted_limit: Decimal,
     is_retest: bool,
+    session: "ORBSessionState | None" = None,
 ) -> str:
     """Insert signal → position → reservation → command in FK dependency order (F3).
 
     All 4 inserts share the caller's DB session so they execute in a single
     atomic transaction protected by the advisory lock. Returns sig_id.
     """
+    sess = session if session is not None else _sess()
     sig_id = alt_orb.signal_id(
-        trigger_time.date(), sym, trigger_time, candidate["or_high"], _sess().resolved_feed
+        trigger_time.date(), sym, trigger_time, candidate["or_high"], sess.resolved_feed
     )
     cfg_digest = alt_orb.config()["digest"]
     scope = settings.gate_scope
@@ -1122,6 +1132,7 @@ async def _record_bracket_submission(
     order_type: str,
     is_retest: bool,
     executor: Executor,
+    session: "ORBSessionState | None" = None,
 ) -> None:
     """Persist post-submission state: mark SUBMITTED in DB, record bracket legs if present.
 
@@ -1130,6 +1141,7 @@ async def _record_bracket_submission(
     transitions position to PROTECTED.
     For non-bracket orders: marks SUBMITTED and schedules cancel-if-unfilled task.
     """
+    sess = session if session is not None else _sess()
     is_bracket = bool(stop_broker_id and target_broker_id)
     async with _sessions.begin() as db:
         await db.execute(
@@ -1155,15 +1167,15 @@ async def _record_bracket_submission(
                          WHERE id=:pid AND state='SUBMITTED'"""),
                 {"soid": stop_broker_id, "stop": str(stop_ref), "pid": position_id},
             )
-            _sess().active_positions[position_id].transition(ORBPositionState.PROTECTED)
-            _sess().active_positions[position_id].stop_order_id = stop_broker_id
+            sess.active_positions[position_id].transition(ORBPositionState.PROTECTED)
+            sess.active_positions[position_id].stop_order_id = stop_broker_id
             orb_positions_open.inc()
             logger.info("bracket_legs_recorded symbol=%s stop=%s target=%s",
                         sym, stop_broker_id[:8], target_broker_id[:8])
 
-    _sess().active_positions[position_id].broker_order_id = broker_order_id
+    sess.active_positions[position_id].broker_order_id = broker_order_id
     if not is_bracket:
-        _sess().active_positions[position_id].transition(ORBPositionState.SUBMITTED)
+        sess.active_positions[position_id].transition(ORBPositionState.SUBMITTED)
     logger.info("order_submitted symbol=%s qty=%d limit=%s broker_id=%s%s",
                 sym, qty, entry_limit, broker_order_id[:8] if broker_order_id else "?",
                 " [bracket]" if is_bracket else "")
@@ -1189,15 +1201,17 @@ async def process_breakout_signal(
     executor: Executor,
     session_close: datetime,
     finalized_at: datetime,
+    session: "ORBSessionState | None" = None,
 ) -> None:
     """Evaluate a breakout signal and submit an entry order if eligible.
     F3: inserts in FK dependency order: signal → position → reservation → command.
     F8: reads live exposure from DB, not process-local dict.
     """
+    sess = session if session is not None else _sess()
 
     sym = candidate["symbol"]
 
-    if sym in _sess().session_entries:
+    if sym in sess.session_entries:
         return
 
     # Exclude symbols already held by unrelated (non-ORB) positions in the account.
@@ -1233,11 +1247,11 @@ async def process_breakout_signal(
     # VWAP gate removed — see _check_entry_preconditions docstring for math proof.
 
     # ── Daily session loss limit (pure, no I/O) ───────────────────────────────
-    loss_rejection = _check_daily_loss_limit(_sess().realized_pnl)
+    loss_rejection = _check_daily_loss_limit(sess.realized_pnl)
     if loss_rejection:
         logger.info(
             "signal_rejected symbol=%s reason=%s pnl=%s",
-            sym, loss_rejection, _sess().realized_pnl,
+            sym, loss_rejection, sess.realized_pnl,
         )
         await _persist_signal_rejection(
             session_id, candidate, trigger_price, trigger_time, loss_rejection
@@ -1258,7 +1272,7 @@ async def process_breakout_signal(
     _order_type = "market" if _is_etf_floor else "limit"
     _is_retest_entry = False
     try:
-        qt = await executor.get_latest_quote(sym, _sess().resolved_feed)
+        qt = await executor.get_latest_quote(sym, sess.resolved_feed)
         ask = Decimal(str(qt.get("ap", 0) or 0))
         if ask <= 0:
             logger.info("signal_rejected symbol=%s reason=INVALID_QUOTE ask=%s", sym, ask)
@@ -1281,7 +1295,7 @@ async def process_breakout_signal(
         logger.warning("quote_fetch_failed symbol=%s err=%s — proceeding (fail open)", sym, exc)
 
     # Use rearm attempt count so each retry gets a fresh DB slot.
-    _attempt = _sess().session_rearm_count.get(sym, 0)
+    _attempt = sess.session_rearm_count.get(sym, 0)
     position_id = _position_id(session_id, sym, _attempt)
     stop_ref = candidate["stop_reference"]
 
@@ -1341,8 +1355,8 @@ async def process_breakout_signal(
         planned_risk = (entry_limit - stop_ref) * alloc.quantity
 
         # Record intelligence tier for attribution (no quantity modification)
-        _intel_tier_for_sym = _sess().intel_tier.get(sym, "unranked")
-        if _sess().intel_consumer and getattr(_sess().intel_consumer, "enabled", False):
+        _intel_tier_for_sym = sess.intel_tier.get(sym, "unranked")
+        if sess.intel_consumer and getattr(sess.intel_consumer, "enabled", False):
             logger.info(
                 "intel_tier sym=%s tier=%s mode=%s — baseline_qty=%d (unchanged)",
                 sym, _intel_tier_for_sym,
@@ -1368,7 +1382,7 @@ async def process_breakout_signal(
         )
         # Compute sig_id for attribution (same deterministic hash as _insert_entry_to_db)
         sig_id = alt_orb.signal_id(
-            trigger_time.date(), sym, trigger_time, candidate["or_high"], _sess().resolved_feed
+            trigger_time.date(), sym, trigger_time, candidate["or_high"], sess.resolved_feed
         )
 
     # ── Attribution persistence (after trading transaction commits) ────────────
@@ -1376,7 +1390,7 @@ async def process_breakout_signal(
     # Uses a separate DB session — failure cannot affect already-committed trading records.
     # Records which intelligence tier this symbol was in at freeze time.
     _mode = getattr(settings, "ALT_AGI_CONSUMER_MODE", "disabled")
-    if _sess().intel_consumer and getattr(_sess().intel_consumer, "enabled", False):
+    if sess.intel_consumer and getattr(sess.intel_consumer, "enabled", False):
         _consumption = f"GATE_{_intel_tier_for_sym.upper()}"  # e.g. GATE_APPROVED, GATE_UNRANKED
     else:
         _consumption = "DISABLED"
@@ -1391,15 +1405,15 @@ async def process_breakout_signal(
             consumption_result=_consumption,
             baseline_quantity=_actual_qty,  # intelligence never modifies qty; baseline == actual
             actual_quantity=_actual_qty,
-            candidate_snapshot_id=_sess().cand_snap_id,
-            candidate_content_digest=_sess().cand_digest,
+            candidate_snapshot_id=sess.cand_snap_id,
+            candidate_content_digest=sess.cand_digest,
         ),
         name=f"orb-attribution-{sig_id[:8]}",
     )
 
     # Mark symbol in-flight locally BEFORE broker POST
-    _sess().session_entries.add(sym)
-    _sess().active_positions[position_id] = ORBPosition(
+    sess.session_entries.add(sym)
+    sess.active_positions[position_id] = ORBPosition(
         position_id=position_id,
         symbol=sym,
         state=ORBPositionState.SUBMITTED,
@@ -1452,11 +1466,11 @@ async def process_breakout_signal(
 
     except Exception as exc:
         logger.error("order_submit_failed symbol=%s err=%s", sym, exc)
-        # Keep sym in _sess().session_entries — the order may have been accepted by the broker
+        # Keep sym in sess.session_entries — the order may have been accepted by the broker
         # even if the HTTP acknowledgment was lost. reconcile_position() will recover it
         # via the deterministic client_order_id. Removing the guard would allow a
         # duplicate submission if a new breakout fires before reconciliation completes.
-        # _sess().session_entries intentionally NOT discarded here.
+        # sess.session_entries intentionally NOT discarded here.
         async with _sessions.begin() as db:
             await db.execute(
                 text("UPDATE orb_positions SET state='RECOVERING' WHERE id=:pid"),
@@ -1474,6 +1488,7 @@ async def _cancel_if_unfilled(
     sym: str,
     executor: Executor,
     ttl: int | None = None,
+    session: "ORBSessionState | None" = None,
 ) -> None:
     """Cancel an unfilled entry order after `ttl` seconds.
 
@@ -1485,10 +1500,11 @@ async def _cancel_if_unfilled(
     A cancel request is not confirmation. Poll the order state until terminal.
     If a partial fill occurred before cancellation, protect the actual filled shares.
     """
+    sess = session if session is not None else _sess()
     if ttl is None:
         ttl = int(alt_orb.RULE_MANIFEST["entry_ttl_seconds"][0])
     await asyncio.sleep(ttl)
-    pos = _sess().active_positions.get(position_id)
+    pos = sess.active_positions.get(position_id)
     if pos is None or pos.state != ORBPositionState.SUBMITTED:
         return
 
@@ -1553,20 +1569,20 @@ async def _cancel_if_unfilled(
                                     WHERE position_id=:pid"""),
                             {"pid": position_id},
                         )
-                    if position_id in _sess().active_positions:
-                        _sess().active_positions[position_id].transition(ORBPositionState.CANCELED)
+                    if position_id in sess.active_positions:
+                        sess.active_positions[position_id].transition(ORBPositionState.CANCELED)
                     logger.info(
                         "entry_canceled_confirmed symbol=%s broker_id=%s", sym, broker_order_id[:8]
                     )
                     # Re-arm: allow one retry if this was the first zero-fill cancel.
                     # A retest breakout is often stronger than the initial attempt.
-                    _sess().session_rearm_count[sym] = _sess().session_rearm_count.get(sym, 0) + 1
-                    if _sess().session_rearm_count.get(sym, 0) < 2:
-                        _sess().session_entries.discard(sym)
+                    sess.session_rearm_count[sym] = sess.session_rearm_count.get(sym, 0) + 1
+                    if sess.session_rearm_count.get(sym, 0) < 2:
+                        sess.session_entries.discard(sym)
                         logger.info(
                             "rearm_allowed symbol=%s attempt=%d — re-armed for retest entry",
                             sym,
-                            _sess().session_rearm_count[sym],
+                            sess.session_rearm_count[sym],
                         )
                     else:
                         logger.info("rearm_blacklisted symbol=%s — max 2 attempts reached", sym)
