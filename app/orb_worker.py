@@ -2437,6 +2437,151 @@ async def _periodic_reconciliation(executor: Executor) -> None:
 # ---------------------------------------------------------------------------
 
 
+async def _eod_cancel_entry_order(sym: str, broker_id: str, executor: Executor) -> None:
+    """Cancel an open SUBMITTED entry order at EOD."""
+    try:
+        cancelled = await executor.cancel_order(broker_id)
+        if cancelled:
+            logger.info("eod_cancel_entry symbol=%s", sym)
+        else:
+            logger.debug("eod_cancel_entry_already_terminal symbol=%s", sym)
+    except Exception as exc:
+        logger.warning("eod_cancel_failed symbol=%s err=%s", sym, exc)
+
+
+async def _eod_exit_one_position(
+    position_id: str,
+    sym: str,
+    state: str,
+    broker_order_id: str | None,
+    stop_order_id: str | None,
+    db_actual_qty: int,
+    executor: Executor,
+) -> None:
+    """Execute the 4-step EOD exit for a single filled/protected position.
+
+    Steps:
+      1. Cancel profit-target order (removes competing sell before touching stop)
+      2. Cancel stop-loss order and wait for it to be terminal
+      3. Verify broker still holds shares (stop may have filled during cancel)
+      4. Submit market exit order (idempotent via deterministic client_order_id)
+
+    Does not sell if the position was already closed by a stop fill.
+    """
+    # Determine exit quantity
+    qty: int = db_actual_qty
+    if not qty or qty <= 0:
+        broker_id = broker_order_id
+        if broker_id:
+            try:
+                os = await executor.get_order_state_by_broker_id(broker_id)
+                if os:
+                    qty = os.filled_qty
+            except Exception as exc:
+                logger.debug("order_state_lookup_failed broker_id=%s err=%s", broker_id[:8], exc)
+    if not qty or qty <= 0:
+        try:
+            held = await executor.get_symbol_holding(sym)
+            if held is not None:
+                qty = held
+        except Exception as exc:
+            logger.warning("eod_holding_check_failed symbol=%s err=%s — using DB qty", sym, exc)
+    if not qty or qty <= 0:
+        logger.warning("eod_skip symbol=%s reason=UNKNOWN_ACTUAL_QUANTITY state=%s", sym, state)
+        return
+
+    # Mark EOD ownership FIRST to block reconcile_position from re-placing the stop
+    if position_id in _session.active_positions:
+        _session.active_positions[position_id].eod_exit_attempted = True
+
+    # Step 1: cancel TARGET first
+    try:
+        async with _sessions() as db:
+            target_rows = (
+                (
+                    await db.execute(
+                        text(
+                            "SELECT id FROM orb_commands WHERE position_id=:pid AND command_type='TARGET'"
+                        ),
+                        {"pid": position_id},
+                    )
+                )
+                .mappings()
+                .all()
+            )
+        for tr in target_rows:
+            try:
+                t_state = await executor.get_order_state(tr["id"])
+                if t_state and t_state.status not in ("canceled", "expired", "rejected", "filled"):
+                    cancelled = await executor.cancel_order(t_state.broker_order_id)
+                    if cancelled:
+                        logger.info("eod_target_cancelled symbol=%s", sym)
+                    else:
+                        logger.debug("eod_target_already_terminal symbol=%s", sym)
+            except Exception as exc:
+                logger.debug("eod_target_cancel_failed symbol=%s err=%s", sym, exc)
+    except Exception as exc:
+        logger.debug("eod_target_cancel_error symbol=%s err=%s", sym, exc)
+
+    await asyncio.sleep(2)  # let Alpaca settle target cancel before touching stop
+
+    # Step 2: cancel stop, wait up to 30s for terminal state
+    if stop_order_id:
+        try:
+            await executor.cancel_order(stop_order_id)
+            for _ in range(15):
+                await asyncio.sleep(2)
+                st_os = await executor.get_order_state_by_broker_id(stop_order_id)
+                if st_os is None:
+                    break
+                if st_os.status == "filled":
+                    asyncio.create_task(reconcile_position(position_id, executor))
+                    qty = 0
+                    break
+                if st_os.status in ("canceled", "expired", "rejected"):
+                    break
+                logger.debug("eod_stop_waiting symbol=%s status=%s", sym, st_os.status)
+        except Exception as exc:
+            logger.warning("eod_stop_cancel_failed symbol=%s err=%s", sym, exc)
+
+    if not qty or qty <= 0:
+        return  # stop filled the position
+
+    # Step 3: verify broker holds shares
+    try:
+        held = await executor.get_symbol_holding(sym)
+        if held is None or held <= 0:
+            logger.info("eod_skip_exit symbol=%s — no broker position found", sym)
+            return
+        qty = min(qty, held)
+    except Exception as exc:
+        logger.warning("eod_holding_check_failed symbol=%s err=%s — proceeding with DB qty", sym, exc)
+
+    # Step 4: submit market exit (idempotent)
+    exit_id = hashlib.sha256(f"exit:{position_id}".encode()).hexdigest()[:32]
+    try:
+        async with _sessions.begin() as db:
+            await db.execute(
+                text("""INSERT INTO orb_commands (id, position_id, command_type, payload, submitted_at)
+                        VALUES (:id, :pid, 'EXIT', :payload, now()) ON CONFLICT (id) DO NOTHING"""),
+                dict(id=exit_id, pid=position_id,
+                     payload=json.dumps({"symbol": sym, "qty": qty, "type": "market"})),
+            )
+            await db.execute(
+                text(
+                    "UPDATE orb_positions SET state='EXITING'"
+                    " WHERE id=:pid AND state NOT IN ('EXITING','CLOSED')"
+                ),
+                {"pid": position_id},
+            )
+        await executor.submit_exit(ExitIntent(symbol=sym, quantity=qty, client_order_id=exit_id))
+        if position_id in _session.active_positions:
+            _session.active_positions[position_id].transition(ORBPositionState.EXITING)
+        logger.info("eod_exit_submitted symbol=%s qty=%d", sym, qty)
+    except Exception as exc:
+        logger.error("eod_exit_failed symbol=%s err=%s", sym, exc)
+
+
 async def eod_liquidation(session_id: str, executor: Executor) -> None:
     """Cancel outstanding entries; market-close all strategy-owned positions.
 
@@ -2473,159 +2618,18 @@ async def eod_liquidation(session_id: str, executor: Executor) -> None:
         if state == "SUBMITTED":
             bid = p.get("broker_order_id")
             if bid:
-                try:
-                    cancelled = await executor.cancel_order(bid)
-                    if cancelled:
-                        logger.info("eod_cancel_entry symbol=%s", sym)
-                    else:
-                        logger.debug("eod_cancel_entry_already_terminal symbol=%s", sym)
-                except Exception as exc:
-                    logger.warning("eod_cancel_failed symbol=%s err=%s", sym, exc)
+                await _eod_cancel_entry_order(sym, bid, executor)
 
         elif state in ("FILLED", "PARTIAL_FILLED", "PROTECTED", "RECOVERING", "EXITING"):
-            # Use actual_quantity from DB — NEVER planned_quantity for sell orders
-            qty = p.get("actual_quantity")
-            if not qty or qty <= 0:
-                # No confirmed fill quantity in DB; query broker entry order
-                broker_id = p.get("broker_order_id")
-                if broker_id:
-                    try:
-                        os = await executor.get_order_state_by_broker_id(broker_id)
-                        if os:
-                            qty = os.filled_qty
-                    except Exception as exc:
-                        logger.debug(
-                            "order_state_lookup_failed broker_id=%s err=%s", broker_id[:8], exc
-                        )
-            if not qty or qty <= 0:
-                # Last resort: query actual broker position (only ORB-owned symbols)
-                try:
-                    held = await executor.get_symbol_holding(sym)
-                    if held is not None:
-                        qty = held
-                except Exception as exc:
-                    logger.warning("eod_holding_check_failed symbol=%s err=%s — using DB qty", sym, exc)
-            if not qty or qty <= 0:
-                logger.warning(
-                    "eod_skip symbol=%s reason=UNKNOWN_ACTUAL_QUANTITY state=%s", sym, state
-                )
-                continue
-
-            # Mark EOD ownership FIRST — prevents reconcile_position from
-            # re-placing the stop concurrently while we cancel it, which would
-            # cause the market exit to 403 (Alpaca rejects sell when a competing
-            # stop still covers the same shares).
-            if position_id in _session.active_positions:
-                _session.active_positions[position_id].eod_exit_attempted = True
-
-            # Step 1: cancel TARGET first — eliminates one sell-order source
-            # before we touch the stop, keeping total sell exposure at ≤ 1×qty.
-            try:
-                async with _sessions() as db:
-                    target_rows = (
-                        (
-                            await db.execute(
-                                text(
-                                    "SELECT id FROM orb_commands WHERE position_id=:pid AND command_type='TARGET'"
-                                ),
-                                {"pid": position_id},
-                            )
-                        )
-                        .mappings()
-                        .all()
-                    )
-                for tr in target_rows:
-                    try:
-                        t_state = await executor.get_order_state(tr["id"])
-                        if t_state and t_state.status not in (
-                            "canceled",
-                            "expired",
-                            "rejected",
-                            "filled",
-                        ):
-                            cancelled = await executor.cancel_order(t_state.broker_order_id)
-                            if cancelled:
-                                logger.info("eod_target_cancelled symbol=%s", sym)
-                            else:
-                                logger.debug("eod_target_already_terminal symbol=%s", sym)
-                    except Exception as exc:
-                        logger.debug("eod_target_cancel_failed symbol=%s err=%s", sym, exc)
-            except Exception as exc:
-                logger.debug("eod_target_cancel_error symbol=%s err=%s", sym, exc)
-
-            # Brief pause — let Alpaca settle the target cancellation before
-            # we cancel the stop (avoids transient over-sell validation errors).
-            await asyncio.sleep(2)
-
-            # Step 2: cancel stop, then wait up to 30s for it to be terminal.
-            # "pending_cancel" is NOT terminal — keep polling until truly gone.
-            stop_oid = p.get("stop_order_id")
-            if stop_oid:
-                try:
-                    await executor.cancel_order(stop_oid)
-                    for _ in range(15):
-                        await asyncio.sleep(2)
-                        st_os = await executor.get_order_state_by_broker_id(stop_oid)
-                        if st_os is None:
-                            break
-                        if st_os.status == "filled":
-                            # Stop filled before cancel landed — position already closed
-                            asyncio.create_task(reconcile_position(position_id, executor))
-                            qty = 0
-                            break
-                        if st_os.status in ("canceled", "expired", "rejected"):
-                            break
-                        # "pending_cancel" or still "new" — keep waiting
-                        logger.debug("eod_stop_waiting symbol=%s status=%s", sym, st_os.status)
-                except Exception as exc:
-                    logger.warning("eod_stop_cancel_failed symbol=%s err=%s", sym, exc)
-
-            if not qty or qty <= 0:
-                # Stop filled the position — skip market exit
-                continue
-
-            # Step 3: verify broker actually holds the position before selling.
-            # If reconcile_position already closed it, skip the market exit.
-            try:
-                held = await executor.get_symbol_holding(sym)
-                if held is None or held <= 0:
-                    logger.info("eod_skip_exit symbol=%s — no broker position found", sym)
-                    continue
-                qty = min(qty, held)
-            except Exception as exc:
-                logger.warning(
-                    "eod_holding_check_failed symbol=%s err=%s — proceeding with DB qty", sym, exc
-                )
-
-            # Step 4: submit market exit (idempotent via client_order_id)
-            exit_id = hashlib.sha256(f"exit:{position_id}".encode()).hexdigest()[:32]
-            try:
-                async with _sessions.begin() as db:
-                    await db.execute(
-                        text("""INSERT INTO orb_commands
-                                    (id, position_id, command_type, payload, submitted_at)
-                                VALUES (:id, :pid, 'EXIT', :payload, now())
-                                ON CONFLICT (id) DO NOTHING"""),
-                        dict(
-                            id=exit_id,
-                            pid=position_id,
-                            payload=json.dumps({"symbol": sym, "qty": qty, "type": "market"}),
-                        ),
-                    )
-                    await db.execute(
-                        text(
-                            "UPDATE orb_positions SET state='EXITING' WHERE id=:pid AND state NOT IN ('EXITING','CLOSED')"
-                        ),
-                        {"pid": position_id},
-                    )
-                await executor.submit_exit(
-                    ExitIntent(symbol=sym, quantity=qty, client_order_id=exit_id)
-                )
-                if position_id in _session.active_positions:
-                    _session.active_positions[position_id].transition(ORBPositionState.EXITING)
-                logger.info("eod_exit_submitted symbol=%s qty=%d", sym, qty)
-            except Exception as exc:
-                logger.error("eod_exit_failed symbol=%s err=%s", sym, exc)
+            await _eod_exit_one_position(
+                position_id=position_id,
+                sym=sym,
+                state=state,
+                broker_order_id=p.get("broker_order_id"),
+                stop_order_id=p.get("stop_order_id"),
+                db_actual_qty=int(p.get("actual_quantity") or 0),
+                executor=executor,
+            )
 
     logger.info("eod_liquidation_complete session_id=%s", session_id[:16])
 
