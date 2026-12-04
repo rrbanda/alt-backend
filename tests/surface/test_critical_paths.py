@@ -163,13 +163,18 @@ def _make_db_mock(pos_row=None, cmd_rows=None):
 @pytest.mark.asyncio
 async def test_reconcile_no_op_when_position_not_found():
     """reconcile_position is a no-op when position_id has no DB row."""
+    import app.orb_worker as worker
     from app.orb_worker import reconcile_position
+    from app.execution.intents import ORBSessionState
+    from datetime import date
 
     mock_executor = AsyncMock()
     mock_ctx = _make_db_mock(pos_row=None, cmd_rows=[])
+    mock_session = ORBSessionState(session_id="test", session_date=date.today())
 
     with patch("app.orb_worker._sessions", return_value=mock_ctx):
-        await reconcile_position("nonexistent-pid", mock_executor)
+        with patch.object(worker, "_session", mock_session):
+            await reconcile_position("nonexistent-pid", mock_executor)
 
     # Should not call any executor methods when pos_row is None
     mock_executor.get_order_state.assert_not_called()
