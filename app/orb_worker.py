@@ -32,6 +32,8 @@ from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal, localcontext
 from typing import Any
 
+import httpx
+
 from sqlalchemy import text
 
 from app.config import settings
@@ -118,7 +120,7 @@ def _sess() -> ORBSessionState:
 # ---------------------------------------------------------------------------
 
 
-def _filter_scan_candidates_by_tv_data(scan_candidates: list[dict]) -> list[dict]:
+def _filter_scan_candidates_by_tv_data(scan_candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Pass 1: filter TradingView scan candidates using their own reported metrics.
 
     TV already enforces price/volume at scan time (full-tape data). We apply
@@ -128,7 +130,7 @@ def _filter_scan_candidates_by_tv_data(scan_candidates: list[dict]) -> list[dict
 
     Pure function — no I/O, no side effects, testable in isolation.
     """
-    tv_filtered: list[dict] = []
+    tv_filtered: list[dict[str, Any]] = []
     for c in scan_candidates:
         sym = c.get("symbol")
         if not sym:
@@ -442,19 +444,18 @@ async def persist_session(
     return sid
 
 
-async def finalize_candidates(
-    db,
-    session_id: str,
-    or_snapshots: dict[str, dict[str, Any]],
-    baseline: dict[str, list[int]],
-    universe: list[dict[str, Any]],
-) -> list[dict[str, Any]]:
-    """Compute RVOL, freeze top-20, persist orb_opening_ranges.
-    F2: caller owns the transaction — do NOT call db.commit() here.
-    """
-    universe_by_sym = {u["symbol"]: u for u in universe}
-    candidates_raw: list[dict[str, Any]] = []
 
+def _compute_ranked_candidates(
+    or_snapshots: dict[str, dict[str, Any]],
+    universe_by_sym: dict[str, dict[str, Any]],
+    baseline: dict[str, list[int]],
+) -> list[dict[str, Any]]:
+    """Compute RVOL, apply filters, rank top-20 by effective RVOL.
+
+    Pure function — no I/O, no DB access, fully testable.
+    Returns candidates with rvol_rank set (1=highest). Caller persists to DB.
+    """
+    candidates_raw: list[dict[str, Any]] = []
     threshold = alt_orb.RULE_MANIFEST["rvol_threshold"][0]
 
     for sym, snap in or_snapshots.items():
@@ -543,6 +544,22 @@ async def finalize_candidates(
     top20 = candidates_raw[:20]
     for i, c in enumerate(top20):
         c["rvol_rank"] = i + 1
+
+
+
+
+async def finalize_candidates(
+    db,
+    session_id: str,
+    or_snapshots: dict[str, dict[str, Any]],
+    baseline: dict[str, list[int]],
+    universe: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Compute RVOL, freeze top-20, persist orb_opening_ranges.
+    F2: caller owns the transaction — do NOT call db.commit() here.
+    """
+    universe_by_sym = {u["symbol"]: u for u in universe}
+    top20 = _compute_ranked_candidates(or_snapshots, universe_by_sym, baseline)
 
     for c in top20:
         or_id = hashlib.sha256(
@@ -3187,18 +3204,18 @@ async def _session_or_collection_branch(
 ) -> "tuple[datetime, asyncio.Task[None] | None]":
     """Collect OR, finalize candidates, fetch intel. Returns (finalized_at, stream_task)."""
     stream_task: asyncio.Task[None] | None = None
-    finalized_at: datetime = datetime.now(UTC)
     # Determine OR window times
     or_start = _et(session_date, time(9, 30))
     finalize_target = _et(session_date, time(9, 35, 30))
 
     # Connect IEX stream
     stream = None
+    _ORBStream: type | None = None
     try:
-        from app.brokers.orb_stream import ORBStream  # noqa: F401
+        from app.brokers.orb_stream import ORBStream as _ORBStreamCls
+        _ORBStream = _ORBStreamCls
     except ImportError:
         logger.warning("orb_stream unavailable — using REST polling for OR")
-        ORBStream = None
 
     finalized_at: datetime | None = None
 
@@ -3244,9 +3261,9 @@ async def _session_or_collection_branch(
             )
             logger.info("confirmation_pending symbol=%s — waiting 60s", sym)
 
-    if ORBStream:
-        stream = ORBStream(
-            symbols=symbols[:30],
+    if _ORBStream is not None:
+        stream = _ORBStream(
+            symbols=symbols_with_baseline[:30],
             api_key=settings.ALPACA_KEY_ID,
             api_secret=settings.ALPACA_SECRET_KEY,
             on_breakout=_on_breakout,
@@ -3508,7 +3525,7 @@ async def _session_eod_phase(
     # Final reconcile
     try:
         strategy_syms = {
-            pos["symbol"]
+            pos.symbol
             for pos in _sess().active_positions.values()
             if not pos.is_terminal()
         }
