@@ -6,9 +6,145 @@ Intents are broker-agnostic: they describe WHAT to do, not HOW.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import asyncio
+from dataclasses import dataclass, field
 from datetime import date, datetime
 from decimal import Decimal
+from enum import StrEnum
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from app.services.intelligence_consumer import IntelligenceConsumer
+
+
+class ORBPositionState(StrEnum):
+    """Typed state machine for ORB positions.
+
+    Transition graph:
+      RESERVED → SUBMITTED → PROTECTED → EXITING → CLOSED
+                           ↘ RECOVERING → PROTECTED (retry)
+                           ↘ EXITING (EOD/emergency)
+      Any state → CANCELED | REJECTED (terminal, broker-side)
+    """
+
+    RESERVED = "RESERVED"      # allocation held, entry not yet submitted
+    SUBMITTED = "SUBMITTED"    # entry order live at broker, awaiting fill
+    PROTECTED = "PROTECTED"    # entry filled, stop-loss active
+    RECOVERING = "RECOVERING"  # entry fill confirmed but stop submission failed
+    EXITING = "EXITING"        # exit order submitted (EOD or stop hit)
+    CLOSED = "CLOSED"          # position fully closed, P&L recorded
+    CANCELED = "CANCELED"      # entry never filled, order canceled
+    REJECTED = "REJECTED"      # entry rejected by broker
+
+
+# Terminal states — position can never re-enter active monitoring from these
+TERMINAL_STATES: frozenset[ORBPositionState] = frozenset({
+    ORBPositionState.CLOSED,
+    ORBPositionState.CANCELED,
+    ORBPositionState.REJECTED,
+})
+
+
+@dataclass
+class ORBPosition:
+    """In-memory mirror of an orb_positions DB row.
+
+    Mutable — state transitions update this object in place and are
+    reflected to the DB separately. Using a typed dataclass instead of
+    dict[str, Any] means every state access is type-checked; typos in
+    state names become AttributeError at load time, not runtime data bugs.
+    """
+
+    position_id: str
+    symbol: str
+    state: ORBPositionState
+    broker_order_id: str = ""
+    stop_order_id: str = ""
+    actual_quantity: int = 0
+    actual_avg_entry: Decimal = Decimal("0")
+    actual_stop_price: Decimal | None = None
+    session_id: str = ""
+    is_etf_floor: bool = False
+    eod_exit_attempted: bool = False
+    recovering_since: datetime | None = None  # set when RECOVERING, cleared on PROTECTED
+
+    def is_terminal(self) -> bool:
+        return self.state in TERMINAL_STATES
+
+    def transition(self, new_state: ORBPositionState) -> None:
+        """Update state; clear RECOVERING timer when leaving that state."""
+        if self.state == ORBPositionState.RECOVERING and new_state != ORBPositionState.RECOVERING:
+            self.recovering_since = None
+        self.state = new_state
+
+
+@dataclass
+class ORBSessionState:
+    """All mutable per-session state for the ORB worker.
+
+    Replaces 18 module-level globals in orb_worker.py with an explicit,
+    typed container. Passing this object to functions makes dependencies
+    visible, enables unit testing without global teardown, and prevents
+    state leaks between sessions (each session gets a fresh instance).
+
+    Lifecycle: created at run_session() start, discarded at session end.
+    """
+
+    # Core session identity
+    session_id: str
+    session_date: date
+    resolved_feed: str = "iex"
+
+    # Position tracking — keyed by position_id
+    active_positions: dict[str, ORBPosition] = field(default_factory=dict)
+    session_entries: set[str] = field(default_factory=set)  # symbols with accepted entries
+
+    # OR data and candidates
+    or_data: dict[str, dict[str, Any]] = field(default_factory=dict)
+    candidates: list[dict[str, Any]] = field(default_factory=list)
+
+    # Entry window control
+    new_entries_open: bool = True
+
+    # Intelligence gate
+    intel_tier: dict[str, str] = field(default_factory=dict)  # symbol → "approved"|"doubtful"
+    intel_consumer: Any | None = None  # IntelligenceConsumer | None
+    intel_fetch_time: datetime | None = None
+    cand_snap_id: str | None = None
+    cand_digest: str | None = None
+    intel_refresh_task: asyncio.Task | None = None  # type: ignore[type-arg]
+
+    # P&L and risk tracking
+    realized_pnl: Decimal = Decimal("0")
+    spy_prior_close: Decimal | None = None
+
+    # Re-arm tracking
+    session_rearm_count: dict[str, int] = field(default_factory=dict)
+
+    # Confirmation tasks
+    pending_confirmations: dict[str, asyncio.Task] = field(default_factory=dict)  # type: ignore[type-arg]
+
+    # Aggregated counters for metrics/dashboard
+    session_stats: dict[str, int] = field(default_factory=dict)
+
+    def reset(self) -> None:
+        """Clear all mutable state for a new session. Call at session start."""
+        self.active_positions.clear()
+        self.session_entries.clear()
+        self.or_data.clear()
+        self.candidates.clear()
+        self.intel_tier.clear()
+        self.pending_confirmations.clear()
+        self.session_rearm_count.clear()
+        self.session_stats.clear()
+        self.new_entries_open = True
+        self.realized_pnl = Decimal("0")
+        self.spy_prior_close = None
+        self.intel_consumer = None
+        self.intel_fetch_time = None
+        self.cand_snap_id = None
+        self.cand_digest = None
+        self.intel_refresh_task = None
 
 
 @dataclass(frozen=True)
