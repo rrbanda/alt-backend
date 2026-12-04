@@ -128,10 +128,27 @@ class IBKRExecutor(Executor):
         )
 
     async def get_next_market_open(self, after: datetime) -> datetime:
-        """IB: use pandas_market_calendars (already a dependency) — no IB API call needed."""
-        raise NotImplementedError(
-            "IBKRExecutor.get_next_market_open: use pandas_market_calendars.get_calendar('NYSE')"
-        )
+        """Return the next NYSE open after `after` using pandas_market_calendars.
+
+        No IB API call needed — pandas_market_calendars is already a project dependency.
+        This is identical to AlpacaExecutor.get_next_market_open behavior.
+        """
+        from datetime import UTC, timedelta
+
+        import pandas_market_calendars as mcal
+
+        nyse = mcal.get_calendar("NYSE")
+        start = after.date()
+        end = start + timedelta(days=10)
+        schedule = nyse.schedule(start_date=str(start), end_date=str(end))
+        for _, row in schedule.iterrows():
+            market_open = row["market_open"].to_pydatetime().replace(tzinfo=UTC)
+            if market_open > after:
+                return market_open
+        # Fallback: next business day at 9:30 AM ET (UTC-5)
+        from zoneinfo import ZoneInfo
+        next_day = start + timedelta(days=1)
+        return datetime.combine(next_day, __import__("datetime").time(9, 30), ZoneInfo("America/New_York")).astimezone(UTC)
 
     # ── Orders ─────────────────────────────────────────────────────────────
 
