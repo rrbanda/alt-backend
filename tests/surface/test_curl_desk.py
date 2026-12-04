@@ -148,6 +148,7 @@ async def test_curl_desk(engine,tmp_path):
                 path=f"/accounts/{account}"
                 doc=await curl(path+"/evidence","EvidenceHandle",201,dict(sourceType="STATEMENT",sourceDate=when.isoformat(),
                     filename="statement.json",mediaType="application/json",contentBase64=base64.b64encode(json.dumps(src).encode()).decode()),key)
+                await asyncio.sleep(0.05)  # allow PostgreSQL to propagate evidence commit across connection pool
                 p=await curl(path+"/imports","ImportPreview",201,terms|dict(sourceRef=doc["evidenceRef"],sourceDigest=doc["digest"]),key)
                 return await curl(f"/plan-imports/{p['importId']}/confirm","Snapshot",200,{"expectedRevision":1},key)
             rows=[("EQUITY","315028"),("BOND","32781"),("CASH","17000")]
