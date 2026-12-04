@@ -38,6 +38,44 @@ DATA_BASE = "https://data.alpaca.markets"
 ET_ZONE = __import__("zoneinfo").ZoneInfo("America/New_York")
 logger = logging.getLogger(__name__)
 
+_ORDER_RETRY_DELAYS = (1.0, 2.0, 4.0)  # seconds; 3 attempts total
+
+
+async def _post_with_retry(client: httpx.AsyncClient, url: str, **kwargs: Any) -> httpx.Response:
+    """POST with exponential backoff on 429/503. Respects Retry-After header.
+
+    Critical for stop-loss placement: a single 429 without retry would leave
+    a position unprotected. Order endpoints use client_order_id for idempotency
+    so safe to retry — Alpaca deduplicates by client_order_id.
+    """
+    last_exc: Exception | None = None
+    for attempt, delay in enumerate((*_ORDER_RETRY_DELAYS, None), start=1):
+        try:
+            r = await client.post(url, **kwargs)
+            if r.status_code == 429:
+                retry_after = float(r.headers.get("Retry-After", delay or 4.0))
+                logger.warning(
+                    "alpaca_rate_limited url=%s attempt=%d retry_after=%.1fs", url, attempt, retry_after
+                )
+                if delay is not None:
+                    await asyncio.sleep(retry_after)
+                    continue
+            if r.status_code == 503 and delay is not None:
+                logger.warning("alpaca_service_unavailable url=%s attempt=%d", url, attempt)
+                await asyncio.sleep(delay)
+                continue
+            return r
+        except (httpx.ConnectError, httpx.ReadTimeout, httpx.WriteTimeout) as exc:
+            last_exc = exc
+            if delay is not None:
+                logger.warning("alpaca_network_error url=%s attempt=%d err=%s", url, attempt, exc)
+                await asyncio.sleep(delay)
+            else:
+                raise
+    if last_exc:
+        raise last_exc
+    raise httpx.HTTPError("max retries exceeded")
+
 
 class AlpacaExecutor(Executor):
     """Implements Executor for Alpaca REST + WebSocket APIs.
@@ -136,7 +174,7 @@ class AlpacaExecutor(Executor):
             body["take_profit"] = {"limit_price": str(target_p)}
             body["stop_loss"] = {"stop_price": str(stop_p)}
 
-        r = await self._client.post(f"{self._base}/v2/orders", json=body)
+        r = await _post_with_retry(self._client, f"{self._base}/v2/orders", json=body)
         if r.status_code == 422 and not is_market:
             vr = await self._client.get(
                 f"{self._base}/v2/orders:by_client_order_id",
@@ -180,7 +218,7 @@ class AlpacaExecutor(Executor):
         if intent.oca_group:
             body["oca_group"] = intent.oca_group
             body["oca_type"] = "CANCEL_ON_FILL"
-        r = await self._client.post(f"{self._base}/v2/orders", json=body)
+        r = await _post_with_retry(self._client, f"{self._base}/v2/orders", json=body)
         if r.status_code == 422:
             # Idempotent: order may already exist — verify before treating as failure
             vr = await self._client.get(
@@ -203,7 +241,8 @@ class AlpacaExecutor(Executor):
         )
 
     async def submit_exit(self, intent: ExitIntent) -> SubmittedOrder:
-        r = await self._client.post(
+        r = await _post_with_retry(
+            self._client,
             f"{self._base}/v2/orders",
             json={
                 "symbol": intent.symbol,
@@ -247,7 +286,7 @@ class AlpacaExecutor(Executor):
         if intent.oca_group:
             body["oca_group"] = intent.oca_group
             body["oca_type"] = "CANCEL_ON_FILL"
-        r = await self._client.post(f"{self._base}/v2/orders", json=body)
+        r = await _post_with_retry(self._client, f"{self._base}/v2/orders", json=body)
         if r.status_code == 422:
             vr = await self._client.get(
                 f"{self._base}/v2/orders:by_client_order_id",

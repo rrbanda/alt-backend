@@ -66,6 +66,15 @@ from app.services.intelligence_consumer import (
     build_consumer_from_settings,
 )
 from app.services.orb_snapshot import candidate_content_digest, candidate_snap_id
+from app.metrics import (
+    orb_candidates,
+    orb_fills,
+    orb_orders_failed,
+    orb_orders_submitted,
+    orb_positions_open,
+    orb_reconcile_errors,
+    orb_session_pnl,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -1361,6 +1370,9 @@ async def process_breakout_signal(
             broker_order_id[:8] if broker_order_id else "?",
             " [bracket]" if is_bracket_order else "",
         )
+        orb_orders_submitted.labels(
+            symbol=sym, order_type="bracket" if is_bracket_order else _order_type
+        ).inc()
 
         # Retest entries need more time to pull back to OR_high level.
         # Initial breakouts (price at OR_high) use 60s TTL.
@@ -1650,9 +1662,12 @@ async def reconcile_position(position_id: str, executor: Executor) -> None:
         if position_id in _active_positions:
             _active_positions[position_id]["state"] = "CLOSED"
         logger.info("position_closed symbol=%s qty=%d pnl=%s", sym, cum_buy_qty, pnl_gross)
+        orb_fills.labels(symbol=sym, fill_type="stop_or_target").inc()
+        orb_positions_open.dec()
         # Accumulate session P&L for daily loss limit tracking.
         global _session_realized_pnl
         _session_realized_pnl += pnl_gross
+        orb_session_pnl.set(float(_session_realized_pnl))
         logger.info(
             "session_pnl_update symbol=%s trade_pnl=%s cumulative=%s",
             sym,
@@ -2132,15 +2147,27 @@ async def _listen_trade_updates(executor: Executor) -> None:
 
 
 async def _poll_orders_fallback(executor: Executor) -> None:
-    """REST polling fallback when WebSocket trade updates are unavailable."""
+    """REST polling fallback when WebSocket trade updates are unavailable.
+
+    Covers BOTH SUBMITTED (entry fill) and PROTECTED (stop fill) states so that
+    fills arriving during a WebSocket reconnect window are never permanently missed.
+    Without the PROTECTED check, a stop fill during a 1–30s reconnect gap would leave
+    the position permanently PROTECTED in DB with shares already sold at broker.
+    """
     while True:
         try:
             orders = await executor.get_all_orders(status="all", limit=100)
-            for order in orders:
-                oid = order.get("id", "")
-                status = order.get("status", "")
-                for pid, pos in list(_active_positions.items()):
-                    if pos.get("broker_order_id") == oid and pos.get("state") == "SUBMITTED":
+            order_map = {o.get("id", ""): o for o in orders}
+
+            for pid, pos in list(_active_positions.items()):
+                pos_state = pos.get("state", "")
+
+                # --- Entry fill check (SUBMITTED positions) ---
+                if pos_state == "SUBMITTED":
+                    oid = pos.get("broker_order_id", "")
+                    order = order_map.get(oid)
+                    if order:
+                        status = order.get("status", "")
                         if status in ("filled", "partially_filled"):
                             await handle_fill(
                                 {
@@ -2153,6 +2180,30 @@ async def _poll_orders_fallback(executor: Executor) -> None:
                             )
                         elif status in ("canceled", "expired", "rejected"):
                             await _handle_order_terminal(oid, status, executor)
+
+                # --- Stop fill check (PROTECTED positions) ---
+                # Catches stop fills that arrived during a WebSocket reconnect gap.
+                elif pos_state == "PROTECTED":
+                    stop_oid = pos.get("stop_order_id", "")
+                    if stop_oid and stop_oid in order_map:
+                        stop_order = order_map[stop_oid]
+                        stop_status = stop_order.get("status", "")
+                        if stop_status in ("filled", "partially_filled"):
+                            logger.info(
+                                "poll_fallback_stop_fill detected pid=%s stop_id=%s",
+                                pid[:8],
+                                stop_oid[:8],
+                            )
+                            await handle_fill(
+                                {
+                                    "order": {"id": stop_oid},
+                                    "qty": str(stop_order.get("filled_qty", 0)),
+                                    "price": str(stop_order.get("filled_avg_price", "0")),
+                                    "event": "fill",
+                                },
+                                executor,
+                            )
+
         except asyncio.CancelledError:
             return
         except Exception as exc:
@@ -2313,6 +2364,7 @@ async def _periodic_reconciliation(executor: Executor) -> None:
                     raise
                 except Exception as exc:
                     logger.debug("periodic_reconcile_error pid=%s err=%s", pid[:8], exc)
+                    orb_reconcile_errors.inc()
                 # Breakeven check: move stop to entry price after 1R profit
                 if _active_positions.get(pid, {}).get("state") == "PROTECTED":
                     try:
@@ -3290,7 +3342,14 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
             finalized_at = datetime.now(UTC)
             # (do NOT call stream.finalize_opening_range again — already done above)
 
+            logger.info(
+                "or_collection_complete candidates=%d session=%s finalized_at=%s",
+                len(_candidates),
+                _session_id[:8] if _session_id else "none",
+                finalized_at.isoformat(),
+            )
             logger.info("candidates_finalized count=%d", len(_candidates))
+            orb_candidates.set(len(_candidates))
 
             # Build canonical candidate snapshot identity from committed DB data
             if _candidates and _session_id:
@@ -3481,20 +3540,38 @@ async def main() -> None:
         format="%(message)s",  # structlog renders the full line
     )
 
+    # Suppress verbose httpx request logs that flood stdout during market hours
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("hpack").setLevel(logging.WARNING)
+
     if not _authorized():
         logger.error("ORB_NOT_AUTHORIZED — check ALTOGUARDA_PAPER_AUTONOMOUS_APPROVED")
         return
 
     logger.info(
-        "orb_worker_start version=%s.%s feed_config=%s",
+        "orb_worker_start version=%s.%s feed_config=%s account=%s config_digest=%s",
         alt_orb.ID,
         alt_orb.VERSION,
         settings.ALTOGUARDA_PAPER_MARKET_DATA_FEED,
+        settings.ALTOGUARDA_PAPER_ACCOUNT_ID,
+        alt_orb.config().get("digest", "unknown")[:8],
     )
 
     # Separate lightweight executor for calendar/scheduling only.
     # run_session() creates its own executor per session.
     async with AlpacaExecutor() as probe:
+        # Confirm Alpaca auth works at startup — catches bad keys before market open
+        try:
+            acct = await probe.get_account()
+            logger.info(
+                "alpaca_connected account=%s equity=%.2f buying_power=%.2f",
+                acct.account_number,
+                float(acct.equity),
+                float(acct.buying_power),
+            )
+        except Exception as exc:
+            logger.error("alpaca_auth_failed err=%s — check ALPACA_KEY_ID and ALPACA_SECRET_KEY", exc)
+            return
         while True:
             now_et = datetime.now(ET)
             today = now_et.date()
@@ -3560,5 +3637,36 @@ async def main() -> None:
             await _sleep_until(wakeup)
 
 
+def _run_with_sigterm() -> None:
+    """Run main() with a clean SIGTERM handler for Kubernetes graceful shutdown.
+
+    Without this, SIGTERM raises KeyboardInterrupt mid-task, skipping position
+    state persistence and task cancellation. With it, the event loop stops
+    cleanly and asyncio.run() returns normally, allowing __aexit__ cleanup.
+    """
+    import signal
+
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+
+    _shutdown = asyncio.Event()
+
+    def _handle_sigterm() -> None:
+        logger.warning("sigterm_received — initiating graceful shutdown")
+        _shutdown.set()
+        # Cancel all running tasks so run_session() exits cleanly
+        for task in asyncio.all_tasks(loop):
+            task.cancel()
+
+    loop.add_signal_handler(signal.SIGTERM, _handle_sigterm)
+    loop.add_signal_handler(signal.SIGINT, _handle_sigterm)
+    try:
+        loop.run_until_complete(main())
+    except asyncio.CancelledError:
+        logger.info("orb_worker_shutdown — all tasks cancelled")
+    finally:
+        loop.close()
+
+
 if __name__ == "__main__":
-    asyncio.run(main())
+    _run_with_sigterm()

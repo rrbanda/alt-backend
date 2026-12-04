@@ -189,6 +189,18 @@ def create_app() -> FastAPI:
     # Live data — real-time Alpaca proxy for dashboard polling (no prefix — router defines path)
     app.include_router(live.router)
 
+    # Prometheus metrics — /metrics endpoint (anonymous; scrape from internal network only)
+    try:
+        from prometheus_fastapi_instrumentator import Instrumentator
+
+        Instrumentator(
+            should_group_status_codes=True,
+            should_ignore_untemplated=True,
+            excluded_handlers=["/health", "/api/v1/health", "/metrics"],
+        ).instrument(app).expose(app, endpoint="/metrics", include_in_schema=False)
+    except ImportError:
+        _log.warning("prometheus_fastapi_instrumentator not installed — /metrics unavailable")
+
     return app
 
 

@@ -39,6 +39,10 @@ dependencies = [
     # Structured logging (JSON output + context propagation across async tasks)
     "structlog>=26.0",
 
+    # Observability — Prometheus metrics for HTTP and custom trading counters
+    "prometheus-fastapi-instrumentator>=7.0",
+    "prometheus-client>=0.20",
+
     # Utilities
     "python-multipart>=0.0.9",
     "python-dateutil>=2.9",
