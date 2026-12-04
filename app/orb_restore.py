@@ -180,8 +180,8 @@ async def _restore_session_state_from_db(
                     actual_quantity=int(p["actual_quantity"] or 0),
                     # Restore actual fill prices so _check_and_move_breakeven
                     # doesn't compute breakeven stop against $0 after restart
-                    actual_avg_entry=Decimal(str(p["actual_avg_entry"] or 0)),
-                    actual_stop_price=Decimal(str(p["actual_stop_price"] or 0)) if p["actual_stop_price"] else None,
+                    actual_avg_entry=Decimal(str(p.get("actual_avg_entry") or 0)),
+                    actual_stop_price=Decimal(str(p.get("actual_stop_price") or 0)) if p.get("actual_stop_price") else None,
                     session_id=existing_sid,
                 )
 

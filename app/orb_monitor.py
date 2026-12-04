@@ -101,8 +101,8 @@ async def _accumulate_fill_data(
                 # Bracket stop/target commands record their broker ID as payload["broker_id"]
                 # (not "broker_order_id") — check both keys to avoid a false None.
                 broker_oid = (
-                    payload.get("broker_order_id")
-                    or payload.get("broker_id")  # bracket leg commands use this key
+                    payload.get("broker_order_id")  # standard key for all orb_commands
+                    or payload.get("broker_id")  # legacy key — kept for forward compat
                     or (pos_row["broker_order_id"] if cmd["command_type"] == "ENTRY" else None)
                     or (pos_row["stop_order_id"] if cmd["command_type"] not in ("ENTRY", "TARGET") else None)
                 )
@@ -153,6 +153,50 @@ async def _accumulate_fill_data(
     )
 
 
+async def _cancel_residual_target(
+    position_id: str,
+    sym: str,
+    executor: Executor,
+) -> None:
+    """Cancel any open TARGET limit sell order for a closed position.
+
+    Queries orb_commands for TARGET entries so we always have the broker ID
+    even if the position row doesn't expose a target_order_id column.
+    Non-fatal — Alpaca OCA should already cancel bracket target legs, but
+    this is an explicit safety net to prevent a dangling sell creating a short.
+    """
+    try:
+        async with _sessions() as db:
+            rows = (
+                (
+                    await db.execute(
+                        text(
+                            "SELECT payload FROM orb_commands"
+                            " WHERE position_id=:pid AND command_type='TARGET'"
+                        ),
+                        {"pid": position_id},
+                    )
+                )
+                .mappings()
+                .all()
+            )
+        for row in rows:
+            payload = row["payload"] if isinstance(row["payload"], dict) else json.loads(row["payload"] or "{}")
+            broker_id = payload.get("broker_order_id") or payload.get("broker_id")
+            if not broker_id:
+                continue
+            try:
+                os = await executor.get_order_state_by_broker_id(broker_id)
+                if os and os.status not in ("filled", "canceled", "expired", "rejected"):
+                    cancelled = await executor.cancel_order(broker_id)
+                    logger.info("residual_target_cancelled symbol=%s broker_id=%s ok=%s",
+                                sym, broker_id[:8], cancelled)
+            except Exception as exc:
+                logger.debug("residual_target_cancel_failed symbol=%s err=%s", sym, exc)
+    except Exception as exc:
+        logger.debug("residual_target_lookup_failed pos=%s err=%s", position_id[:8], exc)
+
+
 async def _process_position_close(
     position_id: str,
     sym: str,
@@ -193,6 +237,12 @@ async def _process_position_close(
             _cancel_residual_order(stop_oid, sym, "stop", executor),
             name=f"cancel-residual-stop-{position_id[:8]}",
         )
+    # Cancel any open TARGET limit sell so it cannot execute against a future position
+    # (Alpaca OCA should handle this for bracket orders, but cancel explicitly as a safety net)
+    asyncio.create_task(
+        _cancel_residual_target(position_id, sym, executor),
+        name=f"cancel-residual-target-{position_id[:8]}",
+    )
 
 
 async def _submit_stop_and_persist(
@@ -375,7 +425,9 @@ async def _update_active_position_quantity(
             ),
             dict(qty=cum_buy_qty, entry=str(avg_entry), pid=position_id),
         )
-    active_positions.get(position_id, {})["actual_quantity"] = cum_buy_qty  # noqa: E501
+    _pos_obj = active_positions.get(position_id)
+    if _pos_obj is not None:
+        _pos_obj.actual_quantity = cum_buy_qty
 
     if not active_stop_broker_id:
         return
@@ -951,7 +1003,8 @@ async def _periodic_reconciliation(
                     logger.debug("periodic_reconcile_error pid=%s err=%s", pid[:8], exc)
                     orb_reconcile_errors.inc()
                 # Breakeven check: move stop to entry price after 1R profit
-                if sess.active_positions[pid].state == ORBPositionState.PROTECTED:
+                _pos_check = sess.active_positions.get(pid)
+                if _pos_check and _pos_check.state == ORBPositionState.PROTECTED:
                     try:
                         await _check_and_move_breakeven(pid, executor, session=sess)
                     except asyncio.CancelledError:

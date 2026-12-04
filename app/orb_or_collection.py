@@ -77,7 +77,7 @@ def _compute_ranked_candidates(
             effective_rv = iex_rv or Decimal("0")
             rvol_source = "iex"
 
-        if effective_rv is None or effective_rv < threshold:
+        if effective_rv < threshold:
             logger.debug(
                 "candidate_filtered symbol=%s reason=RVOL_BELOW_THRESHOLD "
                 "effective_rvol=%s iex_rvol=%s tv_rvol=%s source=%s",
