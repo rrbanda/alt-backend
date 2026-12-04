@@ -148,7 +148,7 @@ class IBKRExecutor(Executor):
         # Fallback: next business day at 9:30 AM ET (UTC-5)
         from zoneinfo import ZoneInfo
         next_day = start + timedelta(days=1)
-        return datetime.combine(next_day, __import__("datetime").time(9, 30), ZoneInfo("America/New_York")).astimezone(UTC)
+        return datetime.combine(next_day, __import__("datetime").time(9, 30), ZoneInfo("America/New_York")).astimezone(UTC)  # noqa: E501
 
     # ── Orders ─────────────────────────────────────────────────────────────
 
