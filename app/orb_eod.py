@@ -15,6 +15,9 @@ from app.execution.intents import ORBPositionState, ORBSessionState
 from app.orb_utilities import _et, _sleep_until, _wait_until
 from app.research import alt_orb
 
+from app.database import async_session_factory as _sessions
+from app.orb_or_collection import _fetch_intel_tiers_at_freeze
+
 logger = __import__("structlog").get_logger(__name__)
 
 
@@ -23,9 +26,9 @@ def _sess() -> ORBSessionState:
     return _worker_sess()
 
 
-def _sessions():
-    from app.orb_worker import _sessions as _worker_sessions
-    return _worker_sessions()
+def _get_eod_liquidation() -> Any:
+    from app.orb_worker import eod_liquidation
+    return eod_liquidation
 
 
 
@@ -73,7 +76,7 @@ async def _session_eod_phase(
 
     # EOD liquidation
     await _wait_until(eod_liq_start)
-    await eod_liquidation(sess.session_id, executor)
+    await _get_eod_liquidation()(sess.session_id, executor)
 
     # Wait for session close + 5 min reconciliation
     await _wait_until(session_close + timedelta(minutes=5))
@@ -170,6 +173,6 @@ async def _session_post_cleanup(session_date: date, session: "ORBSessionState | 
 
     # Clear module-level session state so stale state is never accessible
     # between sessions. The assert in _sess() catches any post-session access.
-    global _session
-    _session = None
+    import app.orb_worker as _ow
+    _ow._session = None
 

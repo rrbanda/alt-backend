@@ -2,29 +2,38 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Any
 
 from sqlalchemy import text
 
 from app.config import settings
-from app.execution.intents import ORBPosition, ORBPositionState, ORBSessionState
+from app.execution.base import Executor
+from app.execution.intents import (
+    BreakoutCallback,
+    ORBPosition,
+    ORBPositionState,
+    ORBSessionState,
+)
 from app.orb_utilities import _et
 from app.research import alt_orb
 from app.services.orb_snapshot import candidate_content_digest, candidate_snap_id
 
+# Cross-module function imports — deferred to avoid circular imports at load time
+# These are resolved at call time via the lazy import pattern below
 logger = __import__("structlog").get_logger(__name__)
+
+
+from app.database import async_session_factory as _sessions
+from app.orb_monitor import handle_fill, _handle_order_terminal
+from app.orb_entry import _cancel_if_unfilled, on_breakout_handler
+from app.orb_or_collection import _fetch_intel_tiers_at_freeze
 
 
 def _sess() -> ORBSessionState:
     from app.orb_worker import _sess as _worker_sess
     return _worker_sess()
-
-
-def _sessions():
-    from app.orb_worker import _sessions as _worker_sessions
-    return _worker_sessions()
 
 
 
@@ -260,5 +269,5 @@ async def _session_restore_branch(
 
     # Reconcile broker state before resuming (ensures stops are placed)
     await _reconcile_broker_state(executor, existing_sid)
-    return finalized_at, stream_task
+    return finalized_at or datetime.now(UTC), stream_task  # always set via _brk_ctx
 

@@ -6,7 +6,9 @@ candidate set at 09:35 ET. All functions accept explicit session parameter.
 from __future__ import annotations
 
 import asyncio
-from datetime import date, time
+import hashlib
+import json
+from datetime import UTC, date, datetime, time
 from decimal import Decimal
 from typing import Any
 
@@ -14,6 +16,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
+from app.execution.base import Executor
 from app.execution.intents import ORBSessionState
 from app.orb_utilities import _et
 from app.research import alt_orb

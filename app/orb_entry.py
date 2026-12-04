@@ -10,7 +10,7 @@ import asyncio
 import hashlib
 import json
 from datetime import UTC, datetime
-from decimal import Decimal
+from decimal import Decimal, localcontext
 from typing import Any
 
 from sqlalchemy import text
@@ -18,19 +18,26 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.database import async_session_factory as _sessions
+from app.execution.base import Executor
 from app.execution.intents import (
+    AccountState,
     BreakoutCallback,
     BuyIntent,
+    ExitIntent,
     ORBPosition,
     ORBPositionState,
     ORBSessionState,
+    StopIntent,
+    TargetIntent,
 )
 from app.metrics import orb_orders_submitted, orb_positions_open
 from app.orb_utilities import _position_id
 from app.orb_universe import is_sector_allowed
 from app.research import alt_orb, orb_portfolio
+from app.orb_monitor import reconcile_position, handle_fill
 
 logger = __import__("structlog").get_logger(__name__)
+_logger = logger
 
 
 def _sess() -> ORBSessionState:
@@ -248,7 +255,7 @@ async def on_breakout_handler(event: Any, ctx: "BreakoutCallback") -> None:
                 trigger_time=event.trigger_time,
                 executor=ctx.executor,
                 session_close=ctx.session_close,
-                finalized_at=ctx.finalized_at,
+                finalized_at=ctx.finalized_at or datetime.now(UTC),  # always set before breakouts fire
                 session=ctx.session,
             ),
             name=f"confirm-{sym}",

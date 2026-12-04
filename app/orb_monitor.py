@@ -19,7 +19,14 @@ from sqlalchemy import text
 from app.config import settings
 from app.database import async_session_factory as _sessions
 from app.execution.base import Executor
-from app.execution.intents import ORBPosition, ORBPositionState, ORBSessionState
+from app.execution.intents import (
+    ORBPosition,
+    ORBPositionState,
+    ORBSessionState,
+    StopIntent,
+    TargetIntent,
+    ExitIntent,
+)
 from app.metrics import orb_fills, orb_positions_open, orb_reconcile_errors, orb_session_pnl
 from app.research import alt_orb
 
@@ -35,15 +42,16 @@ def _sess() -> ORBSessionState:
     return _worker_sess()
 
 
-def _should_move_to_breakeven(avg_entry: Decimal, actual_stop: Decimal, bid: Decimal,
-                               one_r_target: Decimal) -> bool:
-    """Pure predicate — imported from orb_worker."""
+def _should_move_to_breakeven(
+    avg_entry: Decimal, actual_stop: Decimal, bid: Decimal
+) -> tuple[bool, Decimal, Decimal]:
+    """Return (should_move, risk_per_share, one_r_target) — forwarded from orb_worker."""
     from app.orb_worker import _should_move_to_breakeven as _w
-    return _w(avg_entry, actual_stop, bid, one_r_target)
+    return _w(avg_entry, actual_stop, bid)
 
 
 def _cancel_residual_order(*args: Any, **kwargs: Any) -> Any:
-    from app.orb_worker import _cancel_residual_order as _w
+    from app.orb_cleanup import _cancel_residual_order as _w
     return _w(*args, **kwargs)
 
 
@@ -830,7 +838,7 @@ async def _periodic_reconciliation(
             ]
             # Write heartbeat every cycle (every 30s) while session is active
             _heartbeat_cycle += 1
-            if _session and sess.session_id and _heartbeat_cycle % 2 == 0:  # every 60s
+            if sess.session_id and _heartbeat_cycle % 2 == 0:  # every 60s
                 try:
                     async with _sessions.begin() as db:
                         await db.execute(
