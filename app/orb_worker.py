@@ -1000,6 +1000,171 @@ def _check_daily_loss_limit(realized_pnl: Decimal) -> str | None:
     return None
 
 
+async def _check_symbol_exclusion(sym: str, session_id: str, executor: Executor) -> bool:
+    """Return True if entry is allowed, False if the symbol is held by another strategy.
+
+    Checks for broker positions not tracked by this ORB session. If another
+    strategy owns the symbol, we cannot safely sell it as a stop-loss exit.
+    Fails open on broker API errors — the position conflict will be handled at fill time.
+    """
+    try:
+        holding_qty = await executor.get_symbol_holding(sym)
+        if holding_qty is None:
+            return True  # no broker position — allow entry
+        # Broker holds shares — verify ORB owns them in this session
+        async with _sessions() as db:
+            orb_owns = await db.scalar(
+                text("SELECT count(*) FROM orb_positions WHERE session_id=:sid AND symbol=:sym"
+                     " AND state NOT IN ('CLOSED','CANCELED','REJECTED')"),
+                {"sid": session_id, "sym": sym},
+            )
+        if not orb_owns:
+            logger.info("signal_rejected symbol=%s reason=UNRELATED_HOLDING_EXISTS — quarantining", sym)
+            return False
+        return True
+    except Exception as exc:
+        logger.warning("holding_check_failed symbol=%s err=%s — proceeding (fail open)", sym, exc)
+        return True
+
+
+async def _insert_entry_to_db(
+    db: "AsyncSession",  # type: ignore[name-defined]
+    session_id: str,
+    position_id: str,
+    sym: str,
+    candidate: dict[str, Any],
+    trigger_price: Decimal,
+    trigger_time: datetime,
+    entry_limit: Decimal,
+    stop_ref: Decimal,
+    planned_risk: Decimal,
+    actual_qty: int,
+    submitted_limit: Decimal,
+    is_retest: bool,
+) -> str:
+    """Insert signal → position → reservation → command in FK dependency order (F3).
+
+    All 4 inserts share the caller's DB session so they execute in a single
+    atomic transaction protected by the advisory lock. Returns sig_id.
+    """
+    sig_id = alt_orb.signal_id(
+        trigger_time.date(), sym, trigger_time, candidate["or_high"], _sess().resolved_feed
+    )
+    cfg_digest = alt_orb.config()["digest"]
+    scope = settings.gate_scope
+    acct = settings.ALTOGUARDA_PAPER_ACCOUNT_ID
+
+    await db.execute(
+        text("""INSERT INTO orb_signals (id, session_id, symbol, signal_type, or_high,
+                     trigger_price, trigger_time, observed_at, quantity, decision, config_digest)
+                VALUES (:id, :sid, :symbol, 'BREAKOUT_LONG', :or_high, :trigger_price,
+                        :trigger_time, now(), :qty, 'ELIGIBLE', :digest)
+                ON CONFLICT (id) DO NOTHING"""),
+        dict(id=sig_id, sid=session_id, symbol=sym, or_high=str(candidate["or_high"]),
+             trigger_price=str(trigger_price), trigger_time=trigger_time, qty=actual_qty, digest=cfg_digest),
+    )
+    await db.execute(
+        text("""INSERT INTO orb_positions (id, session_id, scope, account_id, symbol, asset_id,
+                     state, signal_id, planned_quantity, planned_entry_price, planned_stop_price,
+                     planned_risk_usd, strategy_version, config_digest)
+                VALUES (:id, :sid, :scope, :acct, :symbol, :asset_id, 'RESERVED', :signal_id,
+                        :qty, :entry, :stop, :risk, :version, :digest)"""),
+        dict(id=position_id, sid=session_id, scope=scope, acct=acct, symbol=sym,
+             asset_id=candidate["asset_id"], signal_id=sig_id, qty=actual_qty,
+             entry=str(entry_limit), stop=str(stop_ref), risk=str(planned_risk),
+             version=f"{alt_orb.ID}.{alt_orb.VERSION}", digest=cfg_digest),
+    )
+    await db.execute(
+        text("""INSERT INTO orb_reservations (id, session_id, scope, account_id, symbol,
+                     cash_hold_usd, risk_hold_usd, notional_usd, position_id, state)
+                VALUES (:id, :sid, :scope, :acct, :symbol, :cash, :risk, :notional, :pid, 'PENDING')"""),
+        dict(id=hashlib.sha256(f"res:{position_id}".encode()).hexdigest(),
+             sid=session_id, scope=scope, acct=acct, symbol=sym,
+             cash=str(entry_limit * actual_qty), risk=str(planned_risk),
+             notional=str(entry_limit * actual_qty), pid=position_id),
+    )
+    await db.execute(
+        text("""INSERT INTO orb_commands (id, position_id, command_type, payload, submitted_at)
+                VALUES (:id, :pid, 'ENTRY', :payload, now())"""),
+        dict(id=position_id, pid=position_id, payload=json.dumps({
+            "symbol": sym, "qty": actual_qty, "limit_price": str(submitted_limit),
+            "side": "buy", "type": "limit", "time_in_force": "day",
+            "client_order_id": position_id, "is_retest": is_retest,
+        })),
+    )
+    return sig_id
+
+
+async def _record_bracket_submission(
+    position_id: str,
+    sym: str,
+    broker_order_id: str,
+    stop_broker_id: str,
+    target_broker_id: str,
+    stop_ref: Decimal,
+    target_price: Decimal | None,
+    qty: int,
+    entry_limit: Decimal,
+    order_type: str,
+    is_retest: bool,
+    executor: Executor,
+) -> None:
+    """Persist post-submission state: mark SUBMITTED in DB, record bracket legs if present.
+
+    For bracket orders: inserts STOP + TARGET commands so reconcile_position
+    skips re-placement (the broker already has them live), then immediately
+    transitions position to PROTECTED.
+    For non-bracket orders: marks SUBMITTED and schedules cancel-if-unfilled task.
+    """
+    is_bracket = bool(stop_broker_id and target_broker_id)
+    async with _sessions.begin() as db:
+        await db.execute(
+            text("UPDATE orb_positions SET state='SUBMITTED', broker_order_id=:oid, submitted_at=now() WHERE id=:pid"),
+            {"oid": broker_order_id, "pid": position_id},
+        )
+        if is_bracket and target_price:
+            stop_cid = hashlib.sha256(f"stop:{position_id}:{qty}".encode()).hexdigest()[:32]
+            target_cid = hashlib.sha256(f"target:{position_id}:{qty}".encode()).hexdigest()[:32]
+            for cid, ctype, bid, pf, pv in [
+                (stop_cid, "STOP", stop_broker_id, "stop_price", str(stop_ref)),
+                (target_cid, "TARGET", target_broker_id, "limit_price", str(target_price)),
+            ]:
+                await db.execute(
+                    text("""INSERT INTO orb_commands (id, position_id, command_type, payload, submitted_at)
+                            VALUES (:id, :pid, :ctype, :payload, now()) ON CONFLICT (id) DO NOTHING"""),
+                    dict(id=cid, pid=position_id, ctype=ctype,
+                         payload=json.dumps({"symbol": sym, "qty": qty, pf: pv, "broker_order_id": bid})),
+                )
+            await db.execute(
+                text("""UPDATE orb_positions SET state='PROTECTED', stop_order_id=:soid,
+                               actual_stop_price=:stop, filled_at=coalesce(filled_at,now()), protected_at=now()
+                         WHERE id=:pid AND state='SUBMITTED'"""),
+                {"soid": stop_broker_id, "stop": str(stop_ref), "pid": position_id},
+            )
+            _sess().active_positions[position_id].transition(ORBPositionState.PROTECTED)
+            _sess().active_positions[position_id].stop_order_id = stop_broker_id
+            orb_positions_open.inc()
+            logger.info("bracket_legs_recorded symbol=%s stop=%s target=%s",
+                        sym, stop_broker_id[:8], target_broker_id[:8])
+
+    _sess().active_positions[position_id].broker_order_id = broker_order_id
+    if not is_bracket:
+        _sess().active_positions[position_id].transition(ORBPositionState.SUBMITTED)
+    logger.info("order_submitted symbol=%s qty=%d limit=%s broker_id=%s%s",
+                sym, qty, entry_limit, broker_order_id[:8] if broker_order_id else "?",
+                " [bracket]" if is_bracket else "")
+    orb_orders_submitted.labels(symbol=sym, order_type="bracket" if is_bracket else order_type).inc()
+
+    _cancel_ttl = (
+        int(alt_orb.RULE_MANIFEST["entry_retest_ttl_seconds"][0]) if is_retest
+        else int(alt_orb.RULE_MANIFEST["entry_ttl_seconds"][0])
+    )
+    asyncio.create_task(
+        _cancel_if_unfilled(position_id, broker_order_id, sym, executor, ttl=_cancel_ttl),
+        name=f"cancel-{sym}",
+    )
+
+
 async def process_breakout_signal(
     session_id: str,
     candidate: dict[str, Any],
@@ -1022,33 +1187,11 @@ async def process_breakout_signal(
         return
 
     # Exclude symbols already held by unrelated (non-ORB) positions in the account.
-    # ORB must not enter a symbol that another strategy owns — it cannot sell those shares.
-    # Until formal ownership separation is implemented, quarantine the symbol if any
-    # broker position exists that is NOT tracked in orb_positions for this session.
-    try:
-        holding_qty = await executor.get_symbol_holding(sym)
-        if holding_qty is not None:
-            # Position exists — check if ORB owns it in this session
-            async with _sessions() as db:
-                orb_owns = await db.scalar(
-                    text(
-                        "SELECT count(*) FROM orb_positions WHERE session_id=:sid AND symbol=:sym AND state NOT IN ('CLOSED','CANCELED','REJECTED')"
-                    ),
-                    {"sid": session_id, "sym": sym},
-                )
-            if not orb_owns:
-                logger.info(
-                    "signal_rejected symbol=%s reason=UNRELATED_HOLDING_EXISTS — quarantining", sym
-                )
-                await _persist_signal_rejection(
-                    session_id, candidate, trigger_price, trigger_time, "UNRELATED_HOLDING_EXISTS"
-                )
-                return
-        # holding_qty is None → no position for this symbol — allow entry
-    except (RuntimeError, Exception) as exc:
-        # Broker API error — unknown if holding exists. Fail open: proceed with entry.
-        # The stop-and-cancel path will handle any position conflict at fill time.
-        logger.warning("holding_check_failed symbol=%s err=%s — proceeding (fail open)", sym, exc)
+    if not await _check_symbol_exclusion(sym, session_id, executor):
+        await _persist_signal_rejection(
+            session_id, candidate, trigger_price, trigger_time, "UNRELATED_HOLDING_EXISTS"
+        )
+        return
 
     # ── Eligibility and pricing preconditions (pure, no I/O) ─────────────────
     precondition_rejection = _check_entry_preconditions(
@@ -1094,45 +1237,36 @@ async def process_breakout_signal(
     # so it only fills at entry_limit or better regardless of the current ask.
     # We reject only if ask == 0 (bad quote data) — not if ask > entry_limit, because
     # the limit order itself is the price cap and will fill on a retest or expire per TTL.
-    # Initialize order variables before the quote fetch so they're always bound.
-    # The quote fetch may update these; the DB payload and the
-    # order submission both depend on _submitted_limit being defined.
-    _is_retest_entry = False
+    # Fetch current quote to detect retest entries and validate data quality.
+    # Returns False (rejected) or sets order variables and continues.
     _is_etf_floor = candidate.get("is_etf_floor", False)
-    _submitted_limit = entry_limit  # default: OR_high + buffer; may be adjusted below
+    _submitted_limit = entry_limit
     _order_type = "market" if _is_etf_floor else "limit"
+    _is_retest_entry = False
     try:
         qt = await executor.get_latest_quote(sym, _sess().resolved_feed)
         ask = Decimal(str(qt.get("ap", 0) or 0))
         if ask <= 0:
-            reason = "INVALID_QUOTE"
-            logger.info("signal_rejected symbol=%s reason=%s ask=%s", sym, reason, ask)
+            logger.info("signal_rejected symbol=%s reason=INVALID_QUOTE ask=%s", sym, ask)
             await _persist_signal_rejection(
-                session_id, candidate, trigger_price, trigger_time, reason
+                session_id, candidate, trigger_price, trigger_time, "INVALID_QUOTE"
             )
             return
         _is_retest_entry = ask > entry_limit
         if _is_retest_entry:
-            # Ask is above entry limit — limit order will wait for a retest.
-            # Use longer TTL (10 min) so the stock has time to pull back to OR_high level.
             logger.info(
-                "quote_above_limit symbol=%s ask=%s limit=%s — submitting limit order (retest entry, ttl=10min)",
-                sym,
-                ask,
-                entry_limit,
+                "quote_above_limit symbol=%s ask=%s limit=%s — retest entry, ttl=10min",
+                sym, ask, entry_limit,
             )
         qt_ts = qt.get("t", "")
         if qt_ts:
-            age = (
-                datetime.now(UTC) - datetime.fromisoformat(qt_ts.replace("Z", "+00:00"))
-            ).total_seconds()
+            age = (datetime.now(UTC) - datetime.fromisoformat(qt_ts.replace("Z", "+00:00"))).total_seconds()
             if age > 30:
                 logger.info("quote_stale symbol=%s age=%.1fs — proceeding", sym, age)
     except Exception as exc:
         logger.warning("quote_fetch_failed symbol=%s err=%s — proceeding (fail open)", sym, exc)
 
     # Use rearm attempt count so each retry gets a fresh DB slot.
-    # First entry: attempt=0 (default). Re-arm: attempt=1, etc.
     _attempt = _sess().session_rearm_count.get(sym, 0)
     position_id = _position_id(session_id, sym, _attempt)
     stop_ref = candidate["stop_reference"]
@@ -1192,131 +1326,36 @@ async def process_breakout_signal(
 
         planned_risk = (entry_limit - stop_ref) * alloc.quantity
 
-        # ── Intelligence tier (determined at freeze time, not here) ───────────
-        # Intelligence gating already happened in _on_breakout before this function
-        # was called. If we are here, the symbol passed the gate (approved or unranked).
-        # Record the tier for attribution — no quantity modification.
+        # Record intelligence tier for attribution (no quantity modification)
         _intel_tier_for_sym = _sess().intel_tier.get(sym, "unranked")
         if _sess().intel_consumer and getattr(_sess().intel_consumer, "enabled", False):
             logger.info(
                 "intel_tier sym=%s tier=%s mode=%s — baseline_qty=%d (unchanged)",
-                sym,
-                _intel_tier_for_sym,
-                getattr(settings, "ALT_AGI_CONSUMER_MODE", "disabled"),
-                alloc.quantity,
+                sym, _intel_tier_for_sym,
+                getattr(settings, "ALT_AGI_CONSUMER_MODE", "disabled"), alloc.quantity,
             )
-
-        _baseline_qty = alloc.quantity
         _actual_qty = alloc.quantity  # intelligence never modifies position size
 
-        # F3: insert in FK dependency order  ───────────────────────────────
-        # 1. orb_signals  (no FK dependencies)
+        # F3: insert signal → position → reservation → command in FK dependency order
+        await _insert_entry_to_db(
+            db=db,
+            session_id=session_id,
+            position_id=position_id,
+            sym=sym,
+            candidate=candidate,
+            trigger_price=trigger_price,
+            trigger_time=trigger_time,
+            entry_limit=entry_limit,
+            stop_ref=stop_ref,
+            planned_risk=planned_risk,
+            actual_qty=_actual_qty,
+            submitted_limit=_submitted_limit,
+            is_retest=_is_retest_entry,
+        )
+        # Compute sig_id for attribution (same deterministic hash as _insert_entry_to_db)
         sig_id = alt_orb.signal_id(
-            trigger_time.date(),
-            sym,
-            trigger_time,
-            candidate["or_high"],
-            _sess().resolved_feed,
+            trigger_time.date(), sym, trigger_time, candidate["or_high"], _sess().resolved_feed
         )
-        await db.execute(
-            text("""
-                INSERT INTO orb_signals
-                    (id, session_id, symbol, signal_type, or_high,
-                     trigger_price, trigger_time, observed_at,
-                     quantity, decision, config_digest)
-                VALUES (:id, :sid, :symbol, 'BREAKOUT_LONG', :or_high,
-                        :trigger_price, :trigger_time, now(),
-                        :qty, 'ELIGIBLE', :digest)
-                ON CONFLICT (id) DO NOTHING
-            """),
-            dict(
-                id=sig_id,
-                sid=session_id,
-                symbol=sym,
-                or_high=str(candidate["or_high"]),
-                trigger_price=str(trigger_price),
-                trigger_time=trigger_time,
-                qty=_actual_qty,  # actual_qty (may equal baseline or be intelligence-adjusted)
-                digest=alt_orb.config()["digest"],
-            ),
-        )
-
-        # 2. orb_positions  (FK → orb_signals)
-        await db.execute(
-            text("""
-                INSERT INTO orb_positions
-                    (id, session_id, scope, account_id, symbol, asset_id, state,
-                     signal_id, planned_quantity, planned_entry_price,
-                     planned_stop_price, planned_risk_usd,
-                     strategy_version, config_digest)
-                VALUES (:id, :sid, :scope, :acct, :symbol, :asset_id, 'RESERVED',
-                        :signal_id, :qty, :entry, :stop, :risk, :version, :digest)
-            """),
-            dict(
-                id=position_id,
-                sid=session_id,
-                scope=settings.gate_scope,
-                acct=settings.ALTOGUARDA_PAPER_ACCOUNT_ID,
-                symbol=sym,
-                asset_id=candidate["asset_id"],
-                signal_id=sig_id,
-                qty=_actual_qty,
-                entry=str(entry_limit),
-                stop=str(stop_ref),
-                risk=str(planned_risk),
-                version=f"{alt_orb.ID}.{alt_orb.VERSION}",
-                digest=alt_orb.config()["digest"],
-            ),
-        )
-
-        # 3. orb_reservations  (FK → orb_positions)
-        await db.execute(
-            text("""
-                INSERT INTO orb_reservations
-                    (id, session_id, scope, account_id, symbol,
-                     cash_hold_usd, risk_hold_usd, notional_usd,
-                     position_id, state)
-                VALUES (:id, :sid, :scope, :acct, :symbol,
-                        :cash, :risk, :notional, :pid, 'PENDING')
-            """),
-            dict(
-                id=hashlib.sha256(f"res:{position_id}".encode()).hexdigest(),
-                sid=session_id,
-                scope=settings.gate_scope,
-                acct=settings.ALTOGUARDA_PAPER_ACCOUNT_ID,
-                symbol=sym,
-                cash=str(entry_limit * _actual_qty),
-                risk=str(planned_risk),
-                notional=str(entry_limit * _actual_qty),
-                pid=position_id,
-            ),
-        )
-
-        # 4. orb_commands  (FK → orb_positions)
-        await db.execute(
-            text("""
-                INSERT INTO orb_commands
-                    (id, position_id, command_type, payload, submitted_at)
-                VALUES (:id, :pid, 'ENTRY', :payload, now())
-            """),
-            dict(
-                id=position_id,
-                pid=position_id,
-                payload=json.dumps(
-                    {
-                        "symbol": sym,
-                        "qty": _actual_qty,
-                        "limit_price": str(_submitted_limit),
-                        "side": "buy",
-                        "type": "limit",
-                        "time_in_force": "day",
-                        "client_order_id": position_id,
-                        "is_retest": _is_retest_entry,
-                    }
-                ),
-            ),
-        )
-        # F3 end ────────────────────────────────────────────────────────────
 
     # ── Attribution persistence (after trading transaction commits) ────────────
     # Fires AFTER the advisory-lock context exits and the trading TX commits.
@@ -1382,95 +1421,19 @@ async def process_breakout_signal(
         broker_order_id = result.broker_order_id
         stop_broker_id = getattr(result, "stop_broker_id", "")
         target_broker_id = getattr(result, "target_broker_id", "")
-        is_bracket_order = bool(stop_broker_id and target_broker_id)
-
-        async with _sessions.begin() as db:
-            # Mark entry as submitted
-            await db.execute(
-                text("""UPDATE orb_positions
-                        SET state='SUBMITTED', broker_order_id=:oid, submitted_at=now()
-                        WHERE id=:pid"""),
-                {"oid": broker_order_id, "pid": position_id},
-            )
-            # For bracket orders: immediately record stop+target leg commands so
-            # reconcile_position sees them as active and does not try to re-place them.
-            if is_bracket_order and _target_price:
-                stop_cid = hashlib.sha256(
-                    f"stop:{position_id}:{alloc.quantity}".encode()
-                ).hexdigest()[:32]
-                target_cid = hashlib.sha256(
-                    f"target:{position_id}:{alloc.quantity}".encode()
-                ).hexdigest()[:32]
-                for cid, ctype, bid, price_field, price_val in [
-                    (stop_cid, "STOP", stop_broker_id, "stop_price", str(stop_ref)),
-                    (target_cid, "TARGET", target_broker_id, "limit_price", str(_target_price)),
-                ]:
-                    await db.execute(
-                        text("""INSERT INTO orb_commands
-                                    (id, position_id, command_type, payload, submitted_at)
-                                VALUES (:id, :pid, :ctype, :payload, now())
-                                ON CONFLICT (id) DO NOTHING"""),
-                        dict(
-                            id=cid,
-                            pid=position_id,
-                            ctype=ctype,
-                            payload=json.dumps(
-                                {
-                                    "symbol": sym,
-                                    "qty": alloc.quantity,
-                                    price_field: price_val,
-                                    "broker_order_id": bid,
-                                }
-                            ),
-                        ),
-                    )
-                # Update position to PROTECTED immediately — stop is already live
-                # as a bracket leg; reconcile_position should not place another.
-                await db.execute(
-                    text("""UPDATE orb_positions
-                               SET state='PROTECTED', stop_order_id=:soid,
-                                   actual_stop_price=:stop,
-                                   filled_at=coalesce(filled_at, now()),
-                                   protected_at=now()
-                             WHERE id=:pid AND state='SUBMITTED'"""),
-                    {"soid": stop_broker_id, "stop": str(stop_ref), "pid": position_id},
-                )
-                _sess().active_positions[position_id].transition(ORBPositionState.PROTECTED)
-                _sess().active_positions[position_id].stop_order_id = stop_broker_id
-                orb_positions_open.inc()
-                logger.info(
-                    "bracket_legs_recorded symbol=%s stop=%s target=%s",
-                    sym,
-                    stop_broker_id[:8],
-                    target_broker_id[:8],
-                )
-
-        _sess().active_positions[position_id].broker_order_id = broker_order_id
-        if not is_bracket_order:
-            _sess().active_positions[position_id].transition(ORBPositionState.SUBMITTED)
-        logger.info(
-            "order_submitted symbol=%s qty=%d limit=%s broker_id=%s%s",
-            sym,
-            alloc.quantity,
-            entry_limit,
-            broker_order_id[:8] if broker_order_id else "?",
-            " [bracket]" if is_bracket_order else "",
-        )
-        orb_orders_submitted.labels(
-            symbol=sym, order_type="bracket" if is_bracket_order else _order_type
-        ).inc()
-
-        # Retest entries need more time to pull back to OR_high level.
-        # Initial breakouts (price at OR_high) use 60s TTL.
-        # Retest entries (price already above OR_high) use 10min TTL.
-        _cancel_ttl = (
-            int(alt_orb.RULE_MANIFEST["entry_retest_ttl_seconds"][0])
-            if _is_retest_entry
-            else int(alt_orb.RULE_MANIFEST["entry_ttl_seconds"][0])
-        )
-        asyncio.create_task(
-            _cancel_if_unfilled(position_id, broker_order_id, sym, executor, ttl=_cancel_ttl),
-            name=f"cancel-{sym}",
+        await _record_bracket_submission(
+            position_id=position_id,
+            sym=sym,
+            broker_order_id=broker_order_id,
+            stop_broker_id=stop_broker_id,
+            target_broker_id=target_broker_id,
+            stop_ref=stop_ref,
+            target_price=_target_price,
+            qty=alloc.quantity,
+            entry_limit=entry_limit,
+            order_type=_order_type,
+            is_retest=_is_retest_entry,
+            executor=executor,
         )
 
     except Exception as exc:
@@ -1878,6 +1841,77 @@ async def _update_active_position_quantity(
         logger.warning("stop_coverage_check_failed symbol=%s err=%s", sym, exc)
 
 
+async def _accumulate_fill_data(
+    cmd_rows: list[Any],
+    pos_row: Any,
+    executor: Executor,
+) -> tuple[int, Decimal, int, Decimal, bool, bool, str | None]:
+    """Query broker for each order command and accumulate fill quantities.
+
+    Returns (cum_buy_qty, cum_buy_cost, cum_sell_qty, cum_sell_proceeds,
+             all_entries_terminal, has_active_stop, active_stop_broker_id).
+
+    Pure accumulation — no DB writes. All broker queries use the client_order_id
+    (command ID) as the primary lookup, with broker_order_id as a fallback for
+    orders submitted before the client_order_id convention was established.
+    """
+    cum_buy_qty = 0
+    cum_buy_cost = Decimal("0")
+    cum_sell_qty = 0
+    cum_sell_proceeds = Decimal("0")
+    all_entries_terminal = True
+    has_active_stop = False
+    active_stop_broker_id: str | None = None
+
+    for cmd in cmd_rows:
+        payload = (cmd["payload"] if isinstance(cmd["payload"], dict)
+                   else json.loads(cmd["payload"] or "{}"))
+        client_oid = cmd["id"]
+        try:
+            os = await executor.get_order_state(client_oid)
+            if os is None:
+                broker_oid = (
+                    payload.get("broker_order_id")
+                    or (pos_row["broker_order_id"] if cmd["command_type"] == "ENTRY" else None)
+                    or (pos_row["stop_order_id"] if cmd["command_type"] != "ENTRY" else None)
+                )
+                if broker_oid:
+                    os = await executor.get_order_state_by_broker_id(broker_oid)
+            if os is None:
+                if cmd["command_type"] == "ENTRY":
+                    all_entries_terminal = False
+                continue
+        except Exception as exc:
+            logger.debug("reconcile_fetch_failed cmd=%s err=%s", client_oid[:8], exc)
+            if cmd["command_type"] == "ENTRY":
+                all_entries_terminal = False
+            continue
+
+        status = os.status
+        filled = os.filled_qty
+        avg_p = os.avg_price or Decimal("0")
+        is_terminal = status in ("filled", "canceled", "expired", "rejected")
+        ctype = cmd["command_type"]
+
+        if ctype == "ENTRY":
+            cum_buy_qty += filled
+            if avg_p > 0:
+                cum_buy_cost += avg_p * filled
+            if not is_terminal:
+                all_entries_terminal = False
+        elif ctype in ("STOP", "EXIT", "EMERGENCY_EXIT", "TARGET"):
+            cum_sell_qty += filled
+            if avg_p > 0:
+                cum_sell_proceeds += avg_p * filled
+            if (not is_terminal and ctype != "TARGET"
+                    and status in ("new", "partially_filled", "accepted", "pending_new")):
+                has_active_stop = True
+                active_stop_broker_id = os.broker_order_id
+
+    return (cum_buy_qty, cum_buy_cost, cum_sell_qty, cum_sell_proceeds,
+            all_entries_terminal, has_active_stop, active_stop_broker_id)
+
+
 # ---------------------------------------------------------------------------
 # Unified position reconciliation — single source of truth for all order types
 # ---------------------------------------------------------------------------
@@ -1936,57 +1970,10 @@ async def reconcile_position(position_id: str, executor: Executor) -> None:
     has_active_stop = False
     active_stop_broker_id: str | None = None
 
-    for cmd in cmd_rows:
-        payload = (
-            cmd["payload"]
-            if isinstance(cmd["payload"], dict)
-            else json.loads(cmd["payload"] or "{}")
-        )
-        client_oid = cmd["id"]  # command ID == client_order_id by construction
-
-        try:
-            os = await executor.get_order_state(client_oid)
-            if os is None:
-                # Try direct broker ID lookup for ENTRY
-                broker_oid = (
-                    payload.get("broker_order_id")
-                    or (pos_row["broker_order_id"] if cmd["command_type"] == "ENTRY" else None)
-                    or (pos_row["stop_order_id"] if cmd["command_type"] != "ENTRY" else None)
-                )
-                if broker_oid:
-                    os = await executor.get_order_state_by_broker_id(broker_oid)
-            if os is None:
-                if cmd["command_type"] == "ENTRY":
-                    all_entries_terminal = False
-                continue
-        except Exception as exc:
-            logger.debug("reconcile_fetch_failed cmd=%s err=%s", client_oid[:8], exc)
-            if cmd["command_type"] == "ENTRY":
-                all_entries_terminal = False
-            continue
-
-        status = os.status
-        filled = os.filled_qty
-        avg_p = os.avg_price or Decimal("0")
-        is_terminal = status in ("filled", "canceled", "expired", "rejected")
-
-        ctype = cmd["command_type"]
-        if ctype == "ENTRY":
-            cum_buy_qty += filled
-            if avg_p > 0:
-                cum_buy_cost += avg_p * filled
-            if not is_terminal:
-                all_entries_terminal = False
-        elif ctype in ("STOP", "EXIT", "EMERGENCY_EXIT", "TARGET"):
-            cum_sell_qty += filled
-            if avg_p > 0:
-                cum_sell_proceeds += avg_p * filled
-            if not is_terminal and status in ("new", "partially_filled", "accepted", "pending_new"):
-                # TARGET is not a protective stop, so we only track stop presence for STOP-type orders
-                if ctype != "TARGET":
-                    has_active_stop = True
-                    active_stop_broker_id = os.broker_order_id
-
+    (cum_buy_qty, cum_buy_cost, cum_sell_qty, cum_sell_proceeds,
+     all_entries_terminal, has_active_stop, active_stop_broker_id) = (
+        await _accumulate_fill_data(cmd_rows, pos_row, executor)
+    )
     remaining_shares = max(0, cum_buy_qty - cum_sell_qty)
     avg_entry = (cum_buy_cost / cum_buy_qty) if cum_buy_qty > 0 else Decimal("0")
     avg_exit = (cum_sell_proceeds / cum_sell_qty) if cum_sell_qty > 0 else Decimal("0")
@@ -2836,142 +2823,88 @@ async def _fetch_intel_tiers_at_freeze(candidates: list[dict[str, Any]], cand_sn
         return {}
 
 
-async def _session_restore_branch(
-    session_date: date,
-    executor: Executor,
-    session_close: datetime,
-    existing_sid: str,
-) -> tuple[datetime, "asyncio.Task[None] | None"]:
-    """Restore a frozen session from DB (F9 restart path). Returns (finalized_at, stream_task)."""
-    stream_task: asyncio.Task[None] | None = None
-    finalized_at: datetime = datetime.now(UTC)
-    logger.info(
-        "session_restored session_id=%s — skipping OR collection", existing_sid[:16]
-    )
-    _sess().session_id = existing_sid
-    # Restore candidates from DB
+async def _restore_session_state_from_db(existing_sid: str) -> None:
+    """Restore candidates, positions, and session stats from DB into _sess().
+
+    Single DB session for all three queries to avoid multiple round-trips.
+    Modifies _sess().candidates, active_positions, session_entries, session_stats.
+    """
+    decimal_fields = {"or_open", "or_high", "or_low", "or_close", "rvol", "atr14",
+                      "entry_limit", "stop_reference"}
     async with _sessions() as db:
-        rows = (
-            (
-                await db.execute(
-                    text("""SELECT o.symbol, o.asset_id, o.or_open, o.or_high, o.or_low,
+        # Restore candidates with OR data and ETF floor flag
+        rows = (await db.execute(
+            text("""SELECT o.symbol, o.asset_id, o.or_open, o.or_high, o.or_low,
                            o.or_close, o.or_volume, o.rvol, o.rvol_rank,
                            o.is_bullish, o.atr14, o.entry_limit, o.stop_reference,
                            COALESCE(u.source, 'scan') AS universe_source
                     FROM   orb_opening_ranges o
                     LEFT JOIN orb_universe u
-                           ON u.session_id = o.session_id AND u.symbol = o.symbol
-                    WHERE  o.session_id=:sid
-                    ORDER  BY o.rvol_rank"""),
-                    {"sid": existing_sid},
-                )
-            )
-            .mappings()
-            .all()
-        )
+                           ON u.session_id=o.session_id AND u.symbol=o.symbol
+                    WHERE  o.session_id=:sid ORDER BY o.rvol_rank"""),
+            {"sid": existing_sid},
+        )).mappings().all()
         for r in rows:
-            cand = {
-                k: (
-                    Decimal(str(v))
-                    if k
-                    in (
-                        "or_open",
-                        "or_high",
-                        "or_low",
-                        "or_close",
-                        "rvol",
-                        "atr14",
-                        "entry_limit",
-                        "stop_reference",
-                    )
-                    and v is not None
-                    else v
-                )
-                for k, v in r.items()
-                if k != "universe_source"
+            cand: dict[str, Any] = {
+                k: (Decimal(str(v)) if k in decimal_fields and v is not None else v)
+                for k, v in r.items() if k != "universe_source"
             }
-            # Restore is_etf_floor from universe source so market orders
-            # still fire correctly after a session restart.
             cand["is_etf_floor"] = r.get("universe_source") == "etf_floor"
             _sess().candidates.append(cand)
-        # Restore session entries
-        pos_rows = (
-            (
-                await db.execute(
-                    text("""SELECT symbol, broker_order_id, state, planned_quantity,
-                           planned_entry_price, planned_stop_price,
-                           planned_risk_usd, actual_quantity, stop_order_id, id
-                    FROM   orb_positions
-                    WHERE  session_id=:sid"""),
-                    {"sid": existing_sid},
-                )
-            )
-            .mappings()
-            .all()
-        )
+
+        # Restore active positions and session entries
+        pos_rows = (await db.execute(
+            text("""SELECT symbol, broker_order_id, state, actual_quantity, stop_order_id, id
+                    FROM orb_positions WHERE session_id=:sid"""),
+            {"sid": existing_sid},
+        )).mappings().all()
         for p in pos_rows:
             if p["state"] not in ("CANDIDATE",):
                 _sess().session_entries.add(p["symbol"])
             if p["state"] not in ("CLOSED", "CANCELED", "REJECTED"):
                 _sess().active_positions[p["id"]] = ORBPosition(
-                    position_id=p["id"],
-                    symbol=p["symbol"],
+                    position_id=p["id"], symbol=p["symbol"],
                     state=ORBPositionState(p["state"]),
                     broker_order_id=p["broker_order_id"] or "",
                     stop_order_id=p["stop_order_id"] or "",
                     actual_quantity=int(p["actual_quantity"] or 0),
                     session_id=existing_sid,
                 )
-        # Restore session stats from DB — inside the same session so db is not closed.
-        stat_rows = (
-            (
-                await db.execute(
-                    text("""SELECT state, realized_pnl_usd FROM orb_positions
+
+        # Restore session stats counters
+        stat_rows = (await db.execute(
+            text("""SELECT state, realized_pnl_usd FROM orb_positions
                     WHERE session_id=:sid AND state NOT IN ('CANDIDATE')"""),
-                    {"sid": existing_sid},
-                )
-            )
-            .mappings()
-            .all()
-        )
+            {"sid": existing_sid},
+        )).mappings().all()
         for sr in stat_rows:
-            _sess().session_stats["attempted"] += 1
+            _sess().session_stats["attempted"] = _sess().session_stats.get("attempted", 0) + 1
             if sr["state"] in ("PROTECTED", "EXITING", "CLOSED"):
-                _sess().session_stats["filled"] += 1
+                _sess().session_stats["filled"] = _sess().session_stats.get("filled", 0) + 1
             if sr["state"] == "CLOSED" and sr.get("realized_pnl_usd") is not None:
                 pnl = Decimal(str(sr["realized_pnl_usd"]))
-                # gross_pnl stored as hundredths of USD (int) to keep dict[str, int] type-clean.
-                # Divide by 100 when displaying to humans. E.g. 1234 → $12.34
-                _prev = _sess().session_stats.get("gross_pnl", 0)
-                _sess().session_stats["gross_pnl"] = int(_prev) + int(pnl * 100)
+                _sess().session_stats["gross_pnl"] = (
+                    _sess().session_stats.get("gross_pnl", 0) + int(pnl * 100)
+                )
                 if pnl < 0:
-                    _sess().session_stats["stopped"] += 1
+                    _sess().session_stats["stopped"] = _sess().session_stats.get("stopped", 0) + 1
                 elif pnl > 0:
-                    _sess().session_stats["target_hit"] += 1
+                    _sess().session_stats["target_hit"] = _sess().session_stats.get("target_hit", 0) + 1
 
-    logger.info(
-        "session_restored candidates=%d active_positions=%d session_entries=%d",
-        len(_sess().candidates),
-        len(_sess().active_positions),
-        len(_sess().session_entries),
-    )
-    # Recompute vwap_or for each restored candidate (not stored in orb_opening_ranges).
-    # vwap_or is used for analytics/logging only — no entry gate depends on it.
+
+async def _restore_snap_id_and_intel(existing_sid: str) -> None:
+    """Recompute vwap_or analytics and restore canonical snapshot identity + intel tiers."""
     for _c in _sess().candidates:
         if all(_c.get(_k) for _k in ("or_high", "or_low", "or_close")):
             try:
-                _c["vwap_or"] = alt_orb.compute_vwap_or(
-                    _c["or_high"], _c["or_low"], _c["or_close"]
-                )
+                _c["vwap_or"] = alt_orb.compute_vwap_or(_c["or_high"], _c["or_low"], _c["or_close"])
             except Exception as exc:
                 logger.debug("vwap_or_calc_failed symbol=%s err=%s", _c.get("symbol"), exc)
 
-    # Recompute snap_id from the restored session's committed frozen_at
     if _sess().candidates and existing_sid:
         async with _sessions() as _snap_db:
             _frozen_at_committed = await _snap_db.scalar(
-                text("SELECT frozen_at FROM orb_sessions WHERE id=:sid"),
-                {"sid": existing_sid},
+                text("SELECT frozen_at FROM orb_sessions WHERE id=:sid"), {"sid": existing_sid}
             )
         if _frozen_at_committed:
             _sess().cand_snap_id = candidate_snap_id(
@@ -2980,8 +2913,26 @@ async def _session_restore_branch(
             _sess().cand_digest = candidate_content_digest(
                 _sess().candidates, existing_sid, alt_orb.config()["digest"]
             )
-            # Re-fetch intelligence tiers using the restored snapshot
             await _fetch_intel_tiers_at_freeze(_sess().candidates, _sess().cand_snap_id or "")
+
+
+async def _session_restore_branch(
+    session_date: date,
+    executor: Executor,
+    session_close: datetime,
+    existing_sid: str,
+) -> tuple[datetime, "asyncio.Task[None] | None"]:
+    """Restore a frozen session from DB (F9 restart path). Returns (finalized_at, stream_task)."""
+    _sess().session_id = existing_sid
+    logger.info("session_restored session_id=%s — skipping OR collection", existing_sid[:16])
+
+    await _restore_session_state_from_db(existing_sid)
+    logger.info(
+        "session_restored candidates=%d active_positions=%d session_entries=%d",
+        len(_sess().candidates), len(_sess().active_positions), len(_sess().session_entries),
+    )
+
+    await _restore_snap_id_and_intel(existing_sid)
 
     # F6-restart: define _on_breakout at session scope (available in both branches)
     finalized_at = datetime.now(UTC)
@@ -3065,139 +3016,89 @@ async def _session_restore_branch(
     return finalized_at, stream_task
 
 
-async def _build_fresh_universe(
+async def _add_etf_floor_to_universe(
+    universe: list[dict[str, Any]],
     session_date: date,
     executor: Executor,
-) -> "tuple[list[dict[str, Any]], list[Any], dict[str, list[int]]] | None":
-    """Build the ORB universe from pre-market scan or ADV fallback.
+    feed: str,
+) -> None:
+    """Append SPY and QQQ to the universe as permanent ETF floor candidates.
 
-    Returns (universe, symbols_with_baseline, baseline) or None if empty.
-    Also persists session and pre-market scan to DB.
+    ETFs have valid ORB setups on 100% of trading days (QQQ: 61% win rate,
+    +0.26R/trade — ORB Setups research 2026). They are added after the scan
+    universe so rank-based sorting places higher-RVOL individual stocks first;
+    ETFs only fill remaining candidate slots. tv_rvol=1.0 sets the minimum
+    qualifying threshold. Modifies `universe` in place.
     """
-    # PRE-MARKET: try catalyst-first universe from alt-agi pre-market scan;
-    # fall back to ADV top-30 when scan is unavailable or returns nothing.
-    scan_candidates = await _fetch_premarket_scan_symbols(session_date.isoformat())
-    if scan_candidates:
-        logger.info(
-            "universe_strategy: using premarket scan (%d candidates)", len(scan_candidates)
-        )
-        universe = await build_universe_from_premarket_scan(
-            scan_candidates, session_date, executor, feed=_sess().resolved_feed
-        )
-        if not universe:
-            logger.warning("premarket_scan_universe_empty — falling back to ADV")
-            universe = await build_universe(session_date, executor, feed=_sess().resolved_feed)
-    else:
-        logger.info("universe_strategy: no premarket scan available — using ADV top-30")
-        universe = await build_universe(session_date, executor, feed=_sess().resolved_feed)
-
-    # ETF floor: SPY and QQQ are added as permanent candidates every session.
-    # These ETFs have valid ORB setups on 100% of trading days (19-year backtest
-    # on QQQ: 61% win rate, +0.26R/trade after costs — ORB Setups research 2026).
-    # They only enter the frozen candidate set on days where individual stock
-    # candidates don't fill all 20 slots — the rank-based sort in finalize_candidates
-    # places high-RVOL individual stocks above them. tv_rvol=1.0 sets them at the
-    # minimum qualifying threshold so they always make it through.
     etf_syms_in_universe = {u["symbol"] for u in universe}
-    etf_floor_added = []
-    for etf_sym in ("QQQ", "SPY"):
-        if etf_sym not in etf_syms_in_universe:
-            etf_floor_added.append(etf_sym)
+    etf_floor_needed = [sym for sym in ("QQQ", "SPY") if sym not in etf_syms_in_universe]
+    if not etf_floor_needed:
+        return
 
-    if etf_floor_added:
-        try:
-            end_dt = session_date.isoformat()
-            start_dt = (session_date - timedelta(days=30)).isoformat()
-            etf_bars = await executor.get_bars(
-                etf_floor_added,
-                start_dt,
-                end_dt,
-                timeframe="1Day",
-                feed=_sess().resolved_feed,
-                limit=100,
-            )
-        except Exception as exc:
-            logger.warning("etf_floor_bar_fetch_failed err=%s — using defaults", exc)
-            etf_bars = {}
+    try:
+        etf_bars = await executor.get_bars(
+            etf_floor_needed,
+            (session_date - timedelta(days=30)).isoformat(),
+            session_date.isoformat(),
+            timeframe="1Day",
+            feed=feed,
+            limit=100,
+        )
+    except Exception as exc:
+        logger.warning("etf_floor_bar_fetch_failed err=%s — using defaults", exc)
+        etf_bars = {}
 
-        # Defined once outside the loop — reused for both SPY and QQQ
-        class _EtfBar:
-            __slots__ = ("high", "low", "close", "volume")
+    class _EtfBar:
+        __slots__ = ("high", "low", "close", "volume")
+        def __init__(self, b: Any) -> None:
+            self.high = Decimal(str(b["h"]))
+            self.low = Decimal(str(b["l"]))
+            self.close = Decimal(str(b["c"]))
+            self.volume = int(b["v"])
 
-            def __init__(self, b: Any) -> None:
-                self.high = Decimal(str(b["h"]))
-                self.low = Decimal(str(b["l"]))
-                self.close = Decimal(str(b["c"]))
-                self.volume = int(b["v"])
+    for etf_sym in etf_floor_needed:
+        bars = etf_bars.get(etf_sym, [])
+        atr_val = Decimal("7") if etf_sym == "SPY" else Decimal("8")
+        prior_close = Decimal("550") if etf_sym == "SPY" else Decimal("480")
+        adv_shares = Decimal("80000000") if etf_sym == "SPY" else Decimal("50000000")
+        if len(bars) >= 15:
+            try:
+                bar_objs = [_EtfBar(b) for b in bars]
+                prior_close = bar_objs[-1].close
+                atr_val = alt_orb.atr14(bar_objs)
+                lookback = bar_objs[-20:]
+                adv_shares = Decimal(sum(b.volume for b in lookback)) / Decimal(len(lookback))
+            except Exception as exc:
+                logger.debug("etf_atr_calc_failed sym=%s err=%s — using defaults", etf_sym, exc)
+        universe.append({
+            "symbol": etf_sym, "asset_id": etf_sym,
+            "atr14": atr_val, "adv20": adv_shares * prior_close,
+            "adv_shares": adv_shares, "prior_close": prior_close,
+            "gap_pct": Decimal("0"), "tv_rvol": Decimal("1.0"),
+            "from_scan": False, "is_etf_floor": True,
+        })
+    logger.info("etf_floor_added symbols=%s", etf_floor_needed)
 
-        for etf_sym in etf_floor_added:
-            bars = etf_bars.get(etf_sym, [])
-            atr_val = Decimal("7") if etf_sym == "SPY" else Decimal("8")
-            prior_close = Decimal("550") if etf_sym == "SPY" else Decimal("480")
-            adv_shares = Decimal("80000000") if etf_sym == "SPY" else Decimal("50000000")
-            if len(bars) >= 15:
-                try:
-                    bar_objs = [_EtfBar(b) for b in bars]
-                    prior_close = bar_objs[-1].close
-                    atr_val = alt_orb.atr14(bar_objs)
-                    lookback = bar_objs[-20:]
-                    adv_shares = Decimal(sum(b.volume for b in lookback)) / Decimal(
-                        len(lookback)
-                    )
-                except Exception as exc:
-                    logger.debug("atr_adv_calc_failed err=%s — using defaults", exc)
-            universe.append(
-                {
-                    "symbol": etf_sym,
-                    "asset_id": etf_sym,
-                    "atr14": atr_val,
-                    "adv20": adv_shares * prior_close,
-                    "adv_shares": adv_shares,
-                    "prior_close": prior_close,
-                    "gap_pct": Decimal("0"),
-                    # tv_rvol=1.0 sets ETFs at the minimum qualifying threshold.
-                    # Rank-based sort places higher-RVOL individual stocks above them;
-                    # ETFs only appear in frozen candidates when slots remain.
-                    "tv_rvol": Decimal("1.0"),
-                    "from_scan": False,
-                    "is_etf_floor": True,
-                }
-            )
-        logger.info("etf_floor_added symbols=%s", etf_floor_added)
 
-    if not universe:
-        logger.warning("EMPTY_UNIVERSE session=%s", session_date)
-        return None
+async def _persist_session_and_scan(
+    session_date: date,
+    universe: list[dict[str, Any]],
+    scan_candidates: list[dict[str, Any]],
+) -> None:
+    """Persist the new session row and pre-market scan candidates to DB.
 
-    symbols = [u["symbol"] for u in universe]
-    baseline = await fetch_or_baseline(symbols, session_date, executor, feed=_sess().resolved_feed)
-    # symbols_with_baseline: used for WebSocket stream tracking and stream finalization.
-    # TV RVOL candidates without IEX baseline are still included in OR collection
-    # via the REST batch fetch (which covers the full universe, not just baseline symbols).
-    # They are excluded from WebSocket tracking only — their OR data comes from REST batch.
-    symbols_with_baseline = [s for s in symbols if s in baseline]
-    # All universe symbols are eligible for OR data collection via REST batch.
-    # Symbols without 14-day IEX baseline use TV RVOL as their qualifying signal.
-    symbols_for_or = symbols
-    logger.info(
-        "universe=%d symbols_with_baseline=%d symbols_for_or=%d",
-        len(symbols),
-        len(symbols_with_baseline),
-        len(symbols_for_or),
-    )
-
-    # Persist session to DB
+    Writes orb_sessions (via persist_session) and orb_premarket_scans.
+    Updates _sess().session_id. Non-fatal on scan persist failure — trading
+    continues with a missing scan record (dashboard gap only, not execution gap).
+    """
     async with _sessions.begin() as db:
         _sess().session_id = await persist_session(db, session_date, universe, _sess().resolved_feed)
 
-    # Persist pre-market scan candidates (Gap 1 — dashboard data).
-    # Stored immediately after session creation so the UI can show the
-    # full 8 AM starting universe before any ATR/ADV/RVOL filtering.
     if scan_candidates and _sess().session_id:
         try:
-            scan_id = hashlib.sha256(f"premarket-scan:{_sess().session_id}".encode()).hexdigest()[
-                :32
-            ]
+            scan_id = hashlib.sha256(
+                f"premarket-scan:{_sess().session_id}".encode()
+            ).hexdigest()[:32]
             async with _sessions.begin() as db:
                 await db.execute(
                     text("""
@@ -3206,22 +3107,159 @@ async def _build_fresh_universe(
                         VALUES (:id, :sid, 'tradingview', now(), :total, :cands)
                         ON CONFLICT (id) DO NOTHING
                     """),
-                    {
-                        "id": scan_id,
-                        "sid": _sess().session_id,
-                        "total": len(scan_candidates),
-                        "cands": json.dumps(scan_candidates),
-                    },
+                    {"id": scan_id, "sid": _sess().session_id,
+                     "total": len(scan_candidates), "cands": json.dumps(scan_candidates)},
                 )
             logger.info(
                 "premarket_scan_persisted session_id=%s total=%d",
-                _sess().session_id[:16],
-                len(scan_candidates),
+                _sess().session_id[:16], len(scan_candidates),
             )
         except Exception as exc:
             logger.warning("premarket_scan_persist_failed err=%s", exc)
 
+
+async def _build_fresh_universe(
+    session_date: date,
+    executor: Executor,
+) -> "tuple[list[dict[str, Any]], list[Any], dict[str, list[int]]] | None":
+    """Build the ORB universe from pre-market scan or ADV fallback.
+
+    Returns (universe, symbols_with_baseline, baseline) or None if empty.
+    Also persists session and pre-market scan to DB via helper functions.
+    """
+    feed = _sess().resolved_feed
+
+    # PRE-MARKET: try catalyst-first universe from alt-agi; fall back to ADV.
+    scan_candidates = await _fetch_premarket_scan_symbols(session_date.isoformat())
+    if scan_candidates:
+        logger.info("universe_strategy: using premarket scan (%d candidates)", len(scan_candidates))
+        universe = await build_universe_from_premarket_scan(
+            scan_candidates, session_date, executor, feed=feed
+        )
+        if not universe:
+            logger.warning("premarket_scan_universe_empty — falling back to ADV")
+            universe = await build_universe(session_date, executor, feed=feed)
+    else:
+        logger.info("universe_strategy: no premarket scan available — using ADV top-30")
+        universe = await build_universe(session_date, executor, feed=feed)
+
+    # Add SPY/QQQ ETF floor candidates
+    await _add_etf_floor_to_universe(universe, session_date, executor, feed)
+
+    if not universe:
+        logger.warning("EMPTY_UNIVERSE session=%s", session_date)
+        return None
+
+    # Fetch OR baselines for WebSocket stream tracking
+    symbols = [u["symbol"] for u in universe]
+    baseline = await fetch_or_baseline(symbols, session_date, executor, feed=feed)
+    symbols_with_baseline = [s for s in symbols if s in baseline]
+    logger.info(
+        "universe=%d symbols_with_baseline=%d",
+        len(symbols), len(symbols_with_baseline),
+    )
+
+    # Persist session + pre-market scan to DB
+    await _persist_session_and_scan(session_date, universe, scan_candidates)
+
     return universe, symbols_with_baseline, baseline
+
+
+async def _collect_or_rest_batch(
+    session_date: date,
+    universe: list[dict[str, Any]],
+    executor: Executor,
+) -> None:
+    """Fetch the first 5-min bar via REST for all universe symbols at OR close (09:35).
+
+    Supplements WebSocket OR data — never overwrites data already in _sess().or_data.
+    Critical when the pre-market scan universe has 100-200 symbols (IEX WebSocket cap
+    is 30, so REST batch fills in coverage for the remaining symbols).
+    """
+    try:
+        or_start_str = _et(session_date, time(9, 30)).isoformat()
+        or_end_str = _et(session_date, time(9, 35)).isoformat()
+        all_syms = [u["symbol"] for u in universe]
+        logger.info("or_rest_batch: fetching first 5-min bar for %d symbols", len(all_syms))
+        for i in range(0, len(all_syms), 100):
+            batch = all_syms[i:i + 100]
+            try:
+                bars = await executor.get_bars(
+                    batch, or_start_str, or_end_str,
+                    timeframe="1Min", feed=_sess().resolved_feed, limit=10,
+                )
+                for sym, sym_bars in bars.items():
+                    if not sym_bars:
+                        continue
+                    opens = [Decimal(str(b["o"])) for b in sym_bars]
+                    highs = [Decimal(str(b["h"])) for b in sym_bars]
+                    lows = [Decimal(str(b["l"])) for b in sym_bars]
+                    closes = [Decimal(str(b["c"])) for b in sym_bars]
+                    vols = [int(b["v"]) for b in sym_bars]
+                    _sess().or_data[sym] = {
+                        "or_open": opens[0], "or_high": max(highs), "or_low": min(lows),
+                        "or_close": closes[-1], "or_volume": sum(vols),
+                        "is_bullish": closes[-1] > opens[0],
+                    }
+            except Exception as exc:
+                logger.warning("or_rest_batch: failed batch_start=%d err=%s", i, exc)
+            await asyncio.sleep(0.1)
+        logger.info(
+            "or_rest_batch: got OR data for %d/%d symbols",
+            sum(1 for s in all_syms if s in _sess().or_data), len(all_syms),
+        )
+    except Exception as exc:
+        logger.warning("or_rest_batch: overall error err=%s — using WebSocket OR data only", exc)
+
+
+async def _finalize_or_from_stream(
+    stream: Any,
+    symbols_with_baseline: list[Any],
+    session_date: date,
+) -> None:
+    """Finalize opening range data from the IEX WebSocket stream or REST fallback (F1).
+
+    Two-step process to ensure correct finalization:
+    1. Call stream.finalize_opening_range() to move accumulator → finalized state.
+       Attempts REST recovery for symbols missing from the WebSocket feed.
+    2. Read back the finalized data into _sess().or_data.
+    For REST-only mode (stream=None), fetches all symbols via REST directly.
+    """
+    from app.brokers.orb_stream import fetch_rest_opening_range
+
+    def _snap_to_dict(snap: Any) -> dict[str, Any]:
+        return {"or_open": snap.or_open, "or_high": snap.or_high, "or_low": snap.or_low,
+                "or_close": snap.or_close, "or_volume": snap.or_volume, "is_bullish": snap.is_bullish}
+
+    if stream:
+        for sym in symbols_with_baseline:
+            rest_snap = None
+            if sym not in stream._accum:
+                try:
+                    rest_snap = await fetch_rest_opening_range(
+                        sym, session_date,
+                        settings.ALPACA_KEY_ID, settings.ALPACA_SECRET_KEY,
+                        feed=_sess().resolved_feed,
+                    )
+                except Exception as exc:
+                    logger.debug("rest_or_recovery_failed sym=%s err=%s", sym, exc)
+            stream.finalize_opening_range(sym, rest_snap)
+        for sym in symbols_with_baseline:
+            snap = stream.get_opening_range(sym)
+            if snap:
+                _sess().or_data[sym] = _snap_to_dict(snap)
+    else:
+        for sym in symbols_with_baseline:
+            try:
+                snap = await fetch_rest_opening_range(
+                    sym, session_date,
+                    settings.ALPACA_KEY_ID, settings.ALPACA_SECRET_KEY,
+                    feed=_sess().resolved_feed,
+                )
+                if snap:
+                    _sess().or_data[sym] = _snap_to_dict(snap)
+            except Exception as exc:
+                logger.debug("rest_or_failed sym=%s err=%s", sym, exc)
 
 
 async def _session_or_collection_branch(
@@ -3308,117 +3346,9 @@ async def _session_or_collection_branch(
     await _wait_until(finalize_target)
     logger.info("or_window_closed — finalizing")
 
-    # ── REST batch OR fetch — covers symbols outside the 30-symbol WebSocket cap ──
-    # Fetches the first 5-min bar via REST for ALL universe symbols at 09:35.
-    # Supplements WebSocket OR data; never removes data already collected.
-    # Critical when PREMARKET_SCAN universe has 100-200 symbols.
-    # Uses _et() helper for DST-correct ET→UTC conversion (not hardcoded offset).
-    try:
-        _or_start_str = _et(session_date, time(9, 30)).isoformat()
-        _or_end_str = _et(session_date, time(9, 35)).isoformat()
-        _all_syms = [u["symbol"] for u in universe]
-        logger.info(
-            "or_rest_batch: fetching first 5-min bar for %d symbols", len(_all_syms)
-        )
-        _batch_sz = 100
-        for _i in range(0, len(_all_syms), _batch_sz):
-            _batch = _all_syms[_i : _i + _batch_sz]
-            try:
-                _bars = await executor.get_bars(
-                    _batch,
-                    _or_start_str,
-                    _or_end_str,
-                    timeframe="1Min",
-                    feed=_sess().resolved_feed,
-                    limit=10,
-                )
-                for _sym, _sym_bars in _bars.items():
-                    if not _sym_bars:
-                        continue
-                    _opens = [Decimal(str(b["o"])) for b in _sym_bars]
-                    _highs = [Decimal(str(b["h"])) for b in _sym_bars]
-                    _lows = [Decimal(str(b["l"])) for b in _sym_bars]
-                    _closes = [Decimal(str(b["c"])) for b in _sym_bars]
-                    _vols = [int(b["v"]) for b in _sym_bars]
-                    _sess().or_data[_sym] = {
-                        "or_open": _opens[0],
-                        "or_high": max(_highs),
-                        "or_low": min(_lows),
-                        "or_close": _closes[-1],
-                        "or_volume": sum(_vols),
-                        "is_bullish": _closes[-1] > _opens[0],
-                    }
-            except Exception as _exc:
-                logger.warning("or_rest_batch: failed batch_start=%d err=%s", _i, _exc)
-            await asyncio.sleep(0.1)
-        logger.info(
-            "or_rest_batch: got OR data for %d/%d symbols",
-            sum(1 for s in _all_syms if s in _sess().or_data),
-            len(_all_syms),
-        )
-    except Exception as _exc:
-        logger.warning(
-            "or_rest_batch: overall error err=%s — using WebSocket OR data only", _exc
-        )
-
-    # ── F1: correct finalization sequence ──────────────────────────
-    # Step 1: finalize_opening_range() first (moves _accum → _finalized)
-    #         For symbols missing from stream, attempt REST recovery
-    if stream:
-        from app.brokers.orb_stream import fetch_rest_opening_range
-
-        for sym in symbols_with_baseline:
-            rest_snap = None
-            if sym not in stream._accum:
-                try:
-                    rest_snap = await fetch_rest_opening_range(
-                        sym,
-                        session_date,
-                        settings.ALPACA_KEY_ID,
-                        settings.ALPACA_SECRET_KEY,
-                        feed=_sess().resolved_feed,
-                    )
-                except Exception as exc:
-                    logger.debug("rest_or_recovery_failed sym=%s err=%s", sym, exc)
-            stream.finalize_opening_range(sym, rest_snap)
-
-        # Step 2: NOW read finalized data
-        for sym in symbols_with_baseline:
-            snap = stream.get_opening_range(sym)
-            if snap:
-                _sess().or_data[sym] = {
-                    "or_open": snap.or_open,
-                    "or_high": snap.or_high,
-                    "or_low": snap.or_low,
-                    "or_close": snap.or_close,
-                    "or_volume": snap.or_volume,
-                    "is_bullish": snap.is_bullish,
-                }
-    else:
-        # REST-only fallback
-        from app.brokers.orb_stream import fetch_rest_opening_range
-
-        for sym in symbols_with_baseline:
-            try:
-                snap = await fetch_rest_opening_range(
-                    sym,
-                    session_date,
-                    settings.ALPACA_KEY_ID,
-                    settings.ALPACA_SECRET_KEY,
-                    feed=_sess().resolved_feed,
-                )
-                if snap:
-                    _sess().or_data[sym] = {
-                        "or_open": snap.or_open,
-                        "or_high": snap.or_high,
-                        "or_low": snap.or_low,
-                        "or_close": snap.or_close,
-                        "or_volume": snap.or_volume,
-                        "is_bullish": snap.is_bullish,
-                    }
-            except Exception as exc:
-                logger.debug("rest_or_failed sym=%s err=%s", sym, exc)
-    # ── F1 end ──────────────────────────────────────────────────────
+    # Collect OR data via REST batch + finalize from stream (or REST fallback)
+    await _collect_or_rest_batch(session_date, universe, executor)
+    await _finalize_or_from_stream(stream, symbols_with_baseline, session_date)
 
     # Step 3: compute and persist candidates  (F2: no db.commit inside)
     async with _sessions.begin() as db:
@@ -3781,14 +3711,15 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
 # ---------------------------------------------------------------------------
 
 
-async def main() -> None:
-    """Main loop — runs every trading day, driven by Alpaca exchange calendar."""
-    # structlog is configured in app/main.py at import time.
-    # For the worker process (not FastAPI), configure stdlib logging to use
-    # structlog's output so all existing logger.info() calls are captured.
-    import structlog as _structlog
+def _configure_worker_logging() -> None:
+    """Configure structlog + stdlib logging for the orb-worker process.
 
-    from app.execution.alpaca import AlpacaExecutor
+    The worker runs outside FastAPI, so it configures its own logging.
+    Structlog captures all existing logger.info() calls via LoggerFactory.
+    httpx INFO logs are suppressed — they flood stdout during market hours
+    (~100 lines/minute from reconciliation polling).
+    """
+    import structlog as _structlog
 
     _structlog.configure(
         processors=[
@@ -3804,14 +3735,52 @@ async def main() -> None:
         logger_factory=_structlog.stdlib.LoggerFactory(),
         cache_logger_on_first_use=True,
     )
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(message)s",  # structlog renders the full line
-    )
-
-    # Suppress verbose httpx request logs that flood stdout during market hours
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("hpack").setLevel(logging.WARNING)
+
+
+async def _verify_alpaca_at_startup(probe: "AlpacaExecutor") -> bool:  # type: ignore[name-defined]
+    """Verify Alpaca API credentials before market open.
+
+    Retries up to 5 times with 10s delay to handle transient connectivity
+    issues at 4–8 AM ET. Hard-exits on 401 (bad keys). Returns True on
+    success, False if all attempts fail or keys are invalid.
+    """
+    for _auth_attempt in range(5):
+        try:
+            acct = await probe.get_account()
+            logger.info(
+                "alpaca_connected account=%s equity=%.2f buying_power=%.2f",
+                acct.account_number,
+                float(acct.equity),
+                float(acct.buying_power),
+            )
+            return True
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 401:
+                logger.error("alpaca_auth_failed status=401 — invalid ALPACA_KEY_ID/SECRET")
+                return False
+            logger.warning(
+                "alpaca_startup_error status=%d attempt=%d — retrying in 10s",
+                exc.response.status_code, _auth_attempt + 1,
+            )
+            await asyncio.sleep(10)
+        except Exception as exc:
+            logger.warning(
+                "alpaca_startup_error err=%s attempt=%d — retrying in 10s",
+                exc, _auth_attempt + 1,
+            )
+            await asyncio.sleep(10)
+    logger.error("alpaca_startup_failed — could not connect after 5 attempts")
+    return False
+
+
+async def main() -> None:
+    """Main loop — runs every trading day, driven by Alpaca exchange calendar."""
+    from app.execution.alpaca import AlpacaExecutor
+
+    _configure_worker_logging()
 
     if not _authorized():
         logger.error("ORB_NOT_AUTHORIZED — check ALTOGUARDA_PAPER_AUTONOMOUS_APPROVED")
@@ -3829,31 +3798,7 @@ async def main() -> None:
     # Separate lightweight executor for calendar/scheduling only.
     # run_session() creates its own executor per session.
     async with AlpacaExecutor() as probe:
-        # Confirm Alpaca auth works at startup — catches bad keys before market open.
-        # Distinguishes auth failures (401 → hard exit) from transient errors (retry).
-        for _auth_attempt in range(5):
-            try:
-                acct = await probe.get_account()
-                logger.info(
-                    "alpaca_connected account=%s equity=%.2f buying_power=%.2f",
-                    acct.account_number,
-                    float(acct.equity),
-                    float(acct.buying_power),
-                )
-                break
-            except httpx.HTTPStatusError as exc:
-                if exc.response.status_code == 401:
-                    logger.error("alpaca_auth_failed status=401 — invalid ALPACA_KEY_ID/SECRET, exiting")
-                    return
-                logger.warning("alpaca_startup_error status=%d attempt=%d — retrying in 10s",
-                               exc.response.status_code, _auth_attempt + 1)
-                await asyncio.sleep(10)
-            except Exception as exc:
-                logger.warning("alpaca_startup_error err=%s attempt=%d — retrying in 10s",
-                               exc, _auth_attempt + 1)
-                await asyncio.sleep(10)
-        else:
-            logger.error("alpaca_startup_failed — could not connect after 5 attempts, exiting")
+        if not await _verify_alpaca_at_startup(probe):
             return
         while True:
             now_et = datetime.now(ET)
