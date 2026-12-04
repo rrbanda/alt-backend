@@ -10,6 +10,7 @@ import asyncio
 import hashlib
 import json
 from datetime import date
+from typing import Any
 
 import structlog
 from sqlalchemy import text
@@ -46,6 +47,124 @@ async def _cancel_residual_order(
             )
     except Exception as exc:
         logger.debug("residual_%s_cancel_failed symbol=%s err=%s", label, sym, exc)
+
+
+async def _close_one_residual_position(p: Any, executor: Executor) -> None:
+    """Execute the 4-step residual-close for a single prior-session position.
+
+    Steps: (1) find existing EXIT command to reuse for idempotency,
+    (2) cancel open STOP/TARGET so the EXIT isn't rejected for over-selling,
+    (3) verify broker holds the shares, (4) submit market EXIT.
+    Returns immediately (no return value) — caller skips to next position.
+    """
+    sym = p["symbol"]
+    position_id = p["id"]
+    session_date = p["session"]
+    qty = int(p["actual_quantity"] or p["planned_quantity"] or 0)
+
+    # Step 1: check if a prior EXIT or residual-close command already exists.
+    async with _sessions() as db:
+        existing_exit = await db.scalar(
+            text("""SELECT id FROM orb_commands
+                    WHERE position_id=:pid
+                      AND command_type IN ('EXIT', 'EMERGENCY_EXIT')
+                    ORDER BY submitted_at DESC LIMIT 1"""),
+            {"pid": position_id},
+        )
+        sell_cmds = (
+            (
+                await db.execute(
+                    text("""SELECT id, command_type FROM orb_commands
+                    WHERE position_id=:pid
+                      AND command_type IN ('STOP', 'TARGET')"""),
+                    {"pid": position_id},
+                )
+            )
+            .mappings()
+            .all()
+        )
+
+    # Step 2: cancel open STOP/TARGET orders
+    for cmd in sell_cmds:
+        try:
+            st = await executor.get_order_state(cmd["id"])
+            if st and st.status not in ("canceled", "expired", "rejected", "filled"):
+                cancelled = await executor.cancel_order(st.broker_order_id)
+                if cancelled:
+                    logger.info(
+                        "residual_cancel_%s symbol=%s", cmd["command_type"].lower(), sym
+                    )
+                else:
+                    logger.warning(
+                        "residual_cancel_returned_false %s symbol=%s broker_id=%s",
+                        cmd["command_type"].lower(),
+                        sym,
+                        st.broker_order_id[:8],
+                    )
+        except Exception as exc:
+            logger.debug(
+                "residual_cancel_failed symbol=%s type=%s err=%s", sym, cmd["command_type"], exc
+            )
+    if sell_cmds:
+        await asyncio.sleep(2)
+
+    # Step 3: verify broker actually holds the shares.
+    try:
+        held = await executor.get_symbol_holding(sym)
+        if not held or held <= 0:
+            logger.info(
+                "residual_skip symbol=%s session=%s — no broker position", sym, session_date
+            )
+            async with _sessions.begin() as db:
+                await db.execute(
+                    text(
+                        "UPDATE orb_positions"
+                        " SET state='CLOSED', closed_at=coalesce(closed_at,now())"
+                        " WHERE id=:pid"
+                    ),
+                    {"pid": position_id},
+                )
+            return
+        qty = min(qty, held) if qty > 0 else held
+    except Exception as exc:
+        logger.warning("residual_holding_check_failed symbol=%s err=%s — skipping", sym, exc)
+        return
+
+    # Step 4: submit EXIT
+    exit_id = (
+        existing_exit
+        or hashlib.sha256(f"residual-close:{position_id}".encode()).hexdigest()[:32]
+    )
+    try:
+        async with _sessions.begin() as db:
+            await db.execute(
+                text("""
+                    INSERT INTO orb_commands
+                        (id, position_id, command_type, payload, submitted_at)
+                    VALUES (:id, :pid, 'EXIT', :payload, now())
+                    ON CONFLICT (id) DO NOTHING"""),
+                dict(
+                    id=exit_id,
+                    pid=position_id,
+                    payload=json.dumps(
+                        {"symbol": sym, "qty": qty, "type": "market", "reason": "residual_close"}
+                    ),
+                ),
+            )
+            await db.execute(
+                text(
+                    "UPDATE orb_positions SET state='EXITING'"
+                    " WHERE id=:pid AND state NOT IN ('EXITING','CLOSED')"
+                ),
+                {"pid": position_id},
+            )
+        await executor.submit_exit(ExitIntent(symbol=sym, quantity=qty, client_order_id=exit_id))
+        logger.info(
+            "residual_closed symbol=%s qty=%d session=%s exit_id=%s",
+            sym, qty, session_date, exit_id[:8],
+        )
+    except Exception as exc:
+        logger.error("residual_close_failed symbol=%s err=%s", sym, exc)
 
 
 async def _close_prior_session_residuals(executor: Executor, today: date) -> None:
@@ -90,128 +209,7 @@ async def _close_prior_session_residuals(executor: Executor, today: date) -> Non
 
     logger.warning("prior_session_residuals found=%d — closing", len(rows))
     for p in rows:
-        sym = p["symbol"]
-        position_id = p["id"]
-        session_date = p["session"]
-        qty = int(p["actual_quantity"] or p["planned_quantity"] or 0)
-
-        # Step 1: check if a prior EXIT or residual-close command already exists.
-        # Reuse its client_order_id so Alpaca deduplicates — prevents double-sell.
-        async with _sessions() as db:
-            existing_exit = await db.scalar(
-                text("""SELECT id FROM orb_commands
-                        WHERE position_id=:pid
-                          AND command_type IN ('EXIT', 'EMERGENCY_EXIT')
-                        ORDER BY submitted_at DESC LIMIT 1"""),
-                {"pid": position_id},
-            )
-            # Also fetch open STOP/TARGET commands for cancellation
-            sell_cmds = (
-                (
-                    await db.execute(
-                        text("""SELECT id, command_type FROM orb_commands
-                        WHERE position_id=:pid
-                          AND command_type IN ('STOP', 'TARGET')"""),
-                        {"pid": position_id},
-                    )
-                )
-                .mappings()
-                .all()
-            )
-
-        # Step 2: cancel any open STOP and TARGET orders so the EXIT isn't
-        # rejected by Alpaca for over-selling the position.
-        for cmd in sell_cmds:
-            try:
-                st = await executor.get_order_state(cmd["id"])
-                if st and st.status not in ("canceled", "expired", "rejected", "filled"):
-                    cancelled = await executor.cancel_order(st.broker_order_id)
-                    if cancelled:
-                        logger.info(
-                            "residual_cancel_%s symbol=%s", cmd["command_type"].lower(), sym
-                        )
-                    else:
-                        logger.warning(
-                            "residual_cancel_returned_false %s symbol=%s broker_id=%s",
-                            cmd["command_type"].lower(),
-                            sym,
-                            st.broker_order_id[:8],
-                        )
-            except Exception as exc:
-                logger.debug(
-                    "residual_cancel_failed symbol=%s type=%s err=%s", sym, cmd["command_type"], exc
-                )
-        if sell_cmds:
-            await asyncio.sleep(2)  # let Alpaca settle cancellations
-
-        # Step 3: verify broker actually holds the shares.
-        try:
-            held = await executor.get_symbol_holding(sym)
-            if not held or held <= 0:
-                logger.info(
-                    "residual_skip symbol=%s session=%s — no broker position", sym, session_date
-                )
-                async with _sessions.begin() as db:
-                    await db.execute(
-                        text(
-                            "UPDATE orb_positions"
-                            " SET state='CLOSED', closed_at=coalesce(closed_at,now())"
-                            " WHERE id=:pid"
-                        ),
-                        {"pid": position_id},
-                    )
-                continue
-            qty = min(qty, held) if qty > 0 else held
-        except Exception as exc:
-            logger.warning("residual_holding_check_failed symbol=%s err=%s — skipping", sym, exc)
-            continue
-
-        # Step 4: submit EXIT — reuse existing command ID if one already exists
-        # (idempotency: Alpaca deduplicates by client_order_id).
-        exit_id = (
-            existing_exit
-            or hashlib.sha256(f"residual-close:{position_id}".encode()).hexdigest()[:32]
-        )
-        try:
-            async with _sessions.begin() as db:
-                await db.execute(
-                    text("""
-                        INSERT INTO orb_commands
-                            (id, position_id, command_type, payload, submitted_at)
-                        VALUES (:id, :pid, 'EXIT', :payload, now())
-                        ON CONFLICT (id) DO NOTHING"""),
-                    dict(
-                        id=exit_id,
-                        pid=position_id,
-                        payload=json.dumps(
-                            {
-                                "symbol": sym,
-                                "qty": qty,
-                                "type": "market",
-                                "reason": "residual_close",
-                            }
-                        ),
-                    ),
-                )
-                await db.execute(
-                    text(
-                        "UPDATE orb_positions SET state='EXITING'"
-                        " WHERE id=:pid AND state NOT IN ('EXITING','CLOSED')"
-                    ),
-                    {"pid": position_id},
-                )
-            await executor.submit_exit(
-                ExitIntent(symbol=sym, quantity=qty, client_order_id=exit_id)
-            )
-            logger.info(
-                "residual_closed symbol=%s qty=%d session=%s exit_id=%s",
-                sym,
-                qty,
-                session_date,
-                exit_id[:8],
-            )
-        except Exception as exc:
-            logger.error("residual_close_failed symbol=%s err=%s", sym, exc)
+        await _close_one_residual_position(p, executor)
 
     # Close broker positions with no DB record at all (true orphans).
     # These arise when the entry filled but the DB insert failed, leaving a
