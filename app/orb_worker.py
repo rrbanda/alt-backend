@@ -1352,6 +1352,7 @@ async def process_breakout_signal(
                 )
                 _active_positions[position_id]["state"] = "PROTECTED"
                 _active_positions[position_id]["stop_order_id"] = stop_broker_id
+                orb_positions_open.inc()
                 logger.info(
                     "bracket_legs_recorded symbol=%s stop=%s target=%s",
                     sym,
@@ -1782,8 +1783,10 @@ async def reconcile_position(position_id: str, executor: Executor) -> None:
                     "state": "PROTECTED",
                     "stop_order_id": broker_stop_id,
                     "actual_quantity": cum_buy_qty,
+                    "recovering_since": None,  # clear watchdog timer if transitioning from RECOVERING
                 }
             )
+            orb_positions_open.inc()
             logger.info(
                 "protection_placed symbol=%s qty=%d stop=%s broker_id=%s",
                 sym,
@@ -3414,7 +3417,9 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
                     name="intel-tier-refresh",
                 )
 
-        # Start trade-update listener and periodic REST reconciliation alongside stream
+        # Start trade-update listener, periodic REST reconciliation, and poll fallback.
+        # poll_task bridges the gap during WebSocket reconnects — catches fills that arrive
+        # while _listen_trade_updates is reconnecting (1-30s window per disconnect).
         trade_task = asyncio.create_task(
             _listen_trade_updates(executor),
             name="orb-trade-updates",
@@ -3422,6 +3427,10 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
         recon_task = asyncio.create_task(
             _periodic_reconciliation(executor),
             name="orb-periodic-recon",
+        )
+        poll_task = asyncio.create_task(
+            _poll_orders_fallback(executor),
+            name="orb-poll-fallback",
         )
 
         entry_cutoff = session_close - timedelta(minutes=30)
@@ -3459,7 +3468,7 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
             logger.warning("post_session_reconcile_error err=%s", exc)
 
         # Cancel background tasks
-        for t in (trade_task, recon_task):
+        for t in (trade_task, recon_task, poll_task):
             t.cancel()
             try:
                 await t
@@ -3576,17 +3585,31 @@ async def main() -> None:
     # Separate lightweight executor for calendar/scheduling only.
     # run_session() creates its own executor per session.
     async with AlpacaExecutor() as probe:
-        # Confirm Alpaca auth works at startup — catches bad keys before market open
-        try:
-            acct = await probe.get_account()
-            logger.info(
-                "alpaca_connected account=%s equity=%.2f buying_power=%.2f",
-                acct.account_number,
-                float(acct.equity),
-                float(acct.buying_power),
-            )
-        except Exception as exc:
-            logger.error("alpaca_auth_failed err=%s — check ALPACA_KEY_ID and ALPACA_SECRET_KEY", exc)
+        # Confirm Alpaca auth works at startup — catches bad keys before market open.
+        # Distinguishes auth failures (401 → hard exit) from transient errors (retry).
+        for _auth_attempt in range(5):
+            try:
+                acct = await probe.get_account()
+                logger.info(
+                    "alpaca_connected account=%s equity=%.2f buying_power=%.2f",
+                    acct.account_number,
+                    float(acct.equity),
+                    float(acct.buying_power),
+                )
+                break
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code == 401:
+                    logger.error("alpaca_auth_failed status=401 — invalid ALPACA_KEY_ID/SECRET, exiting")
+                    return
+                logger.warning("alpaca_startup_error status=%d attempt=%d — retrying in 10s",
+                               exc.response.status_code, _auth_attempt + 1)
+                await asyncio.sleep(10)
+            except Exception as exc:
+                logger.warning("alpaca_startup_error err=%s attempt=%d — retrying in 10s",
+                               exc, _auth_attempt + 1)
+                await asyncio.sleep(10)
+        else:
+            logger.error("alpaca_startup_failed — could not connect after 5 attempts, exiting")
             return
         while True:
             now_et = datetime.now(ET)
@@ -3665,12 +3688,10 @@ def _run_with_sigterm() -> None:
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
 
-    _shutdown = asyncio.Event()
-
     def _handle_sigterm() -> None:
-        logger.warning("sigterm_received — initiating graceful shutdown")
-        _shutdown.set()
-        # Cancel all running tasks so run_session() exits cleanly
+        logger.warning("sigterm_received — cancelling all tasks for graceful shutdown")
+        # Cancel all tasks; CancelledError propagates up through run_session(),
+        # allowing __aexit__ on AlpacaExecutor to close the httpx connection cleanly.
         for task in asyncio.all_tasks(loop):
             task.cancel()
 
@@ -3679,7 +3700,7 @@ def _run_with_sigterm() -> None:
     try:
         loop.run_until_complete(main())
     except asyncio.CancelledError:
-        logger.info("orb_worker_shutdown — all tasks cancelled")
+        logger.info("orb_worker_shutdown — all tasks cancelled cleanly")
     finally:
         loop.close()
 

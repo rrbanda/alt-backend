@@ -16,6 +16,7 @@ from typing import Any
 
 import httpx
 from fastapi import APIRouter, Header, HTTPException
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import text
 
@@ -48,8 +49,8 @@ async def probe_liveness() -> HealthResponse:
     return HealthResponse(status="UP")
 
 
-@router.get("/api/v1/health/ready", response_model=ReadinessResponse, operation_id="probeReadiness")
-async def probe_readiness(x_api_key: str | None = Header(None, alias="X-API-Key")) -> ReadinessResponse:
+@router.get("/api/v1/health/ready", operation_id="probeReadiness")
+async def probe_readiness(x_api_key: str | None = Header(None, alias="X-API-Key")) -> JSONResponse:
     """Deep readiness check — verifies DB and Alpaca are reachable.
 
     Returns 200 when all dependencies healthy, 503 when any are down.
@@ -76,7 +77,7 @@ async def probe_readiness(x_api_key: str | None = Header(None, alias="X-API-Key"
     # Alpaca check (only if keys configured)
     if settings.ALPACA_KEY_ID and settings.ALPACA_SECRET_KEY:
         try:
-            async with httpx.AsyncClient(timeout=5) as c:
+            async with httpx.AsyncClient(timeout=2) as c:  # 2s — readiness must be fast
                 r = await c.get(
                     f"{settings.ALPACA_BASE_URL}/v2/account",
                     headers={
@@ -96,10 +97,7 @@ async def probe_readiness(x_api_key: str | None = Header(None, alias="X-API-Key"
         checks["alpaca"] = {"status": "not_configured"}
 
     status = "ok" if healthy else "degraded"
-    if not healthy:
-        from fastapi.responses import JSONResponse
-        return JSONResponse(
-            status_code=503,
-            content=ReadinessResponse(status=status, checks=checks).model_dump(),
-        )
-    return ReadinessResponse(status=status, checks=checks)
+    return JSONResponse(
+        status_code=200 if healthy else 503,
+        content=ReadinessResponse(status=status, checks=checks).model_dump(),
+    )

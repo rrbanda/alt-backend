@@ -52,20 +52,24 @@ async def _post_with_retry(client: httpx.AsyncClient, url: str, **kwargs: Any) -
     for attempt, delay in enumerate((*_ORDER_RETRY_DELAYS, None), start=1):
         try:
             r = await client.post(url, **kwargs)
-            if r.status_code == 429:
+            if r.status_code in (429, 503):
+                is_last = delay is None
                 retry_after = float(r.headers.get("Retry-After", delay or 4.0))
                 logger.warning(
-                    "alpaca_rate_limited url=%s attempt=%d retry_after=%.1fs", url, attempt, retry_after
+                    "alpaca_%s url=%s attempt=%d retry_after=%.1fs%s",
+                    "rate_limited" if r.status_code == 429 else "service_unavailable",
+                    url, attempt, retry_after,
+                    " (max retries reached)" if is_last else "",
                 )
-                if delay is not None:
+                if not is_last:
                     await asyncio.sleep(retry_after)
                     continue
-            if r.status_code == 503 and delay is not None:
-                logger.warning("alpaca_service_unavailable url=%s attempt=%d", url, attempt)
-                await asyncio.sleep(delay)
-                continue
+                # Max retries exhausted on a retriable status — raise explicitly
+                # so callers see a clear error rather than a 429/503 response object.
+                r.raise_for_status()
             return r
-        except (httpx.ConnectError, httpx.ReadTimeout, httpx.WriteTimeout) as exc:
+        except (httpx.TimeoutException, httpx.ConnectError) as exc:
+            # TimeoutException covers ConnectTimeout, ReadTimeout, WriteTimeout, PoolTimeout
             last_exc = exc
             if delay is not None:
                 logger.warning("alpaca_network_error url=%s attempt=%d err=%s", url, attempt, exc)

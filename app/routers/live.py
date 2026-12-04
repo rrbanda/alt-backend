@@ -27,26 +27,31 @@ logger = structlog.get_logger(__name__)
 router = APIRouter(prefix="/api/v1/live", tags=["live"])
 
 # ---------------------------------------------------------------------------
-# Rate limiting — prevent dashboard clients from hammering Alpaca proxy
-# and exhausting the 200 req/min Alpaca rate limit
+# Rate limiting — simple in-process token bucket per client IP.
+# Protects the Alpaca API proxy from client abuse (200 req/min Alpaca limit).
+# Dashboard polls at 5-30s intervals so 30 req/min is generous for real use.
 # ---------------------------------------------------------------------------
-try:
-    from slowapi import Limiter
-    from slowapi.util import get_remote_address
+import time as _time
+from collections import defaultdict
 
-    _limiter = Limiter(key_func=get_remote_address)
-    _RATE_LIMIT = "30/minute"  # 30 req/min per IP — generous for 5s polling, tight for abuse
-    _rate_limit_enabled = True
-except ImportError:
-    _limiter = None  # type: ignore[assignment]
-    _RATE_LIMIT = "30/minute"
-    _rate_limit_enabled = False
+_rate_buckets: dict[str, list[float]] = defaultdict(list)
+_RATE_WINDOW = 60.0   # seconds
+_RATE_LIMIT_N = 30    # max requests per window per IP
 
 
-def _rate_limit(request: Request) -> None:
-    """Apply rate limiting when slowapi is available; no-op otherwise."""
-    if _rate_limit_enabled and _limiter:
-        _limiter.check()  # noqa: SIM117 — intentional; slowapi manages state internally
+def _check_rate_limit(request: Request) -> None:
+    """Sliding-window rate limiter: 30 requests per 60 seconds per client IP."""
+    client_ip = request.client.host if request.client else "unknown"
+    now = _time.monotonic()
+    bucket = _rate_buckets[client_ip]
+    # Evict timestamps outside the window
+    _rate_buckets[client_ip] = [t for t in bucket if now - t < _RATE_WINDOW]
+    if len(_rate_buckets[client_ip]) >= _RATE_LIMIT_N:
+        raise HTTPException(
+            status_code=429,
+            detail={"error": "RATE_LIMITED", "detail": f"Max {_RATE_LIMIT_N} requests per minute"},
+        )
+    _rate_buckets[client_ip].append(now)
 
 _bearer = HTTPBearer(auto_error=False)
 
@@ -100,7 +105,7 @@ def _now_et() -> datetime:
 # ---------------------------------------------------------------------------
 
 
-@router.get("/account", dependencies=[Depends(_require_reader)])
+@router.get("/account", dependencies=[Depends(_require_reader), Depends(_check_rate_limit)])
 async def get_live_account() -> dict[str, Any]:
     """Current account equity, buying power, and day P&L from Alpaca."""
     headers = _alpaca_headers()
@@ -134,7 +139,7 @@ async def get_live_account() -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-@router.get("/positions", dependencies=[Depends(_require_reader)])
+@router.get("/positions", dependencies=[Depends(_require_reader), Depends(_check_rate_limit)])
 async def get_live_positions() -> dict[str, Any]:
     """All open positions with live prices and ORB strategy context (stop, state, session)."""
     headers = _alpaca_headers()
@@ -270,7 +275,7 @@ def _phase_and_next(now_et: datetime, positions_open: int) -> tuple[str, str, in
     )
 
 
-@router.get("/worker-status", dependencies=[Depends(_require_reader)])
+@router.get("/worker-status", dependencies=[Depends(_require_reader), Depends(_check_rate_limit)])
 async def get_worker_status() -> dict[str, Any]:
     """Current orb-worker phase, session info, and countdown to next scheduled event."""
     scope = getattr(settings, "gate_scope", "paper")

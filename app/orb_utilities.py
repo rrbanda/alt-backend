@@ -69,12 +69,11 @@ def _position_id(session_id: str, symbol: str, attempt: int = 0) -> str:
 
 
 async def _wait_until(target: datetime) -> None:
-    """Wait until wall-clock target using 60-second chunks.
+    """Wait until wall-clock target using 60-second polling chunks.
 
-    asyncio.sleep() with a large value uses CLOCK_MONOTONIC which freezes
-    when the Mac host suspends. Using datetime.now(UTC) on every wake-up
-    ensures we always check real wall-clock time, so a Mac sleep mid-session
-    never delays OR collection, entry cutoff, or EOD beyond its scheduled time.
+    asyncio.sleep() uses CLOCK_MONOTONIC which freezes when the Mac host suspends.
+    Polling with datetime.now(UTC) uses the real-time clock, so a host sleep
+    mid-session never delays OR collection, entry cutoff, or EOD past its scheduled time.
     """
     while True:
         remaining = (target - datetime.now(UTC)).total_seconds()
@@ -83,18 +82,10 @@ async def _wait_until(target: datetime) -> None:
         await asyncio.sleep(min(60.0, remaining))
 
 
-async def _sleep_until(target: datetime) -> None:
-    """Wall-clock sleep in 60-second chunks.
-
-    asyncio.sleep() uses CLOCK_MONOTONIC which may freeze when the Mac host
-    suspends (the VM clock pauses). Polling with datetime.now(UTC) uses the
-    real-time clock, which is always correct after host wake.
-    """
-    while True:
-        remaining = (target - datetime.now(UTC)).total_seconds()
-        if remaining <= 0:
-            return
-        await asyncio.sleep(min(60.0, remaining))
+# Alias — both names exist in the codebase for semantic clarity at call sites
+# (waiting *until* a moment vs sleeping *until* a moment), but the implementation
+# is identical. A single implementation prevents drift between the two.
+_sleep_until = _wait_until
 
 
 def _today_et() -> date:
