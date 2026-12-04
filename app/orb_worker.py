@@ -940,7 +940,7 @@ async def _session_or_collection_branch(
         "or_collection_complete candidates=%d session=%s finalized_at=%s",
         len(_sess().candidates),
         _sess().session_id[:8] if _sess().session_id else "none",
-        finalized_at.isoformat(),
+        (finalized_at or datetime.now(UTC)).isoformat(),
     )
     logger.info("candidates_finalized count=%d", len(_sess().candidates))
     orb_candidates.set(len(_sess().candidates))
@@ -994,7 +994,7 @@ async def _session_or_collection_branch(
             name="intel-tier-refresh",
         )
 
-    return finalized_at, stream_task
+    return finalized_at or datetime.now(UTC), stream_task
 
 
 async def run_session(  # noqa: C901 (complexity OK for orchestrator)
