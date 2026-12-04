@@ -287,12 +287,15 @@ async def get_worker_status() -> dict[str, Any]:
     positions_open = 0
     positions_total = 0
 
+    last_active_at = None
+    worker_alive = False
+
     async with async_session_factory() as db:
-        # Current session
+        # Current session — include heartbeat for true worker liveness
         sess = (
             (
                 await db.execute(
-                    text("""SELECT id, session, candidate_count
+                    text("""SELECT id, session, candidate_count, last_active_at
                     FROM orb_sessions
                     WHERE scope = :scope
                     ORDER BY session DESC LIMIT 1"""),
@@ -306,6 +309,12 @@ async def get_worker_status() -> dict[str, Any]:
             session_id = sess["id"]
             session_date = str(sess["session"])
             candidate_count = int(sess["candidate_count"] or 0)
+            last_active_at = sess.get("last_active_at")
+            # Worker is alive if heartbeat is within the last 90s
+            if last_active_at:
+                from datetime import timezone as _tz
+                age_s = (datetime.now(_tz.utc) - last_active_at.replace(tzinfo=_tz.utc)).total_seconds()
+                worker_alive = age_s < 90
 
         # Open position counts for today
         if session_id:
@@ -348,6 +357,8 @@ async def get_worker_status() -> dict[str, Any]:
         "positions_open": positions_open,
         "positions_total": positions_total,
         "market_open": _MARKET_OPEN_ET <= (now_et.hour, now_et.minute) < _MARKET_CLOSE_ET,
+        "worker_alive": worker_alive,            # True only if heartbeat < 90s old
+        "last_active_at": last_active_at.isoformat() if last_active_at else None,
         "next_event": next_event,
         "next_event_in_seconds": secs_to_next,
         "next_event_at": next_event_at,

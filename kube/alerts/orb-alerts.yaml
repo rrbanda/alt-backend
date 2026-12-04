@@ -1,0 +1,125 @@
+---
+# ALT-ORB-01 Prometheus alert rules
+# Requires: kube-prometheus-stack or Prometheus Operator in the cluster.
+# Scrape config must include the /metrics endpoint on the api service (port 18849).
+#
+# Alert routing recommendation:
+#   CRITICAL → PagerDuty (immediate call)
+#   WARNING  → Slack #trading-alerts channel
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: alt-orb-alerts
+  namespace: altoguarda
+  labels:
+    app: alt-backend
+    role: alert-rules
+spec:
+  groups:
+    - name: orb.worker
+      interval: 30s
+      rules:
+
+        # ── Worker liveness ─────────────────────────────────────────────────
+        - alert: ORBWorkerSilent
+          expr: |
+            (
+              time() - orb_session_last_active_at > 90
+              and hour() >= 9 and hour() < 16
+              and day_of_week() >= 1 and day_of_week() <= 5
+            )
+          for: 2m
+          labels:
+            severity: critical
+          annotations:
+            summary: "orb-worker heartbeat stale > 90s during market hours"
+            description: >
+              The orb-worker has not updated last_active_at in the last 90 seconds.
+              During market hours this means positions are not being monitored.
+              Check: podman logs orb-worker-orb-worker
+
+        # ── Reconciliation health ────────────────────────────────────────────
+        - alert: ORBReconcileErrorSpike
+          expr: |
+            rate(orb_reconcile_errors_total[10m]) * 60 > 5
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "orb reconciliation errors > 5/min for 5 minutes"
+            description: >
+              High reconciliation error rate. Positions may not have active stops.
+              Likely cause: Alpaca API issues or DB connectivity problems.
+
+        # ── Stale open positions ─────────────────────────────────────────────
+        - alert: ORBPositionsOpenAfterClose
+          expr: |
+            orb_positions_open > 0
+            and hour() >= 16 and minute() >= 30
+          for: 10m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Open positions detected after 4:30 PM ET"
+            description: >
+              orb_positions_open={{ $value }} after market close. EOD liquidation
+              may have failed. Manual intervention required to close positions.
+
+        # ── Order submission failures ────────────────────────────────────────
+        - alert: ORBOrderFailureRate
+          expr: |
+            rate(orb_orders_failed_total[5m]) > 0.5
+          for: 2m
+          labels:
+            severity: warning
+          annotations:
+            summary: "orb order submission failures > 0.5/min"
+            description: >
+              Orders failing at high rate. Check Alpaca API status and
+              rate limit headers. Reason labels: {{ $labels.reason }}
+
+        # ── Session P&L risk ─────────────────────────────────────────────────
+        - alert: ORBDailyLossLimit
+          expr: |
+            orb_session_realized_pnl_usd < -500
+          for: 1m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Session realized P&L below -$500"
+            description: >
+              Realized P&L = ${{ $value }}. Strategy may be experiencing
+              adverse market conditions. Review position sizing.
+
+    - name: orb.api
+      interval: 60s
+      rules:
+
+        # ── API error rate ───────────────────────────────────────────────────
+        - alert: ORBAPIHighErrorRate
+          expr: |
+            rate(http_requests_total{status=~"5.."}[5m])
+            / rate(http_requests_total[5m]) > 0.05
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "API 5xx error rate > 5%"
+            description: >
+              High server error rate on the API service. Live dashboard
+              endpoints may be returning errors to clients.
+
+        # ── API latency ──────────────────────────────────────────────────────
+        - alert: ORBAPIHighLatency
+          expr: |
+            histogram_quantile(0.99,
+              rate(http_request_duration_seconds_bucket{handler="/api/v1/live/positions"}[5m])
+            ) > 3
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "P99 latency on /live/positions > 3s"
+            description: >
+              Alpaca API proxy endpoint is slow. May indicate Alpaca rate
+              limiting or connectivity issues. Check Alpaca API status.
