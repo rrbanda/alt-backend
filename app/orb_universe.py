@@ -165,6 +165,71 @@ async def _fetch_premarket_scan_symbols(session_date: str) -> list[dict[str, Any
         return []
 
 
+def _filter_assets_by_bars(
+    syms: list[str],
+    bar_data: dict[str, list[dict[str, Any]]],
+    asset_by_symbol: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Filter and score assets using daily bar data — pure, no I/O.
+
+    Applies quality floors (prior_close > $5, adv_shares >= 1M, atr14 > $0.50),
+    computes gap_pct approximation, and returns all qualifying candidates.
+    Caller is responsible for ranking and slot allocation.
+    """
+    universe: list[dict[str, Any]] = []
+    for sym, bars in bar_data.items():
+        if len(bars) < 15:
+            continue
+        try:
+
+            class _Bar:
+                __slots__ = ("high", "low", "close", "volume")
+
+                def __init__(self, b: dict[str, Any]) -> None:
+                    self.high = Decimal(str(b["h"]))
+                    self.low = Decimal(str(b["l"]))
+                    self.close = Decimal(str(b["c"]))
+                    self.volume = int(b["v"])
+
+            bar_objs = [_Bar(b) for b in bars]
+            prior_close = bar_objs[-1].close
+            atr_val = alt_orb.atr14(bar_objs)
+            lookback = bar_objs[-20:]
+            adv_shares = Decimal(sum(b.volume for b in lookback)) / Decimal(len(lookback))
+            adv_dollar = Decimal(sum(b.close * b.volume for b in lookback)) / Decimal(len(lookback))
+
+            if (
+                prior_close <= Decimal("5")
+                or adv_shares < Decimal("1000000")
+                or atr_val <= Decimal("0.50")
+            ):
+                continue
+
+            a = asset_by_symbol.get(sym)
+            if not a:
+                continue
+
+            gap_pct = (
+                (bar_objs[-1].close - bar_objs[-2].close) / bar_objs[-2].close
+                if len(bar_objs) >= 2
+                else Decimal("0")
+            )
+            universe.append(
+                {
+                    "symbol": sym,
+                    "asset_id": a["id"],
+                    "atr14": atr_val,
+                    "adv20": adv_dollar,
+                    "adv_shares": adv_shares,
+                    "prior_close": prior_close,
+                    "gap_pct": gap_pct,
+                }
+            )
+        except Exception as exc:
+            logger.debug("universe_filter_skip symbol=%s err=%s", sym, exc)
+    return universe
+
+
 async def build_universe(
     session_date: date,
     executor: Any,  # AlpacaExecutor at runtime; get_assets/get_bars not on base Executor
@@ -220,60 +285,7 @@ async def build_universe(
         await asyncio.sleep(0.12)  # ~8 req/s — stay within rate limits
 
     asset_by_symbol = {a["symbol"]: a for a in common}
-    universe: list[dict[str, Any]] = []
-
-    for sym, bars in bar_data.items():
-        if len(bars) < 15:
-            continue
-        try:
-
-            class _Bar:
-                __slots__ = ("high", "low", "close", "volume")
-
-                def __init__(self, b: dict[str, Any]) -> None:
-                    self.high = Decimal(str(b["h"]))
-                    self.low = Decimal(str(b["l"]))
-                    self.close = Decimal(str(b["c"]))
-                    self.volume = int(b["v"])
-
-            bar_objs = [_Bar(b) for b in bars]
-            prior_close = bar_objs[-1].close
-            atr_val = alt_orb.atr14(bar_objs)
-            lookback = bar_objs[-20:]
-            adv_shares = Decimal(sum(b.volume for b in lookback)) / Decimal(len(lookback))
-            adv_dollar = Decimal(sum(b.close * b.volume for b in lookback)) / Decimal(len(lookback))
-
-            if (
-                prior_close <= Decimal("5")
-                or adv_shares < Decimal("1000000")
-                or atr_val <= Decimal("0.50")
-            ):
-                continue
-
-            a = asset_by_symbol.get(sym)
-            if not a:
-                continue
-
-            # Gap approximation: (last bar close - prior bar close) / prior bar close
-            gap_pct = (
-                (bar_objs[-1].close - bar_objs[-2].close) / bar_objs[-2].close
-                if len(bar_objs) >= 2
-                else Decimal("0")
-            )
-
-            universe.append(
-                {
-                    "symbol": sym,
-                    "asset_id": a["id"],
-                    "atr14": atr_val,
-                    "adv20": adv_dollar,
-                    "adv_shares": adv_shares,
-                    "prior_close": prior_close,
-                    "gap_pct": gap_pct,
-                }
-            )
-        except Exception as exc:
-            logger.debug("universe_filter_skip symbol=%s err=%s", sym, exc)
+    universe = _filter_assets_by_bars(syms, bar_data, asset_by_symbol)
 
     universe.sort(key=lambda x: x["adv20"], reverse=True)
     universe = universe[:30]  # IEX cap: 30 WebSocket symbols
