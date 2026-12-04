@@ -121,14 +121,14 @@ async def _insert_bracket_commands(
             text("""
                 INSERT INTO orb_commands
                     (id, position_id, command_type, payload, submitted_at)
-                VALUES (:id, :pid, :ctype, :payload, now())
+                VALUES (:id, :pid, :ctype, cast(:payload as jsonb), now())
                 ON CONFLICT (id) DO NOTHING
             """),
             dict(
                 id=cmd_id,
                 pid=position_id,
                 ctype=ctype,
-                payload={price_field: price_val, "broker_id": broker_id},
+                payload=json.dumps({price_field: price_val, "broker_id": broker_id}),
             ),
         )
     await db.flush()
@@ -161,7 +161,7 @@ async def test_bracket_commands_recorded_after_submission(db):
     assert "TARGET" in types, "TARGET command must be recorded for bracket"
 
     for r in rows:
-        payload = json.loads(r[1])
+        payload = r[1] if isinstance(r[1], dict) else json.loads(r[1])
         if r[0] == "STOP":
             assert payload["broker_id"] == "stop-456"
         elif r[0] == "TARGET":
