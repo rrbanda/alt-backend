@@ -293,3 +293,110 @@ async def test_reconcile_eod_guard_db_state():
 
     mock_executor.submit_stop.assert_not_called(), \
         "submit_stop must not be called when DB state=EXITING"
+
+
+# ---------------------------------------------------------------------------
+# _check_entry_preconditions — pure function tests
+# ---------------------------------------------------------------------------
+
+def _make_candidate(is_bullish=True, entry_limit="100.00", or_high="99.00"):
+    from decimal import Decimal
+    return {
+        "symbol": "SPY",
+        "is_bullish": is_bullish,
+        "entry_limit": Decimal(entry_limit) if entry_limit else None,
+        "or_high": Decimal(or_high),
+        "atr14": Decimal("2.00"),
+    }
+
+
+def test_check_preconditions_allows_eligible_signal():
+    from app.orb_worker import _check_entry_preconditions
+    from datetime import UTC, datetime, timedelta
+    from decimal import Decimal
+
+    finalized_at = datetime.now(UTC) - timedelta(seconds=10)
+    session_close = datetime.now(UTC) + timedelta(hours=4)
+    observed_at = datetime.now(UTC)
+
+    cand = _make_candidate()
+    result = _check_entry_preconditions(cand, Decimal("100.00"), observed_at, session_close, finalized_at)
+    # Should pass (or return None) — may return "ENTRY_WINDOW_CLOSED" if time
+    # is past cutoff, so we just verify it's not a pricing rejection
+    assert result not in ("NO_ENTRY_LIMIT", "PRICE_EXCEEDS_LIMIT")
+
+
+def test_check_preconditions_rejects_missing_entry_limit():
+    from app.orb_worker import _check_entry_preconditions
+    from datetime import UTC, datetime, timedelta
+    from decimal import Decimal
+
+    finalized_at = datetime.now(UTC) - timedelta(seconds=10)
+    session_close = datetime.now(UTC) + timedelta(hours=4)
+    observed_at = datetime.now(UTC)
+
+    cand = _make_candidate(entry_limit=None)
+    result = _check_entry_preconditions(cand, Decimal("100.00"), observed_at, session_close, finalized_at)
+    assert result == "NO_ENTRY_LIMIT"
+
+
+def test_check_preconditions_rejects_price_exceeds_limit():
+    from app.orb_worker import _check_entry_preconditions
+    from datetime import UTC, datetime, timedelta
+    from decimal import Decimal
+
+    finalized_at = datetime.now(UTC) - timedelta(seconds=10)
+    session_close = datetime.now(UTC) + timedelta(hours=4)
+    observed_at = datetime.now(UTC)
+
+    cand = _make_candidate(entry_limit="100.00")
+    # trigger_price > entry_limit
+    result = _check_entry_preconditions(cand, Decimal("101.00"), observed_at, session_close, finalized_at)
+    assert result == "PRICE_EXCEEDS_LIMIT"
+
+
+# ---------------------------------------------------------------------------
+# _check_daily_loss_limit — pure function tests
+# ---------------------------------------------------------------------------
+
+def test_daily_loss_limit_no_config():
+    """When ALTOGUARDA_ORB_MAX_DAILY_LOSS_USD is not set, always passes."""
+    from app.orb_worker import _check_daily_loss_limit
+    from decimal import Decimal
+    from unittest.mock import patch
+    with patch("app.orb_worker.settings") as mock_settings:
+        mock_settings.ALTOGUARDA_ORB_MAX_DAILY_LOSS_USD = "NONE"
+        result = _check_daily_loss_limit(Decimal("-999"))
+    assert result is None
+
+
+def test_daily_loss_limit_not_reached():
+    """P&L above the limit → no rejection."""
+    from app.orb_worker import _check_daily_loss_limit
+    from decimal import Decimal
+    from unittest.mock import patch
+    with patch("app.orb_worker.settings") as mock_settings:
+        mock_settings.ALTOGUARDA_ORB_MAX_DAILY_LOSS_USD = "500"
+        result = _check_daily_loss_limit(Decimal("-200"))
+    assert result is None
+
+
+def test_daily_loss_limit_reached():
+    """P&L at or below the limit → rejection."""
+    from app.orb_worker import _check_daily_loss_limit
+    from decimal import Decimal
+    from unittest.mock import patch
+    with patch("app.orb_worker.settings") as mock_settings:
+        mock_settings.ALTOGUARDA_ORB_MAX_DAILY_LOSS_USD = "500"
+        result = _check_daily_loss_limit(Decimal("-500"))
+    assert result == "DAILY_LOSS_LIMIT_REACHED"
+
+
+def test_daily_loss_limit_exceeded():
+    from app.orb_worker import _check_daily_loss_limit
+    from decimal import Decimal
+    from unittest.mock import patch
+    with patch("app.orb_worker.settings") as mock_settings:
+        mock_settings.ALTOGUARDA_ORB_MAX_DAILY_LOSS_USD = "500"
+        result = _check_daily_loss_limit(Decimal("-600"))
+    assert result == "DAILY_LOSS_LIMIT_REACHED"

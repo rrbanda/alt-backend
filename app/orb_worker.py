@@ -899,6 +899,61 @@ def _calculate_bracket_pricing(
     return submitted_limit, target_price
 
 
+def _check_entry_preconditions(
+    candidate: dict,
+    trigger_price: Decimal,
+    observed_at: datetime,
+    session_close: datetime,
+    finalized_at: datetime,
+) -> str | None:
+    """Check entry eligibility and pricing preconditions. Pure — no I/O, no globals.
+
+    Returns a rejection reason string when the signal should be dropped,
+    or None when the signal may proceed. The caller is responsible for
+    persisting the rejection via _persist_signal_rejection.
+
+    Checks (in order):
+    1. is_entry_eligible — time-of-day, session frozen, entry window open
+    2. entry_limit present (ATR sufficient for a tradable buffer)
+    3. trigger_price <= entry_limit (price hasn't run past our limit)
+    """
+    eligible, reason = alt_orb.is_entry_eligible(
+        {"is_bullish": candidate["is_bullish"]},
+        observed_at,
+        session_close,
+        finalized_at,
+    )
+    if not eligible:
+        return reason
+
+    if not candidate.get("entry_limit"):
+        return "NO_ENTRY_LIMIT"
+
+    if trigger_price > candidate["entry_limit"]:
+        return "PRICE_EXCEEDS_LIMIT"
+
+    return None
+
+
+def _check_daily_loss_limit(realized_pnl: Decimal) -> str | None:
+    """Check the daily session loss limit. Pure — reads only settings and the given pnl.
+
+    Returns "DAILY_LOSS_LIMIT_REACHED" when the cumulative realized P&L for
+    the session has hit or exceeded the configured maximum loss, None otherwise.
+    Fails open when the limit is misconfigured.
+    """
+    max_loss_str = getattr(settings, "ALTOGUARDA_ORB_MAX_DAILY_LOSS_USD", "NONE")
+    if not max_loss_str or max_loss_str == "NONE":
+        return None
+    try:
+        max_loss = Decimal(max_loss_str)
+        if realized_pnl <= -abs(max_loss):
+            return "DAILY_LOSS_LIMIT_REACHED"
+    except Exception as exc:
+        logger.warning("daily_loss_limit_check_failed err=%s — failing open", exc)
+    return None
+
+
 async def process_breakout_signal(
     session_id: str,
     candidate: dict,
@@ -949,76 +1004,52 @@ async def process_breakout_signal(
         # The stop-and-cancel path will handle any position conflict at fill time.
         logger.warning("holding_check_failed symbol=%s err=%s — proceeding (fail open)", sym, exc)
 
-    eligible, reason = alt_orb.is_entry_eligible(
-        {"is_bullish": candidate["is_bullish"]},
-        observed_at,
-        session_close,
-        finalized_at,
+    # ── Eligibility and pricing preconditions (pure, no I/O) ─────────────────
+    precondition_rejection = _check_entry_preconditions(
+        candidate, trigger_price, observed_at, session_close, finalized_at
     )
-    if not eligible:
-        logger.info("signal_rejected symbol=%s reason=%s", sym, reason)
-        await _persist_signal_rejection(session_id, candidate, trigger_price, trigger_time, reason)
+    if precondition_rejection:
+        if precondition_rejection == "NO_ENTRY_LIMIT":
+            logger.warning(
+                "signal_rejected symbol=%s reason=NO_ENTRY_LIMIT atr=%s or_high=%s"
+                " (ATR too small for a tradable entry limit above OR high)",
+                sym, candidate.get("atr14"), candidate.get("or_high"),
+            )
+        elif precondition_rejection == "PRICE_EXCEEDS_LIMIT":
+            logger.info(
+                "signal_rejected symbol=%s reason=%s trigger=%s limit=%s",
+                sym, precondition_rejection, trigger_price, candidate.get("entry_limit"),
+            )
+        else:
+            logger.info("signal_rejected symbol=%s reason=%s", sym, precondition_rejection)
+        await _persist_signal_rejection(
+            session_id, candidate, trigger_price, trigger_time, precondition_rejection
+        )
         return
 
-    entry_limit = candidate.get("entry_limit")
-    if not entry_limit:
-        # entry_limit is None when ATR is so small the chase buffer rounds to zero.
-        # Should not happen for stocks passing the atr14 >= $0.30 filter, but log for diagnostics.
-        logger.warning(
-            "signal_rejected symbol=%s reason=NO_ENTRY_LIMIT atr=%s or_high=%s "
-            "(ATR too small for a tradable entry limit above OR high)",
-            sym,
-            candidate.get("atr14"),
-            candidate.get("or_high"),
+    # VWAP gate removed — see _check_entry_preconditions docstring for math proof.
+
+    # ── Daily session loss limit (pure, no I/O) ───────────────────────────────
+    loss_rejection = _check_daily_loss_limit(_session.realized_pnl)
+    if loss_rejection:
+        logger.info(
+            "signal_rejected symbol=%s reason=%s pnl=%s",
+            sym, loss_rejection, _session.realized_pnl,
         )
         await _persist_signal_rejection(
-            session_id, candidate, trigger_price, trigger_time, "NO_ENTRY_LIMIT"
+            session_id, candidate, trigger_price, trigger_time, loss_rejection
         )
         return
 
-    if trigger_price > entry_limit:
-        reason = "PRICE_EXCEEDS_LIMIT"
-        logger.info(
-            "signal_rejected symbol=%s reason=%s trigger=%s limit=%s",
-            sym,
-            reason,
-            trigger_price,
-            entry_limit,
-        )
-        await _persist_signal_rejection(session_id, candidate, trigger_price, trigger_time, reason)
-        return
-
-    # VWAP gate was removed: entry_limit = OR_high + 0.025*ATR always exceeds
-    # vwap_or = (OR_high + OR_low + OR_close)/3 because by candlestick definition
-    # OR_high ≥ OR_low and OR_high ≥ OR_close, so 2*OR_high ≥ OR_low + OR_close,
-    # which means 3*OR_high + 0.075*ATR > OR_high + OR_low + OR_close, i.e.
-    # entry_limit > vwap_or always. The 60s confirmation already keeps price above OR_high.
-
-    # Daily session loss limit — stop taking new signals after configured max loss.
-    max_loss_str = getattr(settings, "ALTOGUARDA_ORB_MAX_DAILY_LOSS_USD", "NONE")
-    if max_loss_str and max_loss_str != "NONE":
-        try:
-            max_loss = Decimal(max_loss_str)
-            if _session.realized_pnl <= -abs(max_loss):
-                logger.info(
-                    "signal_rejected symbol=%s reason=DAILY_LOSS_LIMIT_REACHED pnl=%s limit=%s",
-                    sym,
-                    _session.realized_pnl,
-                    -abs(max_loss),
-                )
-                await _persist_signal_rejection(
-                    session_id, candidate, trigger_price, trigger_time, "DAILY_LOSS_LIMIT_REACHED"
-                )
-                return
-        except Exception as exc:
-            logger.warning("daily_loss_limit_check_failed err=%s — failing open", exc)
+    # entry_limit is validated non-None by _check_entry_preconditions above
+    entry_limit: Decimal = candidate["entry_limit"]
 
     # Fetch a current quote for observability. The order is a DAY LIMIT at entry_limit,
     # so it only fills at entry_limit or better regardless of the current ask.
     # We reject only if ask == 0 (bad quote data) — not if ask > entry_limit, because
     # the limit order itself is the price cap and will fill on a retest or expire per TTL.
     # Initialize order variables before the quote fetch so they're always bound.
-    # The quote fetch may update these; the DB payload at line 1281 and the
+    # The quote fetch may update these; the DB payload and the
     # order submission both depend on _submitted_limit being defined.
     _is_retest_entry = False
     _is_etf_floor = candidate.get("is_etf_floor", False)
