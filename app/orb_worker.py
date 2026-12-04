@@ -574,7 +574,7 @@ async def _emergency_close(
             logger.warning("emergency_close_submitted symbol=%s attempt=%d", sym, attempt)
             # Route through reconcile to verify actual closure
             asyncio.create_task(
-                reconcile_position(position_id, executor),
+                reconcile_position(position_id, executor, session=_sess()),
                 name=f"emergency-reconcile-{position_id[:8]}",
             )
             return
@@ -594,10 +594,10 @@ async def _listen_trade_updates(executor: Executor) -> None:
     """
 
     async def on_fill(fill_event: dict[str, Any]) -> None:
-        await handle_fill(fill_event, executor)
+        await handle_fill(fill_event, executor, session=_sess())
 
     async def on_terminal(broker_order_id: str, event: str, _exec: Executor) -> None:
-        await _handle_order_terminal(broker_order_id, event, executor)
+        await _handle_order_terminal(broker_order_id, event, executor, session=_sess())
 
     try:
         await executor.subscribe_trade_updates(on_fill, on_terminal)
@@ -689,6 +689,7 @@ async def eod_liquidation(session_id: str, executor: Executor) -> None:
                 stop_order_id=p.get("stop_order_id"),
                 db_actual_qty=int(p.get("actual_quantity") or 0),
                 executor=executor,
+                session=_sess(),
             )
 
     logger.info("eod_liquidation_complete session_id=%s", session_id[:16])
@@ -904,8 +905,8 @@ async def _session_or_collection_branch(
     logger.info("or_window_closed — finalizing")
 
     # Collect OR data via REST batch + finalize from stream (or REST fallback)
-    await _collect_or_rest_batch(session_date, universe, executor)
-    await _finalize_or_from_stream(stream, symbols_with_baseline, session_date)
+    await _collect_or_rest_batch(session_date, universe, executor, session=_sess())
+    await _finalize_or_from_stream(stream, symbols_with_baseline, session_date, session=_sess())
 
     # Step 3: compute and persist candidates  (F2: no db.commit inside)
     async with _sessions.begin() as db:
@@ -915,6 +916,7 @@ async def _session_or_collection_branch(
             _sess().or_data,
             baseline,
             universe,
+            session=_sess(),
         )
     # Fetch sector rotation filter state BEFORE setting finalized_at so the
     # very first breakout processed by _on_breakout already has sector state.
@@ -974,7 +976,7 @@ async def _session_or_collection_branch(
     # Initial intelligence fetch at freeze time (09:35:30 ET).
     # alt-agi's pipeline hasn't had time to import CANDIDATES + run ranking yet,
     # so this call almost always returns all "unranked" (fail-open).
-    _tiers = await _fetch_intel_tiers_at_freeze(_sess().candidates, _sess().cand_snap_id or "")
+    _tiers = await _fetch_intel_tiers_at_freeze(_sess().candidates, _sess().cand_snap_id or "", session=_sess())
 
     # Delayed re-fetch: schedule a second tier refresh 4 minutes after freeze.
     # By then alt-agi will have imported the CANDIDATES snapshot and completed
@@ -1111,18 +1113,19 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
             _listen_trade_updates(executor), name="orb-trade-updates"
         )
         recon_task = asyncio.create_task(
-            _periodic_reconciliation(executor), name="orb-periodic-recon"
+            _periodic_reconciliation(executor, session=_sess()), name="orb-periodic-recon"
         )
         poll_task = asyncio.create_task(
-            _poll_orders_fallback(executor), name="orb-poll-fallback"
+            _poll_orders_fallback(executor, session=_sess()), name="orb-poll-fallback"
         )
 
         await _session_eod_phase(
             executor, session_date, session_close,
             trade_task, recon_task, poll_task, stream_task,
+            session=_sess(),
         )
 
-    await _session_post_cleanup(session_date)
+    await _session_post_cleanup(session_date, session=_sess())
 
 
 # ---------------------------------------------------------------------------
