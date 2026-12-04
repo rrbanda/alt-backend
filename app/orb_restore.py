@@ -158,7 +158,8 @@ async def _restore_session_state_from_db(
         pos_rows = (
             (
                 await db.execute(
-                    text("""SELECT symbol, broker_order_id, state, actual_quantity, stop_order_id, id
+                    text("""SELECT symbol, broker_order_id, state, actual_quantity, stop_order_id, id,
+                           actual_avg_entry, actual_stop_price
                     FROM orb_positions WHERE session_id=:sid"""),
                     {"sid": existing_sid},
                 )
@@ -177,6 +178,10 @@ async def _restore_session_state_from_db(
                     broker_order_id=p["broker_order_id"] or "",
                     stop_order_id=p["stop_order_id"] or "",
                     actual_quantity=int(p["actual_quantity"] or 0),
+                    # Restore actual fill prices so _check_and_move_breakeven
+                    # doesn't compute breakeven stop against $0 after restart
+                    actual_avg_entry=Decimal(str(p["actual_avg_entry"] or 0)),
+                    actual_stop_price=Decimal(str(p["actual_stop_price"] or 0)) if p["actual_stop_price"] else None,
                     session_id=existing_sid,
                 )
 
@@ -255,6 +260,21 @@ async def _session_restore_branch(
     )
 
     await _restore_snap_id_and_intel(existing_sid)
+
+    # Restore sector rotation filter state so the restart session uses the same
+    # filter as a fresh session. Without this, all sectors pass (fail-open) after
+    # restart, bypassing the sector filter for the rest of the session.
+    try:
+        from app.orb_universe import fetch_sector_sma_state
+        sess.sector_sma_state = await fetch_sector_sma_state(executor, session_date)
+        logger.info(
+            "sector_rotation_restored sectors_above_sma=%d/%d",
+            sum(1 for v in sess.sector_sma_state.values() if v),
+            len(sess.sector_sma_state),
+        )
+    except Exception as exc:
+        logger.warning("sector_rotation_restore_failed err=%s — filter disabled for session", exc)
+        sess.sector_sma_state = {}
 
     # F6-restart: build BreakoutCallback replacing the former _on_breakout closure.
     # finalized_at starts at now (session already finalized before restart).

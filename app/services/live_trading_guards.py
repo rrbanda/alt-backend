@@ -171,6 +171,9 @@ def run_all_live_guards(
     Returns:
         None if all guards pass, rejection reason string if any guard fires.
     """
+    if equity <= 0:
+        return "ZERO_EQUITY_GUARD: Account equity is zero or negative — trading halted"
+
     for check_fn, args in [
         (check_market_hours, (now_et,)),
         (check_pdt_compliance, (equity, daytrades_last_5_days)),

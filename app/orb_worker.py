@@ -979,7 +979,10 @@ async def _session_or_collection_branch(
             await _fetch_intel_tiers_at_freeze(candidates, snap_id)
 
     if _sess().cand_snap_id:
-        asyncio.create_task(
+        # Cancel any prior refresh task before scheduling a new one (e.g. intraday rescan)
+        if _sess().intel_refresh_task and not _sess().intel_refresh_task.done():
+            _sess().intel_refresh_task.cancel()
+        _sess().intel_refresh_task = asyncio.create_task(
             _delayed_tier_refresh(list(_sess().candidates), _sess().cand_snap_id or ""),
             name="intel-tier-refresh",
         )

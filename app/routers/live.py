@@ -50,6 +50,10 @@ def _check_rate_limit(request: Request) -> None:
     bucket = _rate_buckets[client_ip]
     # Evict timestamps outside the window
     _rate_buckets[client_ip] = [t for t in bucket if now - t < _RATE_WINDOW]
+    # Evict empty buckets to prevent unbounded memory growth from unique IPs
+    if not _rate_buckets[client_ip]:
+        del _rate_buckets[client_ip]
+        return  # No prior requests in window — allow this one
     if len(_rate_buckets[client_ip]) >= _RATE_LIMIT_N:
         raise HTTPException(
             status_code=429,
@@ -335,7 +339,7 @@ async def get_worker_status() -> dict[str, Any]:
             last_active_at = sess.get("last_active_at")
             # Worker is alive if heartbeat is within the last 90s
             if last_active_at:
-                age_s = (datetime.now(UTC) - last_active_at.replace(tzinfo=UTC)).total_seconds()
+                age_s = (datetime.now(UTC) - last_active_at.astimezone(UTC)).total_seconds()
                 worker_alive = age_s < 90
 
         # Open position counts for today
@@ -458,7 +462,8 @@ async def _stream_live_data(
             yield await _sse_event(payload)
 
         except Exception as exc:
-            yield await _sse_event({"error": str(exc)[:100]}, event="error")
+            logger.warning("sse_stream_error err=%s", str(exc)[:200])
+            yield await _sse_event({"error": "upstream_error"}, event="error")
 
         await asyncio.sleep(interval_seconds)
 
