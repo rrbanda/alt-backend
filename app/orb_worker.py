@@ -41,7 +41,6 @@ from app.database import async_session_factory as _sessions
 from app.execution.base import Executor
 from app.execution.intents import (
     BreakoutCallback,
-    ExitIntent,
     ORBSessionState,
 )
 from app.metrics import (
@@ -63,7 +62,6 @@ from app.orb_monitor import (
     _periodic_reconciliation,
     _poll_orders_fallback,
     handle_fill,
-    reconcile_position,
 )
 from app.orb_or_collection import (
     _collect_or_rest_batch,
@@ -494,74 +492,6 @@ async def persist_session(
 
 
 # ---------------------------------------------------------------------------
-# Unified position reconciliation — single source of truth for all order types
-# ---------------------------------------------------------------------------
-
-
-# ---------------------------------------------------------------------------
-# F4: Fill / terminal event handling
-# ---------------------------------------------------------------------------
-
-
-async def _emergency_close(
-    position_id: str,
-    sym: str,
-    qty: int,
-    executor: Executor,
-    session: ORBSessionState | None = None,
-) -> None:
-    """Emergency market close when stop submission fails.
-
-    Persists a deterministic EXIT command BEFORE posting to broker.
-    Uses client_order_id to recover ambiguous submissions without duplicates.
-    Routes through reconcile_position() after submission to verify closure.
-    """
-    sess = session if session is not None else _sess()
-    exit_cmd_id = hashlib.sha256(f"emergency:{position_id}:{qty}".encode()).hexdigest()[:32]
-
-    for attempt in range(3):
-        await asyncio.sleep(2**attempt)
-        try:
-            # Persist intent before every broker POST
-            async with _sessions.begin() as db:
-                await db.execute(
-                    text("""INSERT INTO orb_commands (id, position_id, command_type, payload, submitted_at)
-                         VALUES (:id, :pid, 'EMERGENCY_EXIT', :payload, now())
-                         ON CONFLICT (id) DO NOTHING"""),
-                    dict(
-                        id=exit_cmd_id,
-                        pid=position_id,
-                        payload=json.dumps(
-                            {
-                                "symbol": sym,
-                                "qty": qty,
-                                "type": "market",
-                                "client_order_id": exit_cmd_id,
-                            }
-                        ),
-                    ),
-                )
-                await db.execute(
-                    text(
-                        "UPDATE orb_positions SET state='RECOVERING' WHERE id=:pid AND state NOT IN ('EXITING','CLOSED')"  # noqa: E501
-                    ),
-                    {"pid": position_id},
-                )
-            await executor.submit_exit(
-                ExitIntent(symbol=sym, quantity=qty, client_order_id=exit_cmd_id)
-            )
-            logger.warning("emergency_close_submitted symbol=%s attempt=%d", sym, attempt)
-            # Route through reconcile to verify actual closure
-            asyncio.create_task(
-                reconcile_position(position_id, executor, session=sess),
-                name=f"emergency-reconcile-{position_id[:8]}",
-            )
-            return
-        except Exception as exc:
-            logger.error("emergency_close_failed symbol=%s attempt=%d err=%s", sym, attempt, exc)
-
-
-# ---------------------------------------------------------------------------
 # F4: Trade-update stream listener
 # ---------------------------------------------------------------------------
 
@@ -585,26 +515,6 @@ async def _listen_trade_updates(
         await executor.subscribe_trade_updates(on_fill, on_terminal)
     except asyncio.CancelledError:
         logger.info("trade_updates_stream_stopped")
-
-
-def _should_move_to_breakeven(
-    avg_entry: Decimal,
-    actual_stop: Decimal,
-    bid: Decimal,
-) -> tuple[bool, Decimal, Decimal]:
-    """Return (should_move, risk_per_share, one_r_target) for breakeven stop logic.
-
-    Pure function — no I/O, fully testable.
-    Returns should_move=True when bid >= avg_entry + risk_per_share (1R profit).
-    Returns False immediately if already at or above breakeven.
-    """
-    if avg_entry <= 0 or actual_stop <= 0:
-        return False, Decimal("0"), Decimal("0")
-    if actual_stop >= avg_entry:
-        return False, Decimal("0"), Decimal("0")  # already at breakeven
-    risk_per_share = avg_entry - actual_stop
-    one_r_target = avg_entry + risk_per_share
-    return bid >= one_r_target, risk_per_share, one_r_target
 
 
 # ---------------------------------------------------------------------------

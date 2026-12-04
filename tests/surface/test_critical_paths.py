@@ -412,7 +412,7 @@ def test_daily_loss_limit_exceeded():
 # ---------------------------------------------------------------------------
 
 def test_breakeven_no_move_below_1r():
-    from app.orb_worker import _should_move_to_breakeven
+    from app.orb_monitor import _should_move_to_breakeven
     # entry=100, stop=95, risk=5, 1R target=105, bid=103 → not at 1R yet
     should, risk, target = _should_move_to_breakeven(
         Decimal("100"), Decimal("95"), Decimal("103")
@@ -423,7 +423,7 @@ def test_breakeven_no_move_below_1r():
 
 
 def test_breakeven_moves_at_1r():
-    from app.orb_worker import _should_move_to_breakeven
+    from app.orb_monitor import _should_move_to_breakeven
     # bid=105 exactly at 1R target
     should, risk, target = _should_move_to_breakeven(
         Decimal("100"), Decimal("95"), Decimal("105")
@@ -432,7 +432,7 @@ def test_breakeven_moves_at_1r():
 
 
 def test_breakeven_already_at_breakeven():
-    from app.orb_worker import _should_move_to_breakeven
+    from app.orb_monitor import _should_move_to_breakeven
     # stop already at entry — no move
     should, _, _ = _should_move_to_breakeven(
         Decimal("100"), Decimal("100"), Decimal("110")
@@ -441,7 +441,7 @@ def test_breakeven_already_at_breakeven():
 
 
 def test_breakeven_above_breakeven_no_move():
-    from app.orb_worker import _should_move_to_breakeven
+    from app.orb_monitor import _should_move_to_breakeven
     # stop above entry — already protected, no move
     should, _, _ = _should_move_to_breakeven(
         Decimal("100"), Decimal("102"), Decimal("110")

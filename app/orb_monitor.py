@@ -1,8 +1,10 @@
-"""ORB position monitoring — reconciliation, fill handling, breakeven, and EOD exit.
+"""ORB position monitoring — reconciliation, fill handling, stop protection, and EOD exit.
 
-Extracted from orb_worker.py (Step 4 of explicit-session refactor).
-All functions accept session: ORBSessionState | None = None for external testability.
-When session is None, falls back to orb_worker._sess() (the module-level accessor).
+Single responsibility: everything that happens to a position AFTER the entry order
+is submitted — fills, reconciliation, stop placement, breakeven, polling, EOD exit.
+
+No circular imports. _emergency_close and _should_move_to_breakeven live here (their
+canonical home) and are no longer forwarded from orb_worker.
 """
 
 from __future__ import annotations
@@ -27,6 +29,7 @@ from app.execution.intents import (
     TargetIntent,
 )
 from app.metrics import orb_fills, orb_positions_open, orb_reconcile_errors, orb_session_pnl
+from app.orb_cleanup import _cancel_residual_order
 from app.research import alt_orb
 
 if TYPE_CHECKING:
@@ -43,26 +46,79 @@ def _sess() -> ORBSessionState:
 
 
 def _should_move_to_breakeven(
-    avg_entry: Decimal, actual_stop: Decimal, bid: Decimal
+    avg_entry: Decimal,
+    actual_stop: Decimal,
+    bid: Decimal,
 ) -> tuple[bool, Decimal, Decimal]:
-    """Return (should_move, risk_per_share, one_r_target) — forwarded from orb_worker."""
-    from app.orb_worker import _should_move_to_breakeven as _w
+    """Return (should_move, risk_per_share, one_r_target) for breakeven stop logic.
 
-    return _w(avg_entry, actual_stop, bid)
+    Pure function — no I/O, fully testable.
+    Returns should_move=True when bid >= avg_entry + risk_per_share (1R profit).
+    Returns False immediately if already at or above breakeven.
+    """
+    if avg_entry <= 0 or actual_stop <= 0:
+        return False, Decimal("0"), Decimal("0")
+    if actual_stop >= avg_entry:
+        return False, Decimal("0"), Decimal("0")  # already at breakeven
+    risk_per_share = avg_entry - actual_stop
+    one_r_target = avg_entry + risk_per_share
+    return bid >= one_r_target, risk_per_share, one_r_target
 
 
-def _cancel_residual_order(*args: Any, **kwargs: Any) -> Any:
-    """Thin re-export so callers in this module don't need to import from orb_cleanup."""
-    from app.orb_cleanup import _cancel_residual_order as _w
+async def _emergency_close(
+    position_id: str,
+    sym: str,
+    qty: int,
+    executor: Executor,
+    session: ORBSessionState | None = None,
+) -> None:
+    """Emergency market close when stop submission fails.
 
-    return _w(*args, **kwargs)
+    Persists a deterministic EXIT command BEFORE posting to broker.
+    Uses client_order_id to recover ambiguous submissions without duplicates.
+    Routes through reconcile_position() after submission to verify closure.
+    """
+    sess = session if session is not None else _sess()
+    exit_cmd_id = hashlib.sha256(f"emergency:{position_id}:{qty}".encode()).hexdigest()[:32]
 
-
-async def _emergency_close(*args: Any, **kwargs: Any) -> Any:
-    """Thin re-export delegating to orb_worker._emergency_close to avoid circular import."""
-    from app.orb_worker import _emergency_close as _w
-
-    return await _w(*args, **kwargs)
+    for attempt in range(3):
+        await asyncio.sleep(2**attempt)
+        try:
+            async with _sessions.begin() as db:
+                await db.execute(
+                    text("""INSERT INTO orb_commands (id, position_id, command_type, payload, submitted_at)
+                         VALUES (:id, :pid, 'EMERGENCY_EXIT', :payload, now())
+                         ON CONFLICT (id) DO NOTHING"""),
+                    dict(
+                        id=exit_cmd_id,
+                        pid=position_id,
+                        payload=json.dumps(
+                            {
+                                "symbol": sym,
+                                "qty": qty,
+                                "type": "market",
+                                "client_order_id": exit_cmd_id,
+                            }
+                        ),
+                    ),
+                )
+                await db.execute(
+                    text(
+                        "UPDATE orb_positions SET state='RECOVERING' WHERE id=:pid AND state NOT IN ('EXITING','CLOSED')"  # noqa: E501
+                    ),
+                    {"pid": position_id},
+                )
+            await executor.submit_exit(
+                ExitIntent(symbol=sym, quantity=qty, client_order_id=exit_cmd_id)
+            )
+            logger.warning("emergency_close_submitted symbol=%s attempt=%d", sym, attempt)
+            asyncio.create_task(
+                reconcile_position(position_id, executor, session=sess),
+                name=f"emergency-reconcile-{position_id[:8]}",
+            )
+            return
+        except Exception as exc:
+            logger.error("emergency_close_failed symbol=%s attempt=%d err=%s", sym, attempt, exc)
 
 
 async def _accumulate_fill_data(
