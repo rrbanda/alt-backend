@@ -180,3 +180,46 @@ def test_session_state_active_positions_typed():
     assert retrieved.stop_order_id == "stop-123"
     assert retrieved.actual_quantity == 14
     assert not retrieved.is_terminal()
+
+
+# ---------------------------------------------------------------------------
+# BreakoutCallback — closure-replacement dataclass for _on_breakout
+# ---------------------------------------------------------------------------
+
+def test_breakout_callback_starts_unfinalized():
+    """BreakoutCallback starts with finalized_at=None."""
+    from app.execution.intents import BreakoutCallback, ORBSessionState
+    from datetime import date
+    sess = ORBSessionState(session_id="test", session_date=date.today())
+    cb = BreakoutCallback(session=sess, executor=None,
+                          session_close=__import__('datetime').datetime.now(__import__('datetime').timezone.utc))
+    assert not cb.is_finalized()
+    assert cb.finalized_at is None
+
+
+def test_breakout_callback_set_finalized():
+    """set_finalized() makes is_finalized() True and finalized_at non-None."""
+    from app.execution.intents import BreakoutCallback, ORBSessionState
+    from datetime import date, datetime, timezone
+    sess = ORBSessionState(session_id="test", session_date=date.today())
+    cb = BreakoutCallback(session=sess, executor=None,
+                          session_close=datetime.now(timezone.utc))
+    dt = datetime.now(timezone.utc)
+    cb.set_finalized(dt)
+    assert cb.is_finalized()
+    assert cb.finalized_at == dt
+
+
+def test_breakout_callback_ref_cell_shared():
+    """finalized_at_ref is a shared mutable ref — two references see the same value."""
+    from app.execution.intents import BreakoutCallback, ORBSessionState
+    from datetime import date, datetime, timezone
+    sess = ORBSessionState(session_id="test", session_date=date.today())
+    ref: list = [None]
+    cb = BreakoutCallback(session=sess, executor=None,
+                          session_close=datetime.now(timezone.utc),
+                          finalized_at_ref=ref)
+    assert not cb.is_finalized()
+    # External mutation of the same list is visible inside the callback
+    ref[0] = datetime.now(timezone.utc)
+    assert cb.is_finalized()
