@@ -433,6 +433,75 @@ async def _update_active_position_quantity(
     )
 
 
+async def _replace_stop_at_breakeven(
+    position_id: str,
+    sym: str,
+    avg_entry: Decimal,
+    actual_qty: int,
+    stop_oid: str,
+    executor: Executor,
+    sess: ORBSessionState,
+) -> None:
+    """Submit a new stop at breakeven (avg_entry) then cancel the old one.
+
+    Submit-first ordering prevents the unprotected window that occurred when
+    cancel succeeded but resubmit failed — the old stop remains active if
+    the new submission raises, so the position is never left without protection.
+    """
+    be_cmd_id = hashlib.sha256(f"be:{position_id}:{actual_qty}".encode()).hexdigest()[:32]
+    try:
+        be_result = await executor.submit_stop(
+            StopIntent(
+                symbol=sym, quantity=actual_qty, stop_price=avg_entry, client_order_id=be_cmd_id
+            )
+        )
+        async with _sessions.begin() as db:
+            await db.execute(
+                text("""UPDATE orb_positions
+                        SET actual_stop_price=:stop, stop_order_id=:soid
+                        WHERE id=:pid"""),
+                dict(stop=str(avg_entry), soid=be_result.broker_order_id, pid=position_id),
+            )
+            await db.execute(
+                text("""INSERT INTO orb_commands
+                        (id, position_id, command_type, payload, submitted_at)
+                        VALUES (:id, :pid, 'STOP', :payload, now())
+                        ON CONFLICT (id) DO NOTHING"""),
+                dict(
+                    id=be_cmd_id,
+                    pid=position_id,
+                    payload=json.dumps(
+                        {
+                            "symbol": sym,
+                            "qty": actual_qty,
+                            "stop_price": str(avg_entry),
+                            "breakeven": True,
+                        }
+                    ),
+                ),
+            )
+        if position_id in sess.active_positions:
+            sess.active_positions[position_id].stop_order_id = be_result.broker_order_id
+        logger.info(
+            "breakeven_set symbol=%s stop=%.4f qty=%d broker_id=%s",
+            sym,
+            float(avg_entry),
+            actual_qty,
+            be_result.broker_order_id[:8] if be_result.broker_order_id else "?",
+        )
+        # Cancel old stop only after new one is confirmed placed
+        try:
+            await executor.cancel_order(stop_oid)
+            logger.info("breakeven_old_stop_cancelled symbol=%s broker_id=%s", sym, stop_oid[:8])
+        except Exception as cancel_exc:
+            logger.warning(
+                "breakeven_old_stop_cancel_failed symbol=%s err=%s — both stops may be live",
+                sym, cancel_exc,
+            )
+    except Exception as exc:
+        logger.error("breakeven_resubmit_failed symbol=%s err=%s — original stop unchanged", sym, exc)
+
+
 async def _check_and_move_breakeven(
     position_id: str,
     executor: Executor,
@@ -495,63 +564,15 @@ async def _check_and_move_breakeven(
             float(risk_per_share),
             float(one_r_target),
         )
-
-        # Submit new breakeven stop BEFORE cancelling the old one — avoids the
-        # unprotected window that caused 403 storms when cancel succeeded but
-        # resubmit failed (position exposed with no stop for the rest of session).
-        be_cmd_id = hashlib.sha256(f"be:{position_id}:{actual_qty}".encode()).hexdigest()[:32]
-        try:
-            be_result = await executor.submit_stop(
-                StopIntent(
-                    symbol=sym, quantity=actual_qty, stop_price=avg_entry, client_order_id=be_cmd_id
-                )
-            )
-            async with _sessions.begin() as db:
-                await db.execute(
-                    text("""UPDATE orb_positions
-                            SET actual_stop_price=:stop, stop_order_id=:soid
-                            WHERE id=:pid"""),
-                    dict(stop=str(avg_entry), soid=be_result.broker_order_id, pid=position_id),
-                )
-                await db.execute(
-                    text("""INSERT INTO orb_commands
-                            (id, position_id, command_type, payload, submitted_at)
-                            VALUES (:id, :pid, 'STOP', :payload, now())
-                            ON CONFLICT (id) DO NOTHING"""),
-                    dict(
-                        id=be_cmd_id,
-                        pid=position_id,
-                        payload=json.dumps(
-                            {
-                                "symbol": sym,
-                                "qty": actual_qty,
-                                "stop_price": str(avg_entry),
-                                "breakeven": True,
-                            }
-                        ),
-                    ),
-                )
-            if position_id in sess.active_positions:
-                sess.active_positions[position_id].stop_order_id = be_result.broker_order_id
-            logger.info(
-                "breakeven_set symbol=%s stop=%.4f qty=%d broker_id=%s",
-                sym,
-                float(avg_entry),
-                actual_qty,
-                be_result.broker_order_id[:8] if be_result.broker_order_id else "?",
-            )
-            # Cancel old stop only after new one is confirmed placed — avoids
-            # the unprotected window if cancel succeeded but resubmit failed.
-            try:
-                await executor.cancel_order(stop_oid)
-                logger.info("breakeven_old_stop_cancelled symbol=%s broker_id=%s", sym, stop_oid[:8])
-            except Exception as cancel_exc:
-                logger.warning(
-                    "breakeven_old_stop_cancel_failed symbol=%s err=%s — both stops may be live",
-                    sym, cancel_exc,
-                )
-        except Exception as exc:
-            logger.error("breakeven_resubmit_failed symbol=%s err=%s — original stop unchanged", sym, exc)
+        await _replace_stop_at_breakeven(
+            position_id=position_id,
+            sym=sym,
+            avg_entry=avg_entry,
+            actual_qty=actual_qty,
+            stop_oid=stop_oid,
+            executor=executor,
+            sess=sess,
+        )
 
     except Exception as exc:
         logger.debug("breakeven_check_error pos=%s err=%s", position_id[:8], exc)
