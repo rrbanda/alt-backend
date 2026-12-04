@@ -768,8 +768,9 @@ async def process_breakout_signal(
     # ── Live trading safety guards (only active in LIVE mode) ─────────────────
     # In paper mode, guards log but never block — real enforcement requires LIVE mode.
     if settings.TRADING_MODE.value == "LIVE":
-        from app.services.live_trading_guards import run_all_live_guards
         import pytz
+
+        from app.services.live_trading_guards import run_all_live_guards
         _now_et = __import__("datetime").datetime.now(pytz.timezone("America/New_York"))
         _live_rejection = run_all_live_guards(
             equity=account.equity,
@@ -803,43 +804,19 @@ async def process_breakout_signal(
 
     # entry_limit is validated non-None by _check_entry_preconditions above
     entry_limit: Decimal = candidate["entry_limit"]
-
-    # Fetch a current quote for observability. The order is a DAY LIMIT at entry_limit,
-    # so it only fills at entry_limit or better regardless of the current ask.
-    # We reject only if ask == 0 (bad quote data) — not if ask > entry_limit, because
-    # the limit order itself is the price cap and will fill on a retest or expire per TTL.
-    # Fetch current quote to detect retest entries and validate data quality.
-    # Returns False (rejected) or sets order variables and continues.
     _is_etf_floor = candidate.get("is_etf_floor", False)
+
+    # Fetch current quote — detect retest, validate data quality, classify order type.
+    # Returns (is_retest, order_type, ask) or None if quote is invalid (rejected).
+    _quote_result = await _fetch_and_classify_quote(
+        sym=sym, entry_limit=entry_limit, is_etf_floor=_is_etf_floor,
+        resolved_feed=sess.resolved_feed, executor=executor,
+    )
+    if _quote_result is None:
+        await _persist_signal_rejection(session_id, candidate, trigger_price, trigger_time, "INVALID_QUOTE")
+        return
+    _is_retest_entry, _order_type, ask = _quote_result
     _submitted_limit = entry_limit
-    _order_type = "market" if _is_etf_floor else "limit"
-    _is_retest_entry = False
-    try:
-        qt = await executor.get_latest_quote(sym, sess.resolved_feed)
-        ask = Decimal(str(qt.get("ap", 0) or 0))
-        if ask <= 0:
-            logger.info("signal_rejected symbol=%s reason=INVALID_QUOTE ask=%s", sym, ask)
-            await _persist_signal_rejection(
-                session_id, candidate, trigger_price, trigger_time, "INVALID_QUOTE"
-            )
-            return
-        _is_retest_entry = ask > entry_limit
-        if _is_retest_entry:
-            logger.info(
-                "quote_above_limit symbol=%s ask=%s limit=%s — retest entry, ttl=10min",
-                sym,
-                ask,
-                entry_limit,
-            )
-        qt_ts = qt.get("t", "")
-        if qt_ts:
-            age = (
-                datetime.now(UTC) - datetime.fromisoformat(qt_ts.replace("Z", "+00:00"))
-            ).total_seconds()
-            if age > 30:
-                logger.info("quote_stale symbol=%s age=%.1fs — proceeding", sym, age)
-    except Exception as exc:
-        logger.warning("quote_fetch_failed symbol=%s err=%s — proceeding (fail open)", sym, exc)
 
     # Use rearm attempt count so each retry gets a fresh DB slot.
     _attempt = sess.session_rearm_count.get(sym, 0)
