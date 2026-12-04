@@ -11,11 +11,11 @@ import app.orb_universe  # noqa: F401 — needed for patch targets
 
 def test_fetch_returns_empty_when_no_url():
     """When ALT_AGI_API_URL is not set, returns empty list (ADV fallback)."""
-    import app.orb_worker as worker
+    import app.orb_universe as universe_mod
 
     async def run():
-        with patch.object(worker.settings, "ALT_AGI_API_URL", ""):
-            return await worker._fetch_premarket_scan_symbols("2024-01-02")
+        with patch.object(universe_mod.settings, "ALT_AGI_API_URL", ""):
+            return await universe_mod._fetch_premarket_scan_symbols("2024-01-02")
 
     result = asyncio.run(run())
     assert result == []
@@ -23,17 +23,17 @@ def test_fetch_returns_empty_when_no_url():
 
 def test_fetch_returns_empty_on_http_error():
     """HTTP connection errors return empty list (fail open — ADV fallback)."""
-    import app.orb_worker as worker
+    import app.orb_universe as universe_mod
 
     async def run():
-        with patch.object(worker.settings, "ALT_AGI_API_URL", "http://alt-agi:8090"):
+        with patch.object(universe_mod.settings, "ALT_AGI_API_URL", "http://alt-agi:8090"):
             with patch("app.orb_universe.httpx.AsyncClient") as mock_cls:
                 mock_client = AsyncMock()
                 mock_client.__aenter__ = AsyncMock(return_value=mock_client)
                 mock_client.__aexit__ = AsyncMock(return_value=None)
                 mock_client.get = AsyncMock(side_effect=Exception("connection refused"))
                 mock_cls.return_value = mock_client
-                return await worker._fetch_premarket_scan_symbols("2024-01-02")
+                return await universe_mod._fetch_premarket_scan_symbols("2024-01-02")
 
     result = asyncio.run(run())
     assert result == []
@@ -41,10 +41,10 @@ def test_fetch_returns_empty_on_http_error():
 
 def test_fetch_returns_empty_when_non_200():
     """HTTP non-200 response returns empty list."""
-    import app.orb_worker as worker
+    import app.orb_universe as universe_mod
 
     async def run():
-        with patch.object(worker.settings, "ALT_AGI_API_URL", "http://alt-agi:8090"):
+        with patch.object(universe_mod.settings, "ALT_AGI_API_URL", "http://alt-agi:8090"):
             with patch("app.orb_universe.httpx.AsyncClient") as mock_cls:
                 mock_client = AsyncMock()
                 mock_client.__aenter__ = AsyncMock(return_value=mock_client)
@@ -53,7 +53,7 @@ def test_fetch_returns_empty_when_non_200():
                 mock_resp.status_code = 503
                 mock_client.get = AsyncMock(return_value=mock_resp)
                 mock_cls.return_value = mock_client
-                return await worker._fetch_premarket_scan_symbols("2024-01-02")
+                return await universe_mod._fetch_premarket_scan_symbols("2024-01-02")
 
     result = asyncio.run(run())
     assert result == []
@@ -61,10 +61,10 @@ def test_fetch_returns_empty_when_non_200():
 
 def test_fetch_returns_empty_when_unavailable():
     """When alt-agi responds available=False, returns empty list."""
-    import app.orb_worker as worker
+    import app.orb_universe as universe_mod
 
     async def run():
-        with patch.object(worker.settings, "ALT_AGI_API_URL", "http://alt-agi:8090"):
+        with patch.object(universe_mod.settings, "ALT_AGI_API_URL", "http://alt-agi:8090"):
             with patch("app.orb_universe.httpx.AsyncClient") as mock_cls:
                 mock_client = AsyncMock()
                 mock_client.__aenter__ = AsyncMock(return_value=mock_client)
@@ -74,7 +74,7 @@ def test_fetch_returns_empty_when_unavailable():
                 mock_resp.json.return_value = {"available": False, "candidates": []}
                 mock_client.get = AsyncMock(return_value=mock_resp)
                 mock_cls.return_value = mock_client
-                return await worker._fetch_premarket_scan_symbols("2024-01-02")
+                return await universe_mod._fetch_premarket_scan_symbols("2024-01-02")
 
     result = asyncio.run(run())
     assert result == []
@@ -82,7 +82,7 @@ def test_fetch_returns_empty_when_unavailable():
 
 def test_fetch_returns_candidates_when_available():
     """When alt-agi returns candidates with available=True, they pass through."""
-    import app.orb_worker as worker
+    import app.orb_universe as universe_mod
 
     expected = [
         {"symbol": "AAPL", "gap_pct": 3.5, "relative_volume": 4.2},
@@ -90,7 +90,7 @@ def test_fetch_returns_candidates_when_available():
     ]
 
     async def run():
-        with patch.object(worker.settings, "ALT_AGI_API_URL", "http://alt-agi:8090"):
+        with patch.object(universe_mod.settings, "ALT_AGI_API_URL", "http://alt-agi:8090"):
             with patch("app.orb_universe.httpx.AsyncClient") as mock_cls:
                 mock_client = AsyncMock()
                 mock_client.__aenter__ = AsyncMock(return_value=mock_client)
@@ -100,7 +100,7 @@ def test_fetch_returns_candidates_when_available():
                 mock_resp.json.return_value = {"available": True, "candidates": expected}
                 mock_client.get = AsyncMock(return_value=mock_resp)
                 mock_cls.return_value = mock_client
-                return await worker._fetch_premarket_scan_symbols("2024-01-02")
+                return await universe_mod._fetch_premarket_scan_symbols("2024-01-02")
 
     result = asyncio.run(run())
     assert result == expected
@@ -108,13 +108,13 @@ def test_fetch_returns_candidates_when_available():
 
 def test_fetch_returns_empty_when_scan_disabled():
     """When ALT_AGI_PREMARKET_SCAN_ENABLED=False, returns empty without HTTP call."""
-    import app.orb_worker as worker
+    import app.orb_universe as universe_mod
 
     async def run():
-        with patch.object(worker.settings, "ALT_AGI_API_URL", "http://alt-agi:8090"), \
-             patch.object(worker.settings, "ALT_AGI_PREMARKET_SCAN_ENABLED", False):
+        with patch.object(universe_mod.settings, "ALT_AGI_API_URL", "http://alt-agi:8090"), \
+             patch.object(universe_mod.settings, "ALT_AGI_PREMARKET_SCAN_ENABLED", False):
             with patch("app.orb_universe.httpx.AsyncClient") as mock_cls:
-                return await worker._fetch_premarket_scan_symbols("2024-01-02")
+                return await universe_mod._fetch_premarket_scan_symbols("2024-01-02")
 
     result = asyncio.run(run())
     assert result == []
@@ -166,7 +166,7 @@ def test_or_rest_batch_aggregation_bearish():
 
 def test_build_universe_from_scan_returns_empty_on_no_candidates():
     """Empty scan candidates → empty universe → caller falls back to ADV."""
-    import app.orb_worker as worker
+    import app.orb_scan as worker
 
     async def run():
         return await worker.build_universe_from_premarket_scan(

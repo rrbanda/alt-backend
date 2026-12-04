@@ -454,21 +454,21 @@ def test_breakeven_above_breakeven_no_move():
 # ---------------------------------------------------------------------------
 
 def test_filter_scan_removes_low_price():
-    from app.orb_worker import _filter_scan_candidates_by_tv_data
+    from app.orb_scan import _filter_scan_candidates_by_tv_data
     candidates = [{"symbol": "CHEAP", "close": "3.00", "atr": "0.50", "avg_volume_10d": "500000"}]
     result = _filter_scan_candidates_by_tv_data(candidates)
     assert len(result) == 0
 
 
 def test_filter_scan_removes_low_adv():
-    from app.orb_worker import _filter_scan_candidates_by_tv_data
+    from app.orb_scan import _filter_scan_candidates_by_tv_data
     candidates = [{"symbol": "ILLIQUID", "close": "50.00", "atr": "1.00", "avg_volume_10d": "100000"}]
     result = _filter_scan_candidates_by_tv_data(candidates)
     assert len(result) == 0
 
 
 def test_filter_scan_passes_quality_candidate():
-    from app.orb_worker import _filter_scan_candidates_by_tv_data
+    from app.orb_scan import _filter_scan_candidates_by_tv_data
     candidates = [{
         "symbol": "NVDA", "close": "800.00", "atr": "15.00",
         "avg_volume_10d": "5000000", "gap_pct": "2.5", "relative_volume": "3.0"
@@ -480,7 +480,7 @@ def test_filter_scan_passes_quality_candidate():
 
 
 def test_filter_scan_converts_gap_pct_to_fraction():
-    from app.orb_worker import _filter_scan_candidates_by_tv_data
+    from app.orb_scan import _filter_scan_candidates_by_tv_data
     candidates = [{
         "symbol": "SPY", "close": "400.00", "atr": "5.00",
         "avg_volume_10d": "50000000", "gap_pct": "3.0"
@@ -495,7 +495,7 @@ def test_filter_scan_converts_gap_pct_to_fraction():
 # ---------------------------------------------------------------------------
 
 def test_rank_places_gap_stocks_first():
-    from app.orb_worker import _rank_scan_universe_by_catalyst
+    from app.orb_scan import _rank_scan_universe_by_catalyst
     gap_stock = {"symbol": "GAP", "gap_pct": Decimal("0.05"), "adv20": Decimal("1000000"),
                  "atr14": Decimal("1"), "adv_shares": Decimal("100000"), "prior_close": Decimal("10"),
                  "tv_rvol": None}
@@ -511,7 +511,7 @@ def test_rank_places_gap_stocks_first():
 
 
 def test_rank_assigns_sequential_rank():
-    from app.orb_worker import _rank_scan_universe_by_catalyst
+    from app.orb_scan import _rank_scan_universe_by_catalyst
     stocks = [
         {"symbol": f"SYM{i}", "gap_pct": Decimal("0.001"), "adv20": Decimal(str(1000000-i*1000)),
          "atr14": Decimal("1"), "adv_shares": Decimal("100000"), "prior_close": Decimal("10"),

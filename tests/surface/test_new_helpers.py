@@ -453,7 +453,7 @@ async def test_verify_alpaca_all_attempts_fail():
 
 @pytest.mark.asyncio
 async def test_add_etf_floor_adds_missing_etfs():
-    from app.orb_worker import _add_etf_floor_to_universe
+    from app.orb_scan import _add_etf_floor_to_universe
 
     universe: list[dict] = [{"symbol": "AAPL", "atr14": Decimal("5")}]
     mock_executor = AsyncMock()
@@ -469,7 +469,7 @@ async def test_add_etf_floor_adds_missing_etfs():
 
 @pytest.mark.asyncio
 async def test_add_etf_floor_skips_already_present():
-    from app.orb_worker import _add_etf_floor_to_universe
+    from app.orb_scan import _add_etf_floor_to_universe
 
     universe: list[dict] = [
         {"symbol": "SPY", "is_etf_floor": True, "atr14": Decimal("7")},
@@ -489,7 +489,7 @@ async def test_add_etf_floor_skips_already_present():
 
 @pytest.mark.asyncio
 async def test_add_etf_floor_uses_real_atr_when_bars_available():
-    from app.orb_worker import _add_etf_floor_to_universe
+    from app.orb_scan import _add_etf_floor_to_universe
 
     universe: list[dict] = []
     # Provide enough fake bars for atr14 (needs >= 15)
