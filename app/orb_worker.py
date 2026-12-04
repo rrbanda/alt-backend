@@ -852,9 +852,7 @@ async def _confirm_and_enter(
             stock_prior = candidate.get("prior_close")
             if spy_ask > 0 and stock_prior and Decimal(str(stock_prior)) > 0:
                 stock_move = (latest_price - Decimal(str(stock_prior))) / Decimal(str(stock_prior))
-                _spy_prior = _sess().spy_prior_close or Decimal("0")
-                if _spy_prior <= 0:
-                    return  # no SPY baseline — skip RS check
+                _spy_prior = _spy_prior_close  # already verified > 0 by outer if
                 spy_move = (spy_ask - _spy_prior) / _spy_prior
                 if stock_move < spy_move - _RS_TOLERANCE:
                     logger.info(
@@ -2936,7 +2934,10 @@ async def _session_restore_branch(
                 _sess().session_stats["filled"] += 1
             if sr["state"] == "CLOSED" and sr.get("realized_pnl_usd") is not None:
                 pnl = Decimal(str(sr["realized_pnl_usd"]))
-                _sess().session_stats["gross_pnl"] = int(_sess().session_stats.get("gross_pnl", 0)) + int(pnl * 100)
+                # gross_pnl stored as hundredths of USD (int) to keep dict[str, int] type-clean.
+                # Divide by 100 when displaying to humans. E.g. 1234 → $12.34
+                _prev = _sess().session_stats.get("gross_pnl", 0)
+                _sess().session_stats["gross_pnl"] = int(_prev) + int(pnl * 100)
                 if pnl < 0:
                     _sess().session_stats["stopped"] += 1
                 elif pnl > 0:
@@ -3614,9 +3615,8 @@ async def _session_post_cleanup(session_date: date) -> None:
                         "sid": _sess().session_id,
                         "stats": json.dumps(
                             {
-                                k: str(v)
-                                if hasattr(v, "__class__") and v.__class__.__name__ == "Decimal"
-                                else v
+                                # gross_pnl is stored as int(cents), convert to float USD for display
+                                k: round(v / 100, 2) if k == "gross_pnl" else v
                                 for k, v in _sess().session_stats.items()
                             }
                         ),
