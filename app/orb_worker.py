@@ -1028,7 +1028,7 @@ async def _check_symbol_exclusion(sym: str, session_id: str, executor: Executor)
 
 
 async def _insert_entry_to_db(
-    db: "AsyncSession",  # type: ignore[name-defined]
+    db: "AsyncSession",
     session_id: str,
     position_id: str,
     sym: str,
@@ -1375,7 +1375,7 @@ async def process_breakout_signal(
             symbol=sym,
             intelligence_tier=_intel_tier_for_sym,
             consumption_result=_consumption,
-            baseline_quantity=_baseline_qty,
+            baseline_quantity=_actual_qty,  # intelligence never modifies qty; baseline == actual
             actual_quantity=_actual_qty,
             candidate_snapshot_id=_sess().cand_snap_id,
             candidate_content_digest=_sess().cand_digest,
@@ -1972,7 +1972,7 @@ async def reconcile_position(position_id: str, executor: Executor) -> None:
 
     (cum_buy_qty, cum_buy_cost, cum_sell_qty, cum_sell_proceeds,
      all_entries_terminal, has_active_stop, active_stop_broker_id) = (
-        await _accumulate_fill_data(cmd_rows, pos_row, executor)
+        await _accumulate_fill_data(list(cmd_rows), pos_row, executor)
     )
     remaining_shares = max(0, cum_buy_qty - cum_sell_qty)
     avg_entry = (cum_buy_cost / cum_buy_qty) if cum_buy_qty > 0 else Decimal("0")
