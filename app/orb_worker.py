@@ -30,6 +30,7 @@ import json
 import logging
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal, localcontext
+from typing import Any
 
 from sqlalchemy import text
 
@@ -94,10 +95,22 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 # Single session state container — replaces 18 separate module-level globals.
 # Set to a fresh ORBSessionState at run_session() start; None between sessions.
-# Phase 1.3 of typed refactor: functions access state via _session.attribute.
+# Phase 1.3 of typed refactor: functions access state via _sess().attribute.
 # Phase 1.4 (future): pass _session explicitly to functions for full testability.
 # ---------------------------------------------------------------------------
 _session: ORBSessionState | None = None
+
+
+def _sess() -> ORBSessionState:
+    """Return the current session state, asserting it is not None.
+
+    All functions that call _sess() run only inside run_session() where _session
+    is guaranteed to be a live ORBSessionState instance. The assertion is a
+    correctness guard — it converts the mypy union-attr errors into a runtime
+    check that is always satisfied in production.
+    """
+    assert _session is not None, "_sess() called outside of an active run_session()"
+    return _session
 
 
 # ---------------------------------------------------------------------------
@@ -303,7 +316,7 @@ async def _check_spy_regime(executor: Executor, session_date: date) -> None:
     The RVOL ≥ 1.5 filter and catalyst filters already handle directionless days.
 
     This function:
-      - Sets _session.spy_prior_close for the relative-strength-vs-SPY check
+      - Sets _sess().spy_prior_close for the relative-strength-vs-SPY check
       - Logs the SMA200 position for analytics and observability
       - Never blocks entries (always returns None)
     """
@@ -319,7 +332,7 @@ async def _check_spy_regime(executor: Executor, session_date: date) -> None:
             return
         closes = [float(b["c"]) for b in spy_bars]
         last_close = closes[-1]
-        _session.spy_prior_close = Decimal(str(last_close))
+        _sess().spy_prior_close = Decimal(str(last_close))
         if len(closes) >= 200:
             sma200 = sum(closes[-200:]) / 200
             context = "below_sma200" if last_close < sma200 else "above_sma200"
@@ -333,7 +346,7 @@ async def _check_spy_regime(executor: Executor, session_date: date) -> None:
         else:
             logger.info("spy_context: prior_close=%.2f (< 200 bars for SMA)", last_close)
     except Exception as exc:
-        logger.debug("spy_context fetch failed err=%s — _session.spy_prior_close not set", exc)
+        logger.debug("spy_context fetch failed err=%s — _sess().spy_prior_close not set", exc)
 
 
 # ---------------------------------------------------------------------------
@@ -561,7 +574,7 @@ async def finalize_candidates(
                 atr14=str(c["atr14"]),
                 entry_limit=str(c["entry_limit"]) if c["entry_limit"] else None,
                 stop_reference=str(c["stop_reference"]) if c["stop_reference"] else None,
-                source=_session.resolved_feed,  # F6: resolved feed
+                source=_sess().resolved_feed,  # F6: resolved feed
             ),
         )
     await db.execute(
@@ -584,7 +597,7 @@ async def _query_live_exposure(
     symbol: str,
 ) -> tuple[Decimal, Decimal, Decimal]:
     """Return (open_risk_usd, gross_used_usd, symbol_used_usd) from authoritative DB state.
-    F8: replaces process-local _session.active_positions scan that fails after restart.
+    F8: replaces process-local _sess().active_positions scan that fails after restart.
     """
     rows = (
         (
@@ -634,7 +647,7 @@ async def _persist_signal_rejection(
         candidate["symbol"],
         trigger_time,
         candidate["or_high"],
-        _session.resolved_feed,
+        _sess().resolved_feed,
     )
     try:
         async with _sessions.begin() as db:
@@ -721,7 +734,7 @@ async def _persist_attribution_safe(
                     "cand_digest": candidate_content_digest,
                     "intel_considered": [],
                     "intel_applied": [],
-                    "receipt_time": _session.intel_fetch_time if _session.intel_fetch_time else None,
+                    "receipt_time": _sess().intel_fetch_time if _sess().intel_fetch_time else None,
                     "policy_id": POLICY_ID,
                     "policy_version": POLICY_VERSION,
                     "baseline_qty": baseline_quantity,
@@ -764,9 +777,9 @@ async def _confirm_and_enter(
     """
     confirm_secs = int(alt_orb.RULE_MANIFEST["candle_confirm_seconds"][0])
     await asyncio.sleep(confirm_secs)
-    _session.pending_confirmations.pop(sym, None)
+    _sess().pending_confirmations.pop(sym, None)
 
-    if not _session.new_entries_open:
+    if not _sess().new_entries_open:
         logger.info("confirmation_expired symbol=%s reason=ENTRY_WINDOW_CLOSED", sym)
         return
 
@@ -776,7 +789,7 @@ async def _confirm_and_enter(
     or_high = candidate["or_high"]
     latest_price = Decimal("0")
     try:
-        qt = await executor.get_latest_quote(sym, _session.resolved_feed)
+        qt = await executor.get_latest_quote(sym, _sess().resolved_feed)
         latest_price = Decimal(str(qt.get("ap", 0) or 0))
     except Exception as exc:
         logger.warning(
@@ -802,14 +815,14 @@ async def _confirm_and_enter(
     # check would reject many legitimate catalyst stocks that are up 1.4% while SPY is +1.5%.
     # The 0.5% tolerance prevents this: only reject if the stock is clearly underperforming SPY.
     _RS_TOLERANCE = Decimal("0.005")  # 0.5% slack
-    if _session.spy_prior_close and _session.spy_prior_close > 0:
+    if _sess().spy_prior_close and _sess().spy_prior_close > 0:
         try:
-            spy_qt = await executor.get_latest_quote("SPY", _session.resolved_feed)
+            spy_qt = await executor.get_latest_quote("SPY", _sess().resolved_feed)
             spy_ask = Decimal(str(spy_qt.get("ap", 0) or 0))
             stock_prior = candidate.get("prior_close")
             if spy_ask > 0 and stock_prior and Decimal(str(stock_prior)) > 0:
                 stock_move = (latest_price - Decimal(str(stock_prior))) / Decimal(str(stock_prior))
-                spy_move = (spy_ask - _session.spy_prior_close) / _session.spy_prior_close
+                spy_move = (spy_ask - _sess().spy_prior_close) / _sess().spy_prior_close
                 if stock_move < spy_move - _RS_TOLERANCE:
                     logger.info(
                         "confirmation_rejected symbol=%s reason=RELATIVE_WEAKNESS "
@@ -972,7 +985,7 @@ async def process_breakout_signal(
 
     sym = candidate["symbol"]
 
-    if sym in _session.session_entries:
+    if sym in _sess().session_entries:
         return
 
     # Exclude symbols already held by unrelated (non-ORB) positions in the account.
@@ -1030,11 +1043,11 @@ async def process_breakout_signal(
     # VWAP gate removed — see _check_entry_preconditions docstring for math proof.
 
     # ── Daily session loss limit (pure, no I/O) ───────────────────────────────
-    loss_rejection = _check_daily_loss_limit(_session.realized_pnl)
+    loss_rejection = _check_daily_loss_limit(_sess().realized_pnl)
     if loss_rejection:
         logger.info(
             "signal_rejected symbol=%s reason=%s pnl=%s",
-            sym, loss_rejection, _session.realized_pnl,
+            sym, loss_rejection, _sess().realized_pnl,
         )
         await _persist_signal_rejection(
             session_id, candidate, trigger_price, trigger_time, loss_rejection
@@ -1056,7 +1069,7 @@ async def process_breakout_signal(
     _submitted_limit = entry_limit  # default: OR_high + buffer; may be adjusted below
     _order_type = "market" if _is_etf_floor else "limit"
     try:
-        qt = await executor.get_latest_quote(sym, _session.resolved_feed)
+        qt = await executor.get_latest_quote(sym, _sess().resolved_feed)
         ask = Decimal(str(qt.get("ap", 0) or 0))
         if ask <= 0:
             reason = "INVALID_QUOTE"
@@ -1087,7 +1100,7 @@ async def process_breakout_signal(
 
     # Use rearm attempt count so each retry gets a fresh DB slot.
     # First entry: attempt=0 (default). Re-arm: attempt=1, etc.
-    _attempt = _session.session_rearm_count.get(sym, 0)
+    _attempt = _sess().session_rearm_count.get(sym, 0)
     position_id = _position_id(session_id, sym, _attempt)
     stop_ref = candidate["stop_reference"]
 
@@ -1150,8 +1163,8 @@ async def process_breakout_signal(
         # Intelligence gating already happened in _on_breakout before this function
         # was called. If we are here, the symbol passed the gate (approved or unranked).
         # Record the tier for attribution — no quantity modification.
-        _intel_tier_for_sym = _session.intel_tier.get(sym, "unranked")
-        if _session.intel_consumer and _session.intel_consumer.enabled:
+        _intel_tier_for_sym = _sess().intel_tier.get(sym, "unranked")
+        if _sess().intel_consumer and getattr(_sess().intel_consumer, "enabled", False):
             logger.info(
                 "intel_tier sym=%s tier=%s mode=%s — baseline_qty=%d (unchanged)",
                 sym,
@@ -1170,7 +1183,7 @@ async def process_breakout_signal(
             sym,
             trigger_time,
             candidate["or_high"],
-            _session.resolved_feed,
+            _sess().resolved_feed,
         )
         await db.execute(
             text("""
@@ -1277,7 +1290,7 @@ async def process_breakout_signal(
     # Uses a separate DB session — failure cannot affect already-committed trading records.
     # Records which intelligence tier this symbol was in at freeze time.
     _mode = getattr(settings, "ALT_AGI_CONSUMER_MODE", "disabled")
-    if _session.intel_consumer and _session.intel_consumer.enabled:
+    if _sess().intel_consumer and getattr(_sess().intel_consumer, "enabled", False):
         _consumption = f"GATE_{_intel_tier_for_sym.upper()}"  # e.g. GATE_APPROVED, GATE_UNRANKED
     else:
         _consumption = "DISABLED"
@@ -1292,15 +1305,15 @@ async def process_breakout_signal(
             consumption_result=_consumption,
             baseline_quantity=_baseline_qty,
             actual_quantity=_actual_qty,
-            candidate_snapshot_id=_session.cand_snap_id,
-            candidate_content_digest=_session.cand_digest,
+            candidate_snapshot_id=_sess().cand_snap_id,
+            candidate_content_digest=_sess().cand_digest,
         ),
         name=f"orb-attribution-{sig_id[:8]}",
     )
 
     # Mark symbol in-flight locally BEFORE broker POST
-    _session.session_entries.add(sym)
-    _session.active_positions[position_id] = ORBPosition(
+    _sess().session_entries.add(sym)
+    _sess().active_positions[position_id] = ORBPosition(
         position_id=position_id,
         symbol=sym,
         state=ORBPositionState.SUBMITTED,
@@ -1389,8 +1402,8 @@ async def process_breakout_signal(
                              WHERE id=:pid AND state='SUBMITTED'"""),
                     {"soid": stop_broker_id, "stop": str(stop_ref), "pid": position_id},
                 )
-                _session.active_positions[position_id].transition(ORBPositionState.PROTECTED)
-                _session.active_positions[position_id].stop_order_id = stop_broker_id
+                _sess().active_positions[position_id].transition(ORBPositionState.PROTECTED)
+                _sess().active_positions[position_id].stop_order_id = stop_broker_id
                 orb_positions_open.inc()
                 logger.info(
                     "bracket_legs_recorded symbol=%s stop=%s target=%s",
@@ -1399,9 +1412,9 @@ async def process_breakout_signal(
                     target_broker_id[:8],
                 )
 
-        _session.active_positions[position_id].broker_order_id = broker_order_id
+        _sess().active_positions[position_id].broker_order_id = broker_order_id
         if not is_bracket_order:
-            _session.active_positions[position_id].transition(ORBPositionState.SUBMITTED)
+            _sess().active_positions[position_id].transition(ORBPositionState.SUBMITTED)
         logger.info(
             "order_submitted symbol=%s qty=%d limit=%s broker_id=%s%s",
             sym,
@@ -1429,11 +1442,11 @@ async def process_breakout_signal(
 
     except Exception as exc:
         logger.error("order_submit_failed symbol=%s err=%s", sym, exc)
-        # Keep sym in _session.session_entries — the order may have been accepted by the broker
+        # Keep sym in _sess().session_entries — the order may have been accepted by the broker
         # even if the HTTP acknowledgment was lost. reconcile_position() will recover it
         # via the deterministic client_order_id. Removing the guard would allow a
         # duplicate submission if a new breakout fires before reconciliation completes.
-        # _session.session_entries intentionally NOT discarded here.
+        # _sess().session_entries intentionally NOT discarded here.
         async with _sessions.begin() as db:
             await db.execute(
                 text("UPDATE orb_positions SET state='RECOVERING' WHERE id=:pid"),
@@ -1465,8 +1478,8 @@ async def _cancel_if_unfilled(
     if ttl is None:
         ttl = int(alt_orb.RULE_MANIFEST["entry_ttl_seconds"][0])
     await asyncio.sleep(ttl)
-    pos = _session.active_positions.get(position_id, {})
-    if pos.state != ORBPositionState.SUBMITTED:
+    pos = _sess().active_positions.get(position_id)
+    if pos is None or pos.state != ORBPositionState.SUBMITTED:
         return
 
     # Request cancellation
@@ -1530,20 +1543,20 @@ async def _cancel_if_unfilled(
                                     WHERE position_id=:pid"""),
                             {"pid": position_id},
                         )
-                    if position_id in _session.active_positions:
-                        _session.active_positions[position_id].transition(ORBPositionState.CANCELED)
+                    if position_id in _sess().active_positions:
+                        _sess().active_positions[position_id].transition(ORBPositionState.CANCELED)
                     logger.info(
                         "entry_canceled_confirmed symbol=%s broker_id=%s", sym, broker_order_id[:8]
                     )
                     # Re-arm: allow one retry if this was the first zero-fill cancel.
                     # A retest breakout is often stronger than the initial attempt.
-                    _session.session_rearm_count[sym] = _session.session_rearm_count.get(sym, 0) + 1
-                    if _session.session_rearm_count.get(sym, 0) < 2:
-                        _session.session_entries.discard(sym)
+                    _sess().session_rearm_count[sym] = _sess().session_rearm_count.get(sym, 0) + 1
+                    if _sess().session_rearm_count.get(sym, 0) < 2:
+                        _sess().session_entries.discard(sym)
                         logger.info(
                             "rearm_allowed symbol=%s attempt=%d — re-armed for retest entry",
                             sym,
-                            _session.session_rearm_count[sym],
+                            _sess().session_rearm_count[sym],
                         )
                     else:
                         logger.info("rearm_blacklisted symbol=%s — max 2 attempts reached", sym)
@@ -1581,7 +1594,7 @@ async def _process_position_close(
 
     Updates DB to CLOSED, releases reservations, updates in-memory state,
     and fires cancel tasks for any residual stop/target orders.
-    Does NOT touch _session.realized_pnl — caller accumulates that.
+    Does NOT touch _sess().realized_pnl — caller accumulates that.
     """
     async with _sessions.begin() as db:
         await db.execute(
@@ -1962,27 +1975,27 @@ async def reconcile_position(position_id: str, executor: Executor) -> None:
         )
         await _process_position_close(
             position_id, sym, cum_buy_qty, avg_entry, pnl_gross,
-            pos_row, _session.active_positions, executor,
+            pos_row, _sess().active_positions, executor,
         )
         # Accumulate session P&L here (not inside sub-function — _session access stays in reconcile)
-        _session.realized_pnl += pnl_gross
-        orb_session_pnl.set(float(_session.realized_pnl))
+        _sess().realized_pnl += pnl_gross
+        orb_session_pnl.set(float(_sess().realized_pnl))
         logger.info(
             "session_pnl_update symbol=%s trade_pnl=%s cumulative=%s",
-            sym, pnl_gross, _session.realized_pnl,
+            sym, pnl_gross, _sess().realized_pnl,
         )
         return
 
     if remaining_shares > 0 and all_entries_terminal and not has_active_stop:
         await _place_or_restore_stop(
             position_id, sym, remaining_shares, cum_buy_qty, avg_entry,
-            pos_row, _session.active_positions, executor,
+            pos_row, _sess().active_positions, executor,
         )
 
     elif remaining_shares > 0 and has_active_stop:
         await _update_active_position_quantity(
             position_id, sym, cum_buy_qty, avg_entry,
-            _session.active_positions, active_stop_broker_id,
+            _sess().active_positions, active_stop_broker_id,
             remaining_shares, pos_row, executor,
         )
 
@@ -2006,7 +2019,7 @@ async def handle_fill(fill_event: dict, executor: Executor) -> None:
 
     # Identify position by entry order id OR stop order id
     position_id: str | None = None
-    for pid, pos in _session.active_positions.items():
+    for pid, pos in _sess().active_positions.items():
         if (
             pos.broker_order_id == broker_order_id
             or pos.stop_order_id == broker_order_id
@@ -2031,8 +2044,8 @@ async def handle_fill(fill_event: dict, executor: Executor) -> None:
             "fill_unknown broker_id=%s — reconciling all active",
             broker_order_id[:8] if broker_order_id else "?",
         )
-        for pid in list(_session.active_positions.keys()):
-            if not _session.active_positions[pid].is_terminal():
+        for pid in list(_sess().active_positions.keys()):
+            if not _sess().active_positions[pid].is_terminal():
                 asyncio.create_task(reconcile_position(pid, executor), name=f"reconcile-{pid[:8]}")
         return
 
@@ -2052,7 +2065,7 @@ async def _handle_order_terminal(
     """
     # Find the position this order belongs to
     position_id = None
-    for pid, pos in list(_session.active_positions.items()):
+    for pid, pos in list(_sess().active_positions.items()):
         if (
             pos.broker_order_id == broker_order_id
             or pos.stop_order_id == broker_order_id
@@ -2176,7 +2189,7 @@ async def _poll_orders_fallback(executor: Executor) -> None:
             orders = await executor.get_all_orders(status="all", limit=100)
             order_map = {o.get("id", ""): o for o in orders}
 
-            for pid, pos in list(_session.active_positions.items()):
+            for pid, pos in list(_sess().active_positions.items()):
                 pos_state = pos.state
 
                 # --- Entry fill check (SUBMITTED positions) ---
@@ -2228,6 +2241,26 @@ async def _poll_orders_fallback(executor: Executor) -> None:
         await asyncio.sleep(5)
 
 
+def _should_move_to_breakeven(
+    avg_entry: Decimal,
+    actual_stop: Decimal,
+    bid: Decimal,
+) -> tuple[bool, Decimal, Decimal]:
+    """Return (should_move, risk_per_share, one_r_target) for breakeven stop logic.
+
+    Pure function — no I/O, fully testable.
+    Returns should_move=True when bid >= avg_entry + risk_per_share (1R profit).
+    Returns False immediately if already at or above breakeven.
+    """
+    if avg_entry <= 0 or actual_stop <= 0:
+        return False, Decimal("0"), Decimal("0")
+    if actual_stop >= avg_entry:
+        return False, Decimal("0"), Decimal("0")  # already at breakeven
+    risk_per_share = avg_entry - actual_stop
+    one_r_target = avg_entry + risk_per_share
+    return bid >= one_r_target, risk_per_share, one_r_target
+
+
 async def _check_and_move_breakeven(position_id: str, executor: Executor) -> None:
     """Move the protective stop to breakeven (avg_entry) when unrealized profit >= 1R.
 
@@ -2258,17 +2291,12 @@ async def _check_and_move_breakeven(position_id: str, executor: Executor) -> Non
         stop_oid = pos["stop_order_id"]
         sym = pos["symbol"]
 
-        if avg_entry <= 0 or actual_stop <= 0 or not stop_oid or actual_qty <= 0:
+        if not stop_oid or actual_qty <= 0:
             return
-        if actual_stop >= avg_entry:
-            return  # already at breakeven or better
-
-        risk_per_share = avg_entry - actual_stop
-        one_r_target = avg_entry + risk_per_share
 
         # Fetch current bid (conservative estimate of unrealized P&L)
         try:
-            qt = await executor.get_latest_quote(sym, _session.resolved_feed)
+            qt = await executor.get_latest_quote(sym, _sess().resolved_feed)
             bid = Decimal(str(qt.get("bp", 0) or 0))
         except Exception as exc:
             logger.debug(
@@ -2276,8 +2304,11 @@ async def _check_and_move_breakeven(position_id: str, executor: Executor) -> Non
             )
             return
 
-        if bid < one_r_target:
-            return  # not yet at 1R profit — stop stays
+        should_move, risk_per_share, one_r_target = _should_move_to_breakeven(
+            avg_entry, actual_stop, bid
+        )
+        if not should_move:
+            return  # not yet at 1R profit or already at breakeven
 
         logger.info(
             "breakeven_trigger symbol=%s bid=%.4f entry=%.4f risk=%.4f 1R_target=%.4f — moving stop",
@@ -2343,8 +2374,8 @@ async def _check_and_move_breakeven(position_id: str, executor: Executor) -> Non
                         ),
                     ),
                 )
-            if position_id in _session.active_positions:
-                _session.active_positions[position_id].stop_order_id = be_result.broker_order_id
+            if position_id in _sess().active_positions:
+                _sess().active_positions[position_id].stop_order_id = be_result.broker_order_id
             logger.info(
                 "breakeven_set symbol=%s stop=%.4f qty=%d broker_id=%s",
                 sym,
@@ -2376,17 +2407,17 @@ async def _periodic_reconciliation(executor: Executor) -> None:
             await asyncio.sleep(30)
             active_pids = [
                 pid
-                for pid, pos in list(_session.active_positions.items())
+                for pid, pos in list(_sess().active_positions.items())
                 if not pos.is_terminal()
             ]
             # Write heartbeat every cycle (every 30s) while session is active
             _heartbeat_cycle += 1
-            if _session and _session.session_id and _heartbeat_cycle % 2 == 0:  # every 60s
+            if _session and _sess().session_id and _heartbeat_cycle % 2 == 0:  # every 60s
                 try:
                     async with _sessions.begin() as db:
                         await db.execute(
                             text("UPDATE orb_sessions SET last_active_at=now() WHERE id=:sid"),
-                            {"sid": _session.session_id},
+                            {"sid": _sess().session_id},
                         )
                 except Exception as exc:
                     logger.debug("heartbeat_write_failed err=%s", exc)
@@ -2399,7 +2430,7 @@ async def _periodic_reconciliation(executor: Executor) -> None:
                     logger.debug("periodic_reconcile_error pid=%s err=%s", pid[:8], exc)
                     orb_reconcile_errors.inc()
                 # Breakeven check: move stop to entry price after 1R profit
-                if _session.active_positions[pid].state == ORBPositionState.PROTECTED:
+                if _sess().active_positions[pid].state == ORBPositionState.PROTECTED:
                     try:
                         await _check_and_move_breakeven(pid, executor)
                     except asyncio.CancelledError:
@@ -2408,11 +2439,11 @@ async def _periodic_reconciliation(executor: Executor) -> None:
                         logger.debug("breakeven_check_failed pid=%s err=%s", pid[:8], exc)
 
                 # RECOVERING watchdog: alert if position stuck in RECOVERING > 2 minutes
-                pos = _session.active_positions.get(pid)
+                pos = _sess().active_positions.get(pid)
                 if pos and pos.state == ORBPositionState.RECOVERING:
                     recovering_since = pos.recovering_since
                     if recovering_since is None:
-                        _session.active_positions[pid].recovering_since = datetime.now(UTC)
+                        _sess().active_positions[pid].recovering_since = datetime.now(UTC)
                     elif (datetime.now(UTC) - recovering_since).total_seconds() > 120:
                         logger.error(
                             "recovering_watchdog_alert pid=%s symbol=%s — RECOVERING for >2min,"
@@ -2491,8 +2522,8 @@ async def _eod_exit_one_position(
         return
 
     # Mark EOD ownership FIRST to block reconcile_position from re-placing the stop
-    if position_id in _session.active_positions:
-        _session.active_positions[position_id].eod_exit_attempted = True
+    if position_id in _sess().active_positions:
+        _sess().active_positions[position_id].eod_exit_attempted = True
 
     # Step 1: cancel TARGET first
     try:
@@ -2575,8 +2606,8 @@ async def _eod_exit_one_position(
                 {"pid": position_id},
             )
         await executor.submit_exit(ExitIntent(symbol=sym, quantity=qty, client_order_id=exit_id))
-        if position_id in _session.active_positions:
-            _session.active_positions[position_id].transition(ORBPositionState.EXITING)
+        if position_id in _sess().active_positions:
+            _sess().active_positions[position_id].transition(ORBPositionState.EXITING)
         logger.info("eod_exit_submitted symbol=%s qty=%d", sym, qty)
     except Exception as exc:
         logger.error("eod_exit_failed symbol=%s err=%s", sym, exc)
@@ -2586,7 +2617,7 @@ async def eod_liquidation(session_id: str, executor: Executor) -> None:
     """Cancel outstanding entries; market-close all strategy-owned positions.
 
     Always queries the DB for position state — never relies on process-local
-    _session.active_positions which may be stale or incomplete after restart.
+    _sess().active_positions which may be stale or incomplete after restart.
     Uses actual_quantity from DB for sell orders; never uses planned_quantity
     as a substitute for unknown actual ownership.
     Does not sell unrelated account holdings.
@@ -2726,7 +2757,7 @@ async def _fetch_intel_tiers_at_freeze(candidates: list[dict], cand_snap_id: str
     Timing: called immediately after orb_sessions.frozen_at is committed (~09:35:30 ET).
     """
 
-    if not _session.intel_consumer or not _session.intel_consumer.enabled:
+    if not _sess().intel_consumer or not getattr(_sess().intel_consumer, "enabled", False):
         return {}
 
     if not cand_snap_id:
@@ -2734,14 +2765,14 @@ async def _fetch_intel_tiers_at_freeze(candidates: list[dict], cand_snap_id: str
         return {}
 
     try:
-        ranking = await _session.intel_consumer.fetch_candidate_ranking(
+        ranking = await getattr(_sess().intel_consumer, "fetch_candidate_ranking", None)(
             candidate_snapshot_id=cand_snap_id,
             strategy_id=alt_orb.ID,
         )
         threshold = float(getattr(settings, "ALT_AGI_GATE_THRESHOLD", 0.5) or 0.5)
-        tiers = _session.intel_consumer.get_candidate_tiers(candidates, ranking, threshold=threshold)
-        _session.intel_tier = tiers
-        _session.intel_fetch_time = datetime.now(UTC)
+        tiers = getattr(_sess().intel_consumer, "get_candidate_tiers", None)(candidates, ranking, threshold=threshold)
+        _sess().intel_tier = tiers
+        _sess().intel_fetch_time = datetime.now(UTC)
 
         approved = sum(1 for t in tiers.values() if t == "approved")
         doubtful = sum(1 for t in tiers.values() if t == "doubtful")
@@ -2758,7 +2789,7 @@ async def _fetch_intel_tiers_at_freeze(candidates: list[dict], cand_snap_id: str
         return tiers
     except Exception as exc:
         logger.warning("intel_tier_fetch_failed err=%s — all candidates proceed (fail-open)", exc)
-        _session.intel_tier = {}
+        _sess().intel_tier = {}
         return {}
 
 
@@ -2774,7 +2805,7 @@ async def _session_restore_branch(
     logger.info(
         "session_restored session_id=%s — skipping OR collection", existing_sid[:16]
     )
-    _session.session_id = existing_sid
+    _sess().session_id = existing_sid
     # Restore candidates from DB
     async with _sessions() as db:
         rows = (
@@ -2819,7 +2850,7 @@ async def _session_restore_branch(
             # Restore is_etf_floor from universe source so market orders
             # still fire correctly after a session restart.
             cand["is_etf_floor"] = r.get("universe_source") == "etf_floor"
-            _session.candidates.append(cand)
+            _sess().candidates.append(cand)
         # Restore session entries
         pos_rows = (
             (
@@ -2837,9 +2868,9 @@ async def _session_restore_branch(
         )
         for p in pos_rows:
             if p["state"] not in ("CANDIDATE",):
-                _session.session_entries.add(p["symbol"])
+                _sess().session_entries.add(p["symbol"])
             if p["state"] not in ("CLOSED", "CANCELED", "REJECTED"):
-                _session.active_positions[p["id"]] = ORBPosition(
+                _sess().active_positions[p["id"]] = ORBPosition(
                     position_id=p["id"],
                     symbol=p["symbol"],
                     state=ORBPositionState(p["state"]),
@@ -2861,26 +2892,26 @@ async def _session_restore_branch(
             .all()
         )
         for sr in stat_rows:
-            _session.session_stats["attempted"] += 1
+            _sess().session_stats["attempted"] += 1
             if sr["state"] in ("PROTECTED", "EXITING", "CLOSED"):
-                _session.session_stats["filled"] += 1
+                _sess().session_stats["filled"] += 1
             if sr["state"] == "CLOSED" and sr.get("realized_pnl_usd") is not None:
                 pnl = Decimal(str(sr["realized_pnl_usd"]))
-                _session.session_stats["gross_pnl"] += pnl
+                _sess().session_stats["gross_pnl"] += pnl
                 if pnl < 0:
-                    _session.session_stats["stopped"] += 1
+                    _sess().session_stats["stopped"] += 1
                 elif pnl > 0:
-                    _session.session_stats["target_hit"] += 1
+                    _sess().session_stats["target_hit"] += 1
 
     logger.info(
         "session_restored candidates=%d active_positions=%d session_entries=%d",
-        len(_session.candidates),
-        len(_session.active_positions),
-        len(_session.session_entries),
+        len(_sess().candidates),
+        len(_sess().active_positions),
+        len(_sess().session_entries),
     )
     # Recompute vwap_or for each restored candidate (not stored in orb_opening_ranges).
     # vwap_or is used for analytics/logging only — no entry gate depends on it.
-    for _c in _session.candidates:
+    for _c in _sess().candidates:
         if all(_c.get(_k) for _k in ("or_high", "or_low", "or_close")):
             try:
                 _c["vwap_or"] = alt_orb.compute_vwap_or(
@@ -2890,35 +2921,35 @@ async def _session_restore_branch(
                 logger.debug("vwap_or_calc_failed symbol=%s err=%s", _c.get("symbol"), exc)
 
     # Recompute snap_id from the restored session's committed frozen_at
-    if _session.candidates and existing_sid:
+    if _sess().candidates and existing_sid:
         async with _sessions() as _snap_db:
             _frozen_at_committed = await _snap_db.scalar(
                 text("SELECT frozen_at FROM orb_sessions WHERE id=:sid"),
                 {"sid": existing_sid},
             )
         if _frozen_at_committed:
-            _session.cand_snap_id = candidate_snap_id(
+            _sess().cand_snap_id = candidate_snap_id(
                 existing_sid, _frozen_at_committed, alt_orb.config()["digest"]
             )
-            _session.cand_digest = candidate_content_digest(
-                _session.candidates, existing_sid, alt_orb.config()["digest"]
+            _sess().cand_digest = candidate_content_digest(
+                _sess().candidates, existing_sid, alt_orb.config()["digest"]
             )
             # Re-fetch intelligence tiers using the restored snapshot
-            await _fetch_intel_tiers_at_freeze(_session.candidates, _session.cand_snap_id)
+            await _fetch_intel_tiers_at_freeze(_sess().candidates, _sess().cand_snap_id)
 
     # F6-restart: define _on_breakout at session scope (available in both branches)
     finalized_at = datetime.now(UTC)
 
     async def _on_breakout(event) -> None:  # type: ignore[misc]
-        if not _session.new_entries_open or finalized_at is None:
+        if not _sess().new_entries_open or finalized_at is None:
             return
         # No time-of-day blackout applied. Zarattini et al. (2024) finds no
         # statistically significant dead zone in the 09:35–15:30 entry window.
-        cand = next((c for c in _session.candidates if c["symbol"] == event.symbol), None)
+        cand = next((c for c in _sess().candidates if c["symbol"] == event.symbol), None)
         if not cand:
             return
-        if _session.intel_consumer and _session.intel_consumer.gate_active:
-            tier = _session.intel_tier.get(event.symbol, "unranked")
+        if _sess().intel_consumer and getattr(_sess().intel_consumer, "gate_active", False):
+            tier = _sess().intel_tier.get(event.symbol, "unranked")
             if tier == "doubtful":
                 logger.info(
                     "intel_gate_blocked sym=%s tier=doubtful — skipping (restart)",
@@ -2927,11 +2958,11 @@ async def _session_restore_branch(
                 return
         # Candle-close confirmation: buffer 60s before submitting entry
         sym = cand["symbol"]
-        if sym not in _session.pending_confirmations and sym not in _session.session_entries:
-            _session.pending_confirmations[sym] = asyncio.create_task(
+        if sym not in _sess().pending_confirmations and sym not in _sess().session_entries:
+            _sess().pending_confirmations[sym] = asyncio.create_task(
                 _confirm_and_enter(
                     sym=sym,
-                    session_id=_session.session_id,
+                    session_id=_sess().session_id,
                     candidate=cand,
                     trigger_price=event.trigger_price,
                     trigger_time=event.trigger_time,
@@ -2946,7 +2977,7 @@ async def _session_restore_branch(
     # Recreate IEX stream from persisted candidate list
     stream = None
     stream_task = None
-    restored_symbols = [c["symbol"] for c in _session.candidates if c.get("symbol")][:30]
+    restored_symbols = [c["symbol"] for c in _sess().candidates if c.get("symbol")][:30]
     if restored_symbols:
         try:
             from app.brokers.orb_stream import ORBStream
@@ -2959,7 +2990,7 @@ async def _session_restore_branch(
                 on_breakout=_on_breakout,
             )
             # Seed finalized OR data so crossing detector is armed
-            for c in _session.candidates:
+            for c in _sess().candidates:
                 if c.get("or_high"):
                     snap = _OR(
                         symbol=c["symbol"],
@@ -3000,14 +3031,14 @@ async def _build_fresh_universe(
             "universe_strategy: using premarket scan (%d candidates)", len(scan_candidates)
         )
         universe = await build_universe_from_premarket_scan(
-            scan_candidates, session_date, executor, feed=_session.resolved_feed
+            scan_candidates, session_date, executor, feed=_sess().resolved_feed
         )
         if not universe:
             logger.warning("premarket_scan_universe_empty — falling back to ADV")
-            universe = await build_universe(session_date, executor, feed=_session.resolved_feed)
+            universe = await build_universe(session_date, executor, feed=_sess().resolved_feed)
     else:
         logger.info("universe_strategy: no premarket scan available — using ADV top-30")
-        universe = await build_universe(session_date, executor, feed=_session.resolved_feed)
+        universe = await build_universe(session_date, executor, feed=_sess().resolved_feed)
 
     # ETF floor: SPY and QQQ are added as permanent candidates every session.
     # These ETFs have valid ORB setups on 100% of trading days (19-year backtest
@@ -3031,7 +3062,7 @@ async def _build_fresh_universe(
                 start_dt,
                 end_dt,
                 timeframe="1Day",
-                feed=_session.resolved_feed,
+                feed=_sess().resolved_feed,
                 limit=100,
             )
         except Exception as exc:
@@ -3088,7 +3119,7 @@ async def _build_fresh_universe(
         return
 
     symbols = [u["symbol"] for u in universe]
-    baseline = await fetch_or_baseline(symbols, session_date, executor, feed=_session.resolved_feed)
+    baseline = await fetch_or_baseline(symbols, session_date, executor, feed=_sess().resolved_feed)
     # symbols_with_baseline: used for WebSocket stream tracking and stream finalization.
     # TV RVOL candidates without IEX baseline are still included in OR collection
     # via the REST batch fetch (which covers the full universe, not just baseline symbols).
@@ -3106,14 +3137,14 @@ async def _build_fresh_universe(
 
     # Persist session to DB
     async with _sessions.begin() as db:
-        _session.session_id = await persist_session(db, session_date, universe, _session.resolved_feed)
+        _sess().session_id = await persist_session(db, session_date, universe, _sess().resolved_feed)
 
     # Persist pre-market scan candidates (Gap 1 — dashboard data).
     # Stored immediately after session creation so the UI can show the
     # full 8 AM starting universe before any ATR/ADV/RVOL filtering.
-    if scan_candidates and _session.session_id:
+    if scan_candidates and _sess().session_id:
         try:
-            scan_id = hashlib.sha256(f"premarket-scan:{_session.session_id}".encode()).hexdigest()[
+            scan_id = hashlib.sha256(f"premarket-scan:{_sess().session_id}".encode()).hexdigest()[
                 :32
             ]
             async with _sessions.begin() as db:
@@ -3126,14 +3157,14 @@ async def _build_fresh_universe(
                     """),
                     {
                         "id": scan_id,
-                        "sid": _session.session_id,
+                        "sid": _sess().session_id,
                         "total": len(scan_candidates),
                         "cands": json.dumps(scan_candidates),
                     },
                 )
             logger.info(
                 "premarket_scan_persisted session_id=%s total=%d",
-                _session.session_id[:16],
+                _sess().session_id[:16],
                 len(scan_candidates),
             )
         except Exception as exc:
@@ -3168,17 +3199,17 @@ async def _session_or_collection_branch(
     finalized_at: datetime | None = None
 
     async def _on_breakout(event) -> None:
-        if not _session.new_entries_open or finalized_at is None:
+        if not _sess().new_entries_open or finalized_at is None:
             return
         # No time-of-day blackout applied. Zarattini et al. (2024) finds no
         # statistically significant dead zone in the 09:35–15:30 entry window.
-        cand = next((c for c in _session.candidates if c["symbol"] == event.symbol), None)
+        cand = next((c for c in _sess().candidates if c["symbol"] == event.symbol), None)
         if not cand:
             return
         # Intelligence gate: in active_paper mode, skip doubtful candidates entirely.
         # In shadow/disabled, all candidates proceed (tier is recorded for research).
-        if _session.intel_consumer and _session.intel_consumer.gate_active:
-            tier = _session.intel_tier.get(event.symbol, "unranked")
+        if _sess().intel_consumer and getattr(_sess().intel_consumer, "gate_active", False):
+            tier = _sess().intel_tier.get(event.symbol, "unranked")
             if tier == "doubtful":
                 logger.info(
                     "intel_gate_blocked sym=%s tier=doubtful — skipping", event.symbol
@@ -3188,16 +3219,16 @@ async def _session_or_collection_branch(
         # Sector rotation filter: skip individual stock entries when their sector
         # ETF is below its 5-day SMA — macro headwind suppresses breakout win rate.
         # ETF floor candidates (SPY/QQQ) are exempt from this check.
-        if not is_sector_allowed(cand, _session.sector_sma_state):
+        if not is_sector_allowed(cand, _sess().sector_sma_state):
             return  # logged inside is_sector_allowed()
 
         # Candle-close confirmation: buffer 60s before submitting entry
         sym = cand["symbol"]
-        if sym not in _session.pending_confirmations and sym not in _session.session_entries:
-            _session.pending_confirmations[sym] = asyncio.create_task(
+        if sym not in _sess().pending_confirmations and sym not in _sess().session_entries:
+            _sess().pending_confirmations[sym] = asyncio.create_task(
                 _confirm_and_enter(
                     sym=sym,
-                    session_id=_session.session_id,
+                    session_id=_sess().session_id,
                     candidate=cand,
                     trigger_price=event.trigger_price,
                     trigger_time=event.trigger_time,
@@ -3247,7 +3278,7 @@ async def _session_or_collection_branch(
                     _or_start_str,
                     _or_end_str,
                     timeframe="1Min",
-                    feed=_session.resolved_feed,
+                    feed=_sess().resolved_feed,
                     limit=10,
                 )
                 for _sym, _sym_bars in _bars.items():
@@ -3258,7 +3289,7 @@ async def _session_or_collection_branch(
                     _lows = [Decimal(str(b["l"])) for b in _sym_bars]
                     _closes = [Decimal(str(b["c"])) for b in _sym_bars]
                     _vols = [int(b["v"]) for b in _sym_bars]
-                    _session.or_data[_sym] = {
+                    _sess().or_data[_sym] = {
                         "or_open": _opens[0],
                         "or_high": max(_highs),
                         "or_low": min(_lows),
@@ -3271,7 +3302,7 @@ async def _session_or_collection_branch(
             await asyncio.sleep(0.1)
         logger.info(
             "or_rest_batch: got OR data for %d/%d symbols",
-            sum(1 for s in _all_syms if s in _session.or_data),
+            sum(1 for s in _all_syms if s in _sess().or_data),
             len(_all_syms),
         )
     except Exception as _exc:
@@ -3294,7 +3325,7 @@ async def _session_or_collection_branch(
                         session_date,
                         settings.ALPACA_KEY_ID,
                         settings.ALPACA_SECRET_KEY,
-                        feed=_session.resolved_feed,
+                        feed=_sess().resolved_feed,
                     )
                 except Exception as exc:
                     logger.debug("rest_or_recovery_failed sym=%s err=%s", sym, exc)
@@ -3304,7 +3335,7 @@ async def _session_or_collection_branch(
         for sym in symbols_with_baseline:
             snap = stream.get_opening_range(sym)
             if snap:
-                _session.or_data[sym] = {
+                _sess().or_data[sym] = {
                     "or_open": snap.or_open,
                     "or_high": snap.or_high,
                     "or_low": snap.or_low,
@@ -3323,10 +3354,10 @@ async def _session_or_collection_branch(
                     session_date,
                     settings.ALPACA_KEY_ID,
                     settings.ALPACA_SECRET_KEY,
-                    feed=_session.resolved_feed,
+                    feed=_sess().resolved_feed,
                 )
                 if snap:
-                    _session.or_data[sym] = {
+                    _sess().or_data[sym] = {
                         "or_open": snap.or_open,
                         "or_high": snap.or_high,
                         "or_low": snap.or_low,
@@ -3340,10 +3371,10 @@ async def _session_or_collection_branch(
 
     # Step 3: compute and persist candidates  (F2: no db.commit inside)
     async with _sessions.begin() as db:
-        _session.candidates = await finalize_candidates(
+        _sess().candidates = await finalize_candidates(
             db,
-            _session.session_id,
-            _session.or_data,
+            _sess().session_id,
+            _sess().or_data,
             baseline,
             universe,
         )
@@ -3352,71 +3383,71 @@ async def _session_or_collection_branch(
 
     logger.info(
         "or_collection_complete candidates=%d session=%s finalized_at=%s",
-        len(_session.candidates),
-        _session.session_id[:8] if _session.session_id else "none",
+        len(_sess().candidates),
+        _sess().session_id[:8] if _sess().session_id else "none",
         finalized_at.isoformat(),
     )
-    logger.info("candidates_finalized count=%d", len(_session.candidates))
-    orb_candidates.set(len(_session.candidates))
+    logger.info("candidates_finalized count=%d", len(_sess().candidates))
+    orb_candidates.set(len(_sess().candidates))
 
     # Fetch sector rotation filter state — once per session at OR close.
     # Non-blocking: failure returns {} which means filter passes for all sectors.
     try:
-        _session.sector_sma_state = await fetch_sector_sma_state(executor, session_date)
-        _sectors_above = sum(1 for v in _session.sector_sma_state.values() if v)
-        _sectors_total = len(_session.sector_sma_state)
+        _sess().sector_sma_state = await fetch_sector_sma_state(executor, session_date)
+        _sectors_above = sum(1 for v in _sess().sector_sma_state.values() if v)
+        _sectors_total = len(_sess().sector_sma_state)
         logger.info(
             "sector_rotation_state sectors_above_sma=%d/%d",
             _sectors_above, _sectors_total,
         )
     except Exception as exc:
         logger.warning("sector_rotation_fetch_failed err=%s — filter disabled", exc)
-        _session.sector_sma_state = {}
+        _sess().sector_sma_state = {}
 
     # Build canonical candidate snapshot identity from committed DB data
-    if _session.candidates and _session.session_id:
+    if _sess().candidates and _sess().session_id:
         async with _sessions() as _snap_db:
             _frozen_at_committed = await _snap_db.scalar(
                 text("SELECT frozen_at FROM orb_sessions WHERE id=:sid"),
-                {"sid": _session.session_id},
+                {"sid": _sess().session_id},
             )
         if _frozen_at_committed is None:
             logger.warning(
                 "canonical_snap_id: orb_sessions.frozen_at is null — intel disabled"
             )
-            _session.cand_snap_id = None
-            _session.cand_digest = None
+            _sess().cand_snap_id = None
+            _sess().cand_digest = None
         else:
-            _session.cand_snap_id = candidate_snap_id(
-                _session.session_id, _frozen_at_committed, alt_orb.config()["digest"]
+            _sess().cand_snap_id = candidate_snap_id(
+                _sess().session_id, _frozen_at_committed, alt_orb.config()["digest"]
             )
-            _session.cand_digest = candidate_content_digest(
-                _session.candidates, _session.session_id, alt_orb.config()["digest"]
+            _sess().cand_digest = candidate_content_digest(
+                _sess().candidates, _sess().session_id, alt_orb.config()["digest"]
             )
             logger.info(
-                "canonical_snap_id=%s digest=%s", _session.cand_snap_id[:12], _session.cand_digest[:12]
+                "canonical_snap_id=%s digest=%s", _sess().cand_snap_id[:12], _sess().cand_digest[:12]
             )
 
     # Initial intelligence fetch at freeze time (09:35:30 ET).
     # alt-agi's pipeline hasn't had time to import CANDIDATES + run ranking yet,
     # so this call almost always returns all "unranked" (fail-open).
-    _tiers = await _fetch_intel_tiers_at_freeze(_session.candidates, _session.cand_snap_id or "")
+    _tiers = await _fetch_intel_tiers_at_freeze(_sess().candidates, _sess().cand_snap_id or "")
 
     # Delayed re-fetch: schedule a second tier refresh 4 minutes after freeze.
     # By then alt-agi will have imported the CANDIDATES snapshot and completed
     # the opportunity-ranking pipeline (~2-3 min total). The re-fetch updates
-    # _session.intel_tier so the intelligence gate is active for the rest of the session.
+    # _sess().intel_tier so the intelligence gate is active for the rest of the session.
     async def _delayed_tier_refresh(candidates, snap_id):
         await asyncio.sleep(240)  # 4 minutes
-        if _session.new_entries_open and snap_id:
+        if _sess().new_entries_open and snap_id:
             logger.info(
                 "intel_tier_refresh: re-fetching tiers (pipeline should be done by now)"
             )
             await _fetch_intel_tiers_at_freeze(candidates, snap_id)
 
-    if _session.cand_snap_id:
+    if _sess().cand_snap_id:
         asyncio.create_task(
-            _delayed_tier_refresh(list(_session.candidates), _session.cand_snap_id),
+            _delayed_tier_refresh(list(_sess().candidates), _sess().cand_snap_id),
             name="intel-tier-refresh",
         )
 
@@ -3442,13 +3473,13 @@ async def _session_eod_phase(
     intraday_rescan_time = _et(session_date, time(10, 30))
     if datetime.now(UTC) < intraday_rescan_time:
         await _wait_until(intraday_rescan_time)
-        if _session.new_entries_open and _session.intel_consumer:
+        if _sess().new_entries_open and _sess().intel_consumer:
             try:
                 tiers = await _fetch_intel_tiers_at_freeze(
-                    _session.candidates, _session.cand_snap_id or ""
+                    _sess().candidates, _sess().cand_snap_id or ""
                 )
                 if tiers:
-                    _session.intel_tier = tiers
+                    _sess().intel_tier = tiers
                     _approved = sum(1 for t in tiers.values() if t == "approved")
                     logger.info(
                         "intraday_rescan_complete approved=%d doubtful=%d",
@@ -3460,12 +3491,12 @@ async def _session_eod_phase(
 
     # Monitor until entry cutoff
     await _wait_until(entry_cutoff)
-    _session.new_entries_open = False
+    _sess().new_entries_open = False
     logger.info("entry_window_closed — no new entries")
 
     # EOD liquidation
     await _wait_until(eod_liq_start)
-    await eod_liquidation(_session.session_id, executor)
+    await eod_liquidation(_sess().session_id, executor)
 
     # Wait for session close + 5 min reconciliation
     await _wait_until(session_close + timedelta(minutes=5))
@@ -3474,7 +3505,7 @@ async def _session_eod_phase(
     try:
         strategy_syms = {
             pos["symbol"]
-            for pos in _session.active_positions.values()
+            for pos in _sess().active_positions.values()
             if not pos.is_terminal()
         }
         if strategy_syms:
@@ -3503,10 +3534,10 @@ async def _session_eod_phase(
         except asyncio.CancelledError:
             pass
     # Cancel intelligence refresh
-    if _session.intel_refresh_task and not _session.intel_refresh_task.done():
-        _session.intel_refresh_task.cancel()
+    if _sess().intel_refresh_task and not _sess().intel_refresh_task.done():
+        _sess().intel_refresh_task.cancel()
         try:
-            await _session.intel_refresh_task
+            await _sess().intel_refresh_task
         except asyncio.CancelledError:
             pass
 
@@ -3515,20 +3546,20 @@ async def _session_eod_phase(
 async def _session_post_cleanup(session_date: date) -> None:
     """Cancel pending confirmation tasks and persist session stats to DB."""
     # Cancel any dangling candle-close confirmation tasks
-    for _sym, _task in list(_session.pending_confirmations.items()):
+    for _sym, _task in list(_sess().pending_confirmations.items()):
         _task.cancel()
-    _session.pending_confirmations.clear()
+    _sess().pending_confirmations.clear()
 
     logger.info(
         "orb_session_summary date=%s entries_attempted=%d",
         session_date,
-        _session.session_stats.get("attempted", 0),
+        _sess().session_stats.get("attempted", 0),
     )
 
     # Persist session stats to DB (Gap 3 — dashboard data).
-    # Writes the in-memory _session.session_stats dict to orb_sessions.session_stats
+    # Writes the in-memory _sess().session_stats dict to orb_sessions.session_stats
     # so the UI can query session-level performance without parsing logs.
-    if _session.session_id and _session.session_stats:
+    if _sess().session_id and _sess().session_stats:
         try:
             async with _sessions.begin() as db:
                 await db.execute(
@@ -3538,19 +3569,19 @@ async def _session_post_cleanup(session_date: date) -> None:
                         WHERE id = :sid
                     """),
                     {
-                        "sid": _session.session_id,
+                        "sid": _sess().session_id,
                         "stats": json.dumps(
                             {
                                 k: str(v)
                                 if hasattr(v, "__class__") and v.__class__.__name__ == "Decimal"
                                 else v
-                                for k, v in _session.session_stats.items()
+                                for k, v in _sess().session_stats.items()
                             }
                         ),
                     },
                 )
             logger.info(
-                "session_stats_persisted session_id=%s stats=%s", _session.session_id[:16], _session.session_stats
+                "session_stats_persisted session_id=%s stats=%s", _sess().session_id[:16], _sess().session_stats
             )
         except Exception as exc:
             logger.warning("session_stats_persist_failed err=%s", exc)
@@ -3597,7 +3628,7 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
         _sl.contextvars.clear_contextvars()
         _sl.contextvars.bind_contextvars(
             session_date=str(session_date),
-            feed=_session.resolved_feed,
+            feed=_sess().resolved_feed,
             environment=settings.ENVIRONMENT,
         )
     except Exception:
@@ -3606,8 +3637,8 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
     logger.info(
         "orb_session_start date=%s feed=%s intel_mode=%s executor=%s",
         session_date,
-        _session.resolved_feed,
-        _session.intel_consumer._mode if _session.intel_consumer else "disabled",
+        _sess().resolved_feed,
+        getattr(_sess().intel_consumer, "_mode", None) if _sess().intel_consumer else "disabled",
         type(executor).__name__,
     )
 
@@ -3635,7 +3666,7 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
         # Fetch SPY prior close for relative-strength check + log SMA200 context.
         # Does NOT block entries — RVOL and catalyst filters handle directionless days.
         await _check_spy_regime(executor, session_date)
-        _session.session_stats = {
+        _sess().session_stats = {
             "attempted": 0,
             "filled": 0,
             "stopped": 0,
