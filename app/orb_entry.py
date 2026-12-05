@@ -573,46 +573,22 @@ async def process_breakout_signal(
     )
 
 
-async def _cancel_if_unfilled(
+async def _poll_cancel_until_terminal(
     position_id: str,
     broker_order_id: str,
     sym: str,
     executor: Executor,
-    ttl: int | None = None,
-    session: ORBSessionState | None = None,
+    sess: ORBSessionState,
 ) -> None:
-    """Cancel an unfilled entry order after `ttl` seconds.
+    """Poll broker until the cancelled entry order reaches a terminal state.
 
-    ttl defaults to entry_ttl_seconds (60s) for initial breakout entries.
-    Retest entries (price already above OR_high at submission) use
-    entry_retest_ttl_seconds (600s = 10min) so the stock has time to
-    pull back to the OR_high support level before giving up.
-
-    A cancel request is not confirmation. Poll the order state until terminal.
-    If a partial fill occurred before cancellation, protect the actual filled shares.
+    Handles 5 scenarios:
+    - filled / partially_filled before cancel landed → route to handle_fill
+    - canceled / expired / rejected with partial fill → route to handle_fill
+    - canceled / expired / rejected with no fill → CANCELED in DB, release reservation,
+      re-arm symbol for one retest entry if this is the first zero-fill cancel
+    - still pending after 5 back-off attempts → leave as SUBMITTED for REST reconciliation
     """
-    sess = session if session is not None else _sess()
-    if ttl is None:
-        ttl = int(alt_orb.RULE_MANIFEST["entry_ttl_seconds"][0])
-    await asyncio.sleep(ttl)
-    pos = sess.active_positions.get(position_id)
-    if pos is None or pos.state != ORBPositionState.SUBMITTED:
-        return
-
-    # Request cancellation
-    try:
-        cancelled = await executor.cancel_order(broker_order_id)
-        if not cancelled:
-            logger.warning(
-                "cancel_order_failed symbol=%s broker_id=%s — may already be terminal",
-                sym,
-                broker_order_id[:8],
-            )
-    except Exception as exc:
-        logger.warning("cancel_request_failed symbol=%s err=%s", sym, exc)
-        return
-
-    # Wait for broker processing then confirm terminal state
     await asyncio.sleep(1)
     for attempt in range(5):
         try:
@@ -625,27 +601,18 @@ async def _cancel_if_unfilled(
             avg_p = os.avg_price
 
             if status in ("filled", "partially_filled"):
-                # Filled before cancel landed — handle as fill
                 if filled_qty_i > 0 and avg_p:
                     await handle_fill(
-                        {
-                            "order": {"id": broker_order_id},
-                            "qty": str(filled_qty_i),
-                            "price": str(avg_p),
-                        },
+                        {"order": {"id": broker_order_id}, "qty": str(filled_qty_i), "price": str(avg_p)},
                         executor,
                     )
                 return
 
             if status in ("canceled", "expired", "rejected"):
                 if filled_qty_i > 0 and avg_p:
-                    # Partial fill occurred before cancel — protect actual shares
+                    # Partial fill before cancel landed — protect actual shares
                     await handle_fill(
-                        {
-                            "order": {"id": broker_order_id},
-                            "qty": str(filled_qty_i),
-                            "price": str(avg_p),
-                        },
+                        {"order": {"id": broker_order_id}, "qty": str(filled_qty_i), "price": str(avg_p)},
                         executor,
                     )
                 else:
@@ -682,7 +649,6 @@ async def _cancel_if_unfilled(
                         logger.info("rearm_blacklisted symbol=%s — max 2 attempts reached", sym)
                 return
 
-            # Still pending — back off and retry
             await asyncio.sleep(2**attempt)
 
         except Exception as exc:
@@ -692,3 +658,44 @@ async def _cancel_if_unfilled(
     logger.warning(
         "cancel_unconfirmed symbol=%s — state left as SUBMITTED for REST reconciliation", sym
     )
+
+
+async def _cancel_if_unfilled(
+    position_id: str,
+    broker_order_id: str,
+    sym: str,
+    executor: Executor,
+    ttl: int | None = None,
+    session: ORBSessionState | None = None,
+) -> None:
+    """Cancel an unfilled entry order after `ttl` seconds.
+
+    ttl defaults to entry_ttl_seconds (60s) for initial breakout entries.
+    Retest entries (price already above OR_high at submission) use
+    entry_retest_ttl_seconds (600s = 10min) so the stock has time to
+    pull back to the OR_high support level before giving up.
+
+    A cancel request is not confirmation — delegates to _poll_cancel_until_terminal
+    to handle fill/partial-fill/canceled/still-pending scenarios.
+    """
+    sess = session if session is not None else _sess()
+    if ttl is None:
+        ttl = int(alt_orb.RULE_MANIFEST["entry_ttl_seconds"][0])
+    await asyncio.sleep(ttl)
+    pos = sess.active_positions.get(position_id)
+    if pos is None or pos.state != ORBPositionState.SUBMITTED:
+        return
+
+    try:
+        cancelled = await executor.cancel_order(broker_order_id)
+        if not cancelled:
+            logger.warning(
+                "cancel_order_failed symbol=%s broker_id=%s — may already be terminal",
+                sym,
+                broker_order_id[:8],
+            )
+    except Exception as exc:
+        logger.warning("cancel_request_failed symbol=%s err=%s", sym, exc)
+        return
+
+    await _poll_cancel_until_terminal(position_id, broker_order_id, sym, executor, sess)
