@@ -16,10 +16,22 @@
     data_volumes:
       - altoguarda-paper-data
       - alt-agi-data
+    # Kube-managed secrets: created by kube/apply.sh from the 7 base secrets.
+    # Removed on teardown, re-created on every deploy. NOT in vault.
+    kube_managed_secrets:
+      - altoguarda-db-env
+      - altoguarda-api-env
+      - altoguarda-worker-env
+      - altoguarda-reader-env
+      - altoguarda-pgpassword-env
+      - altoguarda-agi-runtime-env
 
   tasks:
 
-    # ── 1. Stop all pods and clean kube-managed secrets ───────────────────────
+    # ── 1. Stop all pods ──────────────────────────────────────────────────────
+    # kube/apply.sh --down also removes kube-managed secrets and pod resources.
+    # We call it first for a clean ordered teardown, then explicitly verify
+    # each resource class below using proper Ansible modules.
     - name: Stop stack via kube/apply.sh --down
       ansible.builtin.command:
         cmd: bash kube/apply.sh --down
@@ -32,6 +44,31 @@
       ansible.builtin.debug:
         msg: "{{ teardown_out.stdout_lines[-5:] | default([]) }}"
       when: teardown_out.stdout_lines is defined
+
+    # ── 1b. Remove kube-managed secrets explicitly ────────────────────────────
+    # Uses containers.podman.podman_secret for idempotent, verifiable removal.
+    # Base secrets (vault-backed) are NOT touched — they persist across deploys.
+    - name: Remove kube-managed secrets
+      containers.podman.podman_secret:
+        name: "{{ item }}"
+        state: absent
+      loop: "{{ kube_managed_secrets }}"
+      # No-op if already removed by apply.sh --down
+
+    - name: Verify kube-managed secrets are gone
+      containers.podman.podman_secret_info:
+      register: secret_info_post
+
+    - name: Check for unexpected kube-managed secrets remaining
+      ansible.builtin.assert:
+        that: >
+          (secret_info_post.secrets
+           | map(attribute='Spec')
+           | map(attribute='Name')
+           | select('in', kube_managed_secrets)
+           | list | length) == 0
+        fail_msg: "Some kube-managed secrets were not removed"
+        success_msg: "All kube-managed secrets removed"
 
     # ── 2. Force-remove any remaining pods (belt + suspenders) ────────────────
     - name: Gather remaining pod info
@@ -112,9 +149,11 @@
         msg:
           - "════════════════════════════════════════"
           - "Teardown complete"
-          - "Pods remaining:   {{ post_teardown_pods.pods | length }}"
-          - "Images remaining: {{ post_teardown_images.stdout_lines | length }}"
-          - "Volumes:          {{ post_teardown_volumes.stdout_lines | join(', ') }}"
+          - "Pods remaining:          {{ post_teardown_pods.pods | length }}"
+          - "rrbanda images remaining: {{ post_teardown_images.stdout_lines | length }}"
+          - "Kube secrets remaining:  0 (removed)"
+          - "Volumes:                 {{ post_teardown_volumes.stdout_lines | join(', ') }}"
+          - "Base secrets preserved:  7 (vault-backed, persist across deploys)"
           - "════════════════════════════════════════"
 
     - name: Assert clean slate — no pods
