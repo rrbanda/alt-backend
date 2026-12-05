@@ -6,18 +6,17 @@ isolated database per test run.
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import inspect
 import json
 import os
-import asyncio
-import inspect
-from datetime import UTC, date, datetime, time, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 import pytest
-import pytest_asyncio
 from sqlalchemy import text
 
 ET = ZoneInfo("America/New_York")
@@ -32,6 +31,7 @@ def _check_orb_db() -> bool:
         return False
     try:
         import asyncio as _aio
+
         from sqlalchemy.ext.asyncio import create_async_engine
         async def _probe():
             engine = create_async_engine(url, pool_pre_ping=True, pool_size=1)
@@ -268,7 +268,6 @@ async def _insert_opening_range(db, session_id: str, symbol: str,
 
 def test_recovering_excluded_from_exposure_query_check():
     """RECOVERING must NOT be in the exclusion list of _query_live_exposure."""
-    import inspect, app.orb_worker as w
     import app.orb_entry as orb_entry
     src = inspect.getsource(orb_entry._query_live_exposure)
     # The fix is to include RECOVERING in exposure; it must NOT appear after NOT IN
@@ -280,8 +279,8 @@ def test_recovering_excluded_from_exposure_query_check():
 
 def test_eod_queries_db_for_actual_qty():
     """eod_liquidation must query DB for actual quantities, not use process-local dict."""
-    import inspect, app.orb_worker as w
-    src = inspect.getsource(w.eod_liquidation)
+    import app.orb_eod as eod_mod  # eod_liquidation moved from orb_worker → orb_eod (Phase 3)
+    src = inspect.getsource(eod_mod.eod_liquidation)
     # Must have a SELECT from orb_positions, not just iterate _active_positions
     assert "orb_positions" in src, "eod_liquidation must query DB for actual quantities"
     assert "actual_quantity" in src, "eod_liquidation must use actual_quantity from DB"
@@ -289,12 +288,13 @@ def test_eod_queries_db_for_actual_qty():
 
 def test_cancel_does_rest_get_after_delete():
     """_cancel_if_unfilled must cancel an order then confirm terminal state via a broker fetch."""
-    import inspect, app.orb_worker as w
     import app.orb_entry as orb_entry
-    src = inspect.getsource(orb_entry._cancel_if_unfilled)
+    cancel_src = inspect.getsource(orb_entry._cancel_if_unfilled)
+    poll_src = inspect.getsource(orb_entry._poll_cancel_until_terminal)
+    combined = cancel_src + poll_src  # polling logic extracted to helper in module split
     # cancel_order wraps the DELETE; get_order_state_by_broker_id wraps the confirming GET
-    assert "cancel_order" in src, "_cancel_if_unfilled must call executor.cancel_order (DELETE)"
-    assert "get_order_state" in src, "_cancel_if_unfilled must fetch order state to confirm cancel (GET)"
+    assert "cancel_order" in combined, "_cancel_if_unfilled must call executor.cancel_order (DELETE)"
+    assert "get_order_state" in combined, "_cancel_if_unfilled must fetch order state to confirm cancel (GET)"
 
 
 def test_orb_not_in_execution_registry():
@@ -320,10 +320,10 @@ def test_live_flag_permanently_blocked():
 
 
 def test_session_entries_prevents_duplicate():
+    from datetime import date
+
     from app import orb_worker as w
     from app.execution.intents import ORBSessionState
-    from datetime import date
-    from unittest.mock import patch
     mock_sess = ORBSessionState(session_id="test", session_date=date.today())
     with patch.object(w, "_session", mock_sess):
         w._session.session_entries.add("AAPL")
@@ -353,8 +353,8 @@ def test_multi_stock_allocation_reduces_capacity():
 
 def test_eod_uses_actual_not_planned_qty_logic():
     """Verify actual_quantity is preferred over planned_quantity in EOD code."""
-    import inspect, app.orb_worker as w
-    src = inspect.getsource(w.eod_liquidation)
+    import app.orb_eod as eod_mod  # eod_liquidation moved from orb_worker → orb_eod (Phase 3)
+    src = inspect.getsource(eod_mod.eod_liquidation)
     # actual_quantity must appear; planned_quantity should NOT be used as a fallback for sells
     assert "actual_quantity" in src
     # planned_quantity as direct sell qty is the bad pattern
@@ -368,7 +368,6 @@ def test_eod_uses_actual_not_planned_qty_logic():
 
 def test_handle_fill_fetches_order_from_broker():
     """handle_fill routes to reconcile_position which fetches cumulative order state."""
-    import inspect, app.orb_worker as w
     # handle_fill now delegates to reconcile_position for authoritative cumulative state
     import app.orb_monitor as orb_monitor
     fill_src = inspect.getsource(orb_monitor.handle_fill)
@@ -386,8 +385,8 @@ def test_handle_fill_fetches_order_from_broker():
 
 def test_restart_recovery_creates_stream():
     """run_session restart branch must create ORBStream for restored candidates."""
-    import inspect, app.orb_worker as w
     import app.orb_restore as orb_restore
+    import app.orb_worker as w
     src = inspect.getsource(w.run_session)
     restore_src = inspect.getsource(orb_restore._session_restore_branch)
     # ORBStream creation moved to _session_restore_branch in orb_restore.py
@@ -414,7 +413,7 @@ def patch_orb_sessions(request, engine, monkeypatch):
         return  # skip patch when tests are skipped
     if "db" not in request.fixturenames:
         return  # only patch when the test uses the db fixture
-    from sqlalchemy.ext.asyncio import async_sessionmaker, AsyncSession
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
     factory = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
     monkeypatch.setattr("app.orb_worker._sessions", factory)
 
@@ -423,9 +422,8 @@ def patch_orb_sessions(request, engine, monkeypatch):
 @pytest.mark.asyncio
 async def test_step1_or_finalization_produces_candidates(db):
     """OR data with RVOL >= 1.0 produces a non-empty ranked candidate list."""
-    from app.orb_session import _session_id_from, persist_session
     from app.orb_or_collection import finalize_candidates
-    from app.research import alt_orb
+    from app.orb_session import persist_session
 
     today = date.today()
     # Persist session
@@ -472,7 +470,6 @@ async def test_step1_or_finalization_produces_candidates(db):
 async def test_step2_breakout_persisted_in_fk_order(db, monkeypatch):
     """Signal → position → reservation → command persisted without FK violation."""
     from app import orb_worker as w
-    from app.research import alt_orb
 
     today = date.today()
     candidate = _make_candidate("CCCC")
@@ -485,8 +482,6 @@ async def test_step2_breakout_persisted_in_fk_order(db, monkeypatch):
     monkeypatch.setattr("app.config.settings.INSTALLATION_ID", "local-strategy-shadow")
 
     # Patch _sessions to use our test db
-    from sqlalchemy.ext.asyncio import async_sessionmaker
-    from sqlalchemy import event
 
     # Insert session
     async with db.begin_nested():
@@ -560,7 +555,6 @@ async def test_step2_breakout_persisted_in_fk_order(db, monkeypatch):
 async def test_step3_complete_fill_produces_stop(db, monkeypatch):
     """Complete fill → actual_quantity set → stop order submitted."""
     from app import orb_worker as w
-    from app.research import alt_orb
 
     today = date.today()
     broker = SimulatedBroker()
@@ -723,8 +717,9 @@ async def test_step4_duplicate_signal_rejected(db, monkeypatch):
 @pytest.mark.asyncio
 async def test_step5_reservation_state_machine(db, monkeypatch):
     """Reservation transitions: PENDING → CONSUMED on fill, RELEASED on confirmed cancel."""
-    from app import orb_worker as w
     from sqlalchemy import text
+
+    from app import orb_worker as w
 
     monkeypatch.setattr("app.config.settings.ALTOGUARDA_PAPER_ACCOUNT_ID", "test-paper-acct")
     monkeypatch.setattr("app.config.settings.INSTALLATION_ID", "local-strategy-shadow")
@@ -866,7 +861,6 @@ async def test_step6_eod_uses_actual_quantity(db, monkeypatch):
 @pytest.mark.asyncio
 async def test_step7_db_ledger_consistency_after_session(db, monkeypatch):
     """After processing, all positions closed and reservations in terminal state."""
-    from app import orb_worker as w
 
     monkeypatch.setattr("app.config.settings.ALTOGUARDA_PAPER_ACCOUNT_ID", "test-paper-acct")
     monkeypatch.setattr("app.config.settings.INSTALLATION_ID", "local-strategy-shadow")

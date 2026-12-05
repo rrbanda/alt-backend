@@ -3,16 +3,14 @@ from __future__ import annotations
 
 import hashlib
 import json
-from datetime import UTC, date, datetime, time, timedelta
+from datetime import UTC, date, datetime, time
 from decimal import Decimal
 
 import pytest
-import pytest_asyncio
 from sqlalchemy import text
 
 from app.research import alt_orb
 from app.research.orb_portfolio import allocate
-
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -109,7 +107,8 @@ async def _insert_position(db, sid: str, sig_id: str, symbol: str, pos_id: str) 
 @pytest.mark.asyncio
 async def test_or_finalization_produces_candidates(db):
     """finalize_candidates() with RVOL > 1.0 data writes orb_opening_ranges and returns candidates."""
-    from app.orb_worker import finalize_candidates, _session_id_from
+    from app.orb_or_collection import finalize_candidates  # moved from orb_worker (Phase 2/3)
+    from app.orb_session import _session_id_from  # moved from orb_worker (Phase 3)
 
     session_date = date(2024, 1, 3)
     cfg = alt_orb.config()
@@ -175,8 +174,9 @@ async def test_or_finalization_produces_candidates(db):
     # Provide _session so finalize_candidates doesn't fail on _sess()
     from app.execution.intents import ORBSessionState
     mock_session = ORBSessionState(session_id=sid, session_date=session_date)
-    import app.orb_worker as _ow
     from unittest.mock import patch
+
+    import app.orb_worker as _ow
     with patch.object(_ow, "_session", mock_session):
         candidates = await finalize_candidates(db, sid, or_snapshots, baseline, universe)
 
@@ -393,6 +393,7 @@ def test_authorized_false_when_account_id_missing(monkeypatch):
 def test_live_cannot_be_enabled():
     """ALTOGUARDA_LIVE_EXECUTION_ENABLED=true is blocked in config validator."""
     from pydantic import ValidationError
+
     from app.config import Settings
     with pytest.raises((ValidationError, ValueError)):
         Settings(ALTOGUARDA_LIVE_EXECUTION_ENABLED=True)
@@ -431,7 +432,8 @@ def test_session_schedule_function_signature():
 
 def test_session_close_not_hardcoded_16():
     """run_session uses calendar API, not hardcoded time(16, 0) constant."""
-    import ast, pathlib
+    import ast
+    import pathlib
     src = pathlib.Path("app/orb_worker.py").read_text()
     tree = ast.parse(src)
     # Walk and find any direct time(16, 0) or time(16) construction
@@ -462,16 +464,18 @@ def test_session_close_not_hardcoded_16():
 
 def test_session_state_entries_is_a_set():
     """ORBSessionState.session_entries is a set (after _session init)."""
-    from app.execution.intents import ORBSessionState
     from datetime import date
+
+    from app.execution.intents import ORBSessionState
     state = ORBSessionState(session_id="test", session_date=date.today())
     assert isinstance(state.session_entries, set)
 
 
 def test_symbol_in_session_entries_blocks_duplicate():
     """Once a symbol is in session_entries, the guard should short-circuit."""
-    from app.execution.intents import ORBSessionState
     from datetime import date
+
+    from app.execution.intents import ORBSessionState
     state = ORBSessionState(session_id="test", session_date=date.today())
     state.session_entries.add("TEST_SYM")
     assert "TEST_SYM" in state.session_entries
@@ -486,7 +490,7 @@ def test_symbol_in_session_entries_blocks_duplicate():
 @pytest.mark.asyncio
 async def test_session_restored_from_db(db):
     """Existing frozen session in DB can be found by _session_id_from key."""
-    from app.orb_worker import _session_id_from
+    from app.orb_session import _session_id_from  # moved from orb_worker (Phase 3)
 
     session_date = date(2024, 1, 10)
     cfg = alt_orb.config()
