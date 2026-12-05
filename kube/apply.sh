@@ -32,7 +32,18 @@ if [[ "${1:-}" == "--down" ]]; then
     for s in altoguarda-db-env altoguarda-api-env altoguarda-worker-env altoguarda-reader-env altoguarda-pgpassword-env altoguarda-agi-runtime-env; do
         podman secret rm "$s" 2>/dev/null || true
     done
-    info "Stack stopped. Data volumes preserved."
+    # Remove anonymous volumes (random SHA-named orphans from kube play side effects).
+    # Preserves the two authoritative named data volumes explicitly.
+    KEEP="altoguarda-paper-data|alt-agi-data"
+    ORPHANS=$(podman volume ls --format "{{.Name}}" 2>/dev/null | grep -Ev "^($KEEP)$" || true)
+    if [[ -n "$ORPHANS" ]]; then
+        info "Removing orphan volumes: $(echo "$ORPHANS" | wc -l | tr -d ' ') found"
+        echo "$ORPHANS" | xargs podman volume rm 2>/dev/null || true
+    fi
+    info "Stack stopped. Data volumes preserved:"
+    info "  altoguarda-paper-data  — PostgreSQL data"
+    info "  alt-agi-data           — ALT-AGI DuckDB"
+    info ""
     info "To destroy DB data:  podman volume rm altoguarda-paper-data"
     info "To destroy AGI data: podman volume rm alt-agi-data"
     exit 0
