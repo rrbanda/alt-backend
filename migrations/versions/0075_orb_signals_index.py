@@ -10,6 +10,11 @@ Revises: 0074_orb_data_retention
 """
 from alembic import op
 
+revision = "0075_orb_signals_index"
+down_revision = "0074_orb_data_retention"
+branch_labels = None
+depends_on = None
+
 
 def upgrade() -> None:
     op.create_index(

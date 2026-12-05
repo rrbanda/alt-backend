@@ -407,3 +407,154 @@ async def test_restore_actual_prices_from_db():
         f"actual_avg_entry should be 738.77 after restore, got {pos.actual_avg_entry}"
     assert pos.actual_stop_price == Decimal("733.00"), \
         f"actual_stop_price should be 733.00 after restore, got {pos.actual_stop_price}"
+
+
+# ---------------------------------------------------------------------------
+# orb_volume_baseline caching — _read_cached_baseline, _write_baseline_cache
+# fetch_or_baseline with cache hit/miss
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_read_cached_baseline_returns_empty_on_no_data():
+    """_read_cached_baseline returns {} when table has no rows."""
+    from app.orb_universe import _read_cached_baseline
+    from datetime import date
+    from contextlib import asynccontextmanager
+    from unittest.mock import MagicMock, AsyncMock
+
+    mock_result = MagicMock()
+    mock_result.mappings.return_value.all.return_value = []
+    mock_db = MagicMock()
+    mock_db.execute = AsyncMock(return_value=mock_result)
+    mock_ctx = MagicMock()
+    mock_ctx.__aenter__ = AsyncMock(return_value=mock_db)
+    mock_ctx.__aexit__ = AsyncMock(return_value=False)
+    mock_sessions = MagicMock(return_value=mock_ctx)
+
+    with patch("app.orb_universe._sessions", mock_sessions):
+        result = await _read_cached_baseline(["SPY", "QQQ"], date(2026, 12, 7), "iex")
+
+    assert result == {}
+
+
+@pytest.mark.asyncio
+async def test_read_cached_baseline_groups_by_symbol():
+    """_read_cached_baseline correctly groups rows by symbol."""
+    from app.orb_universe import _read_cached_baseline
+    from datetime import date
+    from unittest.mock import MagicMock, AsyncMock
+
+    rows = [
+        {"symbol": "SPY", "session": date(2026, 12, 1), "opening_volume": 1000000},
+        {"symbol": "SPY", "session": date(2026, 12, 2), "opening_volume": 1200000},
+        {"symbol": "QQQ", "session": date(2026, 12, 1), "opening_volume": 500000},
+    ]
+    mock_result = MagicMock()
+    mock_result.mappings.return_value.all.return_value = rows
+    mock_db = MagicMock()
+    mock_db.execute = AsyncMock(return_value=mock_result)
+    mock_ctx = MagicMock()
+    mock_ctx.__aenter__ = AsyncMock(return_value=mock_db)
+    mock_ctx.__aexit__ = AsyncMock(return_value=False)
+    mock_sessions = MagicMock(return_value=mock_ctx)
+
+    with patch("app.orb_universe._sessions", mock_sessions):
+        result = await _read_cached_baseline(["SPY", "QQQ"], date(2026, 12, 7), "iex")
+
+    assert "SPY" in result
+    assert "QQQ" in result
+    assert len(result["SPY"]) == 2
+    assert result["SPY"][date(2026, 12, 1)] == 1000000
+    assert result["QQQ"][date(2026, 12, 1)] == 500000
+
+
+@pytest.mark.asyncio
+async def test_write_baseline_cache_no_op_on_empty():
+    """_write_baseline_cache is a no-op when given empty data."""
+    from app.orb_universe import _write_baseline_cache
+    with patch("app.orb_universe._sessions") as mock_sessions:
+        await _write_baseline_cache({}, "iex")
+    mock_sessions.begin.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_write_baseline_cache_calls_insert():
+    """_write_baseline_cache issues INSERT ... ON CONFLICT DO NOTHING."""
+    from app.orb_universe import _write_baseline_cache
+    from datetime import date
+    from contextlib import asynccontextmanager
+    from unittest.mock import MagicMock, AsyncMock
+
+    mock_db = MagicMock()
+    mock_db.execute = AsyncMock()
+    mock_begin = MagicMock()
+    mock_begin.__aenter__ = AsyncMock(return_value=mock_db)
+    mock_begin.__aexit__ = AsyncMock(return_value=False)
+    mock_sessions = MagicMock()
+    mock_sessions.begin = MagicMock(return_value=mock_begin)
+
+    data = {"SPY": {date(2026, 12, 1): 1000000, date(2026, 12, 2): 1200000}}
+    with patch("app.orb_universe._sessions", mock_sessions):
+        await _write_baseline_cache(data, "iex")
+
+    mock_db.execute.assert_called_once()
+    call_sql = str(mock_db.execute.call_args[0][0])
+    assert "orb_volume_baseline" in call_sql
+    assert "ON CONFLICT" in call_sql
+
+
+@pytest.mark.asyncio
+async def test_fetch_or_baseline_uses_cache_when_14_sessions_available():
+    """fetch_or_baseline skips Alpaca when cache has 14+ sessions for a symbol."""
+    from app.orb_universe import fetch_or_baseline
+    from datetime import date, timedelta
+
+    # Build 14 cached sessions for SPY
+    base = date(2026, 11, 1)
+    cached_spy = {base + timedelta(days=i): 1000000 + i * 10000 for i in range(14)}
+
+    mock_executor = AsyncMock()
+    mock_executor.get_bars = AsyncMock(return_value={})
+
+    with patch("app.orb_universe._read_cached_baseline", AsyncMock(return_value={"SPY": cached_spy})), \
+         patch("app.orb_universe._write_baseline_cache", AsyncMock()):
+        result = await fetch_or_baseline(["SPY"], date(2026, 12, 7), mock_executor, "iex")
+
+    # SPY had 14 cached sessions — should return baseline WITHOUT calling Alpaca
+    mock_executor.get_bars.assert_not_called()
+    assert "SPY" in result
+    assert len(result["SPY"]) == 14
+
+
+@pytest.mark.asyncio
+async def test_fetch_or_baseline_fetches_from_alpaca_when_cache_miss():
+    """fetch_or_baseline calls Alpaca when symbol has fewer than 14 cached sessions."""
+    from app.orb_universe import fetch_or_baseline
+    from datetime import date, timedelta, time
+    from zoneinfo import ZoneInfo
+
+    ET = ZoneInfo("America/New_York")
+
+    # Only 5 cached sessions — not enough, must fetch from Alpaca
+    base = date(2026, 11, 1)
+    cached_spy = {base + timedelta(days=i): 1000000 for i in range(5)}
+
+    # Build Alpaca bar response with 14 sessions of OR data
+    bars_by_sym = {}
+    full_dates = [base + timedelta(days=i) for i in range(14)]
+    bars_by_sym["SPY"] = [
+        {"t": f"{d.isoformat()}T09:31:00-05:00", "v": 100000}
+        for d in full_dates
+    ]
+
+    mock_executor = AsyncMock()
+    mock_executor.get_bars = AsyncMock(return_value=bars_by_sym)
+
+    with patch("app.orb_universe._read_cached_baseline", AsyncMock(return_value={"SPY": cached_spy})), \
+         patch("app.orb_universe._write_baseline_cache", AsyncMock()) as mock_write:
+        result = await fetch_or_baseline(["SPY"], date(2026, 12, 7), mock_executor, "iex")
+
+    # Should have called Alpaca since cache was insufficient
+    mock_executor.get_bars.assert_called_once()
+    # Should have written to cache
+    mock_write.assert_called_once()
