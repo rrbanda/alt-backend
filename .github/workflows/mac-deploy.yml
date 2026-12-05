@@ -74,20 +74,35 @@ jobs:
           GH_TOKEN: ${{ github.token }}
 
       # ── 2. Ansible deploy (idempotent infra management) ─────────────────────
+      - name: Write vault password from GitHub secret
+        run: |
+          # Write to a temp file readable only by the runner process
+          printf '%s' "$VAULT_PASS" > /tmp/.altoguarda-vault-pass
+          chmod 600 /tmp/.altoguarda-vault-pass
+        env:
+          VAULT_PASS: ${{ secrets.ANSIBLE_VAULT_PASSWORD }}
+
       - name: Deploy via Ansible
         run: |
+          # Fall back to ~/.altoguarda-vault-pass if GH secret not provided
+          VAULT_FILE="/tmp/.altoguarda-vault-pass"
+          [ -s "$VAULT_FILE" ] || VAULT_FILE="$HOME/.altoguarda-vault-pass"
+
           ansible-playbook \
             -i ansible/inventory.ini \
             ansible/deploy.yml \
+            --vault-password-file "$VAULT_FILE" \
             -e "paper_image=${{ steps.image.outputs.paper_image }}" \
             -e "repo_dir=$(pwd)" \
             --diff
         env:
           ANSIBLE_HOST_KEY_CHECKING: "false"
-          # community.general.yaml callback removed in v12+. Use ansible-core's
-          # default callback with yaml result format (ansible-core >= 2.13).
           ANSIBLE_STDOUT_CALLBACK: "default"
           ANSIBLE_CALLBACK_RESULT_FORMAT: "yaml"
+
+      - name: Remove vault password temp file
+        if: always()
+        run: rm -f /tmp/.altoguarda-vault-pass
 
       # ── 3. Resolve API key ───────────────────────────────────────────────────
       - name: Resolve API key for tests

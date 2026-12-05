@@ -30,6 +30,9 @@
       - altoguarda-paper
       - intelligence-bridge
 
+  vars_files:
+    - vault/secrets.yml   # AES256 encrypted — requires --vault-password-file
+
   pre_tasks:
     - name: Validate paper_image is provided
       ansible.builtin.fail:
@@ -37,6 +40,27 @@
       when: not paper_image
 
   tasks:
+
+    # ── 0. Register secrets from vault (idempotent) ───────────────────────────
+    # Ensures all 7 base podman secrets are registered from the encrypted vault.
+    # containers.podman.podman_secret is idempotent: skip if already registered
+    # (force: false). Use force: true only during secret rotation.
+    # no_log: true prevents values from appearing in any Ansible output.
+    - name: Register base podman secrets from vault
+      containers.podman.podman_secret:
+        name: "{{ item.name }}"
+        data: "{{ item.value }}"
+        state: present
+        force: false
+      loop:
+        - { name: alpharadar-basic-observe-postgres-password,                  value: "{{ vault_db_admin_password }}" }
+        - { name: alt-paper-executor-db,                                       value: "{{ vault_executor_db_password }}" }
+        - { name: alt-paper-reader-db,                                         value: "{{ vault_reader_db_password }}" }
+        - { name: alpharadar-paper-conformance-alpaca-key-id,                  value: "{{ vault_alpaca_key_id }}" }
+        - { name: alpharadar-paper-conformance-alpaca-secret-key,              value: "{{ vault_alpaca_secret_key }}" }
+        - { name: alpharadar-paper-conformance-alpaca-expected-account-number, value: "{{ vault_alpaca_account_number }}" }
+        - { name: alpharadar-strategy-shadow-hermes-api-key,                   value: "{{ vault_agent_api_key }}" }
+      no_log: true
 
     # ── 1. Networks — idempotent via containers.podman.podman_network ─────────
     - name: Ensure required networks exist
