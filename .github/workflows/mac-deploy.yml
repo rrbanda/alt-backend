@@ -33,6 +33,13 @@ permissions:
   contents: read
   packages: read
 
+# Only one Mac deploy runs at a time. If a new trigger arrives while a run
+# is in progress, it queues and runs after the current one finishes.
+# cancel-in-progress: false ensures the running deploy+test cycle completes.
+concurrency:
+  group: mac-deploy-${{ github.repository }}
+  cancel-in-progress: false
+
 jobs:
   deploy:
     name: Teardown → Deploy → Test

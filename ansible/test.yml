@@ -24,6 +24,27 @@
 
   tasks:
 
+    # ── Allow stack to fully settle before testing ────────────────────────────
+    # Pods may still be in 'starting' state immediately after deploy.
+    # Wait until all 5 pods appear in podman_pod_info before proceeding.
+    - name: Wait for all 5 pods to be registered
+      containers.podman.podman_pod_info:
+      register: settle_pods
+      until: settle_pods.pods | length == 5
+      retries: 20
+      delay: 5
+
+    - name: Wait for API readiness before testing
+      ansible.builtin.uri:
+        url: http://127.0.0.1:18849/api/v1/health
+        return_content: true
+        timeout: 10
+        status_code: 200
+      register: pre_check
+      until: "'UP' in pre_check.content"
+      retries: 20
+      delay: 3
+
     # ── Resolve API key from running container ─────────────────────────────────
     - name: Get API key from running api container
       containers.podman.podman_container_exec:
@@ -285,10 +306,13 @@
       ignore_errors: true
       changed_when: false
 
-    - name: Check orb-worker log for Alpaca connection
+    - name: Wait for orb-worker Alpaca connection log (up to 90s)
       ansible.builtin.command:
         cmd: podman logs orb-worker-orb-worker
       register: t_orb_logs
+      until: t_orb_logs.rc == 0 and 'alpaca_connected' in t_orb_logs.stdout
+      retries: 18
+      delay: 5
       changed_when: false
       ignore_errors: true
 
