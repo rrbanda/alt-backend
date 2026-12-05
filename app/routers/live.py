@@ -258,6 +258,335 @@ async def get_live_positions() -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+# GET /api/v1/live/orb/session  — today's session summary + stats
+# ---------------------------------------------------------------------------
+
+
+@router.get("/orb/session", dependencies=[Depends(_require_reader), Depends(_check_rate_limit)])
+async def get_orb_session() -> dict[str, Any]:
+    """Today's ORB session: phase, stats counters, and realized P&L.
+
+    Returns the current (or most recent) session with the session_stats
+    jsonb from orb_sessions — attempted, filled, stopped, target_hit, gross_pnl.
+    """
+    scope = getattr(settings, "gate_scope", "paper")
+    async with async_session_factory() as db:
+        row = (
+            (
+                await db.execute(
+                    text("""
+                        SELECT id, session, frozen_at, universe_count, candidate_count,
+                               session_stats, last_active_at
+                        FROM orb_sessions
+                        WHERE scope = :scope
+                        ORDER BY session DESC LIMIT 1
+                    """),
+                    {"scope": scope},
+                )
+            )
+            .mappings()
+            .first()
+        )
+
+    if not row:
+        return {"session": None, "as_of": _now_utc()}
+
+    stats = row["session_stats"] or {}
+    gross_pnl_cents = int(stats.get("gross_pnl", 0) or 0)
+
+    return {
+        "session_id": row["id"],
+        "session_date": str(row["session"]),
+        "frozen_at": row["frozen_at"].isoformat() if row["frozen_at"] else None,
+        "universe_count": row["universe_count"] or 0,
+        "candidate_count": row["candidate_count"] or 0,
+        "stats": {
+            "attempted": int(stats.get("attempted", 0) or 0),
+            "filled": int(stats.get("filled", 0) or 0),
+            "stopped": int(stats.get("stopped", 0) or 0),
+            "target_hit": int(stats.get("target_hit", 0) or 0),
+            "eod": int(stats.get("eod", 0) or 0),
+            "gross_pnl_usd": round(gross_pnl_cents / 100, 2),
+        },
+        "as_of": _now_utc(),
+    }
+
+
+# ---------------------------------------------------------------------------
+# GET /api/v1/live/orb/trades  — closed trades + open positions this session
+# ---------------------------------------------------------------------------
+
+
+def _exit_reason(pnl: float) -> str:
+    """Infer exit reason from realized P&L sign."""
+    if pnl < -0.01:
+        return "stopped"
+    if pnl > 0.01:
+        return "target_hit"
+    return "eod"
+
+
+@router.get("/orb/trades", dependencies=[Depends(_require_reader), Depends(_check_rate_limit)])
+async def get_orb_trades() -> dict[str, Any]:
+    """Today's ORB trades: closed positions with per-trade P&L + open positions with ORB state.
+
+    Closed positions include: entry/exit prices, realized P&L, risk multiple,
+    hold duration, and inferred exit reason (stopped / target_hit / eod).
+    Open positions include: ORB state (PROTECTED/EXITING/RECOVERING), stop price.
+    """
+    scope = getattr(settings, "gate_scope", "paper")
+    async with async_session_factory() as db:
+        # Get the most recent session for today
+        sess_row = (
+            (
+                await db.execute(
+                    text("""
+                        SELECT id, session, session_stats
+                        FROM orb_sessions
+                        WHERE scope = :scope
+                        ORDER BY session DESC LIMIT 1
+                    """),
+                    {"scope": scope},
+                )
+            )
+            .mappings()
+            .first()
+        )
+
+        if not sess_row:
+            return {"trades": [], "open_positions": [], "session_pnl_usd": 0.0,
+                    "session_date": None, "as_of": _now_utc()}
+
+        session_id = sess_row["id"]
+        session_date = str(sess_row["session"])
+        stats = sess_row["session_stats"] or {}
+        session_pnl = round(int(stats.get("gross_pnl", 0) or 0) / 100, 2)
+
+        pos_rows = (
+            (
+                await db.execute(
+                    text("""
+                        SELECT symbol, state,
+                               actual_quantity, actual_avg_entry, actual_stop_price,
+                               planned_quantity, planned_entry_price, planned_stop_price,
+                               planned_risk_usd, realized_pnl_usd,
+                               submitted_at, filled_at, protected_at, closed_at
+                        FROM orb_positions
+                        WHERE session_id = :sid
+                        ORDER BY submitted_at ASC
+                    """),
+                    {"sid": session_id},
+                )
+            )
+            .mappings()
+            .all()
+        )
+
+    closed, open_pos = [], []
+    for p in pos_rows:
+        sym = p["symbol"]
+        qty = int(p["actual_quantity"] or p["planned_quantity"] or 0)
+        avg_entry = float(p["actual_avg_entry"] or p["planned_entry_price"] or 0)
+        stop = float(p["actual_stop_price"] or p["planned_stop_price"] or 0)
+        planned_risk = float(p["planned_risk_usd"] or 0)
+        pnl = float(p["realized_pnl_usd"] or 0) if p["realized_pnl_usd"] is not None else None
+
+        # Derive exit price from P&L when possible
+        avg_exit = None
+        if pnl is not None and qty > 0 and avg_entry > 0:
+            avg_exit = round(avg_entry + pnl / qty, 4)
+
+        # Hold duration
+        hold_min = None
+        if p["filled_at"] and p["closed_at"]:
+            hold_min = round(
+                (p["closed_at"] - p["filled_at"]).total_seconds() / 60, 1
+            )
+
+        risk_multiple = (
+            round(pnl / planned_risk, 2) if pnl is not None and planned_risk > 0 else None
+        )
+
+        if p["state"] in ("CLOSED", "CANCELED", "REJECTED"):
+            if p["state"] == "CLOSED":
+                closed.append({
+                    "symbol": sym,
+                    "state": p["state"],
+                    "qty": qty,
+                    "avg_entry": round(avg_entry, 4),
+                    "avg_exit": avg_exit,
+                    "stop_price": round(stop, 4) if stop else None,
+                    "realized_pnl_usd": round(pnl, 2) if pnl is not None else None,
+                    "planned_risk_usd": round(planned_risk, 2),
+                    "risk_multiple": risk_multiple,
+                    "hold_duration_minutes": hold_min,
+                    "exit_reason": _exit_reason(pnl) if pnl is not None else "unknown",
+                    "submitted_at": p["submitted_at"].isoformat() if p["submitted_at"] else None,
+                    "filled_at": p["filled_at"].isoformat() if p["filled_at"] else None,
+                    "closed_at": p["closed_at"].isoformat() if p["closed_at"] else None,
+                })
+        else:
+            open_pos.append({
+                "symbol": sym,
+                "orb_state": p["state"],
+                "qty": qty,
+                "avg_entry": round(avg_entry, 4),
+                "stop_price": round(stop, 4) if stop else None,
+                "submitted_at": p["submitted_at"].isoformat() if p["submitted_at"] else None,
+                "filled_at": p["filled_at"].isoformat() if p["filled_at"] else None,
+            })
+
+    return {
+        "session_date": session_date,
+        "session_pnl_usd": session_pnl,
+        "trades": closed,
+        "open_positions": open_pos,
+        "count_closed": len(closed),
+        "count_open": len(open_pos),
+        "as_of": _now_utc(),
+    }
+
+
+# ---------------------------------------------------------------------------
+# GET /api/v1/live/orb/candidates  — today's frozen candidates with intel + position state
+# ---------------------------------------------------------------------------
+
+
+@router.get("/orb/candidates", dependencies=[Depends(_require_reader), Depends(_check_rate_limit)])
+async def get_orb_candidates() -> dict[str, Any]:
+    """Today's frozen ORB candidates with OR data, intel tier, and position state.
+
+    Joins orb_opening_ranges (OR data) with orb_decision_attribution (intel tier)
+    and orb_positions (whether a position was opened and its current state).
+    Returns the full candidate watchlist as the strategy sees it.
+    """
+    scope = getattr(settings, "gate_scope", "paper")
+    async with async_session_factory() as db:
+        sess_row = (
+            (
+                await db.execute(
+                    text("""
+                        SELECT id, session, frozen_at
+                        FROM orb_sessions
+                        WHERE scope = :scope
+                        ORDER BY session DESC LIMIT 1
+                    """),
+                    {"scope": scope},
+                )
+            )
+            .mappings()
+            .first()
+        )
+
+        if not sess_row:
+            return {"candidates": [], "count": 0, "session_date": None, "as_of": _now_utc()}
+
+        session_id = sess_row["id"]
+
+        # Candidates from OR data
+        or_rows = (
+            (
+                await db.execute(
+                    text("""
+                        SELECT symbol, rvol_rank, rvol, is_bullish,
+                               or_high, or_low, or_close, or_volume,
+                               atr14, entry_limit, stop_reference
+                        FROM orb_opening_ranges
+                        WHERE session_id = :sid
+                        ORDER BY rvol_rank ASC NULLS LAST
+                    """),
+                    {"sid": session_id},
+                )
+            )
+            .mappings()
+            .all()
+        )
+
+        # Intel tiers from attribution
+        attr_rows = (
+            (
+                await db.execute(
+                    text("""
+                        SELECT DISTINCT ON (symbol)
+                               symbol, intelligence_tier, watchlist_included
+                        FROM orb_decision_attribution
+                        WHERE session_id = :sid
+                        ORDER BY symbol, decision_timestamp DESC
+                    """),
+                    {"sid": session_id},
+                )
+            )
+            .mappings()
+            .all()
+        )
+        intel: dict[str, dict[str, Any]] = {
+            r["symbol"]: {
+                "intel_tier": r["intelligence_tier"],
+                "watchlist_included": r["watchlist_included"],
+            }
+            for r in attr_rows
+        }
+
+        # Position states
+        pos_rows = (
+            (
+                await db.execute(
+                    text("""
+                        SELECT symbol, state, actual_stop_price
+                        FROM orb_positions
+                        WHERE session_id = :sid
+                        ORDER BY created_at DESC
+                    """),
+                    {"sid": session_id},
+                )
+            )
+            .mappings()
+            .all()
+        )
+        pos_state: dict[str, dict[str, Any]] = {}
+        for r in pos_rows:
+            if r["symbol"] not in pos_state:
+                pos_state[r["symbol"]] = {
+                    "orb_state": r["state"],
+                    "stop_price": float(r["actual_stop_price"]) if r["actual_stop_price"] else None,
+                }
+
+    candidates = []
+    for r in or_rows:
+        sym = r["symbol"]
+        tier_info = intel.get(sym, {})
+        pos_info = pos_state.get(sym, {})
+        candidates.append({
+            "symbol": sym,
+            "rvol_rank": r["rvol_rank"],
+            "rvol": float(r["rvol"]) if r["rvol"] else None,
+            "is_bullish": bool(r["is_bullish"]),
+            "or_high": float(r["or_high"]) if r["or_high"] else None,
+            "or_low": float(r["or_low"]) if r["or_low"] else None,
+            "or_close": float(r["or_close"]) if r["or_close"] else None,
+            "or_volume": int(r["or_volume"]) if r["or_volume"] else None,
+            "atr14": float(r["atr14"]) if r["atr14"] else None,
+            "entry_limit": float(r["entry_limit"]) if r["entry_limit"] else None,
+            "stop_reference": float(r["stop_reference"]) if r["stop_reference"] else None,
+            # Intelligence gate
+            "intel_tier": tier_info.get("intel_tier", "unranked"),
+            "watchlist_included": tier_info.get("watchlist_included"),
+            # Position state (None if no breakout occurred)
+            "orb_state": pos_info.get("orb_state"),
+            "stop_price": pos_info.get("stop_price"),
+            "breakout_occurred": sym in pos_state,
+        })
+
+    return {
+        "session_date": str(sess_row["session"]),
+        "frozen_at": sess_row["frozen_at"].isoformat() if sess_row["frozen_at"] else None,
+        "candidates": candidates,
+        "count": len(candidates),
+        "as_of": _now_utc(),
+    }
+
+
+# ---------------------------------------------------------------------------
 # GET /api/v1/live/worker-status
 # ---------------------------------------------------------------------------
 
@@ -342,7 +671,7 @@ async def get_worker_status() -> dict[str, Any]:
         sess = (
             (
                 await db.execute(
-                    text("""SELECT id, session, candidate_count, last_active_at
+                    text("""SELECT id, session, candidate_count, last_active_at, session_stats
                     FROM orb_sessions
                     WHERE scope = :scope
                     ORDER BY session DESC LIMIT 1"""),
@@ -395,6 +724,12 @@ async def get_worker_status() -> dict[str, Any]:
 
     next_event_at = (datetime.now(UTC) + timedelta(seconds=secs_to_next)).isoformat()
 
+    # Session stats from orb_sessions.session_stats jsonb
+    raw_stats: dict[str, Any] = {}
+    if sess and sess.get("session_stats"):
+        raw_stats = sess["session_stats"]
+    gross_pnl_cents = int(raw_stats.get("gross_pnl", 0) or 0)
+
     return {
         "phase": phase,
         "session_date": session_date,
@@ -408,6 +743,15 @@ async def get_worker_status() -> dict[str, Any]:
         "next_event": next_event,
         "next_event_in_seconds": secs_to_next,
         "next_event_at": next_event_at,
+        # Session-level trading stats (populated by orb_worker at EOD and on fills)
+        "session_pnl_usd": round(gross_pnl_cents / 100, 2),
+        "session_stats": {
+            "attempted": int(raw_stats.get("attempted", 0) or 0),
+            "filled": int(raw_stats.get("filled", 0) or 0),
+            "stopped": int(raw_stats.get("stopped", 0) or 0),
+            "target_hit": int(raw_stats.get("target_hit", 0) or 0),
+            "eod": int(raw_stats.get("eod", 0) or 0),
+        },
         "as_of": _now_utc(),
     }
 
