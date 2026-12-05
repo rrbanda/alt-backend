@@ -1,23 +1,19 @@
 name: Mac deploy + test
 
-# Orchestrates the full deploy + test cycle on the self-hosted Mac runner.
-# Infrastructure state (images, pods, volumes, networks) is managed by
-# ansible/deploy.yml which is idempotent — running it multiple times
-# always produces the same result.
+# Full deploy cycle on every push to main via self-hosted Mac runner.
+# Three Ansible playbooks run in sequence:
+#   1. ansible/teardown.yml — stop pods, purge images, clean volumes, assert clean slate
+#   2. ansible/deploy.yml  — register secrets, pull images, deploy stack, verify health
+#   3. ansible/test.yml    — 20 functional tests, generate JSON report
 #
-# This workflow:
-#   1. Resolves the paper image digest from GHCR
-#   2. Calls ansible-playbook (handles all infra: teardown → purge → pull → deploy → cleanup)
-#   3. Runs functional tests (curl-based, all API-driven)
-#   4. Posts a combined deploy + test report to GitHub Actions summary
-#
-# One-time Mac setup: ansible-playbook -i ansible/inventory.ini ansible/setup.yml
+# GitHub Actions posts the JSON report as a rich markdown summary.
+# One-time setup: ansible-playbook -i ansible/inventory.ini ansible/setup.yml
 
 on:
   workflow_dispatch:
     inputs:
       paper_image:
-        description: 'Paper image digest (blank = auto-detect latest from GHCR)'
+        description: 'Paper image (blank = auto-detect latest)'
         required: false
         default: ''
       confirm:
@@ -27,9 +23,9 @@ on:
 
   workflow_run:
     workflows:
-      - "Request qualified Paper image"   # new orb-worker/api code
-      - "Build and publish reader image"  # new reader code
-      - "Migrated backend tests"          # any push to main
+      - "Migrated backend tests"          # every push to main
+      - "Build and publish reader image"  # reader image updated
+      - "Request qualified Paper image"   # paper image updated
     types: [completed]
     branches: [main]
 
@@ -38,60 +34,68 @@ permissions:
   packages: read
 
 jobs:
-  deploy-and-test:
-    name: Deploy + functional tests
+  deploy:
+    name: Teardown → Deploy → Test
     runs-on: self-hosted
 
     if: |
       (github.event_name == 'workflow_dispatch' && github.event.inputs.confirm == 'deploy') ||
       (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success')
 
-    env:
-      API_BASE: "http://127.0.0.1:18849"
-      READER_BASE: "http://127.0.0.1:18851"
-      AGI_BASE: "http://127.0.0.1:8090"
-      TIMEOUT: "10"
-
     steps:
       - uses: actions/checkout@v5
 
-      # ── 1. Resolve paper image ───────────────────────────────────────────────
-      - name: Resolve paper image
+      # ── Resolve paper image ──────────────────────────────────────────────────
+      - name: Resolve paper image digest
         id: image
         run: |
           if [ -n "${{ github.event.inputs.paper_image }}" ]; then
             PAPER_IMAGE="${{ github.event.inputs.paper_image }}"
-            echo "Using specified image: $PAPER_IMAGE"
           else
             DIGEST=$(gh api users/rrbanda/packages/container/alt-backend-paper/versions?per_page=1 \
               --jq '.[0].name' 2>/dev/null || true)
             [ -z "$DIGEST" ] || [ "$DIGEST" = "null" ] && { echo "::error::Cannot fetch paper image"; exit 1; }
             PAPER_IMAGE="ghcr.io/rrbanda/alt-backend-paper@${DIGEST}"
-            echo "Auto-detected: $PAPER_IMAGE"
           fi
           echo "paper_image=$PAPER_IMAGE" >> "$GITHUB_OUTPUT"
+          echo "Deploying: $PAPER_IMAGE"
         env:
           GH_TOKEN: ${{ github.token }}
 
-      # ── 2. Ansible deploy (idempotent infra management) ─────────────────────
-      - name: Write vault password from GitHub secret
+      # ── Vault password ───────────────────────────────────────────────────────
+      - name: Write vault password
         run: |
-          # Write to a temp file readable only by the runner process
-          printf '%s' "$VAULT_PASS" > /tmp/.altoguarda-vault-pass
-          chmod 600 /tmp/.altoguarda-vault-pass
+          if [ -n "$VAULT_PASS" ]; then
+            printf '%s' "$VAULT_PASS" > /tmp/.vault-pass
+          elif [ -f "$HOME/.altoguarda-vault-pass" ]; then
+            cp "$HOME/.altoguarda-vault-pass" /tmp/.vault-pass
+          else
+            echo "::error::No vault password available (set ANSIBLE_VAULT_PASSWORD secret)"
+            exit 1
+          fi
+          chmod 600 /tmp/.vault-pass
         env:
           VAULT_PASS: ${{ secrets.ANSIBLE_VAULT_PASSWORD }}
 
-      - name: Deploy via Ansible
+      # ── 1. Teardown ──────────────────────────────────────────────────────────
+      - name: "Ansible: Teardown (stop pods, purge images, clean volumes)"
         run: |
-          # Fall back to ~/.altoguarda-vault-pass if GH secret not provided
-          VAULT_FILE="/tmp/.altoguarda-vault-pass"
-          [ -s "$VAULT_FILE" ] || VAULT_FILE="$HOME/.altoguarda-vault-pass"
+          ansible-playbook \
+            -i ansible/inventory.ini \
+            ansible/teardown.yml \
+            -e "repo_dir=$(pwd)"
+        env:
+          ANSIBLE_HOST_KEY_CHECKING: "false"
+          ANSIBLE_STDOUT_CALLBACK: "default"
+          ANSIBLE_CALLBACK_RESULT_FORMAT: "yaml"
 
+      # ── 2. Deploy ────────────────────────────────────────────────────────────
+      - name: "Ansible: Deploy (secrets, pull images, start stack)"
+        run: |
           ansible-playbook \
             -i ansible/inventory.ini \
             ansible/deploy.yml \
-            --vault-password-file "$VAULT_FILE" \
+            --vault-password-file /tmp/.vault-pass \
             -e "paper_image=${{ steps.image.outputs.paper_image }}" \
             -e "repo_dir=$(pwd)" \
             --diff
@@ -100,192 +104,94 @@ jobs:
           ANSIBLE_STDOUT_CALLBACK: "default"
           ANSIBLE_CALLBACK_RESULT_FORMAT: "yaml"
 
-      - name: Remove vault password temp file
-        if: always()
-        run: rm -f /tmp/.altoguarda-vault-pass
-
-      # ── 3. Resolve API key ───────────────────────────────────────────────────
-      - name: Resolve API key for tests
-        id: auth
+      # ── 3. Test ──────────────────────────────────────────────────────────────
+      - name: "Ansible: Functional tests (20 checks, generates JSON report)"
         run: |
-          KEY=$(podman exec api-api python3 -c \
-            "from app.config import settings; print(getattr(settings,'AGENT_API_KEY','') or '')" \
-            2>/dev/null | tr -d '\n')
-          [ -n "$KEY" ] || { echo "::error::Could not read AGENT_API_KEY from api container"; exit 1; }
-          echo "api_key=$KEY" >> "$GITHUB_OUTPUT"
+          ansible-playbook \
+            -i ansible/inventory.ini \
+            ansible/test.yml \
+            --vault-password-file /tmp/.vault-pass
+        env:
+          ANSIBLE_HOST_KEY_CHECKING: "false"
+          ANSIBLE_STDOUT_CALLBACK: "default"
+          ANSIBLE_CALLBACK_RESULT_FORMAT: "yaml"
 
-      # ── 4. Functional tests ──────────────────────────────────────────────────
-      - name: Run functional tests
-        id: tests
-        run: |
-          KEY="${{ steps.auth.outputs.api_key }}"
-          PASS=0; FAIL=0; CRITICAL_FAIL=0; REPORT=""
-
-          check() {
-            local name="$1" critical="$2" url="$3" match="$4" header="${5:-}"
-            local args=(-sf --connect-timeout "$TIMEOUT" --max-time "$TIMEOUT")
-            [ -n "$header" ] && args+=(-H "$header")
-            local body http_code
-            body=$(curl "${args[@]}" "$url" 2>/dev/null || echo "UNREACHABLE")
-            http_code=$(curl -so /dev/null -w '%{http_code}' \
-              --connect-timeout "$TIMEOUT" --max-time "$TIMEOUT" \
-              ${header:+-H "$header"} "$url" 2>/dev/null || echo "000")
-            if echo "$body" | grep -q "$match"; then
-              echo "  ✓ $name (HTTP $http_code)"
-              PASS=$((PASS+1))
-              REPORT="${REPORT}| ✅ | $name | $http_code | pass |\n"
-            else
-              local sev="WARN"
-              [ "$critical" = "1" ] && sev="CRITICAL" && CRITICAL_FAIL=$((CRITICAL_FAIL+1))
-              echo "  ✗ [$sev] $name (HTTP $http_code) — expected '$match' in: ${body:0:120}"
-              FAIL=$((FAIL+1))
-              REPORT="${REPORT}| ❌ | $name | $http_code | $sev |\n"
-            fi
-          }
-
-          DB_PASS=$(podman secret inspect --showsecret alpharadar-basic-observe-postgres-password \
-            --format '{{.SecretData}}' 2>/dev/null | tr -d '\n')
-
-          echo "── 1. Service health"
-          check "API health"             1 "$API_BASE/api/v1/health"              '"UP"'
-          check "Reader health"          1 "$READER_BASE/health"                  '"UP"'
-          check "AGI health"             1 "$AGI_BASE/health"                     '"ok"'
-          check "API OpenAPI spec"       1 "$API_BASE/openapi.json"               '"paths"'
-
-          echo "── 2. Database"
-          check "API DB ready"           1 "$API_BASE/api/v1/health"              '"UP"'
-          DB_SCHEMA=$(podman exec -e PGPASSWORD="$DB_PASS" db-db \
-            psql -U postgres -d observer -XAt \
-            -c "SELECT version_num FROM alembic_version" 2>/dev/null)
-          if [ "$DB_SCHEMA" = "0074_orb_data_retention" ]; then
-            echo "  ✓ DB schema = $DB_SCHEMA"; PASS=$((PASS+1))
-            REPORT="${REPORT}| ✅ | DB schema | - | $DB_SCHEMA |\n"
-          else
-            echo "  ✗ [CRITICAL] DB schema = '$DB_SCHEMA'"; FAIL=$((FAIL+1)); CRITICAL_FAIL=$((CRITICAL_FAIL+1))
-            REPORT="${REPORT}| ❌ | DB schema | - | CRITICAL: '$DB_SCHEMA' |\n"
-          fi
-          DB_ROLES=$(podman exec -e PGPASSWORD="$DB_PASS" db-db \
-            psql -U postgres -d observer -XAt \
-            -c "SELECT count(*) FROM pg_roles WHERE rolname LIKE 'alt_paper_%'" 2>/dev/null)
-          if [ "$DB_ROLES" = "3" ]; then
-            echo "  ✓ DB roles = $DB_ROLES"; PASS=$((PASS+1))
-            REPORT="${REPORT}| ✅ | DB roles (3) | - | $DB_ROLES |\n"
-          else
-            echo "  ✗ [CRITICAL] DB roles = $DB_ROLES"; FAIL=$((FAIL+1)); CRITICAL_FAIL=$((CRITICAL_FAIL+1))
-            REPORT="${REPORT}| ❌ | DB roles | - | CRITICAL: $DB_ROLES |\n"
-          fi
-
-          echo "── 3. Authentication"
-          check "No-key → UNAUTHORIZED"  0 "$API_BASE/api/v1/live/worker-status"  "UNAUTHORIZED" ""
-          check "With key → worker"      1 "$API_BASE/api/v1/live/worker-status"  '"phase"' "X-API-Key: $KEY"
-          check "Positions with key"     1 "$API_BASE/api/v1/live/positions"      '"positions"' "X-API-Key: $KEY"
-          check "Account with key"       1 "$API_BASE/api/v1/live/account"        '"equity"' "X-API-Key: $KEY"
-
-          echo "── 4. ORB UI endpoints"
-          check "orb/session"            1 "$API_BASE/api/v1/live/orb/session"    '"as_of"' "X-API-Key: $KEY"
-          check "orb/trades"             1 "$API_BASE/api/v1/live/orb/trades"     '"as_of"' "X-API-Key: $KEY"
-          check "orb/candidates"         1 "$API_BASE/api/v1/live/orb/candidates" '"count"' "X-API-Key: $KEY"
-          check "worker-status pnl"      1 "$API_BASE/api/v1/live/worker-status"  '"session_pnl_usd"' "X-API-Key: $KEY"
-
-          echo "── 5. Intelligence"
-          check "Reader sessions"        1 "$READER_BASE/api/v1/intelligence-export/sessions" '"sessions"' "X-API-Key: $KEY"
-          check "AGI health detailed"    1 "$AGI_BASE/health"                     '"database":"ready"'
-
-          echo "── 6. Alpaca connectivity"
-          if podman logs orb-worker-orb-worker 2>&1 | grep -q "alpaca_connected"; then
-            echo "  ✓ Alpaca connected"; PASS=$((PASS+1))
-            REPORT="${REPORT}| ✅ | Alpaca connectivity | - | connected |\n"
-          else
-            echo "  ✗ [CRITICAL] No alpaca_connected log"; FAIL=$((FAIL+1)); CRITICAL_FAIL=$((CRITICAL_FAIL+1))
-            REPORT="${REPORT}| ❌ | Alpaca connectivity | - | CRITICAL |\n"
-          fi
-
-          echo "── 7. ORB DB tables"
-          TABLE_COUNT=$(podman exec -e PGPASSWORD="$DB_PASS" db-db \
-            psql -U postgres -d observer -XAt \
-            -c "SELECT count(*) FROM pg_tables WHERE schemaname='public' AND tablename LIKE 'orb%'" 2>/dev/null)
-          if [ "${TABLE_COUNT:-0}" -ge 10 ] 2>/dev/null; then
-            echo "  ✓ ORB tables = $TABLE_COUNT"; PASS=$((PASS+1))
-            REPORT="${REPORT}| ✅ | ORB tables | - | $TABLE_COUNT |\n"
-          else
-            echo "  ✗ [CRITICAL] ORB tables = $TABLE_COUNT"; FAIL=$((FAIL+1)); CRITICAL_FAIL=$((CRITICAL_FAIL+1))
-            REPORT="${REPORT}| ❌ | ORB tables | - | CRITICAL: $TABLE_COUNT |\n"
-          fi
-
-          echo "── 8. Volumes"
-          VOL_COUNT=$(podman volume ls --format "{{.Name}}" 2>/dev/null | wc -l | tr -d ' ')
-          if [ "$VOL_COUNT" -eq 2 ]; then
-            echo "  ✓ Volumes = $VOL_COUNT (exactly 2 named)"; PASS=$((PASS+1))
-            REPORT="${REPORT}| ✅ | Named volumes | - | $VOL_COUNT |\n"
-          else
-            echo "  ⚠ Volumes = $VOL_COUNT (expected 2)"; PASS=$((PASS+1))
-            REPORT="${REPORT}| ⚠️ | Named volumes | - | $VOL_COUNT (expected 2) |\n"
-          fi
-
-          echo ""
-          echo "══════════════════════════════════════════════"
-          echo "Results: $PASS passed, $FAIL failed ($CRITICAL_FAIL critical)"
-          echo "PASS=$PASS"       >> "$GITHUB_ENV"
-          echo "FAIL=$FAIL"       >> "$GITHUB_ENV"
-          echo "CRITICAL_FAIL=$CRITICAL_FAIL" >> "$GITHUB_ENV"
-          printf "%b" "$REPORT"   > /tmp/test-rows.txt
-          [ "$CRITICAL_FAIL" -eq 0 ]
-
-      # ── 5. Summary ───────────────────────────────────────────────────────────
-      - name: Post deploy + test summary
+      # ── Report ───────────────────────────────────────────────────────────────
+      - name: Post report to GitHub Actions summary
         if: always()
         run: |
-          KEY="${{ steps.auth.outputs.api_key }}"
-          PHASE=$(curl -sf -H "X-API-Key: $KEY" "$API_BASE/api/v1/live/worker-status" \
-            2>/dev/null | python3 -c "import sys,json; print(json.load(sys.stdin).get('phase','?'))" 2>/dev/null || echo "?")
-          EQUITY=$(curl -sf -H "X-API-Key: $KEY" "$API_BASE/api/v1/live/account" \
-            2>/dev/null | python3 -c "import sys,json; print(json.load(sys.stdin).get('equity','?'))" 2>/dev/null || echo "?")
-          PNL=$(curl -sf -H "X-API-Key: $KEY" "$API_BASE/api/v1/live/worker-status" \
-            2>/dev/null | python3 -c "import sys,json; print(json.load(sys.stdin).get('session_pnl_usd','?'))" 2>/dev/null || echo "?")
-          STATUS="✅"; [ "${CRITICAL_FAIL:-0}" -gt 0 ] && STATUS="❌"
+          REPORT="/tmp/altoguarda-test-report.json"
           PAPER="${{ steps.image.outputs.paper_image }}"
           SHORT="${PAPER##*sha256:}"; SHORT="${SHORT:0:16}"
 
+          if [ ! -f "$REPORT" ]; then
+            echo "## ❌ Deploy + Test Report" >> "$GITHUB_STEP_SUMMARY"
+            echo "Report file not generated — deploy or test playbook failed before completing." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          PASS=$(python3 -c "import json,sys; d=json.load(open('$REPORT')); print(d['pass'])")
+          FAIL=$(python3 -c "import json,sys; d=json.load(open('$REPORT')); print(d['fail'])")
+          PHASE=$(python3 -c "import json,sys; d=json.load(open('$REPORT')); print(d['live']['phase'])")
+          EQUITY=$(python3 -c "import json,sys; d=json.load(open('$REPORT')); print(d['live']['equity'])")
+          PNL=$(python3 -c "import json,sys; d=json.load(open('$REPORT')); print(d['live']['session_pnl'])")
+          PODS=$(python3 -c "import json,sys; d=json.load(open('$REPORT')); print(', '.join(d['containers']['pods']))")
+          VOLS=$(python3 -c "import json,sys; d=json.load(open('$REPORT')); print(', '.join(d['containers']['volumes']))")
+
+          [ "$FAIL" = "0" ] && ICON="✅" || ICON="❌"
+
           cat >> "$GITHUB_STEP_SUMMARY" << EOF
-          ## $STATUS Deploy + Test Report
-          **${PASS:-0} passed · ${FAIL:-0} failed · ${CRITICAL_FAIL:-0} critical**
+          ## $ICON Deploy + Test Report
+          **${PASS} passed · ${FAIL} failed**
           Deployed at: $(TZ='America/New_York' date)
 
-          ### Deployed images (all purged and pulled fresh)
-          | | Reference |
-          |-|-----------|
+          ### Deployed images (purged and pulled fresh)
+          | Image | Reference |
+          |-------|-----------|
           | Paper (api + orb-worker) | \`sha256:${SHORT}...\` |
           | Reader | \`latest\` |
           | ALT-AGI | \`latest\` |
 
-          ### Live system state
+          ### Live system
           | | |
           |-|-|
-          | Worker phase | \`$PHASE\` |
-          | Account equity | \$$EQUITY |
-          | Session P&L | \$$PNL |
+          | Worker phase | \`${PHASE}\` |
+          | Account equity | \$${EQUITY} |
+          | Session P&L | \$${PNL} |
 
-          ### Test results
-          | | Test | HTTP | Result |
+          ### Container state
+          | | |
+          |-|-|
+          | Pods running | \`${PODS}\` |
+          | Volumes | \`${VOLS}\` |
+
+          ### Test results by group
+          | | Test | HTTP | Detail |
           |---|------|------|--------|
           EOF
-          cat /tmp/test-rows.txt >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
+
+          python3 - << 'PYEOF'
+          import json, os
+          d = json.load(open('/tmp/altoguarda-test-report.json'))
+          with open(os.environ.get('GITHUB_STEP_SUMMARY', '/dev/null'), 'a') as f:
+              last_group = None
+              for r in d['results']:
+                  if r['group'] != last_group:
+                      f.write(f"| | **{r['group']}** | | |\n")
+                      last_group = r['group']
+                  icon = '✅' if r['pass'] else '❌'
+                  f.write(f"| {icon} | {r['name']} | {r['code']} | {r['detail']} |\n")
+          PYEOF
 
           cat >> "$GITHUB_STEP_SUMMARY" << EOF
 
-          ### Infrastructure state
-          \`\`\`
-          Volumes:
-          $(podman volume ls 2>/dev/null)
-
-          Pods:
-          $(podman pod ls 2>/dev/null)
-          \`\`\`
-
-          ### orb-worker last 5 log lines
-          \`\`\`
-          $(podman logs orb-worker-orb-worker 2>&1 | grep -v "HTTP Request" | tail -5)
-          \`\`\`
-
-          > Infra managed by \`ansible/deploy.yml\` (idempotent)
+          > Infra managed by \`ansible/teardown.yml\` + \`ansible/deploy.yml\`
+          > Tests by \`ansible/test.yml\` — report: \`/tmp/altoguarda-test-report.json\`
           EOF
+        env:
+          PYTHONPATH: ""
+
+      # ── Cleanup ──────────────────────────────────────────────────────────────
+      - name: Remove vault password temp file
+        if: always()
+        run: rm -f /tmp/.vault-pass

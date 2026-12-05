@@ -1,0 +1,130 @@
+---
+# Full stack teardown — stops everything and verifies a clean slate.
+# Safe to run when no stack is running (all tasks ignore errors from missing pods/images).
+#
+# Usage:
+#   ansible-playbook -i ansible/inventory.ini ansible/teardown.yml
+#
+# Preserves:  altoguarda-paper-data (PostgreSQL), alt-agi-data (ALT-AGI DuckDB)
+# Destroys:   all pods, all GHCR images, all orphan volumes, all dangling layers
+
+- name: Tear down altoguarda trading stack
+  hosts: mac
+  gather_facts: false
+
+  vars:
+    data_volumes:
+      - altoguarda-paper-data
+      - alt-agi-data
+
+  tasks:
+
+    # ── 1. Stop all pods and clean kube-managed secrets ───────────────────────
+    - name: Stop stack via kube/apply.sh --down
+      ansible.builtin.command:
+        cmd: bash kube/apply.sh --down
+        chdir: "{{ playbook_dir }}/.."
+      register: teardown_out
+      changed_when: true
+      failed_when: false
+
+    - name: Show teardown output
+      ansible.builtin.debug:
+        msg: "{{ teardown_out.stdout_lines[-5:] | default([]) }}"
+      when: teardown_out.stdout_lines is defined
+
+    # ── 2. Force-remove any remaining pods (belt + suspenders) ────────────────
+    - name: Gather remaining pod info
+      containers.podman.podman_pod_info:
+      register: remaining_pods
+
+    - name: Force-remove any remaining pods
+      ansible.builtin.command:
+        cmd: podman pod rm -f {{ item.Name }}
+      loop: "{{ remaining_pods.pods }}"
+      when: remaining_pods.pods | length > 0
+      ignore_errors: true
+      changed_when: true
+
+    # ── 3. Purge all GHCR images — completely fresh pull next deploy ──────────
+    - name: Get IDs of all rrbanda images
+      ansible.builtin.shell: >
+        podman images
+        --format "{% raw %}{{.ID}} {{.Repository}}{% endraw %}"
+        | awk '/ghcr\.io\/rrbanda/ {print $1}'
+        | sort -u
+      register: rrbanda_ids
+      changed_when: false
+
+    - name: Remove all rrbanda images
+      containers.podman.podman_image:
+        name: "{{ item }}"
+        state: absent
+        force: true
+      loop: "{{ rrbanda_ids.stdout_lines | select | list }}"
+      when: rrbanda_ids.stdout_lines | length > 0
+
+    - name: Prune dangling image layers
+      containers.podman.podman_prune:
+        image: true
+        image_filters:
+          dangling: "true"
+
+    # ── 4. Remove orphan volumes (preserve named data volumes) ─────────────────
+    - name: Get all current volume names
+      ansible.builtin.command:
+        cmd: podman volume ls --format "{% raw %}{{.Name}}{% endraw %}"
+      register: all_volumes
+      changed_when: false
+
+    - name: Compute orphan volumes
+      ansible.builtin.set_fact:
+        orphan_volumes: "{{ all_volumes.stdout_lines | difference(data_volumes) | select | list }}"
+
+    - name: Remove orphan volumes
+      containers.podman.podman_volume:
+        name: "{{ item }}"
+        state: absent
+      loop: "{{ orphan_volumes }}"
+      when: orphan_volumes | length > 0
+
+    # ── 5. Verify clean state ─────────────────────────────────────────────────
+    - name: Verify no pods are running
+      containers.podman.podman_pod_info:
+      register: post_teardown_pods
+
+    - name: Verify no rrbanda images remain
+      ansible.builtin.shell: >
+        podman images
+        --format "{% raw %}{{.ID}} {{.Repository}}{% endraw %}"
+        | awk '/ghcr\.io\/rrbanda/ {print $1}'
+      register: post_teardown_images
+      changed_when: false
+
+    - name: Verify volume state
+      ansible.builtin.command:
+        cmd: podman volume ls --format "{% raw %}{{.Name}}{% endraw %}"
+      register: post_teardown_volumes
+      changed_when: false
+
+    - name: Teardown summary
+      ansible.builtin.debug:
+        msg:
+          - "════════════════════════════════════════"
+          - "Teardown complete"
+          - "Pods remaining:   {{ post_teardown_pods.pods | length }}"
+          - "Images remaining: {{ post_teardown_images.stdout_lines | length }}"
+          - "Volumes:          {{ post_teardown_volumes.stdout_lines | join(', ') }}"
+          - "════════════════════════════════════════"
+
+    - name: Assert clean slate — no pods
+      ansible.builtin.assert:
+        that: post_teardown_pods.pods | length == 0
+        fail_msg: "Pods still running after teardown: {{ post_teardown_pods.pods | map(attribute='Name') | list }}"
+        success_msg: "No pods running"
+
+    - name: Assert clean slate — no rrbanda images
+      ansible.builtin.assert:
+        that: post_teardown_images.stdout_lines | length == 0
+        fail_msg: "rrbanda images still present: {{ post_teardown_images.stdout_lines }}"
+        success_msg: "All rrbanda images removed"

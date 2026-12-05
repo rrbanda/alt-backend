@@ -1,0 +1,345 @@
+---
+# Functional test suite for the altoguarda trading stack.
+# Uses Ansible modules throughout — not raw curl — for proper idiomatic testing.
+# Generates /tmp/altoguarda-test-report.json for GH Actions to consume.
+#
+# Usage:
+#   ansible-playbook -i ansible/inventory.ini ansible/test.yml \
+#     --vault-password-file ~/.altoguarda-vault-pass
+
+- name: Altoguarda functional test suite
+  hosts: mac
+  gather_facts: false
+
+  vars:
+    api_base:    "http://127.0.0.1:18849"
+    reader_base: "http://127.0.0.1:18851"
+    agi_base:    "http://127.0.0.1:8090"
+    db_secret:   alpharadar-basic-observe-postgres-password
+    report_file: /tmp/altoguarda-test-report.json
+    test_results: []
+
+  vars_files:
+    - vault/secrets.yml   # for DB password
+
+  tasks:
+
+    # ── Resolve API key from running container ─────────────────────────────────
+    - name: Get API key from running api container
+      containers.podman.podman_container_exec:
+        name: api-api
+        command: >
+          python3 -c
+          "from app.config import settings; print(getattr(settings,'AGENT_API_KEY','') or '')"
+      register: api_key_result
+      changed_when: false
+
+    - name: Set API key fact
+      ansible.builtin.set_fact:
+        api_key: "{{ api_key_result.stdout | trim }}"
+
+    - name: Get DB password from vault
+      ansible.builtin.set_fact:
+        db_password: "{{ vault_db_admin_password }}"
+      no_log: true
+
+    # ── Helper macro — each test adds to test_results ──────────────────────────
+    # We use uri module with ignore_errors and collect results manually.
+    # This ensures ALL tests run even when some fail (no bail-out).
+
+    # ── GROUP 1: Service health ────────────────────────────────────────────────
+    - name: "Test: API health"
+      ansible.builtin.uri:
+        url: "{{ api_base }}/api/v1/health"
+        return_content: true
+        timeout: 10
+      register: t_api_health
+      ignore_errors: true
+      changed_when: false
+
+    - ansible.builtin.set_fact:
+        test_results: "{{ test_results + [{'group': 'Service health', 'name': 'API health', 'pass': t_api_health.status == 200 and '\"UP\"' in t_api_health.content, 'code': t_api_health.status | default(0), 'detail': t_api_health.content | default('') | truncate(60)}] }}"
+
+    - name: "Test: Reader health"
+      ansible.builtin.uri:
+        url: "{{ reader_base }}/health"
+        return_content: true
+        timeout: 10
+      register: t_reader_health
+      ignore_errors: true
+      changed_when: false
+
+    - ansible.builtin.set_fact:
+        test_results: "{{ test_results + [{'group': 'Service health', 'name': 'Reader health', 'pass': t_reader_health.status == 200 and '\"UP\"' in t_reader_health.content, 'code': t_reader_health.status | default(0), 'detail': ''}] }}"
+
+    - name: "Test: AGI health"
+      ansible.builtin.uri:
+        url: "{{ agi_base }}/health"
+        return_content: true
+        timeout: 10
+      register: t_agi_health
+      ignore_errors: true
+      changed_when: false
+
+    - ansible.builtin.set_fact:
+        test_results: "{{ test_results + [{'group': 'Service health', 'name': 'AGI health', 'pass': t_agi_health.status == 200 and '\"ok\"' in t_agi_health.content, 'code': t_agi_health.status | default(0), 'detail': ''}] }}"
+
+    - name: "Test: API OpenAPI spec"
+      ansible.builtin.uri:
+        url: "{{ api_base }}/openapi.json"
+        return_content: true
+        timeout: 10
+      register: t_openapi
+      ignore_errors: true
+      changed_when: false
+
+    - ansible.builtin.set_fact:
+        test_results: "{{ test_results + [{'group': 'Service health', 'name': 'API OpenAPI spec', 'pass': t_openapi.status == 200 and '\"paths\"' in t_openapi.content, 'code': t_openapi.status | default(0), 'detail': ''}] }}"
+
+    # ── GROUP 2: Database ──────────────────────────────────────────────────────
+    - name: "Test: DB schema version"
+      containers.podman.podman_container_exec:
+        name: db-db
+        command: >
+          psql -U postgres -d observer -XAt
+          -c "SELECT version_num FROM alembic_version"
+        env:
+          PGPASSWORD: "{{ db_password }}"
+      register: t_schema
+      ignore_errors: true
+      changed_when: false
+      no_log: true
+
+    - ansible.builtin.set_fact:
+        test_results: "{{ test_results + [{'group': 'Database', 'name': 'DB schema version', 'pass': t_schema.stdout | trim == '0074_orb_data_retention', 'code': '-', 'detail': t_schema.stdout | trim}] }}"
+
+    - name: "Test: DB roles (expect 3)"
+      containers.podman.podman_container_exec:
+        name: db-db
+        command: >
+          psql -U postgres -d observer -XAt
+          -c "SELECT count(*) FROM pg_roles WHERE rolname LIKE 'alt_paper_%'"
+        env:
+          PGPASSWORD: "{{ db_password }}"
+      register: t_roles
+      ignore_errors: true
+      changed_when: false
+      no_log: true
+
+    - ansible.builtin.set_fact:
+        test_results: "{{ test_results + [{'group': 'Database', 'name': 'DB roles (expect 3)', 'pass': t_roles.stdout | trim == '3', 'code': '-', 'detail': t_roles.stdout | trim + ' roles'}] }}"
+
+    - name: "Test: ORB tables (expect >= 10)"
+      containers.podman.podman_container_exec:
+        name: db-db
+        command: >
+          psql -U postgres -d observer -XAt
+          -c "SELECT count(*) FROM pg_tables WHERE schemaname='public' AND tablename LIKE 'orb%'"
+        env:
+          PGPASSWORD: "{{ db_password }}"
+      register: t_tables
+      ignore_errors: true
+      changed_when: false
+      no_log: true
+
+    - ansible.builtin.set_fact:
+        test_results: "{{ test_results + [{'group': 'Database', 'name': 'ORB tables (>= 10)', 'pass': (t_tables.stdout | trim | int) >= 10, 'code': '-', 'detail': t_tables.stdout | trim + ' tables'}] }}"
+
+    # ── GROUP 3: Authentication ────────────────────────────────────────────────
+    - name: "Test: Protected endpoint rejects no key"
+      ansible.builtin.uri:
+        url: "{{ api_base }}/api/v1/live/worker-status"
+        return_content: true
+        timeout: 10
+        status_code: [200, 401, 403, 503]
+      register: t_no_key
+      ignore_errors: true
+      changed_when: false
+
+    - ansible.builtin.set_fact:
+        test_results: "{{ test_results + [{'group': 'Authentication', 'name': 'No key → UNAUTHORIZED', 'pass': t_no_key.status in [401, 503] or 'UNAUTHORIZED' in (t_no_key.content | default('')), 'code': t_no_key.status | default(0), 'detail': ''}] }}"
+
+    - name: "Test: Valid key → worker-status"
+      ansible.builtin.uri:
+        url: "{{ api_base }}/api/v1/live/worker-status"
+        headers:
+          X-API-Key: "{{ api_key }}"
+        return_content: true
+        timeout: 10
+        status_code: 200
+      register: t_worker_status
+      ignore_errors: true
+      changed_when: false
+
+    - ansible.builtin.set_fact:
+        test_results: "{{ test_results + [{'group': 'Authentication', 'name': 'Valid key → worker-status', 'pass': t_worker_status.status == 200 and '\"phase\"' in t_worker_status.content, 'code': t_worker_status.status | default(0), 'detail': (t_worker_status.json.phase | default('?')) if t_worker_status.json is defined else ''}] }}"
+
+    # ── GROUP 4: Live trading data ─────────────────────────────────────────────
+    - name: "Test: Live account"
+      ansible.builtin.uri:
+        url: "{{ api_base }}/api/v1/live/account"
+        headers:
+          X-API-Key: "{{ api_key }}"
+        return_content: true
+        timeout: 10
+        status_code: 200
+      register: t_account
+      ignore_errors: true
+      changed_when: false
+
+    - ansible.builtin.set_fact:
+        test_results: "{{ test_results + [{'group': 'Live data', 'name': 'Account equity', 'pass': t_account.status == 200 and '\"equity\"' in t_account.content, 'code': t_account.status | default(0), 'detail': '$' + ((t_account.json.equity | string) if t_account.json is defined else '?')}] }}"
+
+    - name: "Test: Live positions"
+      ansible.builtin.uri:
+        url: "{{ api_base }}/api/v1/live/positions"
+        headers:
+          X-API-Key: "{{ api_key }}"
+        return_content: true
+        timeout: 10
+        status_code: 200
+      register: t_positions
+      ignore_errors: true
+      changed_when: false
+
+    - ansible.builtin.set_fact:
+        test_results: "{{ test_results + [{'group': 'Live data', 'name': 'Live positions', 'pass': t_positions.status == 200 and '\"positions\"' in t_positions.content, 'code': t_positions.status | default(0), 'detail': (t_positions.json.count | string) + ' position(s)' if t_positions.json is defined else ''}] }}"
+
+    # ── GROUP 5: ORB UI endpoints ──────────────────────────────────────────────
+    - name: "Test: ORB session endpoint"
+      ansible.builtin.uri:
+        url: "{{ api_base }}/api/v1/live/orb/session"
+        headers:
+          X-API-Key: "{{ api_key }}"
+        return_content: true
+        timeout: 10
+        status_code: 200
+      register: t_orb_session
+      ignore_errors: true
+      changed_when: false
+
+    - ansible.builtin.set_fact:
+        test_results: "{{ test_results + [{'group': 'ORB UI endpoints', 'name': 'orb/session', 'pass': t_orb_session.status == 200 and '\"as_of\"' in t_orb_session.content, 'code': t_orb_session.status | default(0), 'detail': ''}] }}"
+
+    - name: "Test: ORB trades endpoint"
+      ansible.builtin.uri:
+        url: "{{ api_base }}/api/v1/live/orb/trades"
+        headers:
+          X-API-Key: "{{ api_key }}"
+        return_content: true
+        timeout: 10
+        status_code: 200
+      register: t_orb_trades
+      ignore_errors: true
+      changed_when: false
+
+    - ansible.builtin.set_fact:
+        test_results: "{{ test_results + [{'group': 'ORB UI endpoints', 'name': 'orb/trades', 'pass': t_orb_trades.status == 200 and '\"trades\"' in t_orb_trades.content, 'code': t_orb_trades.status | default(0), 'detail': ''}] }}"
+
+    - name: "Test: ORB candidates endpoint"
+      ansible.builtin.uri:
+        url: "{{ api_base }}/api/v1/live/orb/candidates"
+        headers:
+          X-API-Key: "{{ api_key }}"
+        return_content: true
+        timeout: 10
+        status_code: 200
+      register: t_orb_candidates
+      ignore_errors: true
+      changed_when: false
+
+    - ansible.builtin.set_fact:
+        test_results: "{{ test_results + [{'group': 'ORB UI endpoints', 'name': 'orb/candidates', 'pass': t_orb_candidates.status == 200 and '\"count\"' in t_orb_candidates.content, 'code': t_orb_candidates.status | default(0), 'detail': ''}] }}"
+
+    - name: "Test: worker-status has session_pnl_usd"
+      ansible.builtin.set_fact:
+        test_results: "{{ test_results + [{'group': 'ORB UI endpoints', 'name': 'worker-status session_pnl_usd', 'pass': t_worker_status.status == 200 and '\"session_pnl_usd\"' in t_worker_status.content, 'code': t_worker_status.status | default(0), 'detail': '$' + ((t_worker_status.json.session_pnl_usd | string) if t_worker_status.json is defined else '?')}] }}"
+
+    # ── GROUP 6: Intelligence ──────────────────────────────────────────────────
+    - name: "Test: Reader sessions endpoint"
+      ansible.builtin.uri:
+        url: "{{ reader_base }}/api/v1/intelligence-export/sessions"
+        headers:
+          X-API-Key: "{{ api_key }}"
+        return_content: true
+        timeout: 10
+        status_code: 200
+      register: t_reader_sessions
+      ignore_errors: true
+      changed_when: false
+
+    - ansible.builtin.set_fact:
+        test_results: "{{ test_results + [{'group': 'Intelligence', 'name': 'Reader sessions', 'pass': t_reader_sessions.status == 200 and '\"sessions\"' in t_reader_sessions.content, 'code': t_reader_sessions.status | default(0), 'detail': ''}] }}"
+
+    - name: "Test: AGI detailed health"
+      ansible.builtin.set_fact:
+        test_results: "{{ test_results + [{'group': 'Intelligence', 'name': 'AGI database ready', 'pass': t_agi_health.status == 200 and '\"database\":\"ready\"' in t_agi_health.content, 'code': t_agi_health.status | default(0), 'detail': ''}] }}"
+
+    # ── GROUP 7: Alpaca connectivity ───────────────────────────────────────────
+    - name: "Test: orb-worker connected to Alpaca"
+      containers.podman.podman_container_exec:
+        name: orb-worker-orb-worker
+        command: >
+          sh -c "grep -c 'alpaca_connected' /proc/1/fd/1 2>/dev/null || echo 0"
+      register: t_alpaca_log
+      ignore_errors: true
+      changed_when: false
+
+    - name: Check orb-worker log for Alpaca connection
+      ansible.builtin.command:
+        cmd: podman logs orb-worker-orb-worker
+      register: t_orb_logs
+      changed_when: false
+      ignore_errors: true
+
+    - ansible.builtin.set_fact:
+        test_results: "{{ test_results + [{'group': 'Alpaca', 'name': 'orb-worker connected', 'pass': 'alpaca_connected' in t_orb_logs.stdout, 'code': '-', 'detail': t_orb_logs.stdout_lines | select('search', 'alpaca_connected') | list | last | default('not found')}] }}"
+
+    # ── GROUP 8: Infrastructure state ─────────────────────────────────────────
+    - name: Gather container report
+      containers.podman.podman_pod_info:
+      register: pod_report
+
+    - name: Gather image report
+      containers.podman.podman_image_info:
+      register: image_report
+
+    - name: Get volume names
+      ansible.builtin.command:
+        cmd: podman volume ls --format "{% raw %}{{.Name}}{% endraw %}"
+      register: vol_report
+      changed_when: false
+
+    - name: "Test: Exactly 2 named volumes"
+      ansible.builtin.set_fact:
+        test_results: "{{ test_results + [{'group': 'Infrastructure', 'name': 'Exactly 2 named volumes', 'pass': vol_report.stdout_lines | length == 2, 'code': '-', 'detail': vol_report.stdout_lines | join(', ')}] }}"
+
+    - name: "Test: All 5 pods running"
+      ansible.builtin.set_fact:
+        test_results: "{{ test_results + [{'group': 'Infrastructure', 'name': 'All 5 pods running', 'pass': pod_report.pods | length == 5, 'code': '-', 'detail': pod_report.pods | map(attribute='Name') | list | join(', ')}] }}"
+
+    # ── Compute totals ──────────────────────────────────────────────────────────
+    - name: Compute pass/fail counts
+      ansible.builtin.set_fact:
+        total_pass: "{{ test_results | selectattr('pass', 'equalto', true) | list | length }}"
+        total_fail: "{{ test_results | selectattr('pass', 'equalto', false) | list | length }}"
+
+    # ── Write JSON report ──────────────────────────────────────────────────────
+    - name: Write test report JSON
+      ansible.builtin.copy:
+        content: "{{ {'timestamp': ansible_date_time.iso8601 | default(''), 'pass': total_pass | int, 'fail': total_fail | int, 'results': test_results, 'containers': {'pods': pod_report.pods | map(attribute='Name') | list, 'volumes': vol_report.stdout_lines}, 'live': {'phase': t_worker_status.json.phase | default('?') if t_worker_status.json is defined else '?', 'equity': t_account.json.equity | default('?') if t_account.json is defined else '?', 'session_pnl': t_worker_status.json.session_pnl_usd | default('?') if t_worker_status.json is defined else '?'}} | to_nice_json }}"
+        dest: "{{ report_file }}"
+        mode: '0644'
+
+    - name: Test summary
+      ansible.builtin.debug:
+        msg:
+          - "════════════════════════════════════════"
+          - "Test results: {{ total_pass }} passed / {{ total_fail }} failed"
+          - "Report: {{ report_file }}"
+          - "════════════════════════════════════════"
+
+    - name: Fail playbook if any tests failed
+      ansible.builtin.fail:
+        msg: "{{ total_fail }} test(s) failed — see {{ report_file }} for details"
+      when: total_fail | int > 0

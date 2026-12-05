@@ -1,18 +1,12 @@
 ---
-# Idempotent deploy playbook using containers.podman collection modules.
+# Deploy the altoguarda trading stack from scratch.
+# Assumes teardown.yml has already run — no pods running, no images present.
 #
-# Uses proper podman Ansible modules throughout — not raw shell commands —
-# so each task accurately reports changed/unchanged and handles errors correctly.
-#
-# Usage (called by mac-deploy.yml):
+# Usage:
 #   ansible-playbook -i ansible/inventory.ini ansible/deploy.yml \
+#     --vault-password-file ~/.altoguarda-vault-pass \
 #     -e paper_image="ghcr.io/rrbanda/alt-backend-paper@sha256:..." \
 #     -e repo_dir="/path/to/alt-backend"
-#
-# Idempotent: running N times always produces the same result:
-#   - exactly 2 named volumes (altoguarda-paper-data, alt-agi-data)
-#   - exactly 3 fresh images (paper, reader, agi)
-#   - 5 healthy pods
 
 - name: Deploy altoguarda trading stack
   hosts: mac
@@ -31,7 +25,7 @@
       - intelligence-bridge
 
   vars_files:
-    - vault/secrets.yml   # AES256 encrypted — requires --vault-password-file
+    - vault/secrets.yml   # AES256 encrypted
 
   pre_tasks:
     - name: Validate paper_image is provided
@@ -41,11 +35,7 @@
 
   tasks:
 
-    # ── 0. Register secrets from vault (idempotent) ───────────────────────────
-    # Ensures all 7 base podman secrets are registered from the encrypted vault.
-    # containers.podman.podman_secret is idempotent: skip if already registered
-    # (force: false). Use force: true only during secret rotation.
-    # no_log: true prevents values from appearing in any Ansible output.
+    # ── 0. Register secrets from vault ────────────────────────────────────────
     - name: Register base podman secrets from vault
       containers.podman.podman_secret:
         name: "{{ item.name }}"
@@ -62,58 +52,19 @@
         - { name: alpharadar-strategy-shadow-hermes-api-key,                   value: "{{ vault_agent_api_key }}" }
       no_log: true
 
-    # ── 1. Networks — idempotent via containers.podman.podman_network ─────────
+    # ── 1. Ensure networks exist ───────────────────────────────────────────────
     - name: Ensure required networks exist
       containers.podman.podman_network:
         name: "{{ item }}"
         state: present
       loop: "{{ required_networks }}"
-      # Module is idempotent — no-op if network already exists
 
-    # ── 2. Teardown — stop all pods (data volumes are preserved) ─────────────
-    # kube/apply.sh --down also cleans kube-managed secrets and pod resources.
-    # We call it here because it handles the full teardown sequence correctly.
-    - name: Tear down existing stack
-      ansible.builtin.command:
-        cmd: bash kube/apply.sh --down
-        chdir: "{{ repo_dir }}"
-      register: teardown_result
-      changed_when: true
-      failed_when: false   # non-fatal if stack was not running
-
-    # ── 3. Purge all rrbanda images — fresh pull on every deploy ──────────────
-    # Identify by repository name (works for both tagged and digest-only images).
-    # Using shell for identification (podman's --format is reliable); proper
-    # containers.podman.podman_image module for the actual removal.
-    - name: Get IDs of all rrbanda images (tagged or digest-only)
-      ansible.builtin.shell: >
-        podman images
-        --format "{% raw %}{{.ID}} {{.Repository}}{% endraw %}"
-        | awk '/ghcr\.io\/rrbanda/ {print $1}'
-        | sort -u
-      register: rrbanda_ids
-      changed_when: false
-
-    - name: Remove rrbanda images
-      containers.podman.podman_image:
-        name: "{{ item }}"
-        state: absent
-        force: true
-      loop: "{{ rrbanda_ids.stdout_lines | select | list }}"
-      when: rrbanda_ids.stdout_lines | length > 0
-
-    - name: Prune dangling image layers
-      containers.podman.podman_prune:
-        image: true
-        image_filters:
-          dangling: "true"
-
-    # ── 4. Pull fresh images from GHCR ───────────────────────────────────────
-    - name: Pull paper image (api + orb-worker)
+    # ── 2. Pull fresh images from GHCR ───────────────────────────────────────
+    - name: Pull paper image
       containers.podman.podman_image:
         name: "{{ paper_image }}"
         state: present
-        force: true   # always pull even if digest matches local — ensures freshness
+        force: true
 
     - name: Pull reader image
       containers.podman.podman_image:
@@ -127,21 +78,19 @@
         state: present
         force: true
 
-    - name: Display pulled images
+    - name: Show pulled images
       ansible.builtin.shell: >
-        podman images --format "{% raw %}{{.Repository}}:{{.Tag}} {{.ID}}{% endraw %}"
+        podman images
+        --format "{% raw %}{{.Repository}} {{.Tag}} {{.ID}}{% endraw %}"
         | grep "ghcr.io/rrbanda"
-      register: pulled_images_display
+      register: pulled_list
       changed_when: false
 
-    - name: Show pulled images
+    - name: Display pulled images
       ansible.builtin.debug:
-        msg: "{{ pulled_images_display.stdout_lines }}"
+        msg: "{{ pulled_list.stdout_lines }}"
 
-    # ── 5. Deploy stack ───────────────────────────────────────────────────────
-    # kube/apply.sh handles: secret generation, image placeholder substitution,
-    # and ordered kube play for db → agi → services. Using command here is
-    # correct — the script does template work that podman_play cannot.
+    # ── 3. Deploy stack ───────────────────────────────────────────────────────
     - name: Deploy stack via kube/apply.sh
       ansible.builtin.command:
         cmd: bash kube/apply.sh
@@ -155,16 +104,14 @@
       ansible.builtin.debug:
         msg: "{{ deploy_result.stdout_lines[-10:] }}"
 
-    # ── 6. Remove orphan volumes created by kube play ────────────────────────
-    # podman kube play creates random-named emptyDir volumes on macOS even with
-    # medium:Memory. We remove them here using the proper podman_volume module.
+    # ── 4. Remove orphan volumes created by kube play ────────────────────────
     - name: Get all current volume names
       ansible.builtin.command:
         cmd: podman volume ls --format "{% raw %}{{.Name}}{% endraw %}"
       register: current_volumes
       changed_when: false
 
-    - name: Compute orphan volumes (all except named data volumes)
+    - name: Compute orphan volumes
       ansible.builtin.set_fact:
         orphan_volumes: "{{ current_volumes.stdout_lines | difference(data_volumes) | select | list }}"
 
@@ -175,14 +122,7 @@
       loop: "{{ orphan_volumes }}"
       when: orphan_volumes | length > 0
 
-    - name: Assert exactly 2 named volumes remain
-      containers.podman.podman_volume:
-        name: "{{ item }}"
-        state: present
-      loop: "{{ data_volumes }}"
-      # Ensures named volumes exist (created by kube/apply.sh if first run)
-
-    # ── 7. Wait for ports to be ready ────────────────────────────────────────
+    # ── 5. Wait for ports ─────────────────────────────────────────────────────
     - name: Wait for API (port 18849)
       ansible.builtin.wait_for:
         host: 127.0.0.1
@@ -205,17 +145,16 @@
         timeout: 90
         state: started
 
-    # ── 8. Verify pod states ──────────────────────────────────────────────────
+    # ── 6. Assert pods running ────────────────────────────────────────────────
     - name: Gather pod info
       containers.podman.podman_pod_info:
       register: pod_info
 
-    - name: Assert all 5 expected pods are running
+    - name: Assert all 5 pods are running
       ansible.builtin.assert:
-        that:
-          - pod_info.pods | selectattr('Name', 'equalto', item) | list | length == 1
-        fail_msg: "Pod '{{ item }}' is not running"
-        success_msg: "Pod '{{ item }}' is running"
+        that: pod_info.pods | selectattr('Name', 'equalto', item) | list | length == 1
+        fail_msg: "Pod '{{ item }}' not found"
+        success_msg: "Pod '{{ item }}' running"
       loop:
         - db
         - api
@@ -223,7 +162,7 @@
         - alt-agi
         - alt-backend-reader
 
-    # ── 9. Health checks via uri module ──────────────────────────────────────
+    # ── 7. Health checks ──────────────────────────────────────────────────────
     - name: Verify API health
       ansible.builtin.uri:
         url: http://127.0.0.1:18849/api/v1/health
@@ -262,9 +201,7 @@
         msg:
           - "════════════════════════════════════════"
           - "Stack deployed successfully"
-          - "Paper:  {{ paper_image.split('@')[1][:20] }}..."
+          - "Paper:  {{ paper_image.split('@')[1][:20] | default('') }}..."
           - "Reader: {{ reader_image }}"
           - "AGI:    {{ agi_image }}"
-          - "API:    {{ api_health.json | default('(check mode)') }}"
-          - "Reader: {{ reader_health.json | default('(check mode)') }}"
           - "════════════════════════════════════════"
