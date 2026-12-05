@@ -1,8 +1,10 @@
 name: Deploy to local Mac
 
 # Triggers:
-#   1. Automatically after the paper image CI builds and publishes successfully
-#   2. Manually via GitHub UI (Actions → Deploy to local Mac → Run workflow)
+#   1. Automatically after the paper image CI builds and publishes (new orb-worker code)
+#   2. Automatically after the reader image CI builds and publishes (new reader code)
+#   3. Automatically after backend tests pass on every push to main (picks up latest images)
+#   4. Manually via GitHub UI (Actions → Deploy to local Mac → Run workflow)
 #
 # Runs on the self-hosted macOS runner registered on this machine.
 # The runner has access to local podman, registered podman secrets,
@@ -22,9 +24,12 @@ on:
         required: true
         default: ''
 
-  # Auto-deploy after paper image is published
+  # Auto-deploy whenever any image is rebuilt or tests pass on main
   workflow_run:
-    workflows: ["Request qualified Paper image"]
+    workflows:
+      - "Request qualified Paper image"   # new orb-worker/api code
+      - "Build and publish reader image"  # new reader code
+      - "Migrated backend tests"          # any push to main — catch-all
     types: [completed]
     branches: [main]
 
