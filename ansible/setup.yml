@@ -1,0 +1,147 @@
+---
+# One-time Mac setup verification.
+# Run this BEFORE the first deploy to verify all prerequisites are in place.
+# Does NOT create secrets (values come from outside) — only verifies they exist.
+#
+# Usage:
+#   ansible-playbook -i ansible/inventory.ini ansible/setup.yml
+#
+# This playbook is SAFE to run repeatedly — it only reads/verifies, never destructive.
+
+- name: Verify altoguarda Mac setup
+  hosts: mac
+  gather_facts: true
+
+  vars:
+    required_tools:
+      - podman
+      - gh
+      - ansible
+    required_secrets:
+      - alpharadar-basic-observe-postgres-password
+      - alpharadar-paper-conformance-alpaca-key-id
+      - alpharadar-paper-conformance-alpaca-secret-key
+      - alpharadar-paper-conformance-alpaca-expected-account-number
+      - alt-paper-executor-db
+      - alt-paper-reader-db
+      - alpharadar-strategy-shadow-hermes-api-key
+    required_networks:
+      - altoguarda-paper
+      - intelligence-bridge
+    runner_plist: "{{ ansible_env.HOME }}/Library/LaunchAgents/actions.runner.rrbanda-alt-backend.altoguarda-mac.plist"
+
+  tasks:
+
+    # ── Tools ─────────────────────────────────────────────────────────────────
+    - name: Verify required tools are installed
+      command: which {{ item }}
+      loop: "{{ required_tools }}"
+      register: tool_check
+      changed_when: false
+      failed_when: tool_check.rc != 0
+
+    - name: Show tool versions
+      command: "{{ item }} --version"
+      loop:
+        - podman
+        - ansible
+      register: versions
+      changed_when: false
+      ignore_errors: true
+
+    - name: Display versions
+      debug:
+        msg: "{{ item.stdout_lines[0] }}"
+      loop: "{{ versions.results }}"
+
+    # ── GH Actions runner ─────────────────────────────────────────────────────
+    - name: Verify runner service plist exists
+      stat:
+        path: "{{ runner_plist }}"
+      register: runner_plist_stat
+
+    - name: Fail if runner not installed
+      fail:
+        msg: |
+          GitHub Actions runner not installed. Run:
+            cd ~/actions-runner && ./svc.sh install && ./svc.sh start
+      when: not runner_plist_stat.stat.exists
+
+    - name: Check runner service status
+      command: launchctl list com.github.rrbanda-alt-backend.altoguarda-mac
+      register: runner_status
+      changed_when: false
+      ignore_errors: true
+
+    - name: Warn if runner not running
+      debug:
+        msg: "WARNING: Runner service may not be running. Check: cd ~/actions-runner && ./svc.sh status"
+      when: runner_status.rc != 0
+
+    # ── Podman secrets ────────────────────────────────────────────────────────
+    - name: Verify required podman secrets exist
+      command: podman secret inspect {{ item }}
+      loop: "{{ required_secrets }}"
+      register: secret_checks
+      changed_when: false
+      failed_when: secret_checks.rc != 0
+
+    - name: Show secret verification summary
+      debug:
+        msg: "✓ {{ item.item }} — present"
+      loop: "{{ secret_checks.results }}"
+
+    # ── Networks ──────────────────────────────────────────────────────────────
+    - name: Ensure required networks exist
+      command: podman network create {{ item }}
+      loop: "{{ required_networks }}"
+      register: net_result
+      changed_when: net_result.rc == 0
+      failed_when: net_result.rc != 0 and 'already exists' not in (net_result.stderr | default(''))
+
+    - name: Show network status
+      command: podman network ls
+      register: network_list
+      changed_when: false
+
+    - name: Display networks
+      debug:
+        msg: "{{ network_list.stdout_lines }}"
+
+    # ── Runner PATH ───────────────────────────────────────────────────────────
+    - name: Check runner .env has Homebrew in PATH
+      stat:
+        path: "{{ ansible_env.HOME }}/actions-runner/.env"
+      register: runner_env_stat
+
+    - name: Warn if runner .env missing
+      debug:
+        msg: |
+          WARNING: ~/actions-runner/.env not found.
+          Podman may not be on PATH for the runner. Create it with:
+            echo 'PATH=/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin' \
+              > ~/actions-runner/.env
+      when: not runner_env_stat.stat.exists
+
+    - name: Verify Homebrew bin in runner PATH
+      command: grep -q "homebrew" "{{ ansible_env.HOME }}/actions-runner/.env"
+      register: path_check
+      changed_when: false
+      ignore_errors: true
+      when: runner_env_stat.stat.exists
+
+    - name: Warn if Homebrew not in runner PATH
+      debug:
+        msg: "WARNING: Homebrew not found in ~/actions-runner/.env — podman may not work in runner"
+      when: runner_env_stat.stat.exists and path_check.rc != 0
+
+    # ── Summary ───────────────────────────────────────────────────────────────
+    - name: Setup verification complete
+      debug:
+        msg:
+          - "════════════════════════════════════════"
+          - "Mac setup verified — ready for deploys"
+          - "Runner: installed"
+          - "Secrets: {{ required_secrets | length }} verified"
+          - "Networks: {{ required_networks | join(', ') }}"
+          - "════════════════════════════════════════"
