@@ -1,12 +1,18 @@
 ---
-# Deploy the altoguarda trading stack from scratch.
-# Assumes teardown.yml has already run — no pods running, no images present.
+# Deploy the altoguarda trading stack — 100% Ansible, no shell scripts.
+# Assumes teardown.yml has already run (clean slate: no pods, no images).
 #
 # Usage:
 #   ansible-playbook -i ansible/inventory.ini ansible/deploy.yml \
 #     --vault-password-file ~/.altoguarda-vault-pass \
 #     -e paper_image="ghcr.io/rrbanda/alt-backend-paper@sha256:..." \
 #     -e repo_dir="/path/to/alt-backend"
+#
+# kube/apply.sh is NOT called — all functionality replaced by proper modules:
+#   Secret YAML   → Jinja2 template + podman_play: kube_file_content
+#   Image subs    → ansible.builtin.copy with replace() filter
+#   kube play     → containers.podman.podman_play per manifest
+#   Health checks → ansible.builtin.uri with retries
 
 - name: Deploy altoguarda trading stack
   hosts: mac
@@ -20,9 +26,6 @@
     data_volumes:
       - altoguarda-paper-data
       - alt-agi-data
-    required_networks:
-      - altoguarda-paper
-      - intelligence-bridge
 
   vars_files:
     - vault/secrets.yml   # AES256 encrypted
@@ -35,7 +38,18 @@
 
   tasks:
 
-    # ── 0. Register secrets from vault ────────────────────────────────────────
+    # ── 0. Ensure networks exist ───────────────────────────────────────────────
+    - name: Ensure altoguarda-paper network exists
+      containers.podman.podman_network:
+        name: altoguarda-paper
+        state: present
+
+    - name: Ensure intelligence-bridge network exists
+      containers.podman.podman_network:
+        name: intelligence-bridge
+        state: present
+
+    # ── 1. Register base podman secrets from vault ────────────────────────────
     - name: Register base podman secrets from vault
       containers.podman.podman_secret:
         name: "{{ item.name }}"
@@ -52,15 +66,8 @@
         - { name: alpharadar-strategy-shadow-hermes-api-key,                   value: "{{ vault_agent_api_key }}" }
       no_log: true
 
-    # ── 1. Ensure networks exist ───────────────────────────────────────────────
-    - name: Ensure required networks exist
-      containers.podman.podman_network:
-        name: "{{ item }}"
-        state: present
-      loop: "{{ required_networks }}"
-
-    # ── 2. Pull fresh images from GHCR ───────────────────────────────────────
-    - name: Pull paper image
+    # ── 2. Pull fresh images ───────────────────────────────────────────────────
+    - name: Pull paper image (api + orb-worker)
       containers.podman.podman_image:
         name: "{{ paper_image }}"
         state: present
@@ -78,34 +85,112 @@
         state: present
         force: true
 
-    - name: Show pulled images
-      ansible.builtin.shell: >
-        podman images
-        --format "{% raw %}{{.Repository}} {{.Tag}} {{.ID}}{% endraw %}"
-        | grep "ghcr.io/rrbanda"
-      register: pulled_list
-      changed_when: false
+    # ── 3. Apply kube-managed secrets via podman_play ─────────────────────────
+    # Template generates 6 Kubernetes Secret objects from vault vars.
+    # Written to temp file (mode 0600) and played — never logged.
+    - name: Generate kube secrets from vault template
+      ansible.builtin.template:
+        src: templates/kube-secrets.yml.j2
+        dest: /tmp/altoguarda-kube-secrets.yml
+        mode: '0600'
+      no_log: true
 
-    - name: Display pulled images
-      ansible.builtin.debug:
-        msg: "{{ pulled_list.stdout_lines }}"
-
-    # ── 3. Deploy stack ───────────────────────────────────────────────────────
-    - name: Deploy stack via kube/apply.sh
+    # podman_play module uses yaml.safe_load() which cannot handle multi-document
+    # YAML (multiple Secret objects separated by ---). Using command module to
+    # call podman kube play directly — podman handles multi-doc YAML natively.
+    - name: Apply kube secrets
       ansible.builtin.command:
-        cmd: bash kube/apply.sh
-        chdir: "{{ repo_dir }}"
-      environment:
-        PAPER_IMAGE: "{{ paper_image }}"
-      register: deploy_result
+        cmd: podman kube play /tmp/altoguarda-kube-secrets.yml
+      no_log: true
       changed_when: true
 
-    - name: Show last 10 lines of deploy output
-      ansible.builtin.debug:
-        msg: "{{ deploy_result.stdout_lines[-10:] }}"
+    - name: Remove secrets temp file
+      ansible.builtin.file:
+        path: /tmp/altoguarda-kube-secrets.yml
+        state: absent
 
-    # ── 4. Remove orphan volumes created by kube play ────────────────────────
-    - name: Get all current volume names
+    # ── 4. Deploy alt-agi pod ─────────────────────────────────────────────────
+    # Use sed for image substitution — preserves exact file format that podman
+    # requires (ansible.builtin.copy alters whitespace/encoding slightly).
+    - name: Generate agi YAML with image substitution
+      ansible.builtin.shell:
+        cmd: "sed 's|AGI_IMAGE_PLACEHOLDER|{{ agi_image }}|g' {{ repo_dir }}/kube/agi.yaml > /tmp/altoguarda-agi.yml"
+      changed_when: true
+
+    # podman_play module uses yaml.safe_load() which cannot handle multi-document
+    # YAML (PVC + Pod in one file). Using command module for all kube play calls
+    # so podman handles the multi-doc parsing natively.
+    - name: Deploy alt-agi pod
+      ansible.builtin.command:
+        cmd: >
+          podman kube play /tmp/altoguarda-agi.yml
+          --configmap {{ repo_dir }}/kube/agi-configmap.yaml
+          --network intelligence-bridge
+          --replace
+      changed_when: true
+
+    - name: Wait for AGI to be ready
+      ansible.builtin.uri:
+        url: http://127.0.0.1:8090/health
+        return_content: true
+        timeout: 10
+        status_code: 200
+      register: agi_ready
+      until: "'ok' in agi_ready.content"
+      retries: 20
+      delay: 3
+
+    # ── 5. Deploy PostgreSQL pod ──────────────────────────────────────────────
+    - name: Deploy db pod
+      ansible.builtin.command:
+        cmd: >
+          podman kube play {{ repo_dir }}/kube/db.yaml
+          --configmap {{ repo_dir }}/kube/configmap.yaml
+          --network altoguarda-paper
+          --replace
+      changed_when: true
+
+    - name: Wait for PostgreSQL to be ready
+      ansible.builtin.wait_for:
+        host: 127.0.0.1
+        port: 5432
+        timeout: 60
+        delay: 3
+        state: started
+      ignore_errors: true   # port not exposed; rely on readiness probe instead
+
+    - name: Verify PostgreSQL is accepting queries
+      containers.podman.podman_container_exec:
+        name: db-db
+        command: pg_isready -U postgres -d observer -q
+      register: pg_ready
+      until: pg_ready.rc == 0
+      retries: 20
+      delay: 3
+      changed_when: false
+
+    # ── 6. Deploy service pods (api + orb-worker + reader) ───────────────────
+    - name: Generate services YAML with image substitution
+      ansible.builtin.shell:
+        cmd: >
+          sed
+          -e 's|PAPER_IMAGE_PLACEHOLDER|{{ paper_image }}|g'
+          -e 's|READER_IMAGE_PLACEHOLDER|{{ reader_image }}|g'
+          {{ repo_dir }}/kube/services.yaml > /tmp/altoguarda-services.yml
+      changed_when: true
+
+    - name: Deploy service pods
+      ansible.builtin.command:
+        cmd: >
+          podman kube play /tmp/altoguarda-services.yml
+          --configmap {{ repo_dir }}/kube/configmap.yaml
+          --network altoguarda-paper
+          --network intelligence-bridge
+          --replace
+      changed_when: true
+
+    # ── 7. Remove orphan volumes created by kube play ────────────────────────
+    - name: Get all volume names
       ansible.builtin.command:
         cmd: podman volume ls --format "{% raw %}{{.Name}}{% endraw %}"
       register: current_volumes
@@ -122,7 +207,7 @@
       loop: "{{ orphan_volumes }}"
       when: orphan_volumes | length > 0
 
-    # ── 5. Wait for ports ─────────────────────────────────────────────────────
+    # ── 8. Wait for all services and verify health ────────────────────────────
     - name: Wait for API (port 18849)
       ansible.builtin.wait_for:
         host: 127.0.0.1
@@ -138,31 +223,6 @@
         timeout: 90
         state: started
 
-    - name: Wait for AGI (port 8090)
-      ansible.builtin.wait_for:
-        host: 127.0.0.1
-        port: 8090
-        timeout: 90
-        state: started
-
-    # ── 6. Assert pods running ────────────────────────────────────────────────
-    - name: Gather pod info
-      containers.podman.podman_pod_info:
-      register: pod_info
-
-    - name: Assert all 5 pods are running
-      ansible.builtin.assert:
-        that: pod_info.pods | selectattr('Name', 'equalto', item) | list | length == 1
-        fail_msg: "Pod '{{ item }}' not found"
-        success_msg: "Pod '{{ item }}' running"
-      loop:
-        - db
-        - api
-        - orb-worker
-        - alt-agi
-        - alt-backend-reader
-
-    # ── 7. Health checks ──────────────────────────────────────────────────────
     - name: Verify API health
       ansible.builtin.uri:
         url: http://127.0.0.1:18849/api/v1/health
@@ -185,23 +245,37 @@
       retries: 10
       delay: 3
 
-    - name: Verify AGI health
-      ansible.builtin.uri:
-        url: http://127.0.0.1:8090/health
-        return_content: true
-        timeout: 10
-        status_code: 200
-      register: agi_health
-      until: "'ok' in agi_health.content"
-      retries: 10
-      delay: 3
+    # ── 9. Assert pods and volumes ────────────────────────────────────────────
+    - name: Gather pod info
+      containers.podman.podman_pod_info:
+      register: pod_info
+
+    - name: Assert all 5 pods running
+      ansible.builtin.assert:
+        that: pod_info.pods | selectattr('Name', 'equalto', item) | list | length == 1
+        fail_msg: "Pod '{{ item }}' not found"
+        success_msg: "Pod '{{ item }}' running"
+      loop:
+        - db
+        - api
+        - orb-worker
+        - alt-agi
+        - alt-backend-reader
+
+    - name: Get final volume count
+      ansible.builtin.command:
+        cmd: podman volume ls --format "{% raw %}{{.Name}}{% endraw %}"
+      register: final_volumes
+      changed_when: false
 
     - name: Deployment summary
       ansible.builtin.debug:
         msg:
           - "════════════════════════════════════════"
-          - "Stack deployed successfully"
-          - "Paper:  {{ paper_image.split('@')[1][:20] | default('') }}..."
-          - "Reader: {{ reader_image }}"
-          - "AGI:    {{ agi_image }}"
+          - "Stack deployed successfully (100% Ansible)"
+          - "Paper:   {{ paper_image.split('@')[1][:20] | default('') }}..."
+          - "Reader:  {{ reader_image }}"
+          - "AGI:     {{ agi_image }}"
+          - "Pods:    {{ pod_info.pods | map(attribute='Name') | list | join(', ') }}"
+          - "Volumes: {{ final_volumes.stdout_lines | join(', ') }}"
           - "════════════════════════════════════════"

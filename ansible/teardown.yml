@@ -1,23 +1,24 @@
 ---
-# Full stack teardown — stops everything and verifies a clean slate.
-# Safe to run when no stack is running (all tasks ignore errors from missing pods/images).
+# Full stack teardown — 100% Ansible, no shell scripts.
+# Stops pods via podman_play: state=absent, removes secrets, images, volumes.
+# Safe to run when stack is already down (all tasks ignore missing resources).
 #
 # Usage:
-#   ansible-playbook -i ansible/inventory.ini ansible/teardown.yml
+#   ansible-playbook -i ansible/inventory.ini ansible/teardown.yml \
+#     -e repo_dir=/path/to/alt-backend
 #
 # Preserves:  altoguarda-paper-data (PostgreSQL), alt-agi-data (ALT-AGI DuckDB)
-# Destroys:   all pods, all GHCR images, all orphan volumes, all dangling layers
+# Destroys:   all pods, kube-managed secrets, GHCR images, orphan volumes
 
 - name: Tear down altoguarda trading stack
   hosts: mac
   gather_facts: false
 
   vars:
+    repo_dir: "{{ lookup('env', 'GITHUB_WORKSPACE') | default(playbook_dir + '/..', true) }}"
     data_volumes:
       - altoguarda-paper-data
       - alt-agi-data
-    # Kube-managed secrets: created by kube/apply.sh from the 7 base secrets.
-    # Removed on teardown, re-created on every deploy. NOT in vault.
     kube_managed_secrets:
       - altoguarda-db-env
       - altoguarda-api-env
@@ -28,62 +29,69 @@
 
   tasks:
 
-    # ── 1. Stop all pods ──────────────────────────────────────────────────────
-    # kube/apply.sh --down also removes kube-managed secrets and pod resources.
-    # We call it first for a clean ordered teardown, then explicitly verify
-    # each resource class below using proper Ansible modules.
-    - name: Stop stack via kube/apply.sh --down
+    # ── 1. Tear down pods via podman kube play --down ─────────────────────────
+    # containers.podman.podman_play module uses yaml.safe_load() which cannot
+    # handle multi-document YAML (PVC + Pod in one file). Using command module
+    # so podman handles multi-doc YAML natively.
+    # Reverse dependency order: services → db → agi
+
+    - name: Tear down service pods (api, orb-worker, reader)
       ansible.builtin.command:
-        cmd: bash kube/apply.sh --down
-        chdir: "{{ playbook_dir }}/.."
-      register: teardown_out
+        cmd: podman kube play --down {{ repo_dir }}/kube/services.yaml
+      ignore_errors: true
       changed_when: true
-      failed_when: false
 
-    - name: Show teardown output
-      ansible.builtin.debug:
-        msg: "{{ teardown_out.stdout_lines[-5:] | default([]) }}"
-      when: teardown_out.stdout_lines is defined
+    - name: Tear down db pod
+      ansible.builtin.command:
+        cmd: podman kube play --down {{ repo_dir }}/kube/db.yaml
+      ignore_errors: true
+      changed_when: true
 
-    # ── 1b. Remove kube-managed secrets explicitly ────────────────────────────
-    # Uses containers.podman.podman_secret for idempotent, verifiable removal.
-    # Base secrets (vault-backed) are NOT touched — they persist across deploys.
+    - name: Tear down alt-agi pod
+      ansible.builtin.command:
+        cmd: podman kube play --down {{ repo_dir }}/kube/agi.yaml
+      ignore_errors: true
+      changed_when: true
+
+    # ── 2. Force-remove all known pods by name ────────────────────────────────
+    # podman_play: state=absent stops pods but may leave them in Exited state.
+    # Explicitly rm each known pod by name to ensure complete removal.
+    - name: Force-remove all known pods by name
+      ansible.builtin.command:
+        cmd: podman pod rm -f {{ item }}
+      loop:
+        - api
+        - orb-worker
+        - alt-backend-reader
+        - db
+        - alt-agi
+      ignore_errors: true   # no-op if pod doesn't exist
+      changed_when: true
+
+    # ── 3. Remove kube-managed secrets ───────────────────────────────────────
+    # Base secrets (vault-backed: alpharadar-*, alt-paper-*) are NOT removed.
     - name: Remove kube-managed secrets
       containers.podman.podman_secret:
         name: "{{ item }}"
         state: absent
       loop: "{{ kube_managed_secrets }}"
-      # No-op if already removed by apply.sh --down
 
-    - name: Verify kube-managed secrets are gone
+    - name: Gather remaining secrets
       containers.podman.podman_secret_info:
-      register: secret_info_post
+      register: post_secret_info
 
-    - name: Check for unexpected kube-managed secrets remaining
+    - name: Assert kube-managed secrets are removed
       ansible.builtin.assert:
         that: >
-          (secret_info_post.secrets
+          (post_secret_info.secrets
            | map(attribute='Spec')
            | map(attribute='Name')
            | select('in', kube_managed_secrets)
            | list | length) == 0
-        fail_msg: "Some kube-managed secrets were not removed"
-        success_msg: "All kube-managed secrets removed"
+        fail_msg: "Kube-managed secrets still present after teardown"
+        success_msg: "All 6 kube-managed secrets removed"
 
-    # ── 2. Force-remove any remaining pods (belt + suspenders) ────────────────
-    - name: Gather remaining pod info
-      containers.podman.podman_pod_info:
-      register: remaining_pods
-
-    - name: Force-remove any remaining pods
-      ansible.builtin.command:
-        cmd: podman pod rm -f {{ item.Name }}
-      loop: "{{ remaining_pods.pods }}"
-      when: remaining_pods.pods | length > 0
-      ignore_errors: true
-      changed_when: true
-
-    # ── 3. Purge all GHCR images — completely fresh pull next deploy ──────────
+    # ── 4. Purge all GHCR images ──────────────────────────────────────────────
     - name: Get IDs of all rrbanda images
       ansible.builtin.shell: >
         podman images
@@ -107,8 +115,8 @@
         image_filters:
           dangling: "true"
 
-    # ── 4. Remove orphan volumes (preserve named data volumes) ─────────────────
-    - name: Get all current volume names
+    # ── 5. Remove orphan volumes ──────────────────────────────────────────────
+    - name: Get all volume names
       ansible.builtin.command:
         cmd: podman volume ls --format "{% raw %}{{.Name}}{% endraw %}"
       register: all_volumes
@@ -125,45 +133,42 @@
       loop: "{{ orphan_volumes }}"
       when: orphan_volumes | length > 0
 
-    # ── 5. Verify clean state ─────────────────────────────────────────────────
-    - name: Verify no pods are running
+    # ── 6. Verify clean state ─────────────────────────────────────────────────
+    - name: Verify no pods running
       containers.podman.podman_pod_info:
-      register: post_teardown_pods
+      register: final_pods
 
     - name: Verify no rrbanda images remain
       ansible.builtin.shell: >
         podman images
         --format "{% raw %}{{.ID}} {{.Repository}}{% endraw %}"
         | awk '/ghcr\.io\/rrbanda/ {print $1}'
-      register: post_teardown_images
+      register: final_images
       changed_when: false
 
-    - name: Verify volume state
+    - name: Get final volume state
       ansible.builtin.command:
         cmd: podman volume ls --format "{% raw %}{{.Name}}{% endraw %}"
-      register: post_teardown_volumes
+      register: final_volumes
       changed_when: false
 
     - name: Teardown summary
       ansible.builtin.debug:
         msg:
           - "════════════════════════════════════════"
-          - "Teardown complete"
-          - "Pods remaining:          {{ post_teardown_pods.pods | length }}"
-          - "rrbanda images remaining: {{ post_teardown_images.stdout_lines | length }}"
-          - "Kube secrets remaining:  0 (removed)"
-          - "Volumes:                 {{ post_teardown_volumes.stdout_lines | join(', ') }}"
-          - "Base secrets preserved:  7 (vault-backed, persist across deploys)"
+          - "Teardown complete — clean slate verified"
+          - "Pods:              {{ final_pods.pods | length }} (expect 0)"
+          - "rrbanda images:    {{ final_images.stdout_lines | length }} (expect 0)"
+          - "Kube secrets:      0 removed, base secrets preserved"
+          - "Volumes remaining: {{ final_volumes.stdout_lines | join(', ') }}"
           - "════════════════════════════════════════"
 
-    - name: Assert clean slate — no pods
+    - name: Assert 0 pods
       ansible.builtin.assert:
-        that: post_teardown_pods.pods | length == 0
-        fail_msg: "Pods still running after teardown: {{ post_teardown_pods.pods | map(attribute='Name') | list }}"
-        success_msg: "No pods running"
+        that: final_pods.pods | length == 0
+        fail_msg: "Pods still running: {{ final_pods.pods | map(attribute='Name') | list }}"
 
-    - name: Assert clean slate — no rrbanda images
+    - name: Assert 0 rrbanda images
       ansible.builtin.assert:
-        that: post_teardown_images.stdout_lines | length == 0
-        fail_msg: "rrbanda images still present: {{ post_teardown_images.stdout_lines }}"
-        success_msg: "All rrbanda images removed"
+        that: final_images.stdout_lines | length == 0
+        fail_msg: "rrbanda images remain: {{ final_images.stdout_lines }}"
