@@ -97,18 +97,41 @@ jobs:
           AGENT_API_KEY: ${{ secrets.AGENT_API_KEY }}
         continue-on-error: true
 
-      - name: Pull images from GHCR
+      - name: Tear down existing stack
+        run: bash kube/apply.sh --down
+        # Non-fatal if stack wasn't running
+        continue-on-error: true
+
+      - name: Pull fresh images from GHCR
         run: |
           echo "Pulling paper image: ${{ steps.image.outputs.paper_image }}"
           podman pull "${{ steps.image.outputs.paper_image }}"
           podman pull ghcr.io/rrbanda/alt-backend-reader:latest
           podman pull ghcr.io/rrbanda/alt-agi:latest
-          echo "All images pulled successfully"
+          echo "All images pulled"
 
-      - name: Tear down existing stack
-        run: bash kube/apply.sh --down
-        # Non-fatal if stack wasn't running
-        continue-on-error: true
+      - name: Remove stale images (keep only 2 most recent per repo)
+        run: |
+          # Remove old paper images — keep the 2 most recent by creation date
+          # so a rollback is still possible without disk bloat
+          echo "=== Cleaning stale paper images ==="
+          podman images --format "{{.ID}} {{.Repository}} {{.CreatedAt}}" \
+            | grep "alt-backend-paper" \
+            | sort -k3 -r \
+            | awk 'NR>2 {print $1}' \
+            | xargs -r podman rmi --force 2>/dev/null \
+            && echo "Stale paper images removed" || true
+
+          echo "=== Cleaning stale reader images ==="
+          podman images --format "{{.ID}} {{.Repository}} {{.CreatedAt}}" \
+            | grep "alt-backend-reader" \
+            | sort -k3 -r \
+            | awk 'NR>2 {print $1}' \
+            | xargs -r podman rmi --force 2>/dev/null \
+            && echo "Stale reader images removed" || true
+
+          echo "=== Images after cleanup ==="
+          podman images | grep "ghcr.io/rrbanda"
 
       - name: Deploy stack
         run: |
