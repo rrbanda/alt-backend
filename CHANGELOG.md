@@ -1,0 +1,138 @@
+# Changelog
+
+All notable changes to this project are documented here.
+
+Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+Versioning follows [Semantic Versioning](https://semver.org/).
+
+---
+
+## [Unreleased]
+
+### Fixed
+
+**Trading correctness — critical**
+
+- **P&L double-counted on concurrent position close** (`orb_fills.py`): When two `reconcile_position` tasks simultaneously detected `remaining_shares == 0` for the same position, both accumulated `sess.realized_pnl` before either committed the CLOSED state transition. A -$272 trade would appear as -$544, prematurely triggering the daily loss limit. Fixed by making `_process_position_close` return a `bool` (`was_first_close`) and gating P&L accumulation on that value. The check-and-set is atomic at the asyncio cooperative scheduling level (no `await` between `is_terminal()` and `transition()`).
+
+- **403 storm on bracket stop — "held" status not recognized** (`orb_fills.py`): Alpaca bracket order stop legs use `"held"` status before the entry order fills, then transition to `"new"`. The `has_active_stop` check only recognized `"new"`, `"partially_filled"`, `"accepted"`, `"pending_new"`. In the narrow window between entry fill and bracket leg activation, `has_active_stop` evaluated to `False`, causing `_place_or_restore_stop` to submit a redundant stop. Alpaca rejected with HTTP 403, triggering emergency close attempts that also failed — resulting in a storm of 403 errors for the entire session. Fixed by adding `"held"`, `"pending_replace"`, and `"accepted_for_bidding"` to the recognized-active set.
+
+- **`sess.realized_pnl` not restored on F9 container restart** (`orb_restore.py`): After a crash mid-session, `_restore_session_state_from_db` reconstructed `session_stats["gross_pnl"]` from closed positions but left `sess.realized_pnl` at `Decimal("0")`. The daily loss limit uses `realized_pnl` directly — after restart the system acted as if no losses had occurred, allowing further trades beyond the configured limit. For example, after a -$272 loss with a -$500 daily limit, the restart would allow up to -$500 more instead of only -$228. Fixed by computing `realized_pnl` from `gross_pnl` after stats accumulation.
+
+- **RESERVED positions silently skipped at EOD** (`orb_worker.py`): If the process crashed in the ~50ms window between `_insert_entry_to_db` and `executor.submit_entry`, the position remained in `RESERVED` state. `eod_liquidation` handled `SUBMITTED` and filled states but had no branch for `RESERVED`. The entry order may still have been live at the broker with no stop ever placed, and capital was permanently locked in `orb_reservations`. Fixed by adding an explicit `RESERVED` branch that marks the position `CANCELED` and releases the reservation.
+
+- **Capital permanently locked when residual close finds no broker position** (`orb_cleanup.py`): `_close_one_residual_position` marked the position `CLOSED` in `orb_positions` when no broker holding was found, but never updated the corresponding `orb_reservations` row. Capital remained locked indefinitely. Fixed by adding a reservation release to the no-holding path.
+
+**Trading correctness — medium**
+
+- **RESERVED state blocked `session_entries` on intraday F9 restart** (`orb_restore.py`): `_restore_session_state_from_db` added `RESERVED` symbols to `session_entries` (indicating "already attempted this session"). Since RESERVED means the entry never reached the broker, the symbol was incorrectly blocked from re-entry for the rest of the session. Fixed by excluding `RESERVED` from `session_entries` restoration.
+
+- **`_poll_cancel_until_terminal` missing `session=` on `handle_fill` calls** (`orb_entry.py`): For 10-minute retest TTL cancel tasks that fired near session end, if the entry order had actually filled during the TTL window, `handle_fill` fell back to `_sess()` which raises `AssertionError` after session teardown. Filled shares would be left without stop protection. Fixed by threading `session=sess` to both `handle_fill` calls in `_poll_cancel_until_terminal`.
+
+- **`_place_or_restore_stop` fired on positions already flat at broker** (`orb_stops.py`): Added a broker holding check (`get_symbol_holding`) before submitting a new stop. If the broker holds 0 shares — because the bracket stop already closed the position — the function returns early instead of submitting a stop that would generate a 403 error.
+
+- **Breakeven stop replacement left position exposed if resubmit failed** (`orb_stops.py`): `_check_and_move_breakeven` previously cancelled the existing stop first, then submitted the new breakeven stop. If the submission failed (e.g., due to a bracket OCA group constraint), the position was left with no stop protection for the rest of the session. Fixed by reversing the order: submit the new stop first, then cancel the old one only after the new one is confirmed.
+
+**API and infrastructure**
+
+- **Rate limiter bypass after window expiry** (`routers/live.py`): The eviction path deleted the IP bucket key and returned early *without recording the current request's timestamp*. Every subsequent request found an empty bucket and triggered the same early return — bypassing the rate limit permanently after the first window expired. Fixed by recording the timestamp before evicting the bucket.
+
+- **`worker-status` showed Saturday as next market open on Friday evening** (`routers/live.py`): `_phase_and_next` computed the next session open as `now + 1 day`, which is Saturday when called on a Friday evening. Now uses `pandas_market_calendars` (XNYS) to find the actual next trading day, handling weekends and market holidays.
+
+- **Schema version check hardcoded to `0071_orb_executor_grants`** (`ops/portable/setup_db.py`, `kube/apply.sh`): Three new migrations (0072 perf indexes, 0073 heartbeat retention, 0074 data retention) were added after the check was last updated. The init container exited with `UNEXPECTED_SCHEMA`, preventing deployment. Updated to `0074_orb_data_retention`.
+
+- **CI: source-inspection tests broke after module split** (`tests/`): Several tests used `inspect.getsource()` on functions that had moved to new modules (`eod_liquidation`, `_cancel_if_unfilled`, `finalize_candidates`, `_session_id_from`). Updated to import from canonical module locations and to combine source of wrapper + extracted helper.
+
+- **CI: single bracket test failing with DB auth error** (`tests/surface/test_bracket_integration.py`): After the module split, `reconcile_position` calls into `app.orb_fills` and `app.orb_stops`, each with their own `_sessions` import. The test only patched `app.orb_worker._sessions` and `app.orb_monitor._sessions` — the unpatched modules used the real connection string with user `"alt"`, failing auth in CI's `"ci"` user environment. Fixed by adding patches for `app.orb_fills._sessions` and `app.orb_stops._sessions`.
+
+**Concurrency**
+
+- **`_place_or_restore_stop` fired during EOD exit** (`orb_stops.py`): Added `session` parameter so emergency close tasks created by `_place_or_restore_stop` receive the explicit session reference rather than calling `_sess()` after potential session teardown.
+
+- **Attribution tasks not cancelled between sessions** (`orb_entry.py`, `orb_eod.py`, `execution/intents.py`): `_persist_attribution_safe` tasks created by `process_breakout_signal` had no reference stored and were not cancelled in `_session_post_cleanup`. Cross-session DB writes could interleave with the next session's setup. Fixed by adding `attribution_tasks: set[Task]` to `ORBSessionState`, tracking tasks on creation, and cancelling them in `_session_post_cleanup`.
+
+### Changed
+
+**Architecture — ORB module split**
+
+- Decomposed `orb_worker.py` from a single 3,900-line file into 15 focused modules, each with a single clear responsibility. No module exceeds 700 lines; most are under 450.
+
+  | New module | Responsibility |
+  |-----------|---------------|
+  | `orb_session.py` | Session persistence, universe orchestration, OR collection branch |
+  | `orb_scan.py` | Pre-market scan candidates, catalyst-first ranking, ETF floor |
+  | `orb_stops.py` | Stop/target submission, emergency close, breakeven |
+  | `orb_fills.py` | Fill events, position close, residual cancellation |
+  | `orb_signal.py` | Signal validation — preconditions, pricing, quote classification |
+  | `orb_persist_entry.py` | Entry DB writes — signals, positions, attributions |
+
+- Eliminated circular import: `_emergency_close` and `_should_move_to_breakeven` moved from `orb_worker.py` to `orb_monitor.py`, their canonical home. Three lazy-import proxy functions removed.
+
+- All ORB functions now accept `session: ORBSessionState | None = None` with `sess = session if session is not None else _sess()` fallback. Functions are unit-testable without global state and do not raise `AssertionError` in background tasks that outlive the session.
+
+**CI improvements**
+
+- mypy coverage expanded from 10 explicit files to `app/orb_*.py` glob — catches type errors in all 6 new modules automatically.
+- pip dependency caching added (`actions/cache` keyed on `pyproject.toml` hash) — saves approximately 2 minutes per CI run.
+- `container-config` job now declares `needs: test` — the deployment image is never verified against code that failed tests.
+- Removed redundant 3-file pre-build test from `build-reader.yml` — `backend-tests.yml` already runs the full test suite on every push.
+- `sleep 8/10` replaced with `curl --retry 10 --retry-delay 2 --retry-connrefused` in container health-check steps.
+- Coverage enforcement scoped to 15 ORB trading modules — legacy services with no active tests no longer drag the total below the threshold.
+- Added `paths-ignore` for `**.md` and `docs/**` — CI is not triggered by documentation-only changes.
+
+**Function decompositions**
+
+- `process_breakout_signal` (304L → 228L): extracted `_compute_entry_allocation` (capital allocation + live guards inside advisory lock) and `_submit_bracket_with_recovery` (order submission + lost-ack recovery).
+- `_check_and_move_breakeven` (120L → 74L): extracted `_replace_stop_at_breakeven` (atomic submit-first stop replacement).
+- `_update_active_position_quantity` (113L → 39L): extracted `_fix_stop_coverage` (stop-quantity mismatch detection and re-issue).
+- `_fix_stop_coverage` (99L → 43L): extracted `_reissue_stop_after_cancel` (persist and submit replacement stop after cancellation confirmed).
+- `_cancel_if_unfilled` (119L → 45L): extracted `_poll_cancel_until_terminal` (5-scenario terminal-state polling state machine).
+- `_confirm_and_enter` (114L → 86L): extracted `_check_relative_strength` (relative-strength vs SPY validation, fail-open on data errors).
+- `_eod_exit_one_position` (138L → 55L): extracted `_resolve_exit_quantity`, `_eod_cancel_target_order`, `_eod_cancel_stop_and_wait`, `_eod_submit_market_exit`.
+- `_close_one_residual_position` (126L → 71L): extracted `_cancel_residual_stop_and_target` and `_submit_residual_exit`.
+
+### Added
+
+- `CLAUDE.md` — AI coding agent orientation: module map, session state machine, mock patterns, invariants.
+- `CONTRIBUTING.md` — Contributor guide: setup, test tiers, code standards, migration workflow, PR requirements.
+- `SECURITY.md` — Security policy: live execution block, secret management, credential rotation, API auth, rate limiting, responsible disclosure.
+- `docs/testing-guide.md` — Definitive testing guide: two-tier architecture, conftest fixtures, mock patterns, 7-step E2E test explanation, source-inspection test maintenance.
+- `docs/module-map.md` — 15-module ORB architecture: responsibility table, dependency hierarchy, trading phase ownership.
+- `docs/architecture.md` — Session lifecycle state machine, dual state model, asyncio concurrency model.
+- `docs/data-model.md` — 10 ORB tables, FK relationships, `ORBPositionState` state machine, column semantics.
+- `docs/runbook.md` — Day-to-day operations: healthy log patterns, F9 restart procedure, orphan position handling.
+- `docs/GLOSSARY.md` — Domain terms: OR, RVOL, ATR14, candidate, signal, position, command, reservation, bracket order, intel tier.
+- `docs/adr/ADR-005-module-split.md` — Why and how `orb_worker.py` was split into 15 modules.
+- `docs/adr/ADR-006-bracket-stop-held-status.md` — The 403 storm root cause and "held" status fix rationale.
+- `docs/adr/ADR-007-pnl-concurrency.md` — `was_first_close` pattern and asyncio atomicity guarantee.
+- `INSTALLATION_ID` validator: raises `ValueError` at startup if `ALTOGUARDA_PAPER_AUTONOMOUS_APPROVED=true` and `INSTALLATION_ID` is empty, preventing session ID collisions between deployments.
+- `int(round(pnl * 100))` throughout: replaced `int(pnl * 100)` (truncates sub-cent P&L on fractional shares) with banker's rounding.
+- 6 new tests for `_check_and_move_breakeven` (3 cases) and `_reconcile_broker_state` (3 cases).
+
+---
+
+## [0.1.0] — 2026-11-28
+
+Initial implementation of the ALT-ORB-01 autonomous paper trading backend.
+
+### Added
+
+- **ALT-ORB-01 strategy** adapted from Zarattini, Barbon and Aziz (2024). Long-only, US equities, 5-minute opening range, top-20 by RVOL, 0.25% risk per trade, ATR-based stops, EOD liquidation.
+- **`orb_worker.py`** — Full session orchestrator: pre-market scan, OR collection, candidate ranking, entry window, EOD liquidation, post-close reconciliation.
+- **`AlpacaExecutor`** (`app/execution/alpaca.py`) — All Alpaca HTTP calls isolated here. Bracket order submission (entry + stop + target in one OCA group). WebSocket trade-update stream.
+- **`SimulatedExecutor`** (`app/execution/simulated.py`) — Deterministic test execution without broker connectivity.
+- **`ORBSessionState`** dataclass replacing 18 module-level globals with an explicit typed container.
+- **9-step F3 fix**: signal → position → reservation → command insert order enforced to satisfy FK constraints.
+- **F9 restart recovery**: on container restart, existing frozen session restored from DB; IEX stream recreated; bracket stops re-verified with broker.
+- **FastAPI REST API** (`app/routers/live.py`): live positions, account summary, worker-status, SSE push stream.
+- **Intelligence integration** with alt-agi: shadow and active_paper modes, candidate gate, attribution recording in `orb_decision_attribution`.
+- **PostgreSQL schema** (migrations 0001–0071): orb_sessions, orb_universe, orb_opening_ranges, orb_signals, orb_positions, orb_reservations, orb_commands, orb_decision_attribution, orb_premarket_scans, orb_volume_baseline.
+- **GitHub Actions CI**: unit tests with PostgreSQL service container, paper image build verification, reader image publish, paper release signer with provenance attestation.
+- **`compose.paper.yaml`**, **`compose.dev.yaml`**, **`compose.reader.yaml`** — Canonical compose files.
+- **`kube/apply.sh`** — Full deployment script using `podman kube play` manifests.
+- **4 Architecture Decision Records**: bracket orders (ADR-001), wall-clock sleep (ADR-002), RVOL rank selection (ADR-003), IBKR integration path (ADR-004).
+
+---
+
+[Unreleased]: https://github.com/rrbanda/alt-backend/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/rrbanda/alt-backend/releases/tag/v0.1.0
