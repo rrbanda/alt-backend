@@ -84,7 +84,10 @@ jobs:
             --diff
         env:
           ANSIBLE_HOST_KEY_CHECKING: "false"
-          ANSIBLE_STDOUT_CALLBACK: "yaml"
+          # community.general.yaml callback removed in v12+. Use ansible-core's
+          # default callback with yaml result format (ansible-core >= 2.13).
+          ANSIBLE_STDOUT_CALLBACK: "default"
+          ANSIBLE_CALLBACK_RESULT_FORMAT: "yaml"
 
       # ── 3. Resolve API key ───────────────────────────────────────────────────
       - name: Resolve API key for tests

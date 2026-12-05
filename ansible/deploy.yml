@@ -241,6 +241,6 @@
           - "Paper:  {{ paper_image.split('@')[1][:20] }}..."
           - "Reader: {{ reader_image }}"
           - "AGI:    {{ agi_image }}"
-          - "API:    {{ api_health.json }}"
-          - "Reader: {{ reader_health.json }}"
+          - "API:    {{ api_health.json | default('(check mode)') }}"
+          - "Reader: {{ reader_health.json | default('(check mode)') }}"
           - "════════════════════════════════════════"
