@@ -51,7 +51,7 @@ jobs:
       TIMEOUT: "10"
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       # ── 1. Resolve paper image digest ───────────────────────────────────────
       - name: Resolve paper image
@@ -108,6 +108,23 @@ jobs:
       - name: Deploy stack
         run: PAPER_IMAGE="${{ steps.image.outputs.paper_image }}" bash kube/apply.sh
         timeout-minutes: 10
+
+      # ── 5b. Remove orphan volumes created during deploy ─────────────────────
+      # podman kube play creates random-named volumes for emptyDir mounts even
+      # with medium:Memory on macOS. Remove them after deploy — the named data
+      # volumes (altoguarda-paper-data, alt-agi-data) are explicitly preserved.
+      - name: Remove orphan volumes
+        run: |
+          KEEP="altoguarda-paper-data|alt-agi-data"
+          ORPHANS=$(podman volume ls --format "{{.Name}}" 2>/dev/null \
+            | grep -Ev "^($KEEP)$" || true)
+          if [ -n "$ORPHANS" ]; then
+            COUNT=$(echo "$ORPHANS" | wc -l | tr -d ' ')
+            echo "Removing $COUNT orphan volume(s)..."
+            echo "$ORPHANS" | xargs podman volume rm 2>/dev/null || true
+          fi
+          echo "=== Volumes after cleanup ==="
+          podman volume ls
 
       # ── 6. Functional tests ──────────────────────────────────────────────────
       - name: Resolve API key for tests
@@ -180,7 +197,7 @@ jobs:
           fi
 
           echo "── 3. Authentication"
-          check "No-key → 401"           0 "$API_BASE/api/v1/live/worker-status"  "401\|Unauthorized\|EXPORT_NOT_CONFIGURED" ""
+          check "No-key → 401"           0 "$API_BASE/api/v1/live/worker-status"  "UNAUTHORIZED" ""
           check "With key → 200"         1 "$API_BASE/api/v1/live/worker-status"  '"phase"' "X-API-Key: $KEY"
           check "Positions with key"     1 "$API_BASE/api/v1/live/positions"      '"positions"' "X-API-Key: $KEY"
           check "Account with key"       1 "$API_BASE/api/v1/live/account"        '"equity"' "X-API-Key: $KEY"
