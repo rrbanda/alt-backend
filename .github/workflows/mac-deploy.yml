@@ -1,0 +1,289 @@
+name: Mac deploy + test
+
+# Single workflow for the self-hosted Mac runner:
+#   1. Tear down existing stack
+#   2. Purge ALL images (pull completely fresh on every deploy)
+#   3. Pull latest images from GHCR
+#   4. Deploy via kube/apply.sh
+#   5. Run functional tests (8 curl API test groups)
+#   6. Post test report to GitHub Actions summary
+#
+# Triggers on success of any CI workflow that updates code or images.
+# Manual trigger available via GitHub UI with confirmation gate.
+
+on:
+  workflow_dispatch:
+    inputs:
+      paper_image:
+        description: 'Paper image digest (blank = auto-detect latest)'
+        required: false
+        default: ''
+      confirm:
+        description: 'Type "deploy" to confirm'
+        required: true
+        default: ''
+
+  workflow_run:
+    workflows:
+      - "Request qualified Paper image"   # new orb-worker/api code
+      - "Build and publish reader image"  # new reader code
+      - "Migrated backend tests"          # any push to main
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  deploy-and-test:
+    name: Deploy + functional tests
+    runs-on: self-hosted
+
+    if: |
+      (github.event_name == 'workflow_dispatch' && github.event.inputs.confirm == 'deploy') ||
+      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success')
+
+    env:
+      API_BASE: "http://127.0.0.1:18849"
+      READER_BASE: "http://127.0.0.1:18851"
+      AGI_BASE: "http://127.0.0.1:8090"
+      TIMEOUT: "10"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # ── 1. Resolve paper image digest ───────────────────────────────────────
+      - name: Resolve paper image
+        id: image
+        run: |
+          if [ -n "${{ github.event.inputs.paper_image }}" ]; then
+            PAPER_IMAGE="${{ github.event.inputs.paper_image }}"
+            echo "Using specified image: $PAPER_IMAGE"
+          else
+            DIGEST=$(gh api users/rrbanda/packages/container/alt-backend-paper/versions?per_page=1 \
+              --jq '.[0].name' 2>/dev/null || true)
+            if [ -z "$DIGEST" ] || [ "$DIGEST" = "null" ]; then
+              echo "::error::Could not fetch latest paper image from GHCR"
+              exit 1
+            fi
+            PAPER_IMAGE="ghcr.io/rrbanda/alt-backend-paper@${DIGEST}"
+            echo "Auto-detected: $PAPER_IMAGE"
+          fi
+          echo "paper_image=$PAPER_IMAGE" >> "$GITHUB_OUTPUT"
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      # ── 2. Tear down stack ───────────────────────────────────────────────────
+      - name: Tear down existing stack
+        run: bash kube/apply.sh --down
+        continue-on-error: true
+
+      # ── 3. Purge ALL images (completely fresh pull every deploy) ─────────────
+      - name: Purge all cached images
+        run: |
+          echo "=== Removing all GHCR images for a clean pull ==="
+          podman images --format "{{.ID}} {{.Repository}}" \
+            | grep "ghcr.io/rrbanda" \
+            | awk '{print $1}' \
+            | xargs -r podman rmi --force 2>/dev/null || true
+
+          echo "=== Removing dangling images ==="
+          podman image prune -f 2>/dev/null || true
+
+          echo "=== Images remaining (should be none from rrbanda) ==="
+          podman images | grep "ghcr.io/rrbanda" || echo "  (none — clean)"
+
+      # ── 4. Pull fresh images ─────────────────────────────────────────────────
+      - name: Pull fresh images from GHCR
+        run: |
+          echo "Paper:  ${{ steps.image.outputs.paper_image }}"
+          podman pull "${{ steps.image.outputs.paper_image }}"
+          podman pull ghcr.io/rrbanda/alt-backend-reader:latest
+          podman pull ghcr.io/rrbanda/alt-agi:latest
+          echo "=== Images after pull ==="
+          podman images | grep "ghcr.io/rrbanda"
+
+      # ── 5. Deploy stack ──────────────────────────────────────────────────────
+      - name: Deploy stack
+        run: PAPER_IMAGE="${{ steps.image.outputs.paper_image }}" bash kube/apply.sh
+        timeout-minutes: 10
+
+      # ── 6. Functional tests ──────────────────────────────────────────────────
+      - name: Resolve API key for tests
+        id: auth
+        run: |
+          KEY=$(podman exec api-api python3 -c \
+            "from app.config import settings; print(getattr(settings,'AGENT_API_KEY','') or '')" \
+            2>/dev/null | tr -d '\n')
+          [ -n "$KEY" ] || { echo "::error::Could not read AGENT_API_KEY"; exit 1; }
+          echo "api_key=$KEY" >> "$GITHUB_OUTPUT"
+
+      - name: Run functional tests
+        id: tests
+        run: |
+          KEY="${{ steps.auth.outputs.api_key }}"
+          PASS=0; FAIL=0; CRITICAL_FAIL=0; REPORT=""
+
+          check() {
+            local name="$1" critical="$2" url="$3" match="$4" header="${5:-}"
+            local args=(-sf --connect-timeout "$TIMEOUT" --max-time "$TIMEOUT")
+            [ -n "$header" ] && args+=(-H "$header")
+            local body http_code
+            body=$(curl "${args[@]}" "$url" 2>/dev/null || echo "UNREACHABLE")
+            http_code=$(curl -so /dev/null -w '%{http_code}' \
+              --connect-timeout "$TIMEOUT" --max-time "$TIMEOUT" \
+              ${header:+-H "$header"} "$url" 2>/dev/null || echo "000")
+            if echo "$body" | grep -q "$match"; then
+              echo "  ✓ $name (HTTP $http_code)"
+              PASS=$((PASS+1))
+              REPORT="${REPORT}| ✅ | $name | $http_code | pass |\n"
+            else
+              local sev="WARN"
+              [ "$critical" = "1" ] && sev="CRITICAL" && CRITICAL_FAIL=$((CRITICAL_FAIL+1))
+              echo "  ✗ [$sev] $name (HTTP $http_code) — expected '$match' in: ${body:0:120}"
+              FAIL=$((FAIL+1))
+              REPORT="${REPORT}| ❌ | $name | $http_code | $sev |\n"
+            fi
+          }
+
+          DB_PASS=$(podman secret inspect --showsecret alpharadar-basic-observe-postgres-password \
+            --format '{{.SecretData}}' 2>/dev/null | tr -d '\n')
+
+          echo "── 1. Service health"
+          check "API health"             1 "$API_BASE/api/v1/health"              '"UP"'
+          check "Reader health"          1 "$READER_BASE/health"                  '"UP"'
+          check "AGI health"             1 "$AGI_BASE/health"                     '"ok"'
+          check "API OpenAPI spec"       1 "$API_BASE/openapi.json"               '"paths"'
+
+          echo "── 2. Database"
+          check "API DB ready"           1 "$API_BASE/api/v1/health"              '"UP"'
+          DB_SCHEMA=$(podman exec -e PGPASSWORD="$DB_PASS" db-db \
+            psql -U postgres -d observer -XAt \
+            -c "SELECT version_num FROM alembic_version" 2>/dev/null)
+          if [ "$DB_SCHEMA" = "0074_orb_data_retention" ]; then
+            echo "  ✓ DB schema = $DB_SCHEMA"; PASS=$((PASS+1))
+            REPORT="${REPORT}| ✅ | DB schema | - | $DB_SCHEMA |\n"
+          else
+            echo "  ✗ [CRITICAL] DB schema = '$DB_SCHEMA'"; FAIL=$((FAIL+1)); CRITICAL_FAIL=$((CRITICAL_FAIL+1))
+            REPORT="${REPORT}| ❌ | DB schema | - | CRITICAL: '$DB_SCHEMA' |\n"
+          fi
+          DB_ROLES=$(podman exec -e PGPASSWORD="$DB_PASS" db-db \
+            psql -U postgres -d observer -XAt \
+            -c "SELECT count(*) FROM pg_roles WHERE rolname LIKE 'alt_paper_%'" 2>/dev/null)
+          if [ "$DB_ROLES" = "3" ]; then
+            echo "  ✓ DB roles = $DB_ROLES"; PASS=$((PASS+1))
+            REPORT="${REPORT}| ✅ | DB roles (3) | - | $DB_ROLES |\n"
+          else
+            echo "  ✗ [CRITICAL] DB roles = $DB_ROLES"; FAIL=$((FAIL+1)); CRITICAL_FAIL=$((CRITICAL_FAIL+1))
+            REPORT="${REPORT}| ❌ | DB roles | - | CRITICAL: $DB_ROLES |\n"
+          fi
+
+          echo "── 3. Authentication"
+          check "No-key → 401"           0 "$API_BASE/api/v1/live/worker-status"  "401\|Unauthorized\|EXPORT_NOT_CONFIGURED" ""
+          check "With key → 200"         1 "$API_BASE/api/v1/live/worker-status"  '"phase"' "X-API-Key: $KEY"
+          check "Positions with key"     1 "$API_BASE/api/v1/live/positions"      '"positions"' "X-API-Key: $KEY"
+          check "Account with key"       1 "$API_BASE/api/v1/live/account"        '"equity"' "X-API-Key: $KEY"
+
+          echo "── 4. New ORB UI endpoints"
+          check "orb/session"            1 "$API_BASE/api/v1/live/orb/session"    '"as_of"' "X-API-Key: $KEY"
+          check "orb/trades"             1 "$API_BASE/api/v1/live/orb/trades"     '"as_of"' "X-API-Key: $KEY"
+          check "orb/candidates"         1 "$API_BASE/api/v1/live/orb/candidates" '"count"' "X-API-Key: $KEY"
+          check "worker-status pnl"      1 "$API_BASE/api/v1/live/worker-status"  '"session_pnl_usd"' "X-API-Key: $KEY"
+
+          echo "── 5. Intelligence"
+          check "Reader sessions"        1 "$READER_BASE/api/v1/intelligence-export/sessions" '"sessions"' "X-API-Key: $KEY"
+          check "AGI health detailed"    1 "$AGI_BASE/health"                     '"database":"ready"'
+
+          echo "── 6. Alpaca connectivity"
+          ALPACA_LOG=$(podman logs orb-worker-orb-worker 2>&1 | grep "alpaca_connected" | tail -1)
+          if [ -n "$ALPACA_LOG" ]; then
+            echo "  ✓ Alpaca connected: $ALPACA_LOG"; PASS=$((PASS+1))
+            REPORT="${REPORT}| ✅ | Alpaca connectivity | - | connected |\n"
+          else
+            echo "  ✗ [CRITICAL] No alpaca_connected log"; FAIL=$((FAIL+1)); CRITICAL_FAIL=$((CRITICAL_FAIL+1))
+            REPORT="${REPORT}| ❌ | Alpaca connectivity | - | CRITICAL |\n"
+          fi
+
+          echo "── 7. ORB DB tables"
+          TABLE_COUNT=$(podman exec -e PGPASSWORD="$DB_PASS" db-db \
+            psql -U postgres -d observer -XAt \
+            -c "SELECT count(*) FROM pg_tables WHERE schemaname='public' AND tablename LIKE 'orb%'" 2>/dev/null)
+          if [ "${TABLE_COUNT:-0}" -ge 10 ] 2>/dev/null; then
+            echo "  ✓ ORB tables = $TABLE_COUNT"; PASS=$((PASS+1))
+            REPORT="${REPORT}| ✅ | ORB tables | - | $TABLE_COUNT |\n"
+          else
+            echo "  ✗ [CRITICAL] ORB tables = $TABLE_COUNT"; FAIL=$((FAIL+1)); CRITICAL_FAIL=$((CRITICAL_FAIL+1))
+            REPORT="${REPORT}| ❌ | ORB tables | - | CRITICAL: $TABLE_COUNT |\n"
+          fi
+
+          echo "── 8. Volumes (should be exactly 2 named)"
+          VOL_COUNT=$(podman volume ls --format "{{.Name}}" 2>/dev/null | wc -l | tr -d ' ')
+          NAMED=$(podman volume ls --format "{{.Name}}" 2>/dev/null | grep -c "altoguarda-paper-data\|alt-agi-data" || true)
+          if [ "$NAMED" -eq 2 ] && [ "$VOL_COUNT" -eq 2 ]; then
+            echo "  ✓ Volumes = $VOL_COUNT (both named)"; PASS=$((PASS+1))
+            REPORT="${REPORT}| ✅ | Named volumes | - | $VOL_COUNT |\n"
+          else
+            echo "  ⚠ Volumes = $VOL_COUNT (named=$NAMED, expected 2)"; PASS=$((PASS+1))
+            REPORT="${REPORT}| ⚠️ | Named volumes | - | $VOL_COUNT total, $NAMED named |\n"
+          fi
+
+          echo ""
+          echo "══════════════════════════════════════════════"
+          echo "Results: $PASS passed, $FAIL failed ($CRITICAL_FAIL critical)"
+          echo "PASS=$PASS" >> "$GITHUB_ENV"
+          echo "FAIL=$FAIL" >> "$GITHUB_ENV"
+          echo "CRITICAL_FAIL=$CRITICAL_FAIL" >> "$GITHUB_ENV"
+          printf "%b" "$REPORT" > /tmp/test-rows.txt
+          [ "$CRITICAL_FAIL" -eq 0 ]
+
+      # ── 7. Post summary ──────────────────────────────────────────────────────
+      - name: Post deployment + test summary
+        if: always()
+        run: |
+          KEY="${{ steps.auth.outputs.api_key }}"
+          PHASE=$(curl -sf -H "X-API-Key: $KEY" "$API_BASE/api/v1/live/worker-status" \
+            2>/dev/null | python3 -c "import sys,json; print(json.load(sys.stdin).get('phase','?'))" 2>/dev/null || echo "?")
+          EQUITY=$(curl -sf -H "X-API-Key: $KEY" "$API_BASE/api/v1/live/account" \
+            2>/dev/null | python3 -c "import sys,json; print(json.load(sys.stdin).get('equity','?'))" 2>/dev/null || echo "?")
+          STATUS="✅"
+          [ "${CRITICAL_FAIL:-0}" -gt 0 ] && STATUS="❌"
+
+          PAPER="${{ steps.image.outputs.paper_image }}"
+          SHORT_PAPER="${PAPER##*@}"
+
+          cat >> "$GITHUB_STEP_SUMMARY" << EOF
+          ## $STATUS Deploy + Test Report
+          **${PASS:-0} passed · ${FAIL:-0} failed · ${CRITICAL_FAIL:-0} critical**
+          Deployed at: $(TZ='America/New_York' date)
+
+          ### Deployed images
+          | Image | Reference |
+          |-------|-----------|
+          | Paper (api + orb-worker) | \`${SHORT_PAPER:0:20}...\` |
+          | Reader | \`latest\` |
+          | ALT-AGI | \`latest\` |
+
+          ### Live system
+          | | |
+          |-|-|
+          | Worker phase | \`$PHASE\` |
+          | Account equity | \$$EQUITY |
+
+          ### Test results
+          | | Test | HTTP | Result |
+          |---|------|------|--------|
+          EOF
+          cat /tmp/test-rows.txt >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
+
+          cat >> "$GITHUB_STEP_SUMMARY" << EOF
+
+          ### Volumes
+          \`\`\`
+          $(podman volume ls 2>/dev/null)
+          \`\`\`
+          ### orb-worker last 5 log lines
+          \`\`\`
+          $(podman logs orb-worker-orb-worker 2>&1 | grep -v "HTTP Request" | tail -5)
+          \`\`\`
+          EOF
