@@ -111,8 +111,12 @@ spec:
     envFrom:
     - secretRef:
         name: altoguarda-pgpassword-env
+    volumeMounts:
+    - name: tmp
+      mountPath: /tmp
     securityContext:
       allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
       capabilities:
         drop: [ALL]
 
@@ -192,8 +196,12 @@ spec:
     envFrom:
     - secretRef:
         name: altoguarda-pgpassword-env
+    volumeMounts:
+    - name: tmp
+      mountPath: /tmp
     securityContext:
       allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
       capabilities:
         drop: [ALL]
 

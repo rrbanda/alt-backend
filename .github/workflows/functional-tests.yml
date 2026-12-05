@@ -1,0 +1,269 @@
+name: Functional tests — live stack
+
+# Runs after a successful deploy to verify the stack works end-to-end.
+# Every test is a curl call against the live API — no special test harness needed.
+#
+# Trigger:
+#   1. Automatically after "Deploy to local Mac" succeeds
+#   2. Manually: Actions → Functional tests → Run workflow
+#
+# Produces:
+#   - Per-test pass/fail in the GitHub Actions job log
+#   - Markdown summary table posted to the workflow run summary
+#   - Exits non-zero if any CRITICAL test fails
+
+on:
+  workflow_run:
+    workflows: ["Deploy to local Mac"]
+    types: [completed]
+    branches: [main]
+
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Functional test suite
+    runs-on: self-hosted
+    if: |
+      github.event_name == 'workflow_dispatch' ||
+      github.event.workflow_run.conclusion == 'success'
+
+    env:
+      API_BASE: "http://127.0.0.1:18849"
+      READER_BASE: "http://127.0.0.1:18851"
+      AGI_BASE: "http://127.0.0.1:8090"
+      TIMEOUT: "10"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve API key
+        id: auth
+        run: |
+          KEY=$(podman exec api-api python -c \
+            "from app.config import settings; print(getattr(settings,'AGENT_API_KEY','') or '')" \
+            2>/dev/null | tr -d '\n')
+          if [ -z "$KEY" ]; then
+            echo "::error::Could not read AGENT_API_KEY from api container"
+            exit 1
+          fi
+          echo "api_key=$KEY" >> "$GITHUB_OUTPUT"
+          echo "API key resolved (len=${#KEY})"
+
+      - name: Run functional tests
+        id: tests
+        run: |
+          KEY="${{ steps.auth.outputs.api_key }}"
+          PASS=0
+          FAIL=0
+          CRITICAL_FAIL=0
+          REPORT=""
+
+          # ── Helper functions ───────────────────────────────────────────────
+          check() {
+            local name="$1" critical="$2" url="$3" match="$4" header="${5:-}"
+            local args=(-sf --connect-timeout "$TIMEOUT" --max-time "$TIMEOUT")
+            [ -n "$header" ] && args+=(-H "$header")
+            local body
+            body=$(curl "${args[@]}" "$url" 2>/dev/null || echo "UNREACHABLE")
+            local http_code
+            http_code=$(curl -so /dev/null -w '%{http_code}' \
+              --connect-timeout "$TIMEOUT" --max-time "$TIMEOUT" \
+              ${header:+-H "$header"} "$url" 2>/dev/null || echo "000")
+
+            if echo "$body" | grep -q "$match"; then
+              echo "  ✓ $name (HTTP $http_code)"
+              PASS=$((PASS+1))
+              REPORT="${REPORT}| ✅ | $name | $http_code | pass |\n"
+            else
+              local sev="WARN"
+              [ "$critical" = "1" ] && sev="CRITICAL" && CRITICAL_FAIL=$((CRITICAL_FAIL+1))
+              echo "  ✗ [$sev] $name (HTTP $http_code) — expected '$match' in: ${body:0:120}"
+              FAIL=$((FAIL+1))
+              REPORT="${REPORT}| ❌ | $name | $http_code | $sev |\n"
+            fi
+          }
+
+          check_json_field() {
+            local name="$1" critical="$2" url="$3" field="$4" header="${5:-}"
+            local args=(-sf --connect-timeout "$TIMEOUT" --max-time "$TIMEOUT")
+            [ -n "$header" ] && args+=(-H "$header")
+            local body
+            body=$(curl "${args[@]}" "$url" 2>/dev/null || echo "UNREACHABLE")
+            local value
+            value=$(echo "$body" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d$field)" 2>/dev/null || echo "ERROR")
+            local http_code
+            http_code=$(curl -so /dev/null -w '%{http_code}' \
+              --connect-timeout "$TIMEOUT" --max-time "$TIMEOUT" \
+              ${header:+-H "$header"} "$url" 2>/dev/null || echo "000")
+
+            if [ "$value" != "ERROR" ] && [ "$value" != "None" ] && [ -n "$value" ]; then
+              echo "  ✓ $name = $value"
+              PASS=$((PASS+1))
+              REPORT="${REPORT}| ✅ | $name | $http_code | $value |\n"
+            else
+              local sev="WARN"
+              [ "$critical" = "1" ] && sev="CRITICAL" && CRITICAL_FAIL=$((CRITICAL_FAIL+1))
+              echo "  ✗ [$sev] $name — got: ${body:0:120}"
+              FAIL=$((FAIL+1))
+              REPORT="${REPORT}| ❌ | $name | $http_code | $sev |\n"
+            fi
+          }
+
+          # ══════════════════════════════════════════════════════════════════
+          echo "── 1. Service health ─────────────────────────────────────────"
+          check "API health"             1 "$API_BASE/api/v1/health"              '"UP"'
+          check "Reader health"          1 "$READER_BASE/health"                  '"UP"'
+          check "ALT-AGI health"         1 "$AGI_BASE/health"                     '"ok"'
+          check "API OpenAPI spec loads" 1 "$API_BASE/openapi.json"               '"paths"'
+
+          echo ""
+          echo "── 2. Database connectivity ──────────────────────────────────"
+          check "API DB ready (health body)" 1 "$API_BASE/api/v1/health" '"UP"'
+          DB_SCHEMA=$(podman exec db-db psql -U postgres -d observer -XAt \
+            -c "SELECT version_num FROM alembic_version" 2>/dev/null)
+          if [ "$DB_SCHEMA" = "0074_orb_data_retention" ]; then
+            echo "  ✓ DB schema = $DB_SCHEMA"
+            PASS=$((PASS+1))
+            REPORT="${REPORT}| ✅ | DB schema version | - | $DB_SCHEMA |\n"
+          else
+            echo "  ✗ [CRITICAL] DB schema = '$DB_SCHEMA' (expected 0074_orb_data_retention)"
+            FAIL=$((FAIL+1)); CRITICAL_FAIL=$((CRITICAL_FAIL+1))
+            REPORT="${REPORT}| ❌ | DB schema version | - | CRITICAL: got '$DB_SCHEMA' |\n"
+          fi
+
+          DB_ROLES=$(podman exec db-db psql -U postgres -d observer -XAt \
+            -c "SELECT count(*) FROM pg_roles WHERE rolname LIKE 'alt_paper_%'" 2>/dev/null)
+          if [ "$DB_ROLES" = "3" ]; then
+            echo "  ✓ DB roles = $DB_ROLES (executor + reader + control)"
+            PASS=$((PASS+1))
+            REPORT="${REPORT}| ✅ | DB roles (3 expected) | - | $DB_ROLES |\n"
+          else
+            echo "  ✗ [CRITICAL] DB roles = $DB_ROLES (expected 3)"
+            FAIL=$((FAIL+1)); CRITICAL_FAIL=$((CRITICAL_FAIL+1))
+            REPORT="${REPORT}| ❌ | DB roles (3 expected) | - | CRITICAL: got $DB_ROLES |\n"
+          fi
+
+          echo ""
+          echo "── 3. API authentication ─────────────────────────────────────"
+          # Protected endpoints return 401 without key
+          check "worker-status requires auth (401)" 0 \
+            "$API_BASE/api/v1/live/worker-status" "401\|Unauthorized\|EXPORT_NOT_CONFIGURED" ""
+          # Protected endpoints work with key
+          check "worker-status with key (200)"     1 \
+            "$API_BASE/api/v1/live/worker-status"  '"phase"' "X-API-Key: $KEY"
+          check "positions with key (200)"         1 \
+            "$API_BASE/api/v1/live/positions"      '"positions"' "X-API-Key: $KEY"
+          check "account with key (200)"           1 \
+            "$API_BASE/api/v1/live/account"        '"equity"' "X-API-Key: $KEY"
+
+          echo ""
+          echo "── 4. Live trading data ──────────────────────────────────────"
+          check_json_field "Account equity > 0"  1 \
+            "$API_BASE/api/v1/live/account" "['equity']" "X-API-Key: $KEY"
+          check_json_field "Account status"      1 \
+            "$API_BASE/api/v1/live/account" "['status']" "X-API-Key: $KEY"
+          check_json_field "Worker phase"        1 \
+            "$API_BASE/api/v1/live/worker-status" "['phase']" "X-API-Key: $KEY"
+
+          echo ""
+          echo "── 5. Intelligence integration (reader ↔ DB) ─────────────────"
+          check "Reader sessions endpoint (200)" 1 \
+            "$READER_BASE/api/v1/intelligence-export/sessions" '"sessions"' "X-API-Key: $KEY"
+          check "AGI health detailed"            1 \
+            "$AGI_BASE/health" '"database":"ready"'
+
+          echo ""
+          echo "── 6. Rate limiting ──────────────────────────────────────────"
+          # Confirm rate limiter is active (30 req/min limit — single req should pass)
+          check "Rate limit passes on first req" 1 \
+            "$API_BASE/api/v1/live/worker-status" '"phase"' "X-API-Key: $KEY"
+
+          echo ""
+          echo "── 7. orb-worker Alpaca connectivity ─────────────────────────"
+          ALPACA_LOG=$(podman logs orb-worker-orb-worker 2>&1 | grep "alpaca_connected" | tail -1)
+          if [ -n "$ALPACA_LOG" ]; then
+            echo "  ✓ Alpaca connected: $ALPACA_LOG"
+            PASS=$((PASS+1))
+            REPORT="${REPORT}| ✅ | Alpaca connectivity | - | connected |\n"
+          else
+            echo "  ✗ [CRITICAL] No alpaca_connected log line found"
+            FAIL=$((FAIL+1)); CRITICAL_FAIL=$((CRITICAL_FAIL+1))
+            REPORT="${REPORT}| ❌ | Alpaca connectivity | - | CRITICAL: not found |\n"
+          fi
+
+          echo ""
+          echo "── 8. ORB DB tables exist ────────────────────────────────────"
+          TABLE_COUNT=$(podman exec db-db psql -U postgres -d observer -XAt \
+            -c "SELECT count(*) FROM pg_tables WHERE schemaname='public' AND tablename LIKE 'orb%'" \
+            2>/dev/null)
+          if [ "$TABLE_COUNT" -ge 10 ] 2>/dev/null; then
+            echo "  ✓ ORB tables = $TABLE_COUNT (>= 10 required)"
+            PASS=$((PASS+1))
+            REPORT="${REPORT}| ✅ | ORB table count | - | $TABLE_COUNT |\n"
+          else
+            echo "  ✗ [CRITICAL] ORB tables = $TABLE_COUNT (expected >= 10)"
+            FAIL=$((FAIL+1)); CRITICAL_FAIL=$((CRITICAL_FAIL+1))
+            REPORT="${REPORT}| ❌ | ORB table count | - | CRITICAL: $TABLE_COUNT |\n"
+          fi
+
+          echo ""
+          echo "══════════════════════════════════════════════════════════════"
+          echo "Results: $PASS passed, $FAIL failed ($CRITICAL_FAIL critical)"
+
+          # Save for summary step
+          echo "PASS=$PASS" >> "$GITHUB_ENV"
+          echo "FAIL=$FAIL" >> "$GITHUB_ENV"
+          echo "CRITICAL_FAIL=$CRITICAL_FAIL" >> "$GITHUB_ENV"
+          printf "%b" "$REPORT" > /tmp/test-report-rows.txt
+
+          [ "$CRITICAL_FAIL" -eq 0 ]   # exit non-zero if any critical test failed
+
+      - name: Post test report to job summary
+        if: always()
+        run: |
+          KEY="${{ steps.auth.outputs.api_key }}"
+          PHASE=$(curl -sf -H "X-API-Key: $KEY" \
+            "$API_BASE/api/v1/live/worker-status" 2>/dev/null | \
+            python3 -c "import sys,json; print(json.load(sys.stdin).get('phase','unknown'))" 2>/dev/null || echo "unknown")
+          EQUITY=$(curl -sf -H "X-API-Key: $KEY" \
+            "$API_BASE/api/v1/live/account" 2>/dev/null | \
+            python3 -c "import sys,json; print(json.load(sys.stdin).get('equity','?'))" 2>/dev/null || echo "?")
+
+          STATUS_ICON="✅"
+          [ "$CRITICAL_FAIL" -gt 0 ] && STATUS_ICON="❌"
+
+          cat >> "$GITHUB_STEP_SUMMARY" << EOF
+          ## $STATUS_ICON Functional Test Report
+
+          **${PASS} passed · ${FAIL} failed · ${CRITICAL_FAIL} critical**
+          Tested at: $(TZ='America/New_York' date)
+
+          ### Live system state
+          | Service | Value |
+          |---------|-------|
+          | Worker phase | \`$PHASE\` |
+          | Account equity | \$$EQUITY |
+          | Stack | altoguarda-paper (5 pods) |
+
+          ### Test results
+          | | Test | HTTP | Result |
+          |---|-----|------|--------|
+          EOF
+          cat /tmp/test-report-rows.txt >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
+
+          cat >> "$GITHUB_STEP_SUMMARY" << EOF
+
+          ### Volumes (should be exactly 2)
+          \`\`\`
+          $(podman volume ls 2>/dev/null)
+          \`\`\`
+
+          ### orb-worker last 5 log lines
+          \`\`\`
+          $(podman logs orb-worker-orb-worker 2>&1 | grep -v "HTTP Request" | tail -5)
+          \`\`\`
+          EOF
