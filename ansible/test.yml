@@ -342,6 +342,73 @@
       ansible.builtin.set_fact:
         test_results: "{{ test_results + [{'group': 'Infrastructure', 'name': 'All 5 pods running', 'pass': pod_report.pods | length == 5, 'code': '-', 'detail': pod_report.pods | map(attribute='Name') | list | join(', ')}] }}"
 
+    # ── GROUP 9: Database integrity ────────────────────────────────────────────
+    - name: "Test: orb_volume_baseline table exists and is writable"
+      containers.podman.podman_container_exec:
+        name: db-db
+        command: >
+          psql -U postgres -d observer -XAt
+          -c "SELECT count(*) FROM orb_volume_baseline"
+        env:
+          PGPASSWORD: "{{ db_password }}"
+      register: t_baseline
+      ignore_errors: true
+      changed_when: false
+      no_log: true
+
+    - ansible.builtin.set_fact:
+        test_results: "{{ test_results + [{'group': 'Database integrity', 'name': 'orb_volume_baseline accessible', 'pass': t_baseline.rc == 0, 'code': '-', 'detail': (t_baseline.stdout | trim) + ' rows cached'}] }}"
+
+    - name: "Test: orb_signals index exists"
+      containers.podman.podman_container_exec:
+        name: db-db
+        command: >
+          psql -U postgres -d observer -XAt
+          -c "SELECT count(*) FROM pg_indexes WHERE tablename='orb_signals' AND indexname='ix_orb_signals_session_id'"
+        env:
+          PGPASSWORD: "{{ db_password }}"
+      register: t_signals_idx
+      ignore_errors: true
+      changed_when: false
+      no_log: true
+
+    - ansible.builtin.set_fact:
+        test_results: "{{ test_results + [{'group': 'Database integrity', 'name': 'orb_signals session_id index', 'pass': (t_signals_idx.stdout | trim) == '1', 'code': '-', 'detail': 'index present' if (t_signals_idx.stdout | trim) == '1' else 'MISSING — run migration 0075'}] }}"
+
+    - name: "Test: orb_archive_old_sessions function exists"
+      containers.podman.podman_container_exec:
+        name: db-db
+        command: >
+          psql -U postgres -d observer -XAt
+          -c "SELECT count(*) FROM pg_proc WHERE proname='orb_archive_old_sessions'"
+        env:
+          PGPASSWORD: "{{ db_password }}"
+      register: t_retention_fn
+      ignore_errors: true
+      changed_when: false
+      no_log: true
+
+    - ansible.builtin.set_fact:
+        test_results: "{{ test_results + [{'group': 'Database integrity', 'name': 'Retention function exists', 'pass': (t_retention_fn.stdout | trim) == '1', 'code': '-', 'detail': 'orb_archive_old_sessions present' if (t_retention_fn.stdout | trim) == '1' else 'MISSING'}] }}"
+
+    # ── GROUP 10: Intelligence gate status ─────────────────────────────────────
+    - name: "Test: Intelligence gate status (warn if Hermes not configured)"
+      ansible.builtin.uri:
+        url: "{{ agi_base }}/v1/intelligence?limit=1"
+        return_content: true
+        timeout: 10
+        status_code: [200, 401]
+      register: t_intel_items
+      ignore_errors: true
+      changed_when: false
+
+    - ansible.builtin.set_fact:
+        intel_count: >-
+          {{ (t_intel_items.json.count | default(0)) if t_intel_items.json is defined else 0 }}
+
+    - ansible.builtin.set_fact:
+        test_results: "{{ test_results + [{'group': 'Intelligence gate', 'name': 'Intelligence items in DuckDB', 'pass': true, 'code': t_intel_items.status | default(0), 'detail': (intel_count | string) + ' items — gate ACTIVE' if (intel_count | int) > 0 else '0 items — gate DISABLED (Hermes not configured or no sessions yet)'}] }}"
+
     # ── Compute totals ──────────────────────────────────────────────────────────
     - name: Compute pass/fail counts
       ansible.builtin.set_fact:

@@ -122,9 +122,9 @@ async def main() -> None:
                 text("SELECT version_num FROM alembic_version")
             )).scalar_one()
         log.info("Schema version: %s", ver)
-        if ver != "0074_orb_data_retention":
+        if ver != "0075_orb_signals_index":
             raise SystemExit(
-                f"UNEXPECTED_SCHEMA expected=0074_orb_data_retention got={ver}"
+                f"UNEXPECTED_SCHEMA expected=0075_orb_signals_index got={ver}"
             )
 
         # 4. Create / update roles and grants

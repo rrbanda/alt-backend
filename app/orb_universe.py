@@ -13,8 +13,10 @@ from typing import TYPE_CHECKING, Any
 
 import httpx
 import structlog
+from sqlalchemy import text
 
 from app.config import settings
+from app.database import async_session_factory as _sessions
 from app.orb_utilities import ET, _et
 from app.research import alt_orb
 
@@ -343,20 +345,126 @@ async def build_universe(
     return universe
 
 
+async def _read_cached_baseline(
+    symbols: list[str],
+    session_date: date,
+    feed: str,
+) -> dict[str, dict[date, int]]:
+    """Read cached opening volumes from orb_volume_baseline for the 14 sessions before session_date.
+
+    Returns a dict of {symbol: {session_date: volume}} for sessions with cached data.
+    Symbols without 14+ cached sessions are omitted — the caller fetches them from Alpaca.
+    """
+    cutoff = session_date - timedelta(days=35)
+    async with _sessions() as db:
+        rows = (
+            (
+                await db.execute(
+                    text("""
+                        SELECT symbol, session, opening_volume
+                        FROM orb_volume_baseline
+                        WHERE symbol = ANY(:syms)
+                          AND feed = :feed
+                          AND session >= :cutoff
+                          AND session < :today
+                        ORDER BY symbol, session
+                    """),
+                    {"syms": symbols, "feed": feed, "cutoff": cutoff, "today": session_date},
+                )
+            )
+            .mappings()
+            .all()
+        )
+    cached: dict[str, dict[date, int]] = {}
+    for r in rows:
+        sym = r["symbol"]
+        if sym not in cached:
+            cached[sym] = {}
+        cached[sym][r["session"]] = int(r["opening_volume"])
+    return cached
+
+
+async def _write_baseline_cache(
+    baseline_by_sym: dict[str, dict[date, int]],
+    feed: str,
+) -> None:
+    """Persist newly fetched opening volumes to orb_volume_baseline for future sessions.
+
+    Uses INSERT ... ON CONFLICT DO NOTHING — idempotent, safe to call multiple times.
+    """
+    if not baseline_by_sym:
+        return
+    rows = [
+        {"symbol": sym, "session": d, "feed": feed, "opening_volume": vol, "source": "alpaca"}
+        for sym, by_date in baseline_by_sym.items()
+        for d, vol in by_date.items()
+    ]
+    if not rows:
+        return
+    try:
+        async with _sessions.begin() as db:
+            await db.execute(
+                text("""
+                    INSERT INTO orb_volume_baseline (symbol, session, feed, opening_volume, source)
+                    SELECT unnest(:syms::text[]), unnest(:sessions::date[]),
+                           unnest(:feeds::text[]), unnest(:vols::bigint[]),
+                           unnest(:sources::text[])
+                    ON CONFLICT (symbol, session, feed) DO NOTHING
+                """),
+                {
+                    "syms":    [r["symbol"]  for r in rows],
+                    "sessions":[r["session"] for r in rows],
+                    "feeds":   [r["feed"]    for r in rows],
+                    "vols":    [r["opening_volume"] for r in rows],
+                    "sources": [r["source"]  for r in rows],
+                },
+            )
+        logger.debug("or_baseline_cached rows=%d", len(rows))
+    except Exception as exc:
+        logger.warning("or_baseline_cache_write_error err=%s — trading continues", exc)
+
+
 async def fetch_or_baseline(
     symbols: list[str],
     session_date: date,
     executor: Any,  # AlpacaExecutor at runtime; get_bars not on base Executor
     feed: str = "iex",
 ) -> dict[str, list[int]]:
-    """Fetch 14 prior sessions of 09:30–09:35 opening volume per symbol."""
+    """Fetch 14 prior sessions of 09:30–09:35 opening volume per symbol.
+
+    Two-layer approach:
+      1. Read from orb_volume_baseline DB cache (populated by prior sessions).
+      2. Fetch missing sessions from Alpaca bars API.
+      3. Write newly fetched data back to cache for future use.
+
+    This reduces pre-market Alpaca bar calls from 30+ to 0 once the cache
+    is populated (after ~14 trading days). Falls back gracefully on any error.
+    """
     end_dt = session_date.isoformat()
     start_dt = (session_date - timedelta(days=35)).isoformat()
     result: dict[str, list[int]] = {}
 
+    # Layer 1: read DB cache
+    try:
+        cached = await _read_cached_baseline(symbols, session_date, feed)
+    except Exception as exc:
+        logger.warning("or_baseline_cache_read_error err=%s — fetching from Alpaca", exc)
+        cached = {}
+
+    # Symbols that already have 14+ cached sessions don't need Alpaca calls
+    symbols_needing_fetch = [
+        s for s in symbols
+        if len(cached.get(s, {})) < 14
+    ]
+    symbols_from_cache = [s for s in symbols if s not in symbols_needing_fetch]
+    if symbols_from_cache:
+        logger.debug("or_baseline_cache_hit symbols=%d", len(symbols_from_cache))
+
+    # Layer 2: fetch missing symbols from Alpaca
+    newly_fetched: dict[str, dict[date, int]] = {}
     batch_size = 10
-    for i in range(0, len(symbols), batch_size):
-        batch = symbols[i : i + batch_size]
+    for i in range(0, len(symbols_needing_fetch), batch_size):
+        batch = symbols_needing_fetch[i : i + batch_size]
         try:
             bars = await executor.get_bars(
                 batch,
@@ -373,14 +481,34 @@ async def fetch_or_baseline(
                     if time(9, 30) <= ts.time() < time(9, 35):
                         d = ts.date()
                         by_date[d] = by_date.get(d, 0) + int(b["v"])
-                dates = sorted(d for d in by_date if d < session_date)
-                if len(dates) >= 14:
-                    result[sym] = [by_date[d] for d in dates[-14:]]
+                # Merge with any cached data we already have for this symbol
+                merged = {**cached.get(sym, {}), **by_date}
+                newly_fetched[sym] = {d: v for d, v in merged.items() if d < session_date}
         except Exception as exc:
             logger.warning("or_baseline_fetch_error batch=%s err=%s", batch, exc)
         await asyncio.sleep(0.2)
 
+    # Layer 3: write newly fetched data to cache for future sessions
+    if newly_fetched:
+        await _write_baseline_cache(newly_fetched, feed)
+
+    # Build final result — need 14+ sessions to qualify
+    for sym in symbols:
+        if sym in symbols_from_cache:
+            by_date = cached[sym]
+        elif sym in newly_fetched:
+            by_date = newly_fetched[sym]
+        else:
+            continue
+        dates = sorted(d for d in by_date if d < session_date)
+        if len(dates) >= 14:
+            result[sym] = [by_date[d] for d in dates[-14:]]
+
     logger.info(
-        "or_baseline_fetched session=%s symbols_with_baseline=%d", session_date, len(result)
+        "or_baseline_fetched session=%s symbols_with_baseline=%d cache_hits=%d alpaca_fetched=%d",
+        session_date,
+        len(result),
+        len(symbols_from_cache),
+        len(symbols_needing_fetch),
     )
     return result

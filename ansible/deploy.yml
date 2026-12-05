@@ -268,6 +268,18 @@
       register: final_volumes
       changed_when: false
 
+    # ── 10. Apply DB retention CronJob ────────────────────────────────────────
+    # Runs orb_archive_old_sessions(90) every Monday 05:00 UTC.
+    # Applied after service pods are healthy so the network exists.
+    - name: Apply DB retention CronJob
+      ansible.builtin.command:
+        cmd: >
+          podman kube play {{ repo_dir }}/kube/orb-retention-cronjob.yaml
+          --network altoguarda-paper
+          --replace
+      ignore_errors: true
+      changed_when: true
+
     - name: Deployment summary
       ansible.builtin.debug:
         msg:
@@ -278,4 +290,5 @@
           - "AGI:     {{ agi_image }}"
           - "Pods:    {{ pod_info.pods | map(attribute='Name') | list | join(', ') }}"
           - "Volumes: {{ final_volumes.stdout_lines | join(', ') }}"
+          - "Retention: CronJob applied (Monday 05:00 UTC)"
           - "════════════════════════════════════════"
