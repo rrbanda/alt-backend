@@ -1,0 +1,33 @@
+stateDiagram-v2
+    [*] --> RESERVED : _insert_entry_to_db\nadvisory lock held
+
+    RESERVED --> SUBMITTED : executor.submit_entry\n_record_bracket_submission
+    RESERVED --> CANCELED : EOD cancel\nor crash recovery
+
+    SUBMITTED --> PROTECTED : handle_fill\nstop + target placed
+    SUBMITTED --> CANCELED : _cancel_if_unfilled\nTTL expired, no fill
+    SUBMITTED --> RECOVERING : order_submit_failed\nlost-ack recovery
+
+    PROTECTED --> EXITING : eod_liquidation\nmarket sell submitted
+    PROTECTED --> CLOSED : stop or target filled\nreconcile_position detects
+
+    RECOVERING --> PROTECTED : reconcile_position\nconfirms fill + places stop
+    RECOVERING --> CANCELED : reconcile_position\nconfirms no fill
+
+    EXITING --> CLOSED : fill confirmed\nreconcile_position
+
+    CANCELED --> [*]
+    CLOSED --> [*]
+    REJECTED --> [*]
+
+    note right of RESERVED
+        Capital reserved in\norb_reservations.\nEntry never reached broker.
+    end note
+
+    note right of PROTECTED
+        Bracket stop active at Alpaca.\nstop_order_id populated.\neod_exit_attempted=False
+    end note
+
+    note right of CLOSED
+        realized_pnl_usd set.\nReservation released.\nactive_positions dict cleared.
+    end note

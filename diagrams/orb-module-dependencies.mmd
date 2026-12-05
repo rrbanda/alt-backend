@@ -1,0 +1,75 @@
+graph TD
+    %% Orchestration layer
+    OW["orb_worker\nSession Orchestrator"]:::orchestration
+    OS["orb_session\nSession Lifecycle"]:::orchestration
+
+    %% Collection layer
+    SC["orb_scan\nPre-market Scan"]:::collection
+    OC["orb_or_collection\nOR Collection + Intel"]:::collection
+    UV["orb_universe\nADV Universe + Sector SMA"]:::collection
+
+    %% Entry layer
+    EN["orb_entry\nBreakout Entry"]:::entry
+    SG["orb_signal\nSignal Validation"]:::entry
+    PE["orb_persist_entry\nEntry DB Writes"]:::entry
+
+    %% Protection layer
+    ST["orb_stops\nStop Protection"]:::protection
+    FI["orb_fills\nFill Event Handling"]:::protection
+    MN["orb_monitor\nReconciliation"]:::protection
+
+    %% Lifecycle layer
+    ED["orb_eod\nEOD Exit"]:::lifecycle
+    RS["orb_restore\nF9 Restart"]:::lifecycle
+    CL["orb_cleanup\nSession Cleanup"]:::lifecycle
+
+    %% Infrastructure
+    UT["orb_utilities\nShared Helpers"]:::infra
+
+    %% Orchestration edges
+    OW --> OS
+    OW --> SC
+    OW --> OC
+    OW --> UV
+    OW --> EN
+    OW --> ED
+    OW --> RS
+    OW --> CL
+    OW --> MN
+    OW --> UT
+
+    %% Session lifecycle edges
+    OS --> SC
+    OS --> OC
+    OS --> UV
+    OS --> EN
+    OS --> UT
+
+    %% Entry flow edges
+    EN --> SG
+    EN --> PE
+    EN --> MN
+    EN --> UV
+    EN --> UT
+
+    %% Protection edges
+    MN --> ST
+    MN --> FI
+    MN --> CL
+    ST -.->|lazy| MN
+    FI -.->|lazy| MN
+
+    %% Lifecycle edges
+    ED --> MN
+    ED --> UT
+    RS --> EN
+    RS --> MN
+    RS --> OC
+    RS --> UV
+
+    classDef orchestration fill:#1e3a5f,stroke:#4a90d9,color:#e8f4fd
+    classDef collection    fill:#1a4a2e,stroke:#4caf77,color:#e8f7ee
+    classDef entry         fill:#4a2800,stroke:#ff8c42,color:#fff3e8
+    classDef protection    fill:#4a1a1a,stroke:#e53935,color:#fde8e8
+    classDef lifecycle     fill:#2a1a4a,stroke:#9c6edd,color:#f0e8fd
+    classDef infra         fill:#2a2a2a,stroke:#888,color:#ddd

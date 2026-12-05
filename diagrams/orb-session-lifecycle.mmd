@@ -1,0 +1,30 @@
+graph LR
+    PRE["PRE-MARKET\n~8:30 AM ET\nFetch scan candidates\nBuild universe\nConnect IEX stream"]:::phase
+
+    OR["OR COLLECTION\n9:30 – 9:35 AM ET\nObserve 5-min opening range\nAccumulate bar data"]:::phase
+
+    FREEZE["FREEZE\n9:35 AM ET\nCompute RVOL ranks\nFreeze top 20 candidates\nFetch intel tiers"]:::phase
+
+    ENTRY["ENTRY WINDOW\n9:35 AM – close minus 30min\nMonitor breakout signals\nConfirm 60s candle close\nSubmit bracket orders\nPlace protective stops"]:::phase
+
+    EOD["EOD EXIT\nclose minus 15min\nCancel open entries\nCancel stops + targets\nSubmit market sells"]:::phase
+
+    POST["POST-CLOSE\nclose plus 5min\nFinal reconciliation\nPersist session stats\nLog attribution"]:::done
+
+    CRASH["CRASH / RESTART\nF9 Recovery"]:::recovery
+
+    PRE --> OR
+    OR --> FREEZE
+    FREEZE --> ENTRY
+    ENTRY --> EOD
+    EOD --> POST
+
+    POST -->|"sleep until next\npre-market"| PRE
+
+    ENTRY -->|"container crash"| CRASH
+    OR -->|"container crash"| CRASH
+    CRASH -->|"restore from DB\n_session_restore_branch"| ENTRY
+
+    classDef phase    fill:#1e3a5f,stroke:#4a90d9,color:#e8f4fd
+    classDef done     fill:#1a4a2e,stroke:#4caf77,color:#e8f7ee
+    classDef recovery fill:#4a2000,stroke:#ff8c42,color:#fff3e8
