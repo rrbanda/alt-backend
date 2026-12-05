@@ -295,6 +295,77 @@ async def _place_or_restore_stop(
         asyncio.create_task(_emergency_close(position_id, sym, remaining_shares, executor, session=sess))
 
 
+async def _reissue_stop_after_cancel(
+    position_id: str,
+    sym: str,
+    remaining_shares: int,
+    pos_row: Any,
+    executor: Executor,
+) -> None:
+    """Persist and submit a fresh stop for `remaining_shares` after the old stop was cancelled.
+
+    Resolves the stop price from DB (actual_stop_price) or falls back to
+    pos_row.planned_stop_price. Uses a deterministic client_order_id so
+    duplicate submissions are idempotent.
+    """
+    if remaining_shares <= 0:
+        return
+    async with _sessions() as db:
+        sp_row = await db.scalar(
+            text("SELECT actual_stop_price FROM orb_positions WHERE id=:pid"),
+            {"pid": position_id},
+        )
+    actual_stop = Decimal(str(sp_row)) if sp_row else None
+    if not actual_stop and pos_row.get("planned_stop_price"):
+        actual_stop = Decimal(str(pos_row["planned_stop_price"]))
+    if not actual_stop:
+        return
+    new_stop_cid = hashlib.sha256(
+        f"stop:{position_id}:{remaining_shares}".encode()
+    ).hexdigest()[:32]
+    async with _sessions.begin() as db:
+        await db.execute(
+            text("""INSERT INTO orb_commands
+                    (id, position_id, command_type, payload, submitted_at)
+                    VALUES (:id, :pid, 'STOP', :payload, now())
+                    ON CONFLICT (id) DO UPDATE SET terminal_state=NULL"""),
+            dict(
+                id=new_stop_cid,
+                pid=position_id,
+                payload=json.dumps(
+                    {
+                        "symbol": sym,
+                        "qty": remaining_shares,
+                        "stop_price": str(actual_stop),
+                        "client_order_id": new_stop_cid,
+                    }
+                ),
+            ),
+        )
+    new_stop_result = await executor.submit_stop(
+        StopIntent(
+            symbol=sym,
+            quantity=remaining_shares,
+            stop_price=actual_stop,
+            client_order_id=new_stop_cid,
+        )
+    )
+    new_stop_bid = new_stop_result.broker_order_id
+    if new_stop_bid:
+        async with _sessions.begin() as db:
+            await db.execute(
+                text("UPDATE orb_positions SET stop_order_id=:soid WHERE id=:pid"),
+                {"soid": new_stop_bid, "pid": position_id},
+            )
+        logger.info(
+            "stop_reissued symbol=%s qty=%d stop=%s broker_id=%s",
+            sym,
+            remaining_shares,
+            actual_stop,
+            new_stop_bid[:8] if new_stop_bid else "?",
+        )
+
+
 async def _fix_stop_coverage(
     position_id: str,
     sym: str,
@@ -305,9 +376,8 @@ async def _fix_stop_coverage(
 ) -> None:
     """Detect stop-quantity mismatch and re-issue the stop if it under-covers owned shares.
 
-    Called when a partial fill means the existing stop no longer covers all shares.
-    Cancels the existing stop, waits for cancellation confirmation, then submits
-    a fresh stop for the full remaining quantity.
+    Checks if the active stop covers all remaining shares. If not, cancels it,
+    waits for cancellation confirmation, then delegates to _reissue_stop_after_cancel.
     """
     try:
         stop_os = await executor.get_order_state_by_broker_id(active_stop_broker_id)
@@ -334,62 +404,7 @@ async def _fix_stop_coverage(
         if not cancel_confirmed:
             logger.warning("stop_cancel_unconfirmed symbol=%s — skipping reissue", sym)
             return
-        if remaining_shares <= 0:
-            return
-        async with _sessions() as db:
-            sp_row = await db.scalar(
-                text("SELECT actual_stop_price FROM orb_positions WHERE id=:pid"),
-                {"pid": position_id},
-            )
-        actual_stop = Decimal(str(sp_row)) if sp_row else None
-        if not actual_stop and pos_row.get("planned_stop_price"):
-            actual_stop = Decimal(str(pos_row["planned_stop_price"]))
-        if not actual_stop:
-            return
-        new_stop_cid = hashlib.sha256(
-            f"stop:{position_id}:{remaining_shares}".encode()
-        ).hexdigest()[:32]
-        async with _sessions.begin() as db:
-            await db.execute(
-                text("""INSERT INTO orb_commands
-                        (id, position_id, command_type, payload, submitted_at)
-                        VALUES (:id, :pid, 'STOP', :payload, now())
-                        ON CONFLICT (id) DO UPDATE SET terminal_state=NULL"""),
-                dict(
-                    id=new_stop_cid,
-                    pid=position_id,
-                    payload=json.dumps(
-                        {
-                            "symbol": sym,
-                            "qty": remaining_shares,
-                            "stop_price": str(actual_stop),
-                            "client_order_id": new_stop_cid,
-                        }
-                    ),
-                ),
-            )
-        new_stop_result = await executor.submit_stop(
-            StopIntent(
-                symbol=sym,
-                quantity=remaining_shares,
-                stop_price=actual_stop,
-                client_order_id=new_stop_cid,
-            )
-        )
-        new_stop_bid = new_stop_result.broker_order_id
-        if new_stop_bid:
-            async with _sessions.begin() as db:
-                await db.execute(
-                    text("UPDATE orb_positions SET stop_order_id=:soid WHERE id=:pid"),
-                    {"soid": new_stop_bid, "pid": position_id},
-                )
-            logger.info(
-                "stop_reissued symbol=%s qty=%d stop=%s broker_id=%s",
-                sym,
-                remaining_shares,
-                actual_stop,
-                new_stop_bid[:8] if new_stop_bid else "?",
-            )
+        await _reissue_stop_after_cancel(position_id, sym, remaining_shares, pos_row, executor)
     except Exception as exc:
         logger.warning("stop_coverage_check_failed symbol=%s err=%s", sym, exc)
 
