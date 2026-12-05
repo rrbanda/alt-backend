@@ -67,6 +67,6 @@ spec:
     persistentVolumeClaim:
       claimName: altoguarda-paper-data
   - name: tmp
-    emptyDir: {}
+    emptyDir: { medium: Memory }   # tmpfs — no named volume created
   - name: run
-    emptyDir: {}
+    emptyDir: { medium: Memory }   # tmpfs — no named volume created

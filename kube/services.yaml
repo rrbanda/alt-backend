@@ -82,7 +82,7 @@ spec:
 
   volumes:
   - name: tmp
-    emptyDir: {}
+    emptyDir: { medium: Memory }   # tmpfs — no named volume created
 ---
 # ── orb-worker pod ─────────────────────────────────────────────────────────────
 apiVersion: v1
@@ -160,7 +160,7 @@ spec:
 
   volumes:
   - name: tmp
-    emptyDir: {}
+    emptyDir: { medium: Memory }   # tmpfs — no named volume created
 ---
 # ── alt-backend-reader pod ─────────────────────────────────────────────────────
 # Uses ghcr.io/rrbanda/alt-backend-reader:latest — a separate, lighter image
@@ -238,4 +238,4 @@ spec:
 
   volumes:
   - name: tmp
-    emptyDir: {}
+    emptyDir: { medium: Memory }   # tmpfs — no named volume created

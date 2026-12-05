@@ -69,4 +69,4 @@ spec:
     persistentVolumeClaim:
       claimName: alt-agi-data
   - name: tmp
-    emptyDir: {}
+    emptyDir: { medium: Memory }   # tmpfs — no named volume created
