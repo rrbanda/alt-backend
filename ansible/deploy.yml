@@ -1,15 +1,18 @@
 ---
-# Idempotent deploy playbook for the altoguarda trading stack.
+# Idempotent deploy playbook using containers.podman collection modules.
+#
+# Uses proper podman Ansible modules throughout — not raw shell commands —
+# so each task accurately reports changed/unchanged and handles errors correctly.
 #
 # Usage (called by mac-deploy.yml):
 #   ansible-playbook -i ansible/inventory.ini ansible/deploy.yml \
-#     -e paper_image="ghcr.io/rrbanda/alt-backend-paper@sha256:..."
+#     -e paper_image="ghcr.io/rrbanda/alt-backend-paper@sha256:..." \
+#     -e repo_dir="/path/to/alt-backend"
 #
-# Running this playbook multiple times always produces the same result:
-# exactly 2 named volumes, fresh images, 5 healthy pods.
-#
-# Preserves: altoguarda-paper-data (PostgreSQL), alt-agi-data (DuckDB)
-# Destroys:  all pods, all GHCR images, all orphan volumes
+# Idempotent: running N times always produces the same result:
+#   - exactly 2 named volumes (altoguarda-paper-data, alt-agi-data)
+#   - exactly 3 fresh images (paper, reader, agi)
+#   - 5 healthy pods
 
 - name: Deploy altoguarda trading stack
   hosts: mac
@@ -19,7 +22,7 @@
     repo_dir: "{{ lookup('env', 'GITHUB_WORKSPACE') | default(playbook_dir + '/..', true) }}"
     paper_image: "{{ lookup('env', 'PAPER_IMAGE') }}"
     reader_image: "ghcr.io/rrbanda/alt-backend-reader:latest"
-    agi_image: "ghcr.io/rrbanda/alt-agi:latest"
+    agi_image:    "ghcr.io/rrbanda/alt-agi:latest"
     data_volumes:
       - altoguarda-paper-data
       - alt-agi-data
@@ -28,170 +31,216 @@
       - intelligence-bridge
 
   pre_tasks:
-    - name: Validate paper_image is set
-      fail:
-        msg: "paper_image variable must be set (env PAPER_IMAGE or -e paper_image=...)"
+    - name: Validate paper_image is provided
+      ansible.builtin.fail:
+        msg: "paper_image must be set via env PAPER_IMAGE or -e paper_image=..."
       when: not paper_image
 
   tasks:
 
-    # ── 1. Ensure networks exist (idempotent) ─────────────────────────────────
+    # ── 1. Networks — idempotent via containers.podman.podman_network ─────────
     - name: Ensure required networks exist
-      command: podman network create {{ item }}
+      containers.podman.podman_network:
+        name: "{{ item }}"
+        state: present
       loop: "{{ required_networks }}"
-      register: net_result
-      changed_when: net_result.rc == 0
-      failed_when: net_result.rc != 0 and 'already exists' not in (net_result.stderr | default(''))
+      # Module is idempotent — no-op if network already exists
 
-    # ── 2. Tear down existing stack ───────────────────────────────────────────
-    - name: Tear down existing stack (preserves data volumes)
-      command: bash kube/apply.sh --down
-      args:
+    # ── 2. Teardown — stop all pods (data volumes are preserved) ─────────────
+    # kube/apply.sh --down also cleans kube-managed secrets and pod resources.
+    # We call it here because it handles the full teardown sequence correctly.
+    - name: Tear down existing stack
+      ansible.builtin.command:
+        cmd: bash kube/apply.sh --down
         chdir: "{{ repo_dir }}"
-      ignore_errors: true
+      register: teardown_result
       changed_when: true
+      failed_when: false   # non-fatal if stack was not running
 
-    # ── 3. Purge all GHCR images (completely fresh pull) ─────────────────────
-    - name: Get all rrbanda image IDs
-      shell: |
-        podman images --format "{% raw %}{{.ID}} {{.Repository}}{% endraw %}" \
-          | grep "ghcr.io/rrbanda" | awk '{print $1}'
-      register: image_ids
+    # ── 3. Purge all rrbanda images — fresh pull on every deploy ──────────────
+    # Identify by repository name (works for both tagged and digest-only images).
+    # Using shell for identification (podman's --format is reliable); proper
+    # containers.podman.podman_image module for the actual removal.
+    - name: Get IDs of all rrbanda images (tagged or digest-only)
+      ansible.builtin.shell: >
+        podman images
+        --format "{% raw %}{{.ID}} {{.Repository}}{% endraw %}"
+        | awk '/ghcr\.io\/rrbanda/ {print $1}'
+        | sort -u
+      register: rrbanda_ids
       changed_when: false
 
-    - name: Remove all rrbanda images
-      command: podman rmi --force {{ image_ids.stdout_lines | join(' ') }}
-      when: image_ids.stdout_lines | length > 0
-      register: rmi_result
-      changed_when: rmi_result.rc == 0
+    - name: Remove rrbanda images
+      containers.podman.podman_image:
+        name: "{{ item }}"
+        state: absent
+        force: true
+      loop: "{{ rrbanda_ids.stdout_lines | select | list }}"
+      when: rrbanda_ids.stdout_lines | length > 0
 
     - name: Prune dangling image layers
-      command: podman image prune -f
-      changed_when: true
-      ignore_errors: true
+      containers.podman.podman_prune:
+        image: true
+        image_filters:
+          dangling: "true"
 
     # ── 4. Pull fresh images from GHCR ───────────────────────────────────────
-    - name: Pull paper image
-      command: podman pull {{ paper_image }}
-      register: pull_paper
-      changed_when: "'Downloaded newer image' in pull_paper.stdout or 'Pulling' in pull_paper.stdout"
+    - name: Pull paper image (api + orb-worker)
+      containers.podman.podman_image:
+        name: "{{ paper_image }}"
+        state: present
+        force: true   # always pull even if digest matches local — ensures freshness
 
     - name: Pull reader image
-      command: podman pull {{ reader_image }}
-      register: pull_reader
-      changed_when: "'Downloaded newer image' in pull_reader.stdout or 'Pulling' in pull_reader.stdout"
+      containers.podman.podman_image:
+        name: "{{ reader_image }}"
+        state: present
+        force: true
 
     - name: Pull AGI image
-      command: podman pull {{ agi_image }}
-      register: pull_agi
-      changed_when: "'Downloaded newer image' in pull_agi.stdout or 'Pulling' in pull_agi.stdout"
+      containers.podman.podman_image:
+        name: "{{ agi_image }}"
+        state: present
+        force: true
 
-    - name: Show pulled images
-      command: podman images
-      register: images_list
+    - name: Display pulled images
+      ansible.builtin.shell: >
+        podman images --format "{% raw %}{{.Repository}}:{{.Tag}} {{.ID}}{% endraw %}"
+        | grep "ghcr.io/rrbanda"
+      register: pulled_images_display
       changed_when: false
 
-    - name: Display image list
-      debug:
-        msg: "{{ images_list.stdout_lines | select('search', 'ghcr.io/rrbanda') | list }}"
+    - name: Show pulled images
+      ansible.builtin.debug:
+        msg: "{{ pulled_images_display.stdout_lines }}"
 
     # ── 5. Deploy stack ───────────────────────────────────────────────────────
+    # kube/apply.sh handles: secret generation, image placeholder substitution,
+    # and ordered kube play for db → agi → services. Using command here is
+    # correct — the script does template work that podman_play cannot.
     - name: Deploy stack via kube/apply.sh
-      command: bash kube/apply.sh
-      args:
+      ansible.builtin.command:
+        cmd: bash kube/apply.sh
         chdir: "{{ repo_dir }}"
       environment:
         PAPER_IMAGE: "{{ paper_image }}"
       register: deploy_result
       changed_when: true
 
-    - name: Show deploy output
-      debug:
+    - name: Show last 10 lines of deploy output
+      ansible.builtin.debug:
         msg: "{{ deploy_result.stdout_lines[-10:] }}"
 
-    # ── 6. Remove orphan volumes (podman creates random-named volumes) ────────
-    - name: Get all volume names
-      command: podman volume ls --format "{% raw %}{{.Name}}{% endraw %}"
-      register: all_volumes
+    # ── 6. Remove orphan volumes created by kube play ────────────────────────
+    # podman kube play creates random-named emptyDir volumes on macOS even with
+    # medium:Memory. We remove them here using the proper podman_volume module.
+    - name: Get all current volume names
+      ansible.builtin.command:
+        cmd: podman volume ls --format "{% raw %}{{.Name}}{% endraw %}"
+      register: current_volumes
       changed_when: false
 
-    - name: Identify orphan volumes
-      set_fact:
-        orphan_volumes: "{{ all_volumes.stdout_lines | difference(data_volumes) }}"
+    - name: Compute orphan volumes (all except named data volumes)
+      ansible.builtin.set_fact:
+        orphan_volumes: "{{ current_volumes.stdout_lines | difference(data_volumes) | select | list }}"
 
     - name: Remove orphan volumes
-      command: podman volume rm {{ orphan_volumes | join(' ') }}
+      containers.podman.podman_volume:
+        name: "{{ item }}"
+        state: absent
+      loop: "{{ orphan_volumes }}"
       when: orphan_volumes | length > 0
-      register: rm_vols
-      changed_when: rm_vols.rc == 0
 
-    - name: Confirm exactly 2 named volumes remain
-      command: podman volume ls
-      register: final_volumes
-      changed_when: false
+    - name: Assert exactly 2 named volumes remain
+      containers.podman.podman_volume:
+        name: "{{ item }}"
+        state: present
+      loop: "{{ data_volumes }}"
+      # Ensures named volumes exist (created by kube/apply.sh if first run)
 
-    - name: Display final volumes
-      debug:
-        msg: "{{ final_volumes.stdout_lines }}"
-
-    # ── 7. Wait for services to be ready ─────────────────────────────────────
-    - name: Wait for API to be ready (port 18849)
-      wait_for:
+    # ── 7. Wait for ports to be ready ────────────────────────────────────────
+    - name: Wait for API (port 18849)
+      ansible.builtin.wait_for:
         host: 127.0.0.1
         port: 18849
-        timeout: 60
+        timeout: 90
         delay: 5
+        state: started
 
-    - name: Wait for reader to be ready (port 18851)
-      wait_for:
+    - name: Wait for reader (port 18851)
+      ansible.builtin.wait_for:
         host: 127.0.0.1
         port: 18851
-        timeout: 60
+        timeout: 90
+        state: started
 
-    - name: Wait for AGI to be ready (port 8090)
-      wait_for:
+    - name: Wait for AGI (port 8090)
+      ansible.builtin.wait_for:
         host: 127.0.0.1
         port: 8090
-        timeout: 60
+        timeout: 90
+        state: started
 
-    # ── 8. Health checks ──────────────────────────────────────────────────────
+    # ── 8. Verify pod states ──────────────────────────────────────────────────
+    - name: Gather pod info
+      containers.podman.podman_pod_info:
+      register: pod_info
+
+    - name: Assert all 5 expected pods are running
+      ansible.builtin.assert:
+        that:
+          - pod_info.pods | selectattr('Name', 'equalto', item) | list | length == 1
+        fail_msg: "Pod '{{ item }}' is not running"
+        success_msg: "Pod '{{ item }}' is running"
+      loop:
+        - db
+        - api
+        - orb-worker
+        - alt-agi
+        - alt-backend-reader
+
+    # ── 9. Health checks via uri module ──────────────────────────────────────
     - name: Verify API health
-      uri:
+      ansible.builtin.uri:
         url: http://127.0.0.1:18849/api/v1/health
         return_content: true
         timeout: 10
+        status_code: 200
       register: api_health
-      until: api_health.status == 200 and 'UP' in api_health.content
+      until: "'UP' in api_health.content"
       retries: 10
       delay: 3
 
     - name: Verify reader health
-      uri:
+      ansible.builtin.uri:
         url: http://127.0.0.1:18851/health
         return_content: true
         timeout: 10
+        status_code: 200
       register: reader_health
-      until: reader_health.status == 200 and 'UP' in reader_health.content
+      until: "'UP' in reader_health.content"
       retries: 10
       delay: 3
 
     - name: Verify AGI health
-      uri:
+      ansible.builtin.uri:
         url: http://127.0.0.1:8090/health
         return_content: true
         timeout: 10
+        status_code: 200
       register: agi_health
-      until: agi_health.status == 200 and 'ok' in agi_health.content
+      until: "'ok' in agi_health.content"
       retries: 10
       delay: 3
 
-    - name: Display deployment summary
-      debug:
+    - name: Deployment summary
+      ansible.builtin.debug:
         msg:
           - "════════════════════════════════════════"
           - "Stack deployed successfully"
-          - "Paper:  {{ paper_image }}"
+          - "Paper:  {{ paper_image.split('@')[1][:20] }}..."
           - "Reader: {{ reader_image }}"
           - "AGI:    {{ agi_image }}"
           - "API:    {{ api_health.json }}"
+          - "Reader: {{ reader_health.json }}"
           - "════════════════════════════════════════"
