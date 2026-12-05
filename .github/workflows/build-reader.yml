@@ -7,63 +7,22 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository_owner }}/alt-backend-reader
 
 jobs:
-  test:
-    runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: postgres:16-alpine
-        env:
-          POSTGRES_DB: orb_test
-          POSTGRES_USER: orbtest
-          POSTGRES_PASSWORD: orbtest-only
-        options: >-
-          --health-cmd pg_isready
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Install dependencies
-        run: pip install --no-cache-dir -e ".[dev]"
-
-      - name: Run unit tests (no DB required)
-        # Integration tests (test_*_integration.py, test_process_breakout_integration.py)
-        # require a seeded PostgreSQL instance and run locally only.
-        # CI runs pure unit/logic tests that have no external dependencies.
-        run: |
-          python -m pytest \
-            tests/test_intelligence_export.py \
-            tests/test_intelligence_consumer.py \
-            tests/test_worker_process_breakout.py \
-            -v -q --tb=short \
-            -k "not (worker_and_exporter or content_digest_covers or attribution_readable)"
-        env:
-          ENVIRONMENT: test
-          INSTALLATION_ID: ci-test
-          AGENT_API_KEY: ci-test-key
-
   build:
-    needs: test
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
 
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3

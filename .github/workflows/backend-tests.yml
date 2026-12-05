@@ -1,5 +1,13 @@
 name: Migrated backend tests
-on: [push, pull_request]
+on:
+  push:
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+  pull_request:
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
 permissions:
   contents: read
 jobs:
@@ -22,40 +30,42 @@ jobs:
       PYTHONDONTWRITEBYTECODE: "1"
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+
+      - name: Cache pip
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-${{ hashFiles('pyproject.toml') }}
+          restore-keys: pip-
+
       - run: python -m pip install -e '.[dev,research]'
+
       - name: Lint (ruff)
         run: python -m ruff check app/
-      - name: Type check (mypy)
+
+      - name: Type check (mypy — all ORB modules)
         run: |
-          python -m mypy \
+          python -m mypy app/orb_*.py \
             app/execution/ \
-            app/orb_worker.py \
-            app/orb_monitor.py \
-            app/orb_entry.py \
-            app/orb_or_collection.py \
-            app/orb_restore.py \
-            app/orb_eod.py \
-            app/orb_cleanup.py \
-            app/orb_universe.py \
-            app/orb_utilities.py \
             app/metrics.py \
             app/routers/live.py \
             app/routers/health.py \
             --ignore-missing-imports
-      - name: Run tests (exclude seeded-DB integration tests)
-        # Integration tests in test_process_breakout_integration.py and
-        # test_intelligence_export_integration.py need a seeded PostgreSQL
-        # with specific test data (session-01, orb candidates, etc.).
-        # Those run locally against orb-test-pg. CI runs only unit tests.
+
+      - name: Run tests with coverage
         run: |
           python -m pytest -q \
             --ignore=tests/test_process_breakout_integration.py \
             --ignore=tests/test_intelligence_export_integration.py \
-            -k "not (worker_and_exporter or content_digest_covers or attribution_readable)"
+            -k "not (worker_and_exporter or content_digest_covers or attribution_readable)" \
+            --cov=app --cov-report=term-missing --cov-fail-under=72
+
   container-config:
+    needs: test
     runs-on: ubuntu-latest
     env:
       POSTGRES_PASSWORD: isolated-ci-only
@@ -63,27 +73,23 @@ jobs:
       API_PUBLISHED_PORT: 18119
     steps:
       - uses: actions/checkout@v4
+
       - run: cp .env.example .env
+
       - run: docker compose build api
+
       - run: docker compose run --rm api alembic upgrade head
+
       - run: docker compose up -d --wait --wait-timeout 60 api
-      - name: Verify published API port
+
+      - name: Verify API health
         run: curl --connect-timeout 2 --max-time 5 -fsS http://127.0.0.1:18119/api/v1/health | jq -e '.status == "UP"'
-      - name: Build Paper multi-role image (Containerfile.paper)
-        # Containerfile.paper bakes in ops/portable/runtime.py as the entrypoint
-        # and supports 7 service roles: api, scanner, observer, executor, etc.
-        # This build uses a SHA256-pinned python:3.12-slim base.
+
+      - name: Build Paper multi-role image
         run: docker build -f Containerfile.paper -t paper-ci-verify .
 
-      - name: Verify Paper api role starts
-        # Containerfile.paper entrypoint is python -IB /ops/runtime.py.
-        # Passing "api" as CMD starts FastAPI on port 8000.
-        # The paper image connects as alt_paper_reader (production DB role).
-        # For CI, we use the compose postgres (user=alt) so we CREATE the
-        # alt_paper_reader role first and grant SELECT so the API can start.
+      - name: Create alt_paper_reader role and verify Paper api role starts
         run: |
-          # Create the alt_paper_reader role in the CI postgres so the paper
-          # image can connect with its production role name.
           docker compose exec -T postgres psql -U alt -d alt_backend -c \
             "DO \$\$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname='alt_paper_reader') THEN
             CREATE ROLE alt_paper_reader LOGIN PASSWORD 'ci-reader-only';
@@ -99,24 +105,20 @@ jobs:
             -e POSTGRES_PASSWORD=ci-reader-only \
             -e POSTGRES_DB=alt_backend \
             paper-ci-verify api
-          sleep 8
-          curl --connect-timeout 2 --max-time 10 -fsS \
+
+          curl --retry 10 --retry-delay 2 --retry-connrefused \
+            --connect-timeout 2 --max-time 5 -fsS \
             http://127.0.0.1:8000/api/v1/health | jq -e '.status == "UP"'
 
       - name: Stop Paper api verification container
         if: always()
         run: docker stop paper-api-ci 2>/dev/null || true
 
-      - name: Capture startup diagnostics before teardown
+      - name: Capture startup diagnostics on failure
         if: failure()
         run: |
           docker compose ps -a
           docker compose logs --no-color --timestamps api postgres
-          cid=$(docker compose ps -a -q api)
-          if [ -n "$cid" ]; then
-            docker inspect --format '{{json .State}}' "$cid"
-            docker events --since 10m --until "$(date -u +%FT%TZ)" \
-              --filter "container=$cid" --format '{{.Time}} {{.Action}}'
-          fi
+
       - if: always()
         run: docker compose down -v

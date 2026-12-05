@@ -52,8 +52,8 @@ jobs:
             -e INSTALLATION_ID=release-verify -e OWNER_SUBJECT=release-owner \
             -e DATABASE_URL=postgresql+asyncpg://postgres:fixture@127.0.0.1/release_test \
             paper-artifact api
-          sleep 10
-          curl --connect-timeout 2 --max-time 5 -fsS http://127.0.0.1:8000/api/v1/health | \
+          curl --retry 15 --retry-delay 2 --retry-connrefused \
+            --connect-timeout 2 --max-time 5 -fsS http://127.0.0.1:8000/api/v1/health | \
             jq -e '.status == "UP"'
           docker stop paper-release-verify || true
 

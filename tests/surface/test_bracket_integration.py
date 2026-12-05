@@ -260,10 +260,12 @@ async def test_reconcile_skips_stop_when_bracket_command_exists(db):
 
     factory = _TestSessionFactory()
 
-    with patch("app.orb_worker._sessions", factory):
-        with patch("app.orb_monitor._sessions", factory):
-            with patch("app.orb_worker._session", mock_session):
-                await reconcile_position(pid, mock_executor)
+    with patch("app.orb_worker._sessions", factory), \
+         patch("app.orb_monitor._sessions", factory), \
+         patch("app.orb_fills._sessions", factory), \
+         patch("app.orb_stops._sessions", factory), \
+         patch("app.orb_worker._session", mock_session):
+        await reconcile_position(pid, mock_executor)
 
     # The critical assertion: submit_stop must NOT be called
     mock_executor.submit_stop.assert_not_called(), (
