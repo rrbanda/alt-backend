@@ -112,7 +112,11 @@ async def _accumulate_fill_data(
             if (
                 not is_terminal
                 and ctype != "TARGET"
-                and status in ("new", "partially_filled", "accepted", "pending_new", "held")
+                and status in (
+                    "new", "partially_filled", "accepted", "pending_new", "held",
+                    "pending_replace",       # stop being amended (price/qty update in flight)
+                    "accepted_for_bidding",  # rare Alpaca status for stop orders on auction
+                )
             ):
                 # "held" is the status Alpaca assigns to bracket stop/target legs
                 # before the bracket entry order fills. Recognising it as active

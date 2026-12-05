@@ -617,6 +617,7 @@ async def _poll_cancel_until_terminal(
                     await handle_fill(
                         {"order": {"id": broker_order_id}, "qty": str(filled_qty_i), "price": str(avg_p)},
                         executor,
+                        session=sess,
                     )
                 return
 
@@ -626,6 +627,7 @@ async def _poll_cancel_until_terminal(
                     await handle_fill(
                         {"order": {"id": broker_order_id}, "qty": str(filled_qty_i), "price": str(avg_p)},
                         executor,
+                        session=sess,
                     )
                 else:
                     # Fully canceled with no fill — release reservation

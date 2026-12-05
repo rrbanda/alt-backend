@@ -171,7 +171,11 @@ async def _restore_session_state_from_db(
             .all()
         )
         for p in pos_rows:
-            if p["state"] not in ("CANDIDATE",):
+            if p["state"] not in ("CANDIDATE", "RESERVED"):
+                # RESERVED means the entry was never submitted to the broker (crashed between
+                # _insert_entry_to_db and executor.submit_entry). Excluding it from
+                # session_entries allows a fresh breakout attempt after restart instead
+                # of silently blocking the symbol for the rest of the session.
                 sess.session_entries.add(p["symbol"])
             if p["state"] not in ("CLOSED", "CANCELED", "REJECTED"):
                 sess.active_positions[p["id"]] = ORBPosition(
@@ -213,6 +217,13 @@ async def _restore_session_state_from_db(
                     sess.session_stats["stopped"] = sess.session_stats.get("stopped", 0) + 1
                 elif pnl > 0:
                     sess.session_stats["target_hit"] = sess.session_stats.get("target_hit", 0) + 1
+        # Restore realized_pnl from gross_pnl so the daily loss limit is correctly enforced
+        # after a crash-restart mid-session. Without this, sess.realized_pnl stays at Decimal("0")
+        # and the system can take additional trades beyond what the daily loss limit should allow.
+        # gross_pnl is stored as int(cents * 100) — convert back to Decimal USD.
+        # gross_pnl is int(round(pnl_usd * 100)) — divide by 100 to get USD Decimal
+        _gross_cents = sess.session_stats.get("gross_pnl", 0)
+        sess.realized_pnl = Decimal(str(_gross_cents)) / Decimal("100")
 
 
 async def _restore_snap_id_and_intel(
