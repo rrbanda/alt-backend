@@ -1,24 +1,24 @@
 # Altoguarda — Autonomous Paper Trading Backend
 
-Altoguarda is a production-grade autonomous algorithmic trading backend for simulated Paper execution on the Alpaca brokerage platform. It implements the **ALT-ORB-01** opening range breakout strategy and operates without any human intervention during market hours.
+Autonomous algorithmic trading backend implementing the **ALT-ORB-01** opening range breakout strategy on the Alpaca Paper (simulated) account. Runs every US market day without human intervention.
 
-> **Live execution is permanently disabled.** This system executes only on the Alpaca Paper (simulated) account. No real-money orders are possible.
+> **Live execution is permanently disabled.** `ALTOGUARDA_LIVE_EXECUTION_ENABLED=true` raises `ValueError` at config load. No real-money orders are possible.
 
 ---
 
 ## What it does
 
-Every trading day, the system:
+Every trading day:
 
-1. **Pre-market** — Fetches real-time IEX market data, computes ATR(14) and 14-session opening volume baselines for the top 30 US equities by average daily dollar volume
-2. **09:30–09:35 ET** — Observes the five-minute opening range for each eligible symbol using live IEX WebSocket trade data
-3. **09:35 ET** — Computes Relative Volume (RVOL), ranks candidates, and freezes the top 20 as the day's opportunity set
-4. **Entry window** — Monitors all 20 candidates continuously for breakout signals; sizes and submits bounded limit orders when qualifying crosses occur
-5. **Throughout the session** — Places protective stop-market orders after confirmed fills, reconciles fills and cancellations, manages concurrent positions with mathematically enforced risk limits
-6. **15 min before close** — Liquidates all remaining open positions and verifies the account is flat
-7. **Post-close** — Records realized P&L, signals, and attribution data for performance analysis
+1. **~8:30 AM ET** — Fetches pre-market scan candidates from alt-agi; builds universe of 30 US equities by ADV + catalyst score. SPY and QQQ added as ETF floor.
+2. **9:30–9:35 ET** — Observes the five-minute opening range via IEX WebSocket for each symbol
+3. **9:35 ET** — Computes RVOL, ranks top 20, freezes candidates, fetches intelligence tiers from alt-agi
+4. **Entry window** — Monitors all 20 candidates for breakout signals; 60-second candle-close confirmation; submits bracket orders (entry + stop + target)
+5. **Continuous** — Reconciles fills against broker state; places protective stops; manages breakeven moves; runs periodic REST fallback polling
+6. **Close − 15 min** — Cancels open entries, cancels stops, submits market exits for all protected positions
+7. **Post-close** — Records realized P&L, signals, and attribution; persists session stats
 
-The system handles partial fills, cancellation races, lost broker acknowledgments, and container restarts automatically — no operator action required.
+Handles partial fills, cancellation races, lost-ack recovery, and container crash/restart (F9 recovery from DB) automatically.
 
 ---
 
@@ -26,318 +26,245 @@ The system handles partial fills, cancellation races, lost broker acknowledgment
 
 **Type:** Intraday opening range breakout · Long-only · US equities
 
-| Parameter | Value | Classification |
-|-----------|-------|----------------|
-| Opening range | 09:30–09:35 ET (5 minutes) | Published rule |
-| Universe | Top 30 by ADV (IEX WebSocket limit) | Operational adaptation |
-| Candidate selection | Top 20 by RVOL ≥ 1.0 | Published rule |
-| Entry trigger | First trade crossing above OR high | Published rule |
-| Entry direction | Bullish candle only (OR close > OR open) | Published rule |
-| Entry price | Limit at OR high + 0.25 × (0.10 × ATR14) | Operational adaptation |
-| Stop distance | 0.10 × ATR14 from actual fill price | Operational adaptation |
-| Profit target | None — position held until stop or EOD | Published rule |
-| EOD liquidation | 15 minutes before scheduled exchange close | Operational adaptation |
-| Risk per trade | 0.25% of account equity | Operational adaptation |
-| Portfolio risk cap | 2.0% of account equity | Operational adaptation |
-| Symbol notional cap | 20% of account equity | Operational adaptation |
-| Data feed | IEX (paper accounts; SIP requires live account) | Operational constraint |
+| Parameter | Value |
+|-----------|-------|
+| Opening range | 09:30–09:35 ET (5 minutes) |
+| Universe | Pre-market catalyst scan (up to 30) + SPY/QQQ floor |
+| Candidate selection | Top 20 by RVOL ≥ 1.0 at 9:35 freeze |
+| Entry trigger | First trade crossing above OR high, bullish candle |
+| Entry price | Limit at OR high + 0.025 × ATR14; retest entry if ask > limit |
+| Stop distance | 0.10 × ATR14 from actual fill |
+| Profit target | 2R (2× risk) as bracket target leg |
+| EOD liquidation | 15 minutes before scheduled close |
+| Risk per trade | 0.25% of account equity |
+| Portfolio risk cap | 2.0% of account equity |
+| Data feed | IEX (paper accounts) |
 
-Adapted from: Zarattini, Barbon and Aziz, *A Profitable Day Trading Strategy for the U.S. Equity Market*, Swiss Finance Institute Research Paper 24-98. ALT-ORB-01 excludes short positions, leverage, and borrowing from the published version.
+Adapted from: Zarattini, Barbon and Aziz, *A Profitable Day Trading Strategy for the U.S. Equity Market*, Swiss Finance Institute Research Paper 24-98.
 
 ---
 
-## System components
+## Code architecture
 
-**Code architecture — strategy separated from execution:**
+Strategy is separated from execution. `AlpacaExecutor` is the only file that imports the Alpaca SDK — `orb_worker.py` and all strategy modules are broker-agnostic.
 
 ```
-app/research/alt_orb.py         pure signal functions (ATR, RVOL, breakout)
-app/research/orb_portfolio.py   pure sizing math (6 constraints)
-app/execution/intents.py        BuyIntent, StopIntent, ExitIntent (broker-agnostic)
-app/execution/base.py           Executor protocol (interface)
+app/research/alt_orb.py         pure signal math (ATR14, RVOL, breakout)
+app/research/orb_portfolio.py   pure position sizing (6 capital constraints)
+app/execution/intents.py        BuyIntent, StopIntent, ExitIntent dataclasses
+app/execution/base.py           Executor protocol (broker interface)
 app/execution/alpaca.py         AlpacaExecutor — ALL Alpaca HTTP calls, only here
 app/execution/simulated.py      SimulatedExecutor — deterministic, for testing
-app/orb_worker.py               session orchestrator — uses Executor, zero Alpaca knowledge
 ```
 
-`orb_worker.py` generates order intents and manages DB state. `AlpacaExecutor` handles all
-broker communication. Swap `AlpacaExecutor` for `SimulatedExecutor` to test the full session
-against historical data without touching Alpaca.
+**ORB trading path — 15 focused modules** (split from a 3,900-line monolith):
 
-**Container architecture — one image, multiple roles:**
+| Module | Responsibility |
+|--------|---------------|
+| `orb_worker.py` | Session orchestrator — `run_session()`, `main()` |
+| `orb_session.py` | Session persistence, universe orchestration, OR collection |
+| `orb_scan.py` | Pre-market scan, catalyst ranking, ETF floor |
+| `orb_or_collection.py` | OR data, candidate freeze, intel tiers |
+| `orb_universe.py` | ADV universe, sector SMA filter, OR baseline |
+| `orb_entry.py` | Breakout handler, `process_breakout_signal` |
+| `orb_signal.py` | Signal validation, bracket pricing, preconditions |
+| `orb_persist_entry.py` | Entry DB writes, attribution, bracket records |
+| `orb_stops.py` | Stop/target submission, emergency close, breakeven |
+| `orb_fills.py` | Fill event handling, position close |
+| `orb_monitor.py` | `reconcile_position`, periodic polling, EOD exit |
+| `orb_eod.py` | EOD phase, `eod_liquidation` |
+| `orb_restore.py` | F9 restart — restore session from DB |
+| `orb_cleanup.py` | Prior-session residuals, orphan close |
+| `orb_utilities.py` | Shared helpers (ET timezone, `_wait_until`) |
+
+See [`docs/module-map.md`](docs/module-map.md) for the full import DAG and routing tables.  
+See [`diagrams/orb-module-dependencies.png`](diagrams/orb-module-dependencies.png) for the visual.
+
+---
+
+## Container architecture
+
+Three images; five pods:
 
 ```
-┌─────────────────────────────────────────────────────────────────┐
-│                   alt-backend-paper image                       │
-│                                                                 │
-│  ┌───────────┐  ┌─────────────┐  ┌──────────────────────────┐  │
-│  │  api      │  │  orb-worker │  │  setup-db (exits)        │  │
-│  │  port 8000│  │  ALT-ORB-01 │  │  alembic + DB roles      │  │
-│  └─────┬─────┘  └──────┬──────┘  └──────────────────────────┘  │
-│        │               │                      │                 │
-└────────┼───────────────┼──────────────────────┼─────────────────┘
-         │               │                      │
-         └───────────────┴──────────────────────┘
-                         │
-              ┌──────────▼──────────┐
-              │   PostgreSQL 16     │  ← authoritative ledger
-              └─────────────────────┘
-                                                 ┌──────────────────┐
-                                                 │ alt-backend-reader│
-                                                 │ Intelligence export│
-                                                 │ API for alt-agi   │
-                                                 └──────────────────┘
+ghcr.io/rrbanda/alt-backend-paper    →  api + orb-worker + setup-db (init)
+ghcr.io/rrbanda/alt-backend-reader   →  alt-backend-reader (intelligence export)
+ghcr.io/rrbanda/alt-agi              →  alt-agi (intelligence pipeline)
 ```
 
-**Images published to GitHub Container Registry:**
+Deployed as Kubernetes-compatible pods via `podman kube play`:
 
-| Image | Purpose |
-|-------|---------|
-| `ghcr.io/rrbanda/alt-backend-paper` | Multi-arch (arm64 + amd64). Runs api, orb-worker, setup-db roles |
-| `ghcr.io/rrbanda/alt-backend-reader` | Read-only intelligence export API consumed by alt-agi |
+```
+altoguarda-paper network (internal)
+  ├── db               PostgreSQL 16 — authoritative ledger
+  ├── api              FastAPI REST, port 18849 (127.0.0.1 only)
+  └── orb-worker       ALT-ORB-01 executor (no external port)
+
+intelligence-bridge network
+  ├── alt-agi          Intelligence pipeline, port 8090
+  └── alt-backend-reader  Export API, port 18851
+
+Persistent volumes (exactly 2):
+  altoguarda-paper-data  — PostgreSQL data directory
+  alt-agi-data           — ALT-AGI DuckDB database
+```
+
+See [`diagrams/orb-container-architecture.png`](diagrams/orb-container-architecture.png).
 
 ---
 
 ## Deployment
 
-### Prerequisites
+**Canonical method:** `bash kube/apply.sh`
 
-- Podman and podman-compose installed
-- Alpaca Paper account credentials (registered as podman secrets)
-- One-time network setup
+The script auto-detects the latest signed paper image from GHCR, creates all networks, applies secrets, starts all 5 pods in dependency order, and verifies health.
 
-### Step 1 — Create the egress network
+### Prerequisites (one-time)
 
 ```bash
-podman network create alpaca-egress
+# 1. Register podman secrets (broker keys, DB passwords)
+#    See ops/DEPLOYMENT.md — Prerequisites for the full list of required secrets
+
+# 2. Create networks (apply.sh also creates these if missing)
+podman network create altoguarda-paper
+podman network create intelligence-bridge
 ```
 
-### Step 2 — Export credentials to a secrets directory
+### Deploy
 
 ```bash
-mkdir -p ~/.altoguarda/secrets && chmod 700 ~/.altoguarda/secrets
-bash ops/scripts/export_secrets.sh ~/.altoguarda/secrets
+# Auto-detect latest paper image and deploy everything
+bash kube/apply.sh
+
+# Or pin to a specific digest
+PAPER_IMAGE="ghcr.io/rrbanda/alt-backend-paper@sha256:<digest>" bash kube/apply.sh
+
+# Tear down (data volumes preserved)
+bash kube/apply.sh --down
 ```
 
-This script reads from the existing registered podman secrets (`alpharadar-basic-observe-*`) and writes them as files that podman-compose can mount. Run once per machine.
-
-### Step 3 — Start the trading stack
+### Verify
 
 ```bash
-PAPER_IMAGE=ghcr.io/rrbanda/alt-backend-paper@sha256:<current-digest> \
-SECRET_DIR=~/.altoguarda/secrets \
-PAPER_EGRESS_NETWORK=alpaca-egress \
-ALTOGUARDA_PAPER_AUTONOMOUS_APPROVED=true \
-ALTOGUARDA_PAPER_ACCOUNT_ID=<verified-paper-account-uuid> \
-podman-compose -f compose.paper.yaml up -d
+# All 5 pods running
+podman pod ls
+
+# Worker connected to Alpaca
+podman logs orb-worker-orb-worker 2>&1 | grep "alpaca_connected"
+
+# API health
+curl -s http://127.0.0.1:18849/api/v1/health
+
+# DB schema current
+podman exec -e PGPASSWORD=<db_admin_password> db-db \
+  psql -U postgres -d observer -XAt -c "SELECT version_num FROM alembic_version"
+# Expected: 0074_orb_data_retention
 ```
 
-**What happens automatically on startup:**
-- `setup-db` runs alembic migrations through `0068_intelligence_gate`
-- `setup-db` creates all application DB roles and applies table grants
-- `setup-db` exits cleanly
-- `api` and `orb-worker` start, connecting to the now-ready database
-- `orb-worker` authenticates with Alpaca, fetches the exchange calendar, and either begins pre-market preparation or sleeps until the next eligible session
-
-### Step 4 — Verify
-
-```bash
-# All services healthy
-podman ps | grep altoguarda
-
-# Worker connected and scheduled
-podman logs altoguarda-paper_orb-worker_1 | tail -5
-
-# API responding
-podman exec altoguarda-paper_api_1 \
-  python3 -c "import urllib.request,json; print(json.load(urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health')))"
-```
-
-**Expected output when market is closed:**
-```
-orb_worker_start version=ALT-ORB-01.1.0.0 feed_config=iex
-GET https://paper-api.alpaca.markets/v2/calendar ... 200 OK
-market_closed — sleeping Ns until pre-market
-```
-
-For the complete deployment reference including first-time DB commissioning and existing DB scenarios, see [`ops/DEPLOYMENT.md`](ops/DEPLOYMENT.md).
+For the complete deployment reference see [`ops/DEPLOYMENT.md`](ops/DEPLOYMENT.md).  
+For first-time runner setup see [`docs/deploy-runner-setup.md`](docs/deploy-runner-setup.md).
 
 ---
 
-## Compose files
+## Automated deploy via GitHub Actions
 
-Three files, each with a single clear purpose:
+A self-hosted macOS runner can deploy automatically after every paper image build:
 
-| File | Use |
-|------|-----|
-| `compose.paper.yaml` | **Production** — full trading stack. Use this. |
-| `compose.dev.yaml` | Local development — fresh postgres, no credentials needed |
-| `compose.reader.yaml` | Intelligence reader sidecar — connects to same DB as trading stack |
+1. Register a runner: `kube/README.md` → Quick start
+2. After CI builds the paper image → `deploy-local.yml` triggers on the Mac
+3. After deploy succeeds → `functional-tests.yml` runs 8 curl-based API tests and posts a report to the GitHub Actions job summary
 
----
-
-## Configuration reference
-
-### Required
-
-| Variable | Description |
-|----------|-------------|
-| `PAPER_IMAGE` | Full image reference with digest: `ghcr.io/rrbanda/alt-backend-paper@sha256:...` |
-| `SECRET_DIR` | Path to directory containing the 6 secret files |
-| `PAPER_EGRESS_NETWORK` | Podman network with internet access for Alpaca endpoints |
-| `ALTOGUARDA_PAPER_AUTONOMOUS_APPROVED` | Must be exactly `true` to enable order submission |
-| `ALTOGUARDA_PAPER_ACCOUNT_ID` | Verified Alpaca Paper account UUID |
-
-### Optional — trading
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `ALTOGUARDA_PAPER_MARKET_DATA_FEED` | `iex` | Market data feed (`iex` or `auto`). SIP requires live-enabled account. |
-| `ALTOGUARDA_PAPER_MAX_ALLOCATED_CAPITAL_USD` | `ACCOUNT_EQUITY` | Capital ceiling for position sizing |
-| `API_PORT` | `18849` | Host port for the API service |
-
-### Optional — intelligence integration (alt-agi)
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `ALT_AGI_API_URL` | `""` (disabled) | Base URL of the alt-agi intelligence service |
-| `ALT_AGI_API_TOKEN` | `""` | Bearer token shared with alt-agi |
-| `ALT_AGI_CONSUMER_MODE` | `disabled` | `disabled`, `shadow`, or `active_paper` |
-| `ALT_AGI_REQUEST_TIMEOUT_SECONDS` | `5.0` | Timeout for intelligence API calls |
-| `ALT_AGI_CACHE_MAX_SECONDS` | `300` | Intelligence cache TTL |
-
-### Secrets (files in `$SECRET_DIR`)
-
-| File | Contents |
-|------|---------|
-| `db_admin` | PostgreSQL superuser password |
-| `executor_db` | `alt_paper_executor` role password |
-| `read_db` | `alt_paper_reader` role password |
-| `broker_key` | Alpaca API key ID |
-| `broker_secret` | Alpaca API secret key |
-| `broker_number` | Alpaca account number |
+```
+push → CI tests → paper image build → deploy to Mac → functional tests
+```
 
 ---
 
 ## Development
 
 ```bash
-# 1. Start local database
-podman-compose -f compose.dev.yaml up -d
-
-# 2. Install with dev extras
+# 1. Install
+python -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev,research]"
 
-# 3. Run tests
-export TEST_DATABASE_URL=postgresql+asyncpg://orbtest:orbtest-only@127.0.0.1:15432/orb_test
+# 2. Run unit tests (no DB or Alpaca needed, ~15s)
 python -m pytest -q \
   --ignore=tests/test_process_breakout_integration.py \
-  --ignore=tests/test_intelligence_export_integration.py
+  --ignore=tests/test_intelligence_export_integration.py \
+  -k "not (worker_and_exporter or content_digest_covers or attribution_readable)"
+
+# 3. Type check (all 15 ORB modules)
+python -m mypy app/orb_*.py --ignore-missing-imports
+
+# 4. Lint
+python -m ruff check app/
+
+# 5. Integration tests (need PostgreSQL)
+TEST_DATABASE_URL=postgresql+asyncpg://ci:ci@127.0.0.1:5432/backend_test \
+  python -m pytest tests/surface/test_orb_e2e.py -v
 ```
 
-Integration tests in `tests/test_process_breakout_integration.py` and `tests/test_intelligence_export_integration.py` require a seeded database with specific test data and run locally only.
+See [`CONTRIBUTING.md`](CONTRIBUTING.md) for the full contributor guide including migration steps, session param pattern, and PR checklist.
 
 ---
 
 ## CI/CD
 
-| Workflow | Trigger | Output |
-|----------|---------|--------|
-| `backend-tests.yml` | Every push and PR | Unit tests + paper image build verification |
-| `paper-release-signer.yml` | `workflow_dispatch` or via trigger file | Multi-arch image (arm64 + amd64), attested with build provenance, pushed to GHCR |
-| `request-paper-release.yml` | Push to `.github/paper-release-request` | Automatically calls the signer workflow |
-| `build-reader.yml` | Push to `main` | Builds and publishes `alt-backend-reader` |
+| Workflow | Trigger | Runs on | Output |
+|----------|---------|---------|--------|
+| `backend-tests.yml` | Every push/PR | ubuntu-latest | ruff + mypy (15 ORB modules) + 896 unit tests + coverage |
+| `build-reader.yml` | Push to `main` | ubuntu-latest | Builds + pushes `alt-backend-reader` to GHCR |
+| `paper-release-signer.yml` | File change or `workflow_dispatch` | arm64 runner | ARM64-tested + multi-arch paper image, pushed to GHCR |
+| `request-paper-release.yml` | Push to `.github/paper-release-request` | — | Calls the signer automatically |
+| `deploy-local.yml` | After paper image build, or manually | **self-hosted Mac** | Pulls GHCR images → `kube/apply.sh` → health check |
+| `functional-tests.yml` | After deploy succeeds | **self-hosted Mac** | 8 curl-based API test groups → markdown summary |
 
-**Publishing a new paper image:**
+**Publish a new paper image:**
 ```bash
-date > .github/paper-release-request
-git add .github/paper-release-request
-git commit -m "ci: request paper release"
-git push
+date > .github/paper-release-request && git add . && git commit -m "ci: request paper release" && git push
 ```
 
 ---
 
 ## Intelligence integration with alt-agi
 
-The backend integrates with the alt-agi intelligence engine as a **candidate gate** — intelligence determines which symbols from the ORB top-20 list are eligible for breakout monitoring. It does not modify position sizing, entry timing, stop levels, or any other strategy mechanics.
-
-### How it works
-
-```
-alt-agi intelligence engine
-        │  Consumes: frozen candidate snapshot (top-20 by RVOL) via reader API
-        │  Produces: re-ranked candidate list by intelligence conviction
-        │
-        └──► alt-backend-reader (read-only API)
-                │  Publishes: session snapshots, candidates with OR data and content digests
-                │
-                └──► orb_worker fetches at candidate freeze time (09:35:30 ET)
-                        │
-                        │  Applies intelligence gate BEFORE entry window opens:
-                        │  approved symbols → armed for breakout detection
-                        │  doubtful symbols → excluded from watchlist (active_paper only)
-                        │
-                        │  For armed symbols: ALT-ORB-01 runs fully deterministically
-                        │  Full baseline quantity, unchanged stops, unchanged exit rules
-                        ▼
-                        Order submission (strategy mechanics unchanged)
-```
-
-**Key design principle:** Intelligence answers "should this symbol be on today's watchlist?" — not "how much should we trade it?" For symbols that pass the intelligence gate, the strategy runs with its full mathematical integrity: 0.25% risk/trade, ATR-based stops, full portfolio heat calculations. Intelligence failure defaults to all 20 candidates proceeding (fail-open).
-
-**What intelligence adds:** ORB identifies stocks with elevated opening RVOL — it cannot distinguish whether that volume is driven by a genuine catalyst (earnings surprise, sector news, unusual options flow) or noise (gap fill, low-quality pre-market activity). alt-agi's agentic capabilities answer this question using context that RVOL cannot see.
-
-### Modes
+alt-agi acts as a **candidate gate** — it determines which of the 20 RVOL-ranked candidates are eligible for breakout monitoring. It does not modify position sizing, entry timing, stop levels, or strategy mechanics.
 
 | Mode | Behavior |
 |------|---------|
-| `disabled` | No intelligence fetched. All 20 RVOL-ranked candidates proceed. |
-| `shadow` | Intelligence fetched and tiers recorded. All 20 candidates watched. No trade is affected. Attribution shows which tier each signal came from, enabling offline measurement of whether the gate would have improved results. |
-| `active_paper` | Intelligence gate active. Doubtful-tier candidates excluded from breakout watchlist. For approved candidates, strategy runs identically to `disabled` mode — full size, same math. |
+| `disabled` | No intelligence fetched. All 20 candidates proceed. |
+| `shadow` | Tiers fetched and recorded. All 20 watched. No trade affected. |
+| `active_paper` | Doubtful-tier candidates excluded from breakout watchlist. |
 
-### Configuration
+Intelligence failure defaults to all 20 candidates proceeding (fail-open). The gate threshold (`ALT_AGI_GATE_THRESHOLD: 0.50`) sets the fraction of ranked candidates approved.
 
-Add to the `orb-worker` environment in `compose.paper.yaml`:
+For the complete integration design see [`docs/architecture.md`](docs/architecture.md).
 
-```yaml
-ALT_AGI_API_URL: http://alt-agi:8090        # alt-agi service address
-ALT_AGI_API_TOKEN: ${ALT_AGI_API_TOKEN}      # shared bearer token
-ALT_AGI_CONSUMER_MODE: shadow               # start with shadow; use active_paper after validation
-ALT_AGI_GATE_THRESHOLD: 0.5                 # fraction of ranked candidates to approve (top half)
-```
+---
 
-`ALT_AGI_GATE_THRESHOLD: 0.5` means the top 50% by intelligence rank are approved. Set to `0.0` to approve all (equivalent to disabled). Set to `0.3` to approve only the top 30%.
+## Documentation
 
-### Intelligence export API
-
-The `alt-backend-reader` image provides the read-only FastAPI service that alt-agi consumes. It exposes ORB session snapshots, frozen candidate rankings with content digests, signal decisions, and attribution data through authenticated endpoints.
-
-```bash
-cp .env.reader.example .env.reader
-# Edit .env.reader with POSTGRES_*, AGENT_API_KEY, ALTOGUARDA_PAPER_ACCOUNT_ID
-podman-compose -f compose.reader.yaml up -d
-```
-
-The reader connects to the same PostgreSQL database using the `alt_paper_reader` role (read-only). It has no access to broker credentials or order submission.
-
-### Attribution
-
-Every breakout signal is recorded in `orb_decision_attribution` (migration `0068_intelligence_gate`) with:
-- `intelligence_tier`: approved / doubtful / unranked — which tier the symbol was assigned at freeze time
-- `watchlist_included`: whether the symbol was armed for breakout detection
-- `baseline_quantity`: what the mathematical allocation computed
-- `actual_quantity`: what was submitted (equals baseline for all armed symbols)
-- `consumption_result`: GATE_APPROVED / GATE_EXCLUDED / SHADOW / DISABLED / FALLBACK
-
-In `shadow` mode, both approved and doubtful signals are recorded, enabling measurement of: "did intelligence-doubtful signals underperform intelligence-approved signals?" This evidence drives the threshold decision before enabling `active_paper` mode.
+| Document | Contents |
+|----------|---------|
+| [`CLAUDE.md`](CLAUDE.md) | AI coding agent orientation — invariants, patterns, routing |
+| [`CONTRIBUTING.md`](CONTRIBUTING.md) | Dev setup, test tiers, migration steps, PR checklist |
+| [`docs/module-map.md`](docs/module-map.md) | 15-module routing tables, import DAG, session phase map |
+| [`docs/architecture.md`](docs/architecture.md) | Session lifecycle, concurrency model, state machines |
+| [`docs/data-model.md`](docs/data-model.md) | 10 DB tables, FK ordering, ORBPositionState machine |
+| [`docs/runbook.md`](docs/runbook.md) | On-call reference — failure scenarios, SQL queries |
+| [`docs/testing-guide.md`](docs/testing-guide.md) | Two-tier tests, mock patterns, 7-step E2E map |
+| [`docs/GLOSSARY.md`](docs/GLOSSARY.md) | 29 trading and system domain terms |
+| [`ops/DEPLOYMENT.md`](ops/DEPLOYMENT.md) | Authoritative deployment reference |
+| [`docs/deploy-runner-setup.md`](docs/deploy-runner-setup.md) | Self-hosted runner setup for GitHub Actions deploy |
+| [`diagrams/`](diagrams/) | Architecture diagrams (SVG + PNG + editable .excalidraw) |
 
 ---
 
 ## Safety guarantees
 
-- **Live execution blocked in code.** `ALTOGUARDA_LIVE_EXECUTION_ENABLED=true` raises `ValueError` at config load — it cannot be enabled at runtime.
-- **Account identity verified on startup.** The worker fetches account details from Alpaca and aborts if the account ID does not match `ALTOGUARDA_PAPER_ACCOUNT_ID`.
-- **No unrelated position modifications.** Symbols held by other strategies or manual positions are detected and excluded from ORB entry eligibility.
-- **Fail-safe holdings check.** If broker connectivity is unavailable when checking for unrelated holdings, the signal is quarantined rather than allowed.
-- **Deterministic client order IDs.** Every broker submission uses a deterministic `client_order_id` derived from the session and symbol, enabling recovery of accepted orders after a lost network response without duplicate submission.
+- **Live execution blocked in code.** `ALTOGUARDA_LIVE_EXECUTION_ENABLED=true` raises `ValueError` at config load — cannot be enabled at runtime.
+- **Account identity verified on startup.** The worker aborts if the Alpaca account ID does not match `ALTOGUARDA_PAPER_ACCOUNT_ID`.
+- **No unrelated position modifications.** Symbols held by other strategies are detected and excluded from ORB entry eligibility.
+- **Deterministic client order IDs.** Every broker submission uses a deterministic `client_order_id` derived from session and symbol, enabling recovery of accepted orders after a lost network response without duplicate submission.
+- **P&L double-count prevented.** `was_first_close` boolean from `_process_position_close` gates P&L accumulation against concurrent `reconcile_position` calls (asyncio cooperative atomicity guarantee).
+- **Bracket stop activation handled.** Alpaca bracket stop legs start in `"held"` status before the entry fills. The reconciliation layer recognises `"held"`, `"pending_replace"`, and `"accepted_for_bidding"` as active-stop states to prevent premature stop re-placement (the 403 storm).

@@ -123,7 +123,10 @@ jobs:
           echo ""
           echo "── 2. Database connectivity ──────────────────────────────────"
           check "API DB ready (health body)" 1 "$API_BASE/api/v1/health" '"UP"'
-          DB_SCHEMA=$(podman exec db-db psql -U postgres -d observer -XAt \
+          DB_PASS=$(podman secret inspect --showsecret alpharadar-basic-observe-postgres-password \
+            --format '{{.SecretData}}' 2>/dev/null | tr -d '\n')
+          DB_SCHEMA=$(podman exec -e PGPASSWORD="$DB_PASS" db-db \
+            psql -U postgres -d observer -XAt \
             -c "SELECT version_num FROM alembic_version" 2>/dev/null)
           if [ "$DB_SCHEMA" = "0074_orb_data_retention" ]; then
             echo "  ✓ DB schema = $DB_SCHEMA"
@@ -135,7 +138,8 @@ jobs:
             REPORT="${REPORT}| ❌ | DB schema version | - | CRITICAL: got '$DB_SCHEMA' |\n"
           fi
 
-          DB_ROLES=$(podman exec db-db psql -U postgres -d observer -XAt \
+          DB_ROLES=$(podman exec -e PGPASSWORD="$DB_PASS" db-db \
+            psql -U postgres -d observer -XAt \
             -c "SELECT count(*) FROM pg_roles WHERE rolname LIKE 'alt_paper_%'" 2>/dev/null)
           if [ "$DB_ROLES" = "3" ]; then
             echo "  ✓ DB roles = $DB_ROLES (executor + reader + control)"
@@ -197,7 +201,8 @@ jobs:
 
           echo ""
           echo "── 8. ORB DB tables exist ────────────────────────────────────"
-          TABLE_COUNT=$(podman exec db-db psql -U postgres -d observer -XAt \
+          TABLE_COUNT=$(podman exec -e PGPASSWORD="$DB_PASS" db-db \
+            psql -U postgres -d observer -XAt \
             -c "SELECT count(*) FROM pg_tables WHERE schemaname='public' AND tablename LIKE 'orb%'" \
             2>/dev/null)
           if [ "$TABLE_COUNT" -ge 10 ] 2>/dev/null; then
