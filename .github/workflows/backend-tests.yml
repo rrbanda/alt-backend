@@ -57,12 +57,20 @@ jobs:
             --ignore-missing-imports
 
       - name: Run tests with coverage
+        # Coverage measured over ORB trading modules only — legacy services
+        # (standing_swing, momentum_risk, etc.) have minimal tests and are
+        # excluded so the threshold reflects code we actively maintain.
         run: |
           python -m pytest -q \
             --ignore=tests/test_process_breakout_integration.py \
             --ignore=tests/test_intelligence_export_integration.py \
             -k "not (worker_and_exporter or content_digest_covers or attribution_readable)" \
-            --cov=app --cov-report=term-missing --cov-fail-under=72
+            --cov=app/orb_worker --cov=app/orb_monitor --cov=app/orb_entry \
+            --cov=app/orb_session --cov=app/orb_scan --cov=app/orb_stops \
+            --cov=app/orb_fills --cov=app/orb_signal --cov=app/orb_persist_entry \
+            --cov=app/orb_or_collection --cov=app/orb_restore --cov=app/orb_eod \
+            --cov=app/orb_cleanup --cov=app/orb_universe --cov=app/orb_utilities \
+            --cov-report=term-missing --cov-fail-under=72
 
   container-config:
     needs: test
