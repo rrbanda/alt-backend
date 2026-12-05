@@ -294,12 +294,31 @@ def _phase_and_next(now_et: datetime, positions_open: int) -> tuple[str, str, in
         nxt = _et_hm(*_MARKET_CLOSE_ET, ref=now_et)
         return "eod_liquidation", "market_close", max(0, int((nxt - now_et).total_seconds()))
 
-    # After market close — next event is tomorrow's open (approximate)
-    tomorrow_open = _et_hm(*_MARKET_OPEN_ET, ref=now_et) + timedelta(days=1)
+    # After market close — find next actual trading day using exchange calendar.
+    # +1 day is wrong on Friday evening (would show Saturday) and before holidays.
+    try:
+        import pandas_market_calendars as mcal  # available as pyproject.toml dependency
+        cal = mcal.get_calendar("XNYS")
+        start = (now_et + timedelta(days=1)).date()
+        end = start + timedelta(days=7)
+        schedule = cal.schedule(start_date=start, end_date=end)
+        if not schedule.empty:
+            next_open_utc = schedule.iloc[0]["market_open"].to_pydatetime()
+            next_open = next_open_utc.astimezone(_ET)
+        else:
+            raise ValueError("empty schedule")
+    except Exception:
+        # Fallback: skip weekends (doesn't handle holidays but beats +1 day)
+        nxt = now_et + timedelta(days=1)
+        while nxt.weekday() >= 5:
+            nxt += timedelta(days=1)
+        next_open = nxt.replace(
+            hour=_MARKET_OPEN_ET[0], minute=_MARKET_OPEN_ET[1], second=0, microsecond=0
+        )
     return (
         "session_closed",
         "next_session_open",
-        max(0, int((tomorrow_open - now_et).total_seconds())),
+        max(0, int((next_open - now_et).total_seconds())),
     )
 
 
