@@ -97,6 +97,46 @@ async def on_breakout_handler(event: Any, ctx: BreakoutCallback) -> None:
         logger.info("confirmation_pending symbol=%s — waiting 60s", sym)
 
 
+async def _check_relative_strength(
+    sym: str,
+    candidate: dict[str, Any],
+    latest_price: Decimal,
+    spy_prior_close: Decimal,
+    resolved_feed: str,
+    executor: Executor,
+) -> bool:
+    """Return True if the stock shows relative weakness vs SPY (signal should be rejected).
+
+    Checks that the stock's move from prior close is not lagging SPY by more than 0.5%.
+    Uses a tolerance to avoid rejecting legitimate catalyst stocks on broad gap-up mornings
+    where SPY is already up 1-2% and many valid setups appear to lag.
+
+    Returns False (not weak) on any data failure — fail-open to avoid silently
+    discarding confirmed breakouts due to quote issues.
+    """
+    _RS_TOLERANCE = Decimal("0.005")  # 0.5% slack
+    try:
+        spy_qt = await executor.get_latest_quote("SPY", resolved_feed)
+        spy_ask = Decimal(str(spy_qt.get("ap", 0) or 0))
+        stock_prior = candidate.get("prior_close")
+        if spy_ask > 0 and stock_prior and Decimal(str(stock_prior)) > 0:
+            stock_move = (latest_price - Decimal(str(stock_prior))) / Decimal(str(stock_prior))
+            spy_move = (spy_ask - spy_prior_close) / spy_prior_close
+            if stock_move < spy_move - _RS_TOLERANCE:
+                logger.info(
+                    "confirmation_rejected symbol=%s reason=RELATIVE_WEAKNESS "
+                    "stock_move=%.4f spy_move=%.4f tolerance=%.4f",
+                    sym,
+                    float(stock_move),
+                    float(spy_move),
+                    float(_RS_TOLERANCE),
+                )
+                return True
+    except Exception as exc:
+        logger.debug("relative_strength_check_failed symbol=%s err=%s — proceeding", sym, exc)
+    return False
+
+
 async def _confirm_and_enter(
     sym: str,
     session_id: str,
@@ -111,7 +151,8 @@ async def _confirm_and_enter(
     """Wait 60 seconds then confirm price is still above OR high before entering.
 
     If price drops back to or below the OR high within the confirmation window,
-    the signal is discarded as a false breakout.
+    the signal is discarded as a false breakout. Also rejects on relative weakness
+    vs SPY (stock lagging SPY by more than 0.5% from prior close).
     """
     sess = session if session is not None else _sess()
     confirm_secs = int(alt_orb.RULE_MANIFEST["candle_confirm_seconds"][0])
@@ -122,9 +163,6 @@ async def _confirm_and_enter(
         logger.info("confirmation_expired symbol=%s reason=ENTRY_WINDOW_CLOSED", sym)
         return
 
-    # Re-check: get latest ask price from quote.
-    # On quote failure, fall back to entry_limit as the confirmed_trigger so the
-    # 60-second-confirmed signal is not silently discarded due to a data blip.
     or_high = candidate["or_high"]
     latest_price = Decimal("0")
     try:
@@ -148,45 +186,19 @@ async def _confirm_and_enter(
         )
         return
 
-    # Relative strength vs SPY: stock must not lag SPY by more than 0.5% from prior close.
-    # Both stock_move and spy_move are measured from yesterday's close (prior-close baseline).
-    # On broad gap-up mornings SPY itself is already up 1-2%, so a strict `stock_move <= spy_move`
-    # check would reject many legitimate catalyst stocks that are up 1.4% while SPY is +1.5%.
-    # The 0.5% tolerance prevents this: only reject if the stock is clearly underperforming SPY.
-    _RS_TOLERANCE = Decimal("0.005")  # 0.5% slack
-    _spy_prior_close = sess.spy_prior_close
-    if _spy_prior_close is not None and _spy_prior_close > 0:
-        try:
-            spy_qt = await executor.get_latest_quote("SPY", sess.resolved_feed)
-            spy_ask = Decimal(str(spy_qt.get("ap", 0) or 0))
-            stock_prior = candidate.get("prior_close")
-            if spy_ask > 0 and stock_prior and Decimal(str(stock_prior)) > 0:
-                stock_move = (latest_price - Decimal(str(stock_prior))) / Decimal(str(stock_prior))
-                _spy_prior = _spy_prior_close  # already verified > 0 by outer if
-                spy_move = (spy_ask - _spy_prior) / _spy_prior
-                if stock_move < spy_move - _RS_TOLERANCE:
-                    logger.info(
-                        "confirmation_rejected symbol=%s reason=RELATIVE_WEAKNESS "
-                        "stock_move=%.4f spy_move=%.4f tolerance=%.4f",
-                        sym,
-                        float(stock_move),
-                        float(spy_move),
-                        float(_RS_TOLERANCE),
-                    )
-                    await _persist_signal_rejection(
-                        session_id, candidate, trigger_price, trigger_time, "RELATIVE_WEAKNESS"
-                    )
-                    return
-        except Exception as exc:
-            logger.debug("relative_strength_check_failed symbol=%s err=%s — proceeding", sym, exc)
+    spy_prior = sess.spy_prior_close
+    if spy_prior is not None and spy_prior > 0:
+        is_weak = await _check_relative_strength(
+            sym, candidate, latest_price, spy_prior, sess.resolved_feed, executor
+        )
+        if is_weak:
+            await _persist_signal_rejection(
+                session_id, candidate, trigger_price, trigger_time, "RELATIVE_WEAKNESS"
+            )
+            return
 
-    # Breakout confirmed. Determine the trigger_price to pass downstream.
-    # entry_limit is OR_high + 0.025*ATR — a narrow 0.1% buffer.
-    # After 60s a confirmed breakout often has latest_price > entry_limit.
-    # We still want to submit the LIMIT order at entry_limit because the order itself
-    # caps the fill price — it will only execute if ask pulls back to entry_limit or
-    # better. Using entry_limit as trigger_price satisfies the PRICE_EXCEEDS_LIMIT
-    # guard in process_breakout_signal without preventing a valid retest entry.
+    # Breakout confirmed — cap trigger at entry_limit so PRICE_EXCEEDS_LIMIT guard
+    # in process_breakout_signal is satisfied without preventing a valid retest entry.
     entry_lim = candidate.get("entry_limit")
     confirmed_trigger = latest_price if (not entry_lim or latest_price <= entry_lim) else entry_lim
     logger.info(
