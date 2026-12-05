@@ -22,10 +22,12 @@ on:
         default: ''
 
   workflow_run:
+    # Single trigger: Migrated backend tests runs on every push and gates deploy.
+    # Reader/paper image builds do NOT independently trigger deploy — this was
+    # causing 2-3 Mac deploy runs per push. The tests workflow is sufficient
+    # because it runs on every push and completes before image builds.
     workflows:
-      - "Migrated backend tests"          # every push to main
-      - "Build and publish reader image"  # reader image updated
-      - "Request qualified Paper image"   # paper image updated
+      - "Migrated backend tests"
     types: [completed]
     branches: [main]
 
@@ -33,12 +35,12 @@ permissions:
   contents: read
   packages: read
 
-# Only one Mac deploy runs at a time. If a new trigger arrives while a run
-# is in progress, it queues and runs after the current one finishes.
-# cancel-in-progress: false ensures the running deploy+test cycle completes.
+# Serialise all Mac deploys — only one runs at a time.
+# cancel-in-progress: true cancels any in-progress run when a newer push arrives,
+# preventing run pile-up. The latest commit always wins.
 concurrency:
   group: mac-deploy-${{ github.repository }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   deploy:
