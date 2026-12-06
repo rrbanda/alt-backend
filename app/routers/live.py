@@ -258,6 +258,100 @@ async def get_live_positions() -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+# GET /api/v1/live/market/snapshots — batch multi-symbol snapshot (reader key)
+# ---------------------------------------------------------------------------
+
+_DATA_API = "https://data.alpaca.markets"
+
+
+@router.get(
+    "/market/snapshots",
+    operation_id="getMarketSnapshots",
+    dependencies=[Depends(_require_reader), Depends(_check_rate_limit)],
+)
+async def get_market_snapshots(
+    symbols: str,
+    request: Request,
+) -> dict[str, Any]:
+    """Batch snapshot: latest trade, bid/ask, daily bar, prev day bar for up to 50 symbols.
+
+    Pass symbols as a comma-separated query string: ?symbols=SPY,QQQ,NVDA
+    Returns per-symbol price, change%, bid/ask, and OHLCV — works off-market.
+    """
+    sym_list = [s.strip().upper() for s in symbols.split(",") if s.strip()]
+    if not sym_list:
+        raise HTTPException(
+            422, {"error": "SYMBOLS_REQUIRED", "detail": "At least one symbol required"}
+        )
+    if len(sym_list) > 50:
+        raise HTTPException(
+            422, {"error": "TOO_MANY_SYMBOLS", "detail": "Maximum 50 symbols per request"}
+        )
+    import re as _re
+    _sym_re = _re.compile(r"^[A-Z][A-Z0-9./]{0,8}$")
+    invalid = [s for s in sym_list if not _sym_re.match(s)]
+    if invalid:
+        raise HTTPException(
+            422, {"error": "INVALID_SYMBOL", "detail": f"Invalid symbols: {invalid}"}
+        )
+
+    feed = getattr(settings, "ALPACA_DATA_FEED", "iex")
+    headers = _alpaca_headers()
+    async with httpx.AsyncClient(timeout=10) as c:
+        r = await c.get(
+            f"{_DATA_API}/v2/stocks/snapshots",
+            headers=headers,
+            params={"symbols": ",".join(sym_list), "feed": feed},
+        )
+    if r.status_code != 200:
+        logger.warning("alpaca_snapshot_error status=%d body=%s", r.status_code, r.text[:200])
+        raise HTTPException(
+            502, {"error": "ALPACA_UPSTREAM_ERROR", "detail": "Alpaca snapshot API error"}
+        )
+
+    data = r.json()
+    items = []
+    for sym in sym_list:
+        snap = data.get(sym)
+        if not isinstance(snap, dict):
+            continue
+        lt = snap.get("latestTrade") or {}
+        lq = snap.get("latestQuote") or {}
+        db_ = snap.get("dailyBar") or {}
+        pb = snap.get("prevDailyBar") or {}
+        try:
+            last_price = float(lt.get("p") or 0)
+            prev_close = float(pb.get("c") or 0)
+            denom = prev_close or 1
+            change_pct = round((last_price - prev_close) / denom * 100, 4) if prev_close else None
+            change_usd = round(last_price - prev_close, 4) if prev_close else None
+            items.append({
+                "symbol": sym,
+                "lastPrice": last_price or None,
+                "lastTradeAt": lt.get("t"),
+                "bidPrice": float(lq["bp"]) if lq.get("bp") is not None else None,
+                "askPrice": float(lq["ap"]) if lq.get("ap") is not None else None,
+                "quoteAt": lq.get("t"),
+                "dailyOpen": float(db_["o"]) if db_.get("o") is not None else None,
+                "dailyHigh": float(db_["h"]) if db_.get("h") is not None else None,
+                "dailyLow": float(db_["l"]) if db_.get("l") is not None else None,
+                "dailyClose": float(db_["c"]) if db_.get("c") is not None else None,
+                "dailyVolume": int(db_["v"]) if db_.get("v") is not None else None,
+                "prevClose": prev_close or None,
+                "changePct": change_pct,
+                "changeUsd": change_usd,
+            })
+        except (KeyError, TypeError, ValueError, ZeroDivisionError):
+            continue
+    return {
+        "items": items,
+        "count": len(items),
+        "feed": feed.upper(),
+        "as_of": _now_utc(),
+    }
+
+
+# ---------------------------------------------------------------------------
 # GET /api/v1/live/orb/session  — today's session summary + stats
 # ---------------------------------------------------------------------------
 

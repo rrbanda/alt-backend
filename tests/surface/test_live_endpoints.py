@@ -412,3 +412,116 @@ def test_sector_etf_map_coverage():
     # All ETFs are valid SPDR sector tickers
     valid_spdr = {"XLK", "XLF", "XLV", "XLY", "XLP", "XLE", "XLI", "XLB", "XLRE", "XLU", "XLC"}
     assert set(_SECTOR_ETF_MAP.values()) == valid_spdr
+
+
+# ---------------------------------------------------------------------------
+# /live/market/snapshots — Alpaca DATA API mock
+# ---------------------------------------------------------------------------
+
+_MOCK_SNAPSHOTS = {
+    "SPY": {
+        "latestTrade": {"p": 450.25, "t": "2026-12-05T21:00:00Z", "s": 100},
+        "latestQuote": {"bp": 450.20, "ap": 450.30, "t": "2026-12-05T21:00:01Z"},
+        "dailyBar": {"o": 447.0, "h": 451.5, "l": 446.0, "c": 450.25, "v": 85000000, "t": "2026-12-05T14:30:00Z"},
+        "prevDailyBar": {"o": 444.0, "h": 448.0, "l": 443.0, "c": 446.00, "v": 72000000, "t": "2026-12-04T14:30:00Z"},
+    },
+    "QQQ": {
+        "latestTrade": {"p": 390.10, "t": "2026-12-05T21:00:00Z", "s": 50},
+        "latestQuote": {"bp": 390.05, "ap": 390.15, "t": "2026-12-05T21:00:01Z"},
+        "dailyBar": {"o": 388.0, "h": 391.0, "l": 387.5, "c": 390.10, "v": 42000000, "t": "2026-12-05T14:30:00Z"},
+        "prevDailyBar": {"o": 385.0, "h": 389.0, "l": 384.0, "c": 387.50, "v": 38000000, "t": "2026-12-04T14:30:00Z"},
+    },
+}
+
+
+@pytest.mark.asyncio
+async def test_get_market_snapshots_happy_path(alpaca_settings):
+    from app.routers.live import get_market_snapshots
+    from fastapi import Request as FastAPIRequest
+
+    mock_response = MagicMock()
+    mock_response.status_code = 200
+    mock_response.json.return_value = _MOCK_SNAPSHOTS
+
+    mock_client = MagicMock()
+    mock_client.get = AsyncMock(return_value=mock_response)
+
+    mock_ctx = MagicMock()
+    mock_ctx.__aenter__ = AsyncMock(return_value=mock_client)
+    mock_ctx.__aexit__ = AsyncMock(return_value=False)
+
+    mock_request = MagicMock(spec=FastAPIRequest)
+    mock_request.client = MagicMock()
+    mock_request.client.host = "127.0.0.1"
+
+    with patch("httpx.AsyncClient", return_value=mock_ctx):
+        result = await get_market_snapshots(symbols="SPY,QQQ", request=mock_request)
+
+    assert result["count"] == 2
+    assert "as_of" in result
+    items = {i["symbol"]: i for i in result["items"]}
+
+    assert items["SPY"]["lastPrice"] == 450.25
+    assert items["SPY"]["prevClose"] == 446.0
+    assert items["SPY"]["changePct"] == round((450.25 - 446.0) / 446.0 * 100, 4)
+    assert items["SPY"]["dailyVolume"] == 85000000
+    assert items["QQQ"]["bidPrice"] == 390.05
+    assert items["QQQ"]["askPrice"] == 390.15
+
+
+@pytest.mark.asyncio
+async def test_get_market_snapshots_empty_symbols(alpaca_settings):
+    from fastapi import HTTPException
+    from app.routers.live import get_market_snapshots
+    from fastapi import Request as FastAPIRequest
+
+    mock_request = MagicMock(spec=FastAPIRequest)
+    mock_request.client = MagicMock()
+    mock_request.client.host = "127.0.0.1"
+
+    with pytest.raises(HTTPException) as exc_info:
+        await get_market_snapshots(symbols="   ,  ", request=mock_request)
+    assert exc_info.value.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_get_market_snapshots_too_many_symbols(alpaca_settings):
+    from fastapi import HTTPException
+    from app.routers.live import get_market_snapshots
+    from fastapi import Request as FastAPIRequest
+
+    mock_request = MagicMock(spec=FastAPIRequest)
+    mock_request.client = MagicMock()
+    mock_request.client.host = "127.0.0.1"
+
+    too_many = ",".join([f"SYM{i}" for i in range(51)])
+    with pytest.raises(HTTPException) as exc_info:
+        await get_market_snapshots(symbols=too_many, request=mock_request)
+    assert exc_info.value.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_get_market_snapshots_alpaca_error(alpaca_settings):
+    from fastapi import HTTPException
+    from app.routers.live import get_market_snapshots
+    from fastapi import Request as FastAPIRequest
+
+    mock_response = MagicMock()
+    mock_response.status_code = 403
+    mock_response.text = "Forbidden"
+
+    mock_client = MagicMock()
+    mock_client.get = AsyncMock(return_value=mock_response)
+
+    mock_ctx = MagicMock()
+    mock_ctx.__aenter__ = AsyncMock(return_value=mock_client)
+    mock_ctx.__aexit__ = AsyncMock(return_value=False)
+
+    mock_request = MagicMock(spec=FastAPIRequest)
+    mock_request.client = MagicMock()
+    mock_request.client.host = "127.0.0.1"
+
+    with patch("httpx.AsyncClient", return_value=mock_ctx):
+        with pytest.raises(HTTPException) as exc_info:
+            await get_market_snapshots(symbols="SPY", request=mock_request)
+    assert exc_info.value.status_code == 502

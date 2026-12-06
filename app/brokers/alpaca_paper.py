@@ -215,10 +215,21 @@ async def positions(account):
     )
 
 
-async def history(account):
+_VALID_PERIODS = {"1D", "1W", "1M", "3M", "6M", "1A"}
+_VALID_HISTORY_TIMEFRAMES = {"1Min", "5Min", "15Min", "1H", "1D"}
+
+
+async def history(account, *, period: str | None = None, timeframe: str | None = None):
     await verify_account(account)
+    resolved_period = period or settings.ALPACA_HISTORY_PERIOD
+    resolved_timeframe = timeframe or "1D"
+    if resolved_period not in _VALID_PERIODS:
+        fail("INVALID_HISTORY_PERIOD", 400)
+    if resolved_timeframe not in _VALID_HISTORY_TIMEFRAMES:
+        fail("INVALID_HISTORY_TIMEFRAME", 400)
     data = await read(
-        "/account/portfolio/history", {"period": settings.ALPACA_HISTORY_PERIOD, "timeframe": "1D"}
+        "/account/portfolio/history",
+        {"period": resolved_period, "timeframe": resolved_timeframe},
     )
     times, values = data.get("timestamp"), data.get("equity")
     if not isinstance(times, list) or not isinstance(values, list) or len(times) != len(values):
@@ -236,7 +247,68 @@ async def history(account):
         ]
     except (ValueError, OverflowError, OSError, TypeError):
         fail()
-    return dict(items=items, nextCursor=None)
+    return dict(items=items, nextCursor=None, period=resolved_period, timeframe=resolved_timeframe)
+
+
+_VALID_ACTIVITY_TYPES = {"FILL", "DIV", "CSD", "CSW", "TRANS", "JNLC", "JNLS", "REORG", "SSO"}
+
+
+async def account_activities(account, activity_type: str = "FILL", cursor: str | None = None):
+    await verify_account(account)
+    if activity_type not in _VALID_ACTIVITY_TYPES:
+        fail("INVALID_ACTIVITY_TYPE", 400)
+    params: dict = {"page_size": settings.ALPACA_FILL_PAGE_SIZE, "direction": "desc"}
+    if cursor:
+        params["page_token"] = cursor
+    fills = await read(f"/account/activities/{activity_type}", params, shape=list)
+    try:
+        items = []
+        for f in fills:
+            txn_time = f.get("transaction_time")
+            date_str = f.get("date")
+            if txn_time:
+                occurred_at = stamp(txn_time).isoformat()
+            elif date_str:
+                occurred_at = datetime.fromisoformat(date_str).replace(tzinfo=UTC).isoformat()
+            else:
+                occurred_at = None
+            net = f.get("net_amount")
+            per_share = f.get("per_share_amount")
+            items.append(dict(
+                activityId=f["id"],
+                activityType=f.get("activity_type", activity_type),
+                symbol=f.get("symbol"),
+                side=f.get("side"),
+                quantity=None if f.get("qty") is None else amount(f["qty"]),
+                priceUsd=None if f.get("price") is None else amount(f["price"]),
+                netAmountUsd=None if net is None else amount(net, signed=True),
+                perShareAmountUsd=None if per_share is None else amount(per_share),
+                description=f.get("description"),
+                occurredAt=occurred_at,
+            ))
+    except (KeyError, TypeError):
+        fail()
+    return dict(
+        items=items,
+        activityType=activity_type,
+        nextCursor=fills[-1]["id"] if len(fills) == settings.ALPACA_FILL_PAGE_SIZE else None,
+    )
+
+
+async def account_config(account):
+    await verify_account(account)
+    data = await read("/account/configurations")
+    if not isinstance(data, dict):
+        fail()
+    return dict(
+        dtbpCheck=data.get("dtbp_check"),
+        fractionalTrading=data.get("fractional_trading"),
+        maxMarginMultiplier=data.get("max_margin_multiplier"),
+        noShorting=data.get("no_shorting"),
+        pdtCheck=data.get("pdt_check"),
+        tradeConfirmEmail=data.get("trade_confirm_email"),
+        observedAt=datetime.now(UTC).isoformat(),
+    )
 
 
 async def instrument(identifier):

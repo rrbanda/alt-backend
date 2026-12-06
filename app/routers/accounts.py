@@ -4,6 +4,7 @@ import base64
 import binascii
 from datetime import UTC, datetime
 from hashlib import sha256
+from typing import Literal
 from uuid import uuid4
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Response
@@ -286,8 +287,37 @@ async def broker_observations(
 @router.get("/{account_id}/history", operation_id="listEquityHistory")
 async def list_equity_history(
     account_id: str,
+    period: Literal["1D", "1W", "1M", "3M", "6M", "1A"] | None = None,
+    timeframe: Literal["1Min", "5Min", "15Min", "1H", "1D"] | None = None,
     user: User = Depends(require_auth),
     db: AsyncSession = Depends(get_db),
 ):
     a = await account_service.require_account(db, account_id, user.scope)
-    return await alpaca.history(a)
+    return await alpaca.history(a, period=period, timeframe=timeframe)
+
+
+_ActivityType = Literal[
+    "FILL", "DIV", "CSD", "CSW", "TRANS", "JNLC", "JNLS", "REORG", "SSO"
+]
+
+
+@router.get("/{account_id}/activities", operation_id="listAccountActivities")
+async def list_account_activities(
+    account_id: str,
+    activity_type: _ActivityType = "FILL",
+    cursor: str | None = None,
+    user: User = Depends(require_auth),
+    db: AsyncSession = Depends(get_db),
+):
+    a = await account_service.require_account(db, account_id, user.scope)
+    return await alpaca.account_activities(a, activity_type, cursor)
+
+
+@router.get("/{account_id}/config", operation_id="getAccountConfig")
+async def get_account_config(
+    account_id: str,
+    user: User = Depends(require_auth),
+    db: AsyncSession = Depends(get_db),
+):
+    a = await account_service.require_account(db, account_id, user.scope)
+    return await alpaca.account_config(a)

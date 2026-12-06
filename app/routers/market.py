@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import date
+from typing import Literal
 
 from fastapi import APIRouter, Depends, Query
 
@@ -36,8 +37,17 @@ async def list_bars(
     start: date | None = Query(None, alias="from"),
     through: date | None = None,
     cursor: str | None = None,
+    timeframe: Literal["1Min", "5Min", "15Min", "1H", "1Day"] = "1Day",
 ):
-    return await market.bars(instrument_id, start, through, cursor)
+    return await market.bars(instrument_id, start, through, cursor, timeframe)
+
+
+@router.get("/movers", operation_id="getMarketMovers")
+async def get_market_movers(
+    type: Literal["gainers", "losers", "most_actives"] = "gainers",
+    user: User = Depends(require_auth),
+):
+    return await market.market_movers(type)
 
 
 @router.get("/regime", response_model=dict)
