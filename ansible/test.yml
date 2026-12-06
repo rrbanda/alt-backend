@@ -132,7 +132,7 @@
       no_log: true
 
     - ansible.builtin.set_fact:
-        test_results: "{{ test_results + [{'group': 'Database', 'name': 'DB schema version', 'pass': t_schema.stdout | trim == '0074_orb_data_retention', 'code': '-', 'detail': t_schema.stdout | trim}] }}"
+        test_results: "{{ test_results + [{'group': 'Database', 'name': 'DB schema version', 'pass': t_schema.stdout | trim == '0075_orb_signals_index', 'code': '-', 'detail': t_schema.stdout | trim}] }}"
 
     - name: "Test: DB roles (expect 3)"
       containers.podman.podman_container_exec:
@@ -297,27 +297,20 @@
         test_results: "{{ test_results + [{'group': 'Intelligence', 'name': 'AGI database ready', 'pass': t_agi_health.status == 200 and '\"database\":\"ready\"' in t_agi_health.content, 'code': t_agi_health.status | default(0), 'detail': ''}] }}"
 
     # ── GROUP 7: Alpaca connectivity ───────────────────────────────────────────
-    - name: "Test: orb-worker connected to Alpaca"
-      containers.podman.podman_container_exec:
-        name: orb-worker-orb-worker
-        command: >
-          sh -c "grep -c 'alpaca_connected' /proc/1/fd/1 2>/dev/null || echo 0"
-      register: t_alpaca_log
-      ignore_errors: true
-      changed_when: false
-
+    # Note: grep /proc/1/fd/1 inside the container blocks on the stdout pipe —
+    # use podman logs (host-side) instead.
     - name: Wait for orb-worker Alpaca connection log (up to 90s)
       ansible.builtin.command:
         cmd: podman logs orb-worker-orb-worker
       register: t_orb_logs
-      until: t_orb_logs.rc == 0 and 'alpaca_connected' in t_orb_logs.stdout
+      until: t_orb_logs.rc == 0 and 'alpaca_connected' in (t_orb_logs.stdout + t_orb_logs.stderr)
       retries: 18
       delay: 5
       changed_when: false
       ignore_errors: true
 
     - ansible.builtin.set_fact:
-        test_results: "{{ test_results + [{'group': 'Alpaca', 'name': 'orb-worker connected', 'pass': 'alpaca_connected' in t_orb_logs.stdout, 'code': '-', 'detail': t_orb_logs.stdout_lines | select('search', 'alpaca_connected') | list | last | default('not found')}] }}"
+        test_results: "{{ test_results + [{'group': 'Alpaca', 'name': 'orb-worker connected', 'pass': 'alpaca_connected' in (t_orb_logs.stdout + t_orb_logs.stderr), 'code': '-', 'detail': (t_orb_logs.stdout_lines + t_orb_logs.stderr_lines) | select('search', 'alpaca_connected') | list | last | default('not found')}] }}"
 
     # ── GROUP 8: Infrastructure state ─────────────────────────────────────────
     - name: Gather container report
