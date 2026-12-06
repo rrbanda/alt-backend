@@ -230,6 +230,147 @@ async def market_movers(top_type: str = "gainers") -> dict:
         return dict(type=top_type, items=items, as_of=datetime.now(UTC).isoformat())
 
 
+_VALID_ASSET_CLASSES = {"us_equity", "crypto", "us_option"}
+_VALID_CA_TYPES = {"Dividend", "MergerAcquisition", "StockSplit", "SpinOff", "CashDividend", "StockDividend"}
+
+
+async def asset_details(identifier: str) -> dict:
+    """Full metadata for a single asset by symbol or UUID."""
+    asset_id, symbol = await instrument(identifier)
+    data = await read(f"/assets/{symbol}")
+    return dict(
+        assetId=asset_id,
+        symbol=symbol,
+        name=data.get("name"),
+        exchange=data.get("exchange"),
+        assetClass=data.get("class"),
+        status=data.get("status"),
+        tradable=data.get("tradable"),
+        marginable=data.get("marginable"),
+        shortable=data.get("shortable"),
+        easyToBorrow=data.get("easy_to_borrow"),
+        fractionable=data.get("fractionable"),
+        maintenanceMarginRequirement=data.get("maintenance_margin_requirement"),
+        attributes=data.get("attributes") or [],
+    )
+
+
+async def asset_search(
+    query: str | None = None,
+    tradable_only: bool = True,
+    asset_class: str = "us_equity",
+) -> dict:
+    """Browse/search the Alpaca asset universe."""
+    configured()
+    if asset_class not in _VALID_ASSET_CLASSES:
+        fail("INVALID_ASSET_CLASS", 400)
+    params: dict = {"status": "active", "asset_class": asset_class}
+    if tradable_only:
+        params["tradable"] = "true"
+    if query:
+        if len(query) > 200:
+            fail("QUERY_TOO_LONG", 400)
+        params["attributes"] = query
+    data = await read("/assets", params, shape=list)
+    if not isinstance(data, list):
+        fail()
+    items = []
+    for a in data:
+        if not isinstance(a, dict):
+            continue
+        sym = a.get("symbol") or ""
+        if not _SYMBOL_RE.match(sym):
+            continue
+        items.append(dict(
+            assetId=a.get("id"),
+            symbol=sym,
+            name=a.get("name"),
+            exchange=a.get("exchange"),
+            assetClass=a.get("class"),
+            tradable=a.get("tradable"),
+            fractionable=a.get("fractionable"),
+            shortable=a.get("shortable"),
+        ))
+    return dict(items=items, count=len(items))
+
+
+async def latest_bar(identifier: str) -> dict:
+    """Most recent completed bar for a symbol (IEx feed)."""
+    asset_id, symbol = await instrument(identifier)
+    feed = settings.ALPACA_DATA_FEED
+    data = await read(f"/stocks/{symbol}/bars/latest", {"feed": feed}, market=True)
+    b = data.get("bar")
+    if data.get("symbol") != symbol or not isinstance(b, dict):
+        fail()
+    return dict(
+        instrumentId=asset_id,
+        symbol=symbol,
+        openUsd=amount(b.get("o")),
+        highUsd=amount(b.get("h")),
+        lowUsd=amount(b.get("l")),
+        closeUsd=amount(b.get("c")),
+        volume=amount(b.get("v")),
+        vwap=amount(b.get("vw")) if b.get("vw") is not None else None,
+        session=stamp(b.get("t")).astimezone(ET).date().isoformat(),
+        feed=feed.upper(),
+        observedAt=datetime.now(UTC).isoformat(),
+    )
+
+
+async def corporate_actions(
+    symbol: str | None = None,
+    ca_types: list[str] | None = None,
+    since: date | None = None,
+    until: date | None = None,
+) -> dict:
+    """Corporate action announcements from Alpaca."""
+    resolved_types = ca_types or list(_VALID_CA_TYPES)
+    invalid = set(resolved_types) - _VALID_CA_TYPES
+    if invalid:
+        fail("INVALID_CA_TYPE", 400)
+    configured()
+    today = datetime.now(ET).date()
+    params: dict = {
+        "ca_types": ",".join(resolved_types),
+        "since": (since or today - timedelta(days=90)).isoformat(),
+        "until": (until or today).isoformat(),
+    }
+    if symbol:
+        _, sym = await instrument(symbol)
+        params["symbol"] = sym
+    data = await read(
+        "/corporate-actions/announcements",
+        params,
+        market=True,
+        version="v1",
+        shape=list,
+    )
+    if not isinstance(data, list):
+        fail()
+    items = []
+    for ca in data:
+        if not isinstance(ca, dict):
+            continue
+        items.append(dict(
+            caId=ca.get("id"),
+            caType=ca.get("ca_type"),
+            caSubType=ca.get("ca_sub_type"),
+            symbol=ca.get("symbol"),
+            newSymbol=ca.get("new_symbol"),
+            cusip=ca.get("cusip"),
+            newCusip=ca.get("new_cusip"),
+            initiatingSymbol=ca.get("initiating_symbol"),
+            initiatingOriginalCusip=ca.get("initiating_original_cusip"),
+            exDate=ca.get("ex_date"),
+            recordDate=ca.get("record_date"),
+            payableDate=ca.get("payable_date"),
+            cashRateUsd=amount(ca["cash"]) if ca.get("cash") is not None else None,
+            oldRate=amount(ca["old_rate"]) if ca.get("old_rate") is not None else None,
+            newRate=amount(ca["new_rate"]) if ca.get("new_rate") is not None else None,
+        ))
+    return dict(items=items, count=len(items), since=params["since"], until=params["until"])
+
+
 async def news(identifier, cursor):
     configured()
     params = {"limit": settings.ALPACA_NEWS_PAGE_SIZE}

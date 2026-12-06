@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 from datetime import date
-from typing import Literal
+from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Body, Depends, Query
 
 from app.auth import User, require_auth
+from app.brokers import alpaca_paper as alpaca
 from app.services import alpaca_market as market
 from app.services import market_service
 
@@ -30,6 +31,24 @@ async def get_quotes(
     return await market.quote(instrument_id)
 
 
+@router.get("/instruments", operation_id="searchInstruments")
+async def search_instruments(
+    q: str | None = None,
+    tradable: bool = True,
+    asset_class: Literal["us_equity", "crypto", "us_option"] = "us_equity",
+    user: User = Depends(require_auth),
+):
+    return await market.asset_search(q, tradable, asset_class)
+
+
+@router.get("/instruments/{instrument_id}/bars/latest", operation_id="getLatestBar")
+async def get_latest_bar(
+    instrument_id: str,
+    user: User = Depends(require_auth),
+):
+    return await market.latest_bar(instrument_id)
+
+
 @router.get("/instruments/{instrument_id}/bars", operation_id="listBars")
 async def list_bars(
     instrument_id: str,
@@ -40,6 +59,14 @@ async def list_bars(
     timeframe: Literal["1Min", "5Min", "15Min", "1H", "1Day"] = "1Day",
 ):
     return await market.bars(instrument_id, start, through, cursor, timeframe)
+
+
+@router.get("/instruments/{instrument_id}", operation_id="getInstrument")
+async def get_instrument(
+    instrument_id: str,
+    user: User = Depends(require_auth),
+):
+    return await market.asset_details(instrument_id)
 
 
 @router.get("/movers", operation_id="getMarketMovers")
@@ -55,9 +82,14 @@ async def get_market_regime(user: User = Depends(require_auth)) -> None:
     raise market_service.unavailable("regime")
 
 
-@router.get("/corporate-actions", response_model=list)
-async def list_corporate_actions(user: User = Depends(require_auth)) -> None:
-    raise market_service.unavailable("corporate action")
+@router.get("/corporate-actions", operation_id="listCorporateActions")
+async def list_corporate_actions(
+    symbol: str | None = None,
+    since: date | None = None,
+    until: date | None = None,
+    user: User = Depends(require_auth),
+):
+    return await market.corporate_actions(symbol, None, since, until)
 
 
 @router.get("/news", operation_id="listMarketSources")
@@ -65,3 +97,51 @@ async def list_market_sources(
     user: User = Depends(require_auth), instrumentId: str | None = None, cursor: str | None = None
 ):
     return await market.news(instrumentId, cursor)
+
+
+# ---------------------------------------------------------------------------
+# Watchlists — CRUD + sync
+# ---------------------------------------------------------------------------
+
+
+@router.get("/watchlists", operation_id="listWatchlists")
+async def list_watchlists(user: User = Depends(require_auth)):
+    return await alpaca.watchlists_list()
+
+
+@router.post("/watchlists", status_code=201, operation_id="createWatchlist")
+async def create_watchlist(
+    name: Annotated[str, Body()],
+    symbols: Annotated[list[str], Body()],
+    user: User = Depends(require_auth),
+):
+    return await alpaca.watchlist_create(name, symbols)
+
+
+@router.post("/watchlists/sync", operation_id="syncWatchlist")
+async def sync_watchlist(
+    name: Annotated[str, Body()],
+    symbols: Annotated[list[str], Body()],
+    user: User = Depends(require_auth),
+):
+    return await alpaca.watchlist_sync(name, symbols)
+
+
+@router.get("/watchlists/{watchlist_id}", operation_id="getWatchlist")
+async def get_watchlist(watchlist_id: str, user: User = Depends(require_auth)):
+    return await alpaca.watchlist_get(watchlist_id)
+
+
+@router.put("/watchlists/{watchlist_id}", operation_id="updateWatchlist")
+async def update_watchlist(
+    watchlist_id: str,
+    name: Annotated[str, Body()],
+    symbols: Annotated[list[str], Body()],
+    user: User = Depends(require_auth),
+):
+    return await alpaca.watchlist_update(watchlist_id, name, symbols)
+
+
+@router.delete("/watchlists/{watchlist_id}", status_code=204, operation_id="deleteWatchlist")
+async def delete_watchlist(watchlist_id: str, user: User = Depends(require_auth)):
+    await alpaca.watchlist_delete(watchlist_id)

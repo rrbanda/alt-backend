@@ -114,6 +114,50 @@ def _fetch(path, params, origin, version):
         client._session.close()
 
 
+_ALPACA_STATUS_MAP = {
+    403: "ALPACA_PERMISSION_DENIED",
+    401: "ALPACA_AUTH_FAILED",
+    429: "ALPACA_RATE_LIMITED",
+    404: "ALPACA_RESOURCE_UNAVAILABLE",
+}
+
+
+def _mutate(client, path, data, method):
+    """POST / PUT / DELETE to Alpaca broker API."""
+    from alpaca.common.exceptions import APIError
+    from requests import ConnectionError, RequestException, Timeout
+
+    try:
+        fn = getattr(client, method)
+        result = fn(path, data or {})
+        return result
+    except APIError as exc:
+        fail(_ALPACA_STATUS_MAP.get(exc.status_code, "ALPACA_UNAVAILABLE"))
+    except (ConnectionError, Timeout):
+        fail("ALPACA_READ_TRANSPORT_UNAVAILABLE")
+    except (RequestException, ValueError):
+        fail("ALPACA_UNAVAILABLE")
+
+
+def _mutate_fetch(path, data, method, origin, version):
+    client = _client(origin, version)
+    try:
+        return _mutate(client, path, data, method)
+    finally:
+        client._session.close()
+
+
+async def mutate(path, data=None, *, method="post", version="v2", shape=dict):
+    """Write to Alpaca broker API (POST/PUT/DELETE). Returns parsed response or None for 204."""
+    configured()
+    result = await run_in_threadpool(_mutate_fetch, path, data, method, PAPER, version)
+    if result is None:
+        return None
+    if not isinstance(result, shape):
+        fail()
+    return result
+
+
 class BookReader:
     """One sequential HTTPS session, restricted to the broker book GETs."""
 
@@ -424,6 +468,97 @@ async def observations(account, cursor=None):
         )
     except (KeyError, TypeError):
         fail()
+
+
+_WATCHLIST_SYMBOL_RE = re.compile(r"^[A-Z][A-Z0-9./]{0,8}$")
+_WATCHLIST_NAME_RE = re.compile(r"^[\w\s\-]{1,64}$")
+
+
+def _fmt_watchlist(wl: dict) -> dict:
+    assets = wl.get("assets") or []
+    return dict(
+        watchlistId=wl.get("id"),
+        name=wl.get("name"),
+        createdAt=wl.get("created_at"),
+        updatedAt=wl.get("updated_at"),
+        symbols=[a.get("symbol") for a in assets if isinstance(a, dict) and a.get("symbol")],
+    )
+
+
+async def watchlists_list() -> dict:
+    configured()
+    data = await read("/watchlists", shape=list)
+    if not isinstance(data, list):
+        fail()
+    return dict(items=[_fmt_watchlist(wl) for wl in data if isinstance(wl, dict)])
+
+
+async def watchlist_get(wl_id: str) -> dict:
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", wl_id):
+        fail("INVALID_WATCHLIST_ID", 400)
+    configured()
+    data = await read(f"/watchlists/{wl_id}")
+    if not isinstance(data, dict):
+        fail()
+    return _fmt_watchlist(data)
+
+
+async def watchlist_create(name: str, symbols: list[str]) -> dict:
+    if not _WATCHLIST_NAME_RE.fullmatch(name):
+        fail("INVALID_WATCHLIST_NAME", 400)
+    invalid = [s for s in symbols if not _WATCHLIST_SYMBOL_RE.match(s)]
+    if invalid or len(symbols) > 50:
+        fail("INVALID_WATCHLIST_SYMBOLS", 400)
+    configured()
+    result = await mutate("/watchlists", {"name": name, "symbols": symbols})
+    if not isinstance(result, dict):
+        fail()
+    return _fmt_watchlist(result)
+
+
+async def watchlist_update(wl_id: str, name: str, symbols: list[str]) -> dict:
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", wl_id):
+        fail("INVALID_WATCHLIST_ID", 400)
+    if not _WATCHLIST_NAME_RE.fullmatch(name):
+        fail("INVALID_WATCHLIST_NAME", 400)
+    invalid = [s for s in symbols if not _WATCHLIST_SYMBOL_RE.match(s)]
+    if invalid or len(symbols) > 50:
+        fail("INVALID_WATCHLIST_SYMBOLS", 400)
+    configured()
+    result = await mutate(f"/watchlists/{wl_id}", {"name": name, "symbols": symbols}, method="put")
+    if not isinstance(result, dict):
+        fail()
+    return _fmt_watchlist(result)
+
+
+async def watchlist_delete(wl_id: str) -> None:
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", wl_id):
+        fail("INVALID_WATCHLIST_ID", 400)
+    configured()
+    await mutate(f"/watchlists/{wl_id}", method="delete", shape=type(None))
+
+
+async def watchlist_sync(name: str, symbols: list[str]) -> dict:
+    """Find or create a watchlist by name, then replace its symbols."""
+    if not _WATCHLIST_NAME_RE.fullmatch(name):
+        fail("INVALID_WATCHLIST_NAME", 400)
+    invalid = [s for s in symbols if not _WATCHLIST_SYMBOL_RE.match(s)]
+    if invalid or len(symbols) > 50:
+        fail("INVALID_WATCHLIST_SYMBOLS", 400)
+    configured()
+    existing = await read("/watchlists", shape=list)
+    if not isinstance(existing, list):
+        fail()
+    match = next((wl for wl in existing if isinstance(wl, dict) and wl.get("name") == name), None)
+    if match:
+        result = await mutate(
+            f"/watchlists/{match['id']}", {"name": name, "symbols": symbols}, method="put"
+        )
+    else:
+        result = await mutate("/watchlists", {"name": name, "symbols": symbols})
+    if not isinstance(result, dict):
+        fail()
+    return _fmt_watchlist(result)
 
 
 def order_observation(row, item):
