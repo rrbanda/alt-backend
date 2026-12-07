@@ -29,6 +29,18 @@
 
   tasks:
 
+    # ── 0. Ensure Podman machine is running ───────────────────────────────────
+    - name: Ensure Podman machine is running
+      ansible.builtin.shell: |
+        podman machine start 2>&1 || true
+        for i in $(seq 1 15); do
+          podman info >/dev/null 2>&1 && exit 0
+          sleep 2
+        done
+        echo "ERROR: Podman machine socket not available after 30s" >&2
+        exit 1
+      changed_when: true
+
     # ── 1. Tear down pods via podman kube play --down ─────────────────────────
     # containers.podman.podman_play module uses yaml.safe_load() which cannot
     # handle multi-document YAML (PVC + Pod in one file). Using command module

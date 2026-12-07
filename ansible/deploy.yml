@@ -31,6 +31,17 @@
     - vault/secrets.yml   # AES256 encrypted
 
   pre_tasks:
+    - name: Ensure Podman machine is running
+      ansible.builtin.shell: |
+        podman machine start 2>&1 || true
+        for i in $(seq 1 15); do
+          podman info >/dev/null 2>&1 && exit 0
+          sleep 2
+        done
+        echo "ERROR: Podman machine socket not available after 30s" >&2
+        exit 1
+      changed_when: true
+
     - name: Validate paper_image is provided
       ansible.builtin.fail:
         msg: "paper_image must be set via env PAPER_IMAGE or -e paper_image=..."
