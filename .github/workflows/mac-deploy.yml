@@ -51,7 +51,16 @@ jobs:
       (github.event_name == 'workflow_dispatch' && github.event.inputs.confirm == 'deploy') ||
       (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success')
 
+    timeout-minutes: 30
+
     steps:
+      - name: Kill any stuck ansible from prior cancelled run
+        if: always()
+        run: |
+          pkill -f "ansible-playbook" || true
+          pkill -f "ansible" || true
+          sleep 2
+
       - uses: actions/checkout@v5
 
       # ── Resolve paper image ──────────────────────────────────────────────────
@@ -88,6 +97,7 @@ jobs:
 
       # ── 1. Teardown ──────────────────────────────────────────────────────────
       - name: "Ansible: Teardown (stop pods, purge images, clean volumes)"
+        timeout-minutes: 8
         run: |
           ansible-playbook \
             -i ansible/inventory.ini \
@@ -100,6 +110,7 @@ jobs:
 
       # ── 2. Deploy ────────────────────────────────────────────────────────────
       - name: "Ansible: Deploy (secrets, pull images, start stack)"
+        timeout-minutes: 15
         run: |
           ansible-playbook \
             -i ansible/inventory.ini \
@@ -115,6 +126,7 @@ jobs:
 
       # ── 3. Test ──────────────────────────────────────────────────────────────
       - name: "Ansible: Functional tests (20 checks, generates JSON report)"
+        timeout-minutes: 5
         run: |
           ansible-playbook \
             -i ansible/inventory.ini \
