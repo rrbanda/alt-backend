@@ -75,7 +75,7 @@ async def _setup_roles(engine, roles: list[tuple[str, str]]) -> None:
         grants = [
             "GRANT USAGE ON SCHEMA public TO alt_paper_executor, alt_paper_reader, alt_paper_control",
             "GRANT SELECT ON ALL TABLES IN SCHEMA public TO alt_paper_reader",
-            "GRANT SELECT, INSERT, UPDATE ON public.orb_sessions, public.orb_universe, public.orb_volume_baseline, public.orb_opening_ranges, public.orb_signals, public.orb_positions, public.orb_reservations, public.orb_commands TO alt_paper_executor",
+            "GRANT SELECT, INSERT, UPDATE ON public.orb_sessions, public.orb_universe, public.orb_volume_baseline, public.orb_opening_ranges, public.orb_signals, public.orb_positions, public.orb_reservations, public.orb_commands, public.orb_premarket_scans TO alt_paper_executor",
             "GRANT USAGE ON SEQUENCE public.orb_universe_id_seq, public.orb_volume_baseline_id_seq TO alt_paper_executor",
             "GRANT SELECT, INSERT, UPDATE ON public.orb_decision_attribution TO alt_paper_executor",
             "GRANT SELECT ON public.orb_decision_attribution TO alt_paper_reader",

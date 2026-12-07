@@ -573,6 +573,7 @@ async def process_breakout_signal(
 
     # Mark symbol in-flight locally BEFORE broker POST
     sess.session_entries.add(sym)
+    sess.session_stats["attempted"] = sess.session_stats.get("attempted", 0) + 1
     sess.active_positions[position_id] = ORBPosition(
         position_id=position_id,
         symbol=sym,

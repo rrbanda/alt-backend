@@ -340,8 +340,18 @@ async def _periodic_reconciliation(
                 try:
                     async with _sessions.begin() as db:
                         await db.execute(
-                            text("UPDATE orb_sessions SET last_active_at=now() WHERE id=:sid"),
-                            {"sid": sess.session_id},
+                            text(
+                                "UPDATE orb_sessions"
+                                " SET last_active_at=now(), session_stats=:stats"
+                                " WHERE id=:sid"
+                            ),
+                            {
+                                "sid": sess.session_id,
+                                "stats": json.dumps({
+                                    k: round(v / 100, 2) if k == "gross_pnl" else v
+                                    for k, v in sess.session_stats.items()
+                                }),
+                            },
                         )
                 except Exception as exc:
                     logger.debug("heartbeat_write_failed err=%s", exc)
