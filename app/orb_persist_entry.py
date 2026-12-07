@@ -328,7 +328,6 @@ async def _record_bracket_submission(
             # sees the bracket stop as active (has_active_stop=True). When the entry fills,
             # the fill event routes through reconcile_position which transitions correctly.
             sess.active_positions[position_id].stop_order_id = stop_broker_id
-            sess.session_stats["filled"] = sess.session_stats.get("filled", 0) + 1
             orb_positions_open.inc()
             logger.info(
                 "bracket_legs_recorded symbol=%s stop=%s target=%s",
@@ -338,6 +337,8 @@ async def _record_bracket_submission(
             )
 
     sess.active_positions[position_id].broker_order_id = broker_order_id
+    if is_bracket and target_price:
+        sess.session_stats["filled"] = sess.session_stats.get("filled", 0) + 1
     if not is_bracket:
         sess.active_positions[position_id].transition(ORBPositionState.SUBMITTED)
     logger.info(
