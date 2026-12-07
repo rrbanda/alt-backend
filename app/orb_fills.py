@@ -91,6 +91,11 @@ async def _accumulate_fill_data(
             logger.debug("reconcile_fetch_failed cmd=%s err=%s", client_oid[:8], exc)
             if cmd["command_type"] == "ENTRY":
                 all_entries_terminal = False
+            elif cmd["command_type"] in ("STOP", "EXIT"):
+                # Lookup error (e.g. 403 rate-limit on order GET) — cannot determine stop
+                # status. Assume active to prevent duplicate stop placement; the next
+                # periodic reconcile will confirm once the API recovers.
+                has_active_stop = True
             continue
 
         status = os.status

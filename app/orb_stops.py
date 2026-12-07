@@ -13,6 +13,7 @@ import json
 from decimal import Decimal
 from typing import Any
 
+import httpx
 import structlog
 from sqlalchemy import text
 
@@ -310,6 +311,20 @@ async def _place_or_restore_stop(
             avg_entry=avg_entry, actual_stop_price=actual_stop_price,
             oca_group_id=oca_group_id, executor=executor,
         )
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code == 403:
+            # 403 means Alpaca rejected the stop due to an existing OCA group — the
+            # bracket stop committed to DB mid-reconcile (race between fill event and
+            # _record_bracket_submission). Re-reconcile to pick up the active stop.
+            logger.warning(
+                "stop_submit_forbidden pid=%s sym=%s — OCA conflict; bracket stop likely"
+                " already active, re-reconciling",
+                position_id[:8], sym,
+            )
+            asyncio.create_task(reconcile_position(position_id, executor, session=sess))
+            return
+        logger.error("protection_failed symbol=%s err=%s", sym, exc)
+        asyncio.create_task(_emergency_close(position_id, sym, remaining_shares, executor, session=sess))
     except Exception as exc:
         logger.error("protection_failed symbol=%s err=%s", sym, exc)
         asyncio.create_task(_emergency_close(position_id, sym, remaining_shares, executor, session=sess))

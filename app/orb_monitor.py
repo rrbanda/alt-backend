@@ -209,6 +209,24 @@ async def reconcile_position(
         )
 
     elif remaining_shares > 0 and has_active_stop:
+        # If a prior race (fill event vs bracket commit) left the position in RECOVERING
+        # but the stop is now confirmed active, restore PROTECTED so EOD and the
+        # RECOVERING watchdog operate correctly.
+        if pos_row.get("state") == "RECOVERING" and active_stop_broker_id:
+            async with _sessions.begin() as _db:
+                await _db.execute(
+                    text(
+                        "UPDATE orb_positions SET state='PROTECTED'"
+                        " WHERE id=:pid AND state='RECOVERING'"
+                    ),
+                    {"pid": position_id},
+                )
+            logger.info(
+                "reconcile_recovering_restored pid=%s sym=%s stop=%s"
+                " — stop confirmed active, state→PROTECTED",
+                position_id[:8], sym,
+                active_stop_broker_id[:8] if active_stop_broker_id else "?",
+            )
         await _update_active_position_quantity(
             position_id,
             sym,

@@ -600,7 +600,7 @@ async def process_breakout_signal(
             async with _sessions.begin() as _upd_db:
                 await _upd_db.execute(
                     text("""UPDATE orb_commands
-                            SET payload = payload || jsonb_build_object('limit_price', :lp::text)
+                            SET payload = payload || jsonb_build_object('limit_price', :lp)
                             WHERE id = :pid AND command_type = 'ENTRY'"""),
                     {"lp": str(_submitted_limit), "pid": position_id},
                 )

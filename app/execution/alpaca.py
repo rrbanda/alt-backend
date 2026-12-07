@@ -326,16 +326,14 @@ class AlpacaExecutor(Executor):
         )
         if r.status_code == 404:
             return None
-        if r.status_code != 200:
-            return None
+        r.raise_for_status()
         return self._order_state_from_dict(r.json(), client_order_id=client_order_id)
 
     async def get_order_state_by_broker_id(self, broker_order_id: str) -> OrderState | None:
         r = await self._client.get(f"{self._base}/v2/orders/{broker_order_id}")
         if r.status_code == 404:
             return None
-        if r.status_code != 200:
-            return None
+        r.raise_for_status()
         d = r.json()
         return self._order_state_from_dict(d, client_order_id=d.get("client_order_id", ""))
 
