@@ -33,12 +33,25 @@
   pre_tasks:
     - name: Ensure Podman machine is running
       ansible.builtin.shell: |
+        podman info >/dev/null 2>&1 && exit 0
+
         podman machine start 2>&1 || true
-        for i in $(seq 1 15); do
+
+        for i in $(seq 1 5); do
           podman info >/dev/null 2>&1 && exit 0
           sleep 2
         done
-        echo "ERROR: Podman machine socket not available after 30s" >&2
+
+        echo "Tunnel stale — cycling machine to reset SSH forwarding"
+        podman machine stop 2>&1 || true
+        podman machine start
+
+        for i in $(seq 1 20); do
+          podman info >/dev/null 2>&1 && { echo "Podman ready after cycle"; exit 0; }
+          sleep 3
+        done
+
+        echo "ERROR: Podman machine not reachable after stop+start" >&2
         exit 1
       changed_when: true
 

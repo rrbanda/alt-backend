@@ -29,15 +29,33 @@
 
   tasks:
 
-    # ── 0. Ensure Podman machine is running ───────────────────────────────────
+    # ── 0. Ensure Podman machine is running with a live SSH tunnel ───────────
     - name: Ensure Podman machine is running
       ansible.builtin.shell: |
+        # Fast path: machine is up and tunnel is healthy
+        podman info >/dev/null 2>&1 && exit 0
+
+        # Try starting (no-op if already running)
         podman machine start 2>&1 || true
-        for i in $(seq 1 15); do
+
+        # Give the tunnel 10s to come up
+        for i in $(seq 1 5); do
           podman info >/dev/null 2>&1 && exit 0
           sleep 2
         done
-        echo "ERROR: Podman machine socket not available after 30s" >&2
+
+        # Still can't connect — machine is running but tunnel is stale.
+        # Stop + start resets the SSH forwarding port.
+        echo "Tunnel stale — cycling machine to reset SSH forwarding"
+        podman machine stop 2>&1 || true
+        podman machine start
+
+        for i in $(seq 1 20); do
+          podman info >/dev/null 2>&1 && { echo "Podman ready after cycle"; exit 0; }
+          sleep 3
+        done
+
+        echo "ERROR: Podman machine not reachable after stop+start" >&2
         exit 1
       changed_when: true
 
