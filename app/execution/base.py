@@ -78,6 +78,12 @@ class Executor:
         """Return all open broker positions as raw dicts."""
         raise NotImplementedError
 
+    async def close_position(self, symbol: str) -> bool:
+        """Close any broker position for symbol (long or short) via broker position-close API.
+        Returns True if the close request was accepted. Use for shorts where submit_exit (sell)
+        would over-sell; the broker handles direction automatically."""
+        raise NotImplementedError
+
     async def get_all_orders(self, status: str = "all", limit: int = 100) -> list[dict[str, Any]]:
         """Return orders as raw dicts (for polling fallback)."""
         raise NotImplementedError

@@ -362,6 +362,15 @@ class AlpacaExecutor(Executor):
         r.raise_for_status()
         return list(r.json())
 
+    async def close_position(self, symbol: str) -> bool:
+        """Close any broker position for symbol via Alpaca's position-close API.
+
+        Works for both long (submits a sell) and short (submits a buy-to-cover).
+        Returns True if Alpaca accepted the close order.
+        """
+        r = await self._client.delete(f"{self._base}/v2/positions/{symbol}")
+        return r.status_code in (200, 204)
+
     async def get_all_orders(self, status: str = "all", limit: int = 100) -> list[dict[str, Any]]:
         r = await self._client.get(
             f"{self._base}/v2/orders",

@@ -274,13 +274,23 @@ async def _close_prior_session_residuals(executor: Executor, today: date) -> Non
                 if not sym or sym in tracked:
                     continue
                 qty = int(float(bp.get("qty", 0) or 0))
-                if qty <= 0:
+                if qty == 0:
                     continue
-                orphan_id = hashlib.sha256(f"orphan-close:{sym}:{today}".encode()).hexdigest()[:32]
                 try:
-                    await executor.submit_exit(
-                        ExitIntent(symbol=sym, quantity=qty, client_order_id=orphan_id)
-                    )
+                    if qty > 0:
+                        # Long orphan — market sell
+                        orphan_id = hashlib.sha256(
+                            f"orphan-close:{sym}:{today}".encode()
+                        ).hexdigest()[:32]
+                        await executor.submit_exit(
+                            ExitIntent(symbol=sym, quantity=qty, client_order_id=orphan_id)
+                        )
+                    else:
+                        # Short orphan (qty < 0) — buy-to-cover via position close API.
+                        # Caused by double-sell race (emergency close + OCA stop both firing).
+                        # submit_exit sends "side":"sell" which would over-sell; close_position
+                        # lets Alpaca handle direction automatically.
+                        await executor.close_position(sym)
                     logger.warning("orphan_position_closed symbol=%s qty=%d", sym, qty)
                 except Exception as exc:
                     logger.error("orphan_position_close_failed symbol=%s err=%s", sym, exc)

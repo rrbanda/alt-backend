@@ -76,12 +76,62 @@ async def _emergency_close(
 ) -> None:
     """Emergency market close when stop submission fails.
 
+    Cancels any bracket stop/target orders BEFORE selling to prevent the OCA
+    from firing after the emergency sell and creating a short position.
     Persists a deterministic EXIT command BEFORE posting to broker.
     Uses client_order_id to recover ambiguous submissions without duplicates.
     Routes through reconcile_position() after submission to verify closure.
     """
     sess = session if session is not None else _sess()
     exit_cmd_id = hashlib.sha256(f"emergency:{position_id}:{qty}".encode()).hexdigest()[:32]
+
+    # Cancel bracket stop and target orders before the emergency sell.
+    # If both the emergency sell and the OCA stop fire, the account ends up short.
+    try:
+        async with _sessions() as _db:
+            _stop_oid = await _db.scalar(
+                text("SELECT stop_order_id FROM orb_positions WHERE id=:pid"),
+                {"pid": position_id},
+            )
+            _target_rows = (
+                await _db.execute(
+                    text(
+                        "SELECT payload FROM orb_commands"
+                        " WHERE position_id=:pid AND command_type='TARGET'"
+                    ),
+                    {"pid": position_id},
+                )
+            ).mappings().all()
+        if _stop_oid:
+            try:
+                await executor.cancel_order(_stop_oid)
+                logger.info("emergency_bracket_stop_cancelled sym=%s broker=%s", sym, _stop_oid[:8])
+            except Exception as _ce:
+                logger.debug("emergency_bracket_stop_cancel_failed sym=%s err=%s", sym, _ce)
+        for _tr in _target_rows:
+            _p = _tr["payload"] if isinstance(_tr["payload"], dict) else json.loads(_tr["payload"] or "{}")
+            _tbid = _p.get("broker_order_id") or _p.get("broker_id")
+            if _tbid:
+                try:
+                    await executor.cancel_order(_tbid)
+                    logger.info("emergency_bracket_target_cancelled sym=%s broker=%s", sym, _tbid[:8])
+                except Exception as _ce:
+                    logger.debug("emergency_bracket_target_cancel_failed sym=%s err=%s", sym, _ce)
+    except Exception as _exc:
+        logger.debug("emergency_bracket_cancel_lookup_failed sym=%s err=%s", sym, _exc)
+
+    # Verify broker still holds shares — if already flat, reconcile instead of double-selling.
+    try:
+        _held = await executor.get_symbol_holding(sym)
+        if _held is not None and _held <= 0:
+            logger.warning(
+                "emergency_close_skip sym=%s — broker holds 0 shares, position already flat",
+                sym,
+            )
+            asyncio.create_task(reconcile_position(position_id, executor, session=sess))
+            return
+    except Exception as _exc:
+        logger.debug("emergency_close_holding_check_failed sym=%s err=%s — proceeding", sym, _exc)
 
     for attempt in range(3):
         await asyncio.sleep(2**attempt)
