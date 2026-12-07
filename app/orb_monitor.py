@@ -212,7 +212,10 @@ async def reconcile_position(
         # If a prior race (fill event vs bracket commit) left the position in RECOVERING
         # but the stop is now confirmed active, restore PROTECTED so EOD and the
         # RECOVERING watchdog operate correctly.
-        if pos_row.get("state") == "RECOVERING" and active_stop_broker_id:
+        # active_stop_broker_id may be None when has_active_stop was set via the
+        # conservative exception path (fix #2) — use stop_order_id from pos_row as fallback.
+        _stop_evidence = active_stop_broker_id or pos_row.get("stop_order_id")
+        if pos_row.get("state") == "RECOVERING" and _stop_evidence:
             async with _sessions.begin() as _db:
                 await _db.execute(
                     text(

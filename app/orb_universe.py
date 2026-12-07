@@ -406,18 +406,10 @@ async def _write_baseline_cache(
             await db.execute(
                 text("""
                     INSERT INTO orb_volume_baseline (symbol, session, feed, opening_volume, source)
-                    SELECT unnest(:syms::text[]), unnest(:sessions::date[]),
-                           unnest(:feeds::text[]), unnest(:vols::bigint[]),
-                           unnest(:sources::text[])
+                    VALUES (:symbol, :session, :feed, :opening_volume, :source)
                     ON CONFLICT (symbol, session, feed) DO NOTHING
                 """),
-                {
-                    "syms":    [r["symbol"]  for r in rows],
-                    "sessions":[r["session"] for r in rows],
-                    "feeds":   [r["feed"]    for r in rows],
-                    "vols":    [r["opening_volume"] for r in rows],
-                    "sources": [r["source"]  for r in rows],
-                },
+                rows,
             )
         logger.debug("or_baseline_cached rows=%d", len(rows))
     except Exception as exc:
