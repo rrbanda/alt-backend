@@ -32,30 +32,7 @@
 
   pre_tasks:
     - name: Ensure Podman machine is running
-      ansible.builtin.shell: |
-        if podman info >/dev/null 2>&1; then exit 0; fi
-
-        podman machine start 2>&1 || true
-
-        for i in $(seq 1 5); do
-          if podman info >/dev/null 2>&1; then exit 0; fi
-          sleep 2
-        done
-
-        echo "Tunnel stale — cycling machine to reset SSH forwarding"
-        podman machine stop 2>&1 || true
-        podman machine start
-
-        for i in $(seq 1 20); do
-          if podman info >/dev/null 2>&1; then
-            echo "Podman ready after cycle"
-            exit 0
-          fi
-          sleep 3
-        done
-
-        echo "ERROR: Podman machine not reachable after stop+start"
-        exit 1
+      ansible.builtin.script: "{{ playbook_dir }}/ensure_podman_running.sh"
       changed_when: true
 
     - name: Validate paper_image is provided
