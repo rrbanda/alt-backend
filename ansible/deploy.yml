@@ -33,12 +33,12 @@
   pre_tasks:
     - name: Ensure Podman machine is running
       ansible.builtin.shell: |
-        podman info >/dev/null 2>&1 && exit 0
+        if podman info >/dev/null 2>&1; then exit 0; fi
 
         podman machine start 2>&1 || true
 
         for i in $(seq 1 5); do
-          podman info >/dev/null 2>&1 && exit 0
+          if podman info >/dev/null 2>&1; then exit 0; fi
           sleep 2
         done
 
@@ -47,11 +47,14 @@
         podman machine start
 
         for i in $(seq 1 20); do
-          podman info >/dev/null 2>&1 && { echo "Podman ready after cycle"; exit 0; }
+          if podman info >/dev/null 2>&1; then
+            echo "Podman ready after cycle"
+            exit 0
+          fi
           sleep 3
         done
 
-        echo "ERROR: Podman machine not reachable after stop+start" >&2
+        echo "ERROR: Podman machine not reachable after stop+start"
         exit 1
       changed_when: true
 
