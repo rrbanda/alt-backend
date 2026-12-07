@@ -71,6 +71,11 @@ async def _reconcile_broker_state(
             os = await executor.get_order_state_by_broker_id(bid)
             if os is None:
                 continue
+            # Skip EXITING positions: they already have a market exit live at the broker.
+            # Replaying the entry fill would re-submit a protective stop, creating a double sell.
+            if p.get("state") == "EXITING":
+                logger.info("reconcile_skip_exiting symbol=%s — market exit already live", p["symbol"])
+                continue
             if os.status in ("filled", "partially_filled") and os.filled_qty > 0 and os.avg_price:
                 await handle_fill(
                     {
@@ -211,7 +216,7 @@ async def _restore_session_state_from_db(
             if sr["state"] == "CLOSED" and sr.get("realized_pnl_usd") is not None:
                 pnl = Decimal(str(sr["realized_pnl_usd"]))
                 sess.session_stats["gross_pnl"] = sess.session_stats.get("gross_pnl", 0) + int(
-                    pnl * 100
+                    round(pnl * 100)
                 )
                 if pnl < 0:
                     sess.session_stats["stopped"] = sess.session_stats.get("stopped", 0) + 1
@@ -326,11 +331,20 @@ async def _session_restore_branch(
                         trade_count=0,
                     )
                     stream.finalize_opening_range(c["symbol"], snap)
-            stream_task = asyncio.create_task(stream.run(), name="orb-iex-stream")
-            logger.info("restart_stream_recreated symbols=%d", len(restored_symbols))
+            # Stream task is created AFTER reconcile (see below) to prevent concurrent fill
+            # dispatch during the reconcile DB round-trips (H8 fix).
+            logger.info("restart_stream_configured symbols=%d", len(restored_symbols))
         except Exception as exc:
             logger.warning("restart_stream_failed err=%s — no live breakout detection", exc)
+            stream = None
 
-    # Reconcile broker state before resuming (ensures stops are placed)
+    # Reconcile broker state before resuming (ensures stops are placed).
+    # Stream must NOT be started yet — a fill arriving during reconcile could dispatch
+    # handle_fill concurrently with the reconcile's own handle_fill call for the same order.
     await _reconcile_broker_state(executor, existing_sid, session=sess)
+
+    if stream is not None:
+        stream_task = asyncio.create_task(stream.run(), name="orb-iex-stream")
+        logger.info("restart_stream_started symbols=%d", len(restored_symbols))
+
     return finalized_at or datetime.now(UTC), stream_task  # always set via _brk_ctx

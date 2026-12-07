@@ -149,44 +149,53 @@ async def _submit_stop_and_persist(
         logger.error("stop_submit_failed symbol=%s — no broker_order_id", sym)
         return None
 
-    async with _sessions.begin() as db:
-        await db.execute(
-            text("""INSERT INTO orb_commands (id, position_id, command_type, payload, submitted_at)
-                    VALUES (:id, :pid, 'STOP', :payload, now())
-                    ON CONFLICT (id) DO UPDATE SET terminal_state=NULL"""),
-            dict(
-                id=stop_cmd_id,
-                pid=position_id,
-                payload=json.dumps({
-                    "symbol": sym, "qty": remaining_shares,
-                    "stop_price": str(actual_stop_price), "broker_order_id": broker_stop_id,
-                }),
-            ),
+    try:
+        async with _sessions.begin() as db:
+            await db.execute(
+                text("""INSERT INTO orb_commands (id, position_id, command_type, payload, submitted_at)
+                        VALUES (:id, :pid, 'STOP', :payload, now())
+                        ON CONFLICT (id) DO UPDATE SET terminal_state=NULL"""),
+                dict(
+                    id=stop_cmd_id,
+                    pid=position_id,
+                    payload=json.dumps({
+                        "symbol": sym, "qty": remaining_shares,
+                        "stop_price": str(actual_stop_price), "broker_order_id": broker_stop_id,
+                    }),
+                ),
+            )
+            await db.execute(
+                text("""UPDATE orb_positions
+                        SET state='PROTECTED', stop_order_id=:soid,
+                            actual_quantity=:qty, actual_avg_entry=:entry,
+                            actual_stop_price=:stop,
+                            filled_at=coalesce(filled_at, now()),
+                            protected_at=coalesce(protected_at, now())
+                        WHERE id=:pid"""),
+                dict(soid=broker_stop_id, qty=cum_buy_qty, entry=str(avg_entry),
+                     stop=str(actual_stop_price), pid=position_id),
+            )
+            await db.execute(
+                text("UPDATE orb_reservations SET state='CONSUMED' WHERE position_id=:pid AND state='PENDING'"),  # noqa: E501
+                {"pid": position_id},
+            )
+        if position_id in active_positions:
+            pos_obj = active_positions[position_id]
+            pos_obj.transition(ORBPositionState.PROTECTED)
+            pos_obj.stop_order_id = broker_stop_id
+            pos_obj.actual_quantity = cum_buy_qty
+        from app.metrics import orb_positions_open
+        orb_positions_open.inc()
+        logger.info("protection_placed symbol=%s qty=%d stop=%s broker_id=%s",
+                    sym, remaining_shares, actual_stop_price, broker_stop_id[:8])
+    except Exception as db_exc:
+        # Stop IS live at broker and protecting the position. DB will recover on next
+        # reconcile via deterministic client_order_id. Do not trigger emergency close.
+        logger.error(
+            "stop_db_persist_failed symbol=%s err=%s — stop live at broker, reconcile will recover",
+            sym, db_exc,
         )
-        await db.execute(
-            text("""UPDATE orb_positions
-                    SET state='PROTECTED', stop_order_id=:soid,
-                        actual_quantity=:qty, actual_avg_entry=:entry,
-                        actual_stop_price=:stop,
-                        filled_at=coalesce(filled_at, now()),
-                        protected_at=coalesce(protected_at, now())
-                    WHERE id=:pid"""),
-            dict(soid=broker_stop_id, qty=cum_buy_qty, entry=str(avg_entry),
-                 stop=str(actual_stop_price), pid=position_id),
-        )
-        await db.execute(
-            text("UPDATE orb_reservations SET state='CONSUMED' WHERE position_id=:pid AND state='PENDING'"),  # noqa: E501
-            {"pid": position_id},
-        )
-    if position_id in active_positions:
-        pos_obj = active_positions[position_id]
-        pos_obj.transition(ORBPositionState.PROTECTED)
-        pos_obj.stop_order_id = broker_stop_id
-        pos_obj.actual_quantity = cum_buy_qty
-    from app.metrics import orb_positions_open
-    orb_positions_open.inc()
-    logger.info("protection_placed symbol=%s qty=%d stop=%s broker_id=%s",
-                sym, remaining_shares, actual_stop_price, broker_stop_id[:8])
+    # Always return broker_stop_id when stop was submitted — position IS protected
     return broker_stop_id
 
 
@@ -219,9 +228,20 @@ async def _submit_profit_target(
             TargetIntent(symbol=sym, quantity=remaining_shares, limit_price=target_price,
                          client_order_id=target_cmd_id, oca_group=oca_group_id)
         )
+        target_bid = target_result.broker_order_id
         logger.info("target_placed symbol=%s qty=%d target=%s broker_id=%s",
                     sym, remaining_shares, target_price,
-                    target_result.broker_order_id[:8] if target_result.broker_order_id else "?")
+                    target_bid[:8] if target_bid else "?")
+        # Write broker_order_id back so _cancel_residual_target can find and cancel it.
+        # Without this, the cancel path falls through all four fallbacks and silently skips.
+        if target_bid:
+            async with _sessions.begin() as db:
+                await db.execute(
+                    text("""UPDATE orb_commands
+                            SET payload = payload || jsonb_build_object('broker_order_id', :bid)
+                            WHERE id = :id"""),
+                    {"bid": target_bid, "id": target_cmd_id},
+                )
     except Exception as target_exc:
         logger.warning("target_submit_failed symbol=%s err=%s — stop remains", sym, target_exc)
 
@@ -464,6 +484,19 @@ async def _replace_stop_at_breakeven(
     the new submission raises, so the position is never left without protection.
     """
     be_cmd_id = hashlib.sha256(f"be:{position_id}:{actual_qty}".encode()).hexdigest()[:32]
+    # Pre-check: verify broker still holds shares before placing the new BE stop.
+    # Prevents a dangling stop if the original stop fired between the PROTECTED DB query
+    # (in the caller) and now — the position may already be flat.
+    try:
+        held = await executor.get_symbol_holding(sym)
+        if held is not None and held <= 0:
+            logger.warning(
+                "breakeven_skip symbol=%s — broker holds 0 shares, position already flat", sym
+            )
+            return
+    except Exception as exc:
+        logger.debug("breakeven_holding_check_failed symbol=%s err=%s — proceeding", sym, exc)
+
     try:
         be_result = await executor.submit_stop(
             StopIntent(

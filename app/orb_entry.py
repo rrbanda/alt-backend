@@ -246,11 +246,33 @@ async def _compute_entry_allocation(
     """
     open_risk, gross_used, sym_used = await _query_live_exposure(db, session_id, sym)
 
+    # M7: Broker cash doesn't reflect RESERVED positions (no order placed at broker yet).
+    # Deduct their notional so q_cash doesn't over-allocate when RESERVED slots are queued.
+    _reserved_rows = (
+        (
+            await db.execute(
+                text("""SELECT planned_entry_price, planned_quantity
+                        FROM orb_positions
+                        WHERE session_id=:sid AND state='RESERVED'"""),
+                {"sid": session_id},
+            )
+        )
+        .mappings()
+        .all()
+    )
+    with localcontext() as _rctx:
+        _rctx.prec = 60
+        _reserved_notional = sum(
+            (Decimal(str(r["planned_entry_price"])) * int(r["planned_quantity"]) for r in _reserved_rows),
+            Decimal("0"),
+        )
+    _cash_free = max(Decimal("0"), Decimal(str(account.cash)) - _reserved_notional)
+
     with localcontext() as ctx:
         ctx.prec = 60
         alloc = orb_portfolio.allocate(
             equity=account.equity,
-            cash_free=account.cash,
+            cash_free=_cash_free,
             open_risk_usd=open_risk,
             symbol_used_usd=sym_used,
             gross_used_usd=gross_used,
@@ -570,6 +592,25 @@ async def process_breakout_signal(
         sym=sym,
     )
 
+    # M5: For retest entries the ENTRY command was persisted with entry_limit (ask unknown at
+    # DB-write time). Patch the payload now that _calculate_bracket_pricing resolved the actual
+    # ask-adjusted limit — audit trail only, failure does not affect trading.
+    if _submitted_limit != entry_limit:
+        try:
+            async with _sessions.begin() as _upd_db:
+                await _upd_db.execute(
+                    text("""UPDATE orb_commands
+                            SET payload = payload || jsonb_build_object('limit_price', :lp::text)
+                            WHERE id = :pid AND command_type = 'ENTRY'"""),
+                    {"lp": str(_submitted_limit), "pid": position_id},
+                )
+        except Exception as _upd_exc:
+            logger.warning(
+                "entry_command_limit_update_failed symbol=%s err=%s — audit only, trading not affected",
+                sym,
+                _upd_exc,
+            )
+
     await _submit_bracket_with_recovery(
         position_id=position_id,
         sym=sym,
@@ -697,7 +738,25 @@ async def _cancel_if_unfilled(
         ttl = int(alt_orb.RULE_MANIFEST["entry_ttl_seconds"][0])
     await asyncio.sleep(ttl)
     pos = sess.active_positions.get(position_id)
-    if pos is None or pos.state != ORBPositionState.SUBMITTED:
+    if pos is None:
+        return
+
+    # Normal path: entry is still SUBMITTED after TTL
+    if pos.state == ORBPositionState.SUBMITTED:
+        pass  # fall through to cancel logic below
+    elif pos.state == ORBPositionState.PROTECTED and (pos.actual_quantity or 0) == 0:
+        # Bracket OCA entry that never filled: DB set state=PROTECTED at bracket submission
+        # but actual_quantity is 0. Cancel the OCA entry — Alpaca auto-cancels stop+target
+        # legs. Reconcile then closes the position and releases the reservation.
+        logger.info(
+            "bracket_entry_unfilled_ttl symbol=%s — cancelling OCA entry order (no fill)", sym
+        )
+        try:
+            await executor.cancel_order(broker_order_id)
+        except Exception as exc:
+            logger.warning("bracket_ttl_cancel_failed symbol=%s err=%s", sym, exc)
+        return
+    else:
         return
 
     try:

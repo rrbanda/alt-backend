@@ -72,54 +72,61 @@ async def eod_liquidation(
         state = p["state"]
         position_id = p["id"]
 
-        if state == "RESERVED":
-            # Allocation reserved but entry never submitted to broker (crashed between
-            # _insert_entry_to_db and _record_bracket_submission). Cancel in DB and
-            # release the reservation so capital is freed for the next session.
-            async with _sessions.begin() as db:
-                await db.execute(
-                    text("UPDATE orb_positions SET state='CANCELED' WHERE id=:pid AND state='RESERVED'"),
-                    {"pid": position_id},
-                )
-                await db.execute(
-                    text("UPDATE orb_reservations SET state='RELEASED', released_at=now() WHERE position_id=:pid AND state!='RELEASED'"),
-                    {"pid": position_id},
-                )
-            logger.info("eod_cancel_reserved symbol=%s position_id=%s", sym, position_id[:8])
+        try:
+            if state == "RESERVED":
+                # Allocation reserved but entry never submitted to broker (crashed between
+                # _insert_entry_to_db and _record_bracket_submission). Cancel in DB and
+                # release the reservation so capital is freed for the next session.
+                async with _sessions.begin() as db:
+                    await db.execute(
+                        text("UPDATE orb_positions SET state='CANCELED' WHERE id=:pid AND state='RESERVED'"),
+                        {"pid": position_id},
+                    )
+                    await db.execute(
+                        text("UPDATE orb_reservations SET state='RELEASED', released_at=now() WHERE position_id=:pid AND state!='RELEASED'"),
+                        {"pid": position_id},
+                    )
+                logger.info("eod_cancel_reserved symbol=%s position_id=%s", sym, position_id[:8])
 
-        elif state == "SUBMITTED":
-            bid = p.get("broker_order_id")
-            if bid:
-                await _eod_cancel_entry_order(sym, bid, executor)
-            # Partial fills: cancel only stops new shares; already-filled shares must be exited.
-            actual_qty = int(p.get("actual_quantity") or 0)
-            if actual_qty > 0:
-                logger.warning(
-                    "eod_submitted_partial_fill sym=%s qty=%d — submitting emergency exit",
-                    sym,
-                    actual_qty,
-                )
+            elif state == "SUBMITTED":
+                bid = p.get("broker_order_id")
+                if bid:
+                    await _eod_cancel_entry_order(sym, bid, executor)
+                # Partial fills: cancel only stops new shares; already-filled shares must be exited.
+                actual_qty = int(p.get("actual_quantity") or 0)
+                if actual_qty > 0:
+                    logger.warning(
+                        "eod_submitted_partial_fill sym=%s qty=%d — submitting emergency exit",
+                        sym,
+                        actual_qty,
+                    )
+                    await _eod_exit_one_position(
+                        position_id=position_id,
+                        sym=sym,
+                        state=state,
+                        broker_order_id=p.get("broker_order_id"),
+                        stop_order_id=p.get("stop_order_id"),
+                        db_actual_qty=actual_qty,
+                        executor=executor,
+                        session=sess,
+                    )
+
+            elif state in ("FILLED", "PARTIAL_FILLED", "PROTECTED", "RECOVERING", "EXITING"):
                 await _eod_exit_one_position(
                     position_id=position_id,
                     sym=sym,
                     state=state,
                     broker_order_id=p.get("broker_order_id"),
                     stop_order_id=p.get("stop_order_id"),
-                    db_actual_qty=actual_qty,
+                    db_actual_qty=int(p.get("actual_quantity") or 0),
                     executor=executor,
                     session=sess,
                 )
 
-        elif state in ("FILLED", "PARTIAL_FILLED", "PROTECTED", "RECOVERING", "EXITING"):
-            await _eod_exit_one_position(
-                position_id=position_id,
-                sym=sym,
-                state=state,
-                broker_order_id=p.get("broker_order_id"),
-                stop_order_id=p.get("stop_order_id"),
-                db_actual_qty=int(p.get("actual_quantity") or 0),
-                executor=executor,
-                session=sess,
+        except Exception as exc:
+            logger.error(
+                "eod_liquidation_position_error sym=%s state=%s err=%s — continuing with remaining positions",
+                sym, state, exc,
             )
 
     logger.info("eod_liquidation_complete session_id=%s", session_id[:16])
@@ -196,7 +203,7 @@ async def _session_eod_phase(
         t.cancel()
         try:
             await t
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, Exception):
             pass
     if stream_task is not None and not stream_task.done():
         stream_task.cancel()

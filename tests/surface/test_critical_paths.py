@@ -49,9 +49,12 @@ def test_bracket_pricing_normal_entry():
     )
     assert result_limit == entry, "Normal entry should use entry_limit unchanged"
     assert result_target is not None, "Should compute a 2R target"
-    # 2R target = entry + 2 * risk = 100 + 2*2 = 104
+    # 2R target = entry + 2 * (risk + COST_RESERVE) = 100 + 2*(2+0.01) = 104.02
     assert result_target > entry, "Target must be above entry"
-    assert result_target == pytest.approx(float(entry + 2 * (entry - stop)), rel=0.01)
+    from app.research.orb_portfolio import COST_RESERVE_PER_SHARE
+    from app.research.alt_orb import tick_round_down as _trd
+    expected = _trd(entry + 2 * (entry - stop + COST_RESERVE_PER_SHARE))
+    assert result_target == expected
 
 
 def test_bracket_pricing_retest_entry():
@@ -304,12 +307,13 @@ async def test_reconcile_eod_guard_db_state():
 # _check_entry_preconditions — pure function tests
 # ---------------------------------------------------------------------------
 
-def _make_candidate(is_bullish=True, entry_limit="100.00", or_high="99.00"):
+def _make_candidate(is_bullish=True, entry_limit="100.00", or_high="99.00", stop_reference="98.00"):
     from decimal import Decimal
     return {
         "symbol": "SPY",
         "is_bullish": is_bullish,
         "entry_limit": Decimal(entry_limit) if entry_limit else None,
+        "stop_reference": Decimal(stop_reference) if stop_reference else None,
         "or_high": Decimal(or_high),
         "atr14": Decimal("2.00"),
     }
@@ -343,6 +347,20 @@ def test_check_preconditions_rejects_missing_entry_limit():
     cand = _make_candidate(entry_limit=None)
     result = _check_entry_preconditions(cand, Decimal("100.00"), observed_at, session_close, finalized_at)
     assert result == "NO_ENTRY_LIMIT"
+
+
+def test_check_preconditions_rejects_missing_stop_reference():
+    from app.orb_entry import _check_entry_preconditions
+    from datetime import UTC, datetime, timedelta
+    from decimal import Decimal
+
+    finalized_at = datetime.now(UTC) - timedelta(seconds=10)
+    session_close = datetime.now(UTC) + timedelta(hours=4)
+    observed_at = datetime.now(UTC)
+
+    cand = _make_candidate(stop_reference=None)
+    result = _check_entry_preconditions(cand, Decimal("100.00"), observed_at, session_close, finalized_at)
+    assert result == "NO_STOP_REFERENCE"
 
 
 def test_check_preconditions_rejects_price_exceeds_limit():

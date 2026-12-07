@@ -322,7 +322,11 @@ async def _record_bracket_submission(
                          WHERE id=:pid AND state='SUBMITTED'"""),
                 {"soid": stop_broker_id, "stop": str(stop_ref), "pid": position_id},
             )
-            sess.active_positions[position_id].transition(ORBPositionState.PROTECTED)
+            # Do NOT transition in-memory state to PROTECTED here.
+            # Keep SUBMITTED so _cancel_if_unfilled fires its TTL cancel if the entry
+            # never fills. The DB state is set to PROTECTED above (line 318) so reconcile
+            # sees the bracket stop as active (has_active_stop=True). When the entry fills,
+            # the fill event routes through reconcile_position which transitions correctly.
             sess.active_positions[position_id].stop_order_id = stop_broker_id
             orb_positions_open.inc()
             logger.info(

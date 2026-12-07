@@ -153,8 +153,8 @@ def test_bracket_pricing_normal_entry():
         ask=Decimal("100.05"),
     )
     assert submitted == Decimal("100.00")
-    # risk = 100 - 95 = 5; target = 100 + 2*5 = 110
-    assert target == Decimal("110.00") or (target is not None and target > Decimal("109"))
+    # risk = 100 - 95 + COST_RESERVE(0.01) = 5.01; target = 100 + 2*5.01 = 110.02
+    assert target == Decimal("110.02") or (target is not None and target > Decimal("109"))
 
 
 def test_bracket_pricing_retest_shifts_limit():
@@ -187,16 +187,21 @@ def test_bracket_pricing_etf_floor_no_retest_shift():
 
 
 def test_bracket_pricing_zero_risk_no_target():
+    """When stop == entry, risk = COST_RESERVE_PER_SHARE only — a small cost-only target is computed."""
     from app.orb_entry import _calculate_bracket_pricing
+    from app.research.orb_portfolio import COST_RESERVE_PER_SHARE
+    from app.research.alt_orb import RULE_MANIFEST, tick_round_down
     submitted, target = _calculate_bracket_pricing(
         entry_limit=Decimal("100.00"),
-        stop_ref=Decimal("100.00"),   # stop at entry = zero risk
+        stop_ref=Decimal("100.00"),   # stop at entry = zero theoretical risk
         or_high=Decimal("99.75"),
         is_etf_floor=False,
         is_retest_entry=False,
         ask=Decimal("100.05"),
     )
-    assert target is None
+    # risk = 0 + COST_RESERVE_PER_SHARE = 0.01; target = 100.00 + 2.0 * 0.01 = 100.02
+    expected = tick_round_down(Decimal("100.00") + RULE_MANIFEST["profit_target_r"][0] * COST_RESERVE_PER_SHARE)
+    assert target == expected
 
 
 # ---------------------------------------------------------------------------

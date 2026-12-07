@@ -36,17 +36,19 @@ def test_normal_entry_submitted_limit_unchanged():
 
 
 def test_normal_entry_target_is_2r():
-    """Target == submitted_limit + 2 × risk_per_share."""
+    """Target == submitted_limit + 2 × risk_per_share (including cost reserve)."""
     submitted, target = _price("100.00", "95.00", "99.50", "99.80")
-    # risk = 100.00 - 95.00 = 5.00; target = 100.00 + 2.0 * 5.00 = 110.00
-    expected = tick_round_down(Decimal("100.00") + TARGET_R * Decimal("5.00"))
+    # risk = 100.00 - 95.00 + COST_RESERVE(0.01) = 5.01; target = 100.00 + 2.0 * 5.01 = 110.02
+    expected = tick_round_down(Decimal("100.00") + TARGET_R * Decimal("5.01"))
     assert target == expected
 
 
 def test_zero_risk_no_target():
-    """When stop == entry (zero risk), target must be None."""
+    """When stop == entry, risk equals only the cost reserve — a small target is computed."""
     submitted, target = _price("100.00", "100.00", "99.50", "99.80")
-    assert target is None
+    # risk = 0 + COST_RESERVE(0.01) = 0.01; target = 100.00 + 2.0 * 0.01 = 100.02
+    expected = tick_round_down(Decimal("100.00") + TARGET_R * Decimal("0.01"))
+    assert target == expected
 
 
 def test_inverted_stop_no_target():
@@ -84,8 +86,8 @@ def test_retest_entry_target_uses_entry_limit_risk():
     would inflate the target and mismatch the actual dollar risk locked in.
     """
     submitted, target = _price("100.00", "95.00", "99.50", "100.60", retest=True)
-    # submitted = 101.10; risk anchored to entry_limit: 100.00 - 95.00 = 5.00
-    risk = Decimal("100.00") - Decimal("95.00")
+    # submitted = 101.10; risk anchored to entry_limit: 100.00 - 95.00 + COST_RESERVE(0.01) = 5.01
+    risk = Decimal("100.00") - Decimal("95.00") + Decimal("0.01")
     expected = tick_round_down(submitted + TARGET_R * risk)
     assert target == expected
 
@@ -112,8 +114,8 @@ def test_etf_floor_no_retest_adjustment():
 def test_etf_floor_target_computed():
     """ETF floor still computes a bracket target."""
     submitted, target = _price("738.00", "733.00", "737.50", "738.50", etf=True)
-    # risk = 738 - 733 = 5; target = 738 + 2*5 = 748
-    expected = tick_round_down(Decimal("738.00") + TARGET_R * Decimal("5.00"))
+    # risk = 738 - 733 + COST_RESERVE(0.01) = 5.01; target = 738 + 2*5.01 = 748.02
+    expected = tick_round_down(Decimal("738.00") + TARGET_R * Decimal("5.01"))
     assert target == expected
 
 
@@ -125,5 +127,6 @@ def test_etf_floor_target_computed():
 def test_target_is_tick_rounded():
     """Target must pass through tick_round_down — not raw arithmetic."""
     submitted, target = _price("100.00", "95.00", "99.50", "99.80")
-    raw = Decimal("100.00") + TARGET_R * Decimal("5.00")
+    # risk includes COST_RESERVE_PER_SHARE = 0.01
+    raw = Decimal("100.00") + TARGET_R * Decimal("5.01")
     assert target == tick_round_down(raw)

@@ -18,6 +18,7 @@ from app.database import async_session_factory as _sessions
 from app.execution.base import Executor
 from app.execution.intents import ORBSessionState
 from app.research import alt_orb
+from app.research.orb_portfolio import COST_RESERVE_PER_SHARE
 
 logger = __import__("structlog").get_logger(__name__)
 
@@ -108,7 +109,8 @@ def _calculate_bracket_pricing(
         # On retests submitted_limit shifts up with ask, but position sizing was
         # calculated against entry_limit — using submitted_limit would inflate the
         # target and mismatch the actual dollar risk locked by the reservation.
-        risk_per_share = entry_limit - stop_ref
+        # Include COST_RESERVE_PER_SHARE to match portfolio sizing math (orb_portfolio.risk_per_share).
+        risk_per_share = entry_limit - stop_ref + COST_RESERVE_PER_SHARE
         if risk_per_share > 0:
             target_r = alt_orb.RULE_MANIFEST["profit_target_r"][0]
             target_price = alt_orb.tick_round_down(submitted_limit + target_r * risk_per_share)
@@ -145,6 +147,9 @@ def _check_entry_preconditions(
 
     if not candidate.get("entry_limit"):
         return "NO_ENTRY_LIMIT"
+
+    if not candidate.get("stop_reference"):
+        return "NO_STOP_REFERENCE"
 
     if trigger_price > candidate["entry_limit"]:
         return "PRICE_EXCEEDS_LIMIT"

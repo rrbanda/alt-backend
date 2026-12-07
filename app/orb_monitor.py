@@ -174,6 +174,12 @@ async def reconcile_position(
             sess.session_stats["gross_pnl"] = sess.session_stats.get("gross_pnl", 0) + int(
                 round(pnl_gross * 100)
             )
+            # Keep stopped/target_hit counters current so run_all_live_guards() circuit
+            # breaker evaluates the correct consecutive-loss state during the live session.
+            if pnl_gross < 0:
+                sess.session_stats["stopped"] = sess.session_stats.get("stopped", 0) + 1
+            elif pnl_gross > 0:
+                sess.session_stats["target_hit"] = sess.session_stats.get("target_hit", 0) + 1
             logger.info(
                 "session_pnl_update symbol=%s trade_pnl=%s cumulative=%s",
                 sym,
@@ -345,11 +351,29 @@ async def _periodic_reconciliation(
                     elif (datetime.now(UTC) - recovering_since).total_seconds() > 120:
                         logger.error(
                             "recovering_watchdog_alert pid=%s symbol=%s — RECOVERING for >2min,"
-                            " no stop placed, manual check required",
+                            " escalating to emergency close",
                             pid[:8],
                             pos.symbol,
                         )
                         orb_reconcile_errors.inc()
+                        # _place_or_restore_stop has already failed repeatedly — emergency
+                        # close is the last resort to get the position off the books.
+                        from app.orb_stops import _emergency_close
+                        db_qty_row = None
+                        try:
+                            async with _sessions() as _db:
+                                db_qty_row = await _db.scalar(
+                                    text("SELECT actual_quantity FROM orb_positions WHERE id=:pid"),
+                                    {"pid": pid},
+                                )
+                        except Exception as _exc:
+                            logger.warning("recovering_qty_lookup_failed pid=%s err=%s", pid[:8], _exc)
+                        db_qty = int(db_qty_row or 0)
+                        if db_qty > 0:
+                            asyncio.create_task(
+                                _emergency_close(pid, pos.symbol, db_qty, executor, session=sess),
+                                name=f"recovering-emergency-{pid[:8]}",
+                            )
 
                 # Stagger positions: spread DB round-trips across the 30s cycle
                 # to avoid N simultaneous sessions exhausting the connection pool.
@@ -454,6 +478,15 @@ async def _eod_cancel_stop_and_wait(
             if st_os.status in ("canceled", "expired", "rejected"):
                 return False
             logger.debug("eod_stop_waiting symbol=%s status=%s", sym, st_os.status)
+        # 30s elapsed — do one final check before proceeding with market exit.
+        # If the stop filled in the gap, avoid submitting a competing sell.
+        final_st = await executor.get_order_state_by_broker_id(stop_order_id)
+        if final_st and final_st.status == "filled":
+            asyncio.create_task(reconcile_position(position_id, executor, session=sess))
+            return True
+        logger.warning(
+            "eod_stop_cancel_timeout symbol=%s — 30s elapsed, proceeding with market exit", sym
+        )
     except Exception as exc:
         logger.warning("eod_stop_cancel_failed symbol=%s err=%s", sym, exc)
     return False
@@ -536,9 +569,6 @@ async def _eod_exit_one_position(
         stop_filled = await _eod_cancel_stop_and_wait(position_id, sym, stop_order_id, executor, sess)
         if stop_filled:
             return  # stop fill already closed the position
-
-    if not qty:
-        return
 
     # Step 3: verify broker holds shares
     try:

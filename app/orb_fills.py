@@ -115,6 +115,7 @@ async def _accumulate_fill_data(
                 and status in (
                     "new", "partially_filled", "accepted", "pending_new", "held",
                     "pending_replace",       # stop being amended (price/qty update in flight)
+                    "pending_cancel",        # cancel in-flight — stop is still live until confirmed
                     "accepted_for_bidding",  # rare Alpaca status for stop orders on auction
                 )
             ):

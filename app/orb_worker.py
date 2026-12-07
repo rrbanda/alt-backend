@@ -155,90 +155,91 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
         type(executor).__name__,
     )
 
-    async with executor if _created_executor else _nullctx(executor):
-        # F5: use exchange calendar — skip if market closed (holiday/weekend)
-        schedule = await executor.get_session_schedule(session_date)
-        if schedule is None:
-            logger.info("market_closed date=%s — skipping session", session_date)
-            return
-        session_close = schedule.close_utc
-
-        # Verify account identity
-        account = await executor.get_account()
-        expected = settings.ALTOGUARDA_PAPER_ACCOUNT_ID
-        if account.id != expected and account.account_number != expected:
-            logger.error(
-                "ACCOUNT_IDENTITY_MISMATCH expected=%s got=%s", expected[:8], str(account.id)[:8]
-            )
-            return
-
-        # Close any positions from prior sessions that failed to exit (crash, EOD 403, etc.).
-        # Runs before OR collection so the account is clean before today's session begins.
-        await _close_prior_session_residuals(executor, session_date)
-
-        # Fetch SPY prior close for relative-strength check + log SMA200 context.
-        # Does NOT block entries — RVOL and catalyst filters handle directionless days.
-        await _check_spy_regime(executor, session_date, session=sess)
-        sess.session_stats = {
-            "attempted": 0,
-            "filled": 0,
-            "stopped": 0,
-            "target_hit": 0,
-            "eod": 0,
-            "gross_pnl": 0,  # stored as int (cents * 100) to avoid Decimal in dict[str, int]
-        }
-
-        # F9: Restart recovery — check for existing frozen session in DB
-        version = f"{alt_orb.ID}.{alt_orb.VERSION}"
-        async with _sessions() as db:
-            existing_sid = await db.scalar(
-                text("""SELECT id FROM orb_sessions
-                        WHERE session=:d AND scope=:s AND strategy_version=:v
-                          AND frozen_at IS NOT NULL"""),
-                {"d": session_date, "s": settings.gate_scope, "v": version},
-            )
-
-        if existing_sid:
-            finalized_at, stream_task = await _session_restore_branch(
-                session_date, executor, session_close, existing_sid, session=sess
-            )
-        else:
-            _result = await _build_fresh_universe(session_date, executor, session=sess)
-            if _result is None:
+    try:
+        async with executor if _created_executor else _nullctx(executor):
+            # F5: use exchange calendar — skip if market closed (holiday/weekend)
+            schedule = await executor.get_session_schedule(session_date)
+            if schedule is None:
+                logger.info("market_closed date=%s — skipping session", session_date)
                 return
-            universe, symbols_with_baseline, baseline = _result
-            finalized_at, stream_task = await _session_or_collection_branch(
-                session_date,
+            session_close = schedule.close_utc
+
+            # Verify account identity
+            account = await executor.get_account()
+            expected = settings.ALTOGUARDA_PAPER_ACCOUNT_ID
+            if account.id != expected and account.account_number != expected:
+                logger.error(
+                    "ACCOUNT_IDENTITY_MISMATCH expected=%s got=%s", expected[:8], str(account.id)[:8]
+                )
+                return
+
+            # Close any positions from prior sessions that failed to exit (crash, EOD 403, etc.).
+            # Runs before OR collection so the account is clean before today's session begins.
+            await _close_prior_session_residuals(executor, session_date)
+
+            # Fetch SPY prior close for relative-strength check + log SMA200 context.
+            # Does NOT block entries — RVOL and catalyst filters handle directionless days.
+            await _check_spy_regime(executor, session_date, session=sess)
+            sess.session_stats = {
+                "attempted": 0,
+                "filled": 0,
+                "stopped": 0,
+                "target_hit": 0,
+                "eod": 0,
+                "gross_pnl": 0,  # stored as int (cents * 100) to avoid Decimal in dict[str, int]
+            }
+
+            # F9: Restart recovery — check for existing frozen session in DB
+            version = f"{alt_orb.ID}.{alt_orb.VERSION}"
+            async with _sessions() as db:
+                existing_sid = await db.scalar(
+                    text("""SELECT id FROM orb_sessions
+                            WHERE session=:d AND scope=:s AND strategy_version=:v
+                              AND frozen_at IS NOT NULL"""),
+                    {"d": session_date, "s": settings.gate_scope, "v": version},
+                )
+
+            if existing_sid:
+                finalized_at, stream_task = await _session_restore_branch(
+                    session_date, executor, session_close, existing_sid, session=sess
+                )
+            else:
+                _result = await _build_fresh_universe(session_date, executor, session=sess)
+                if _result is None:
+                    return
+                universe, symbols_with_baseline, baseline = _result
+                finalized_at, stream_task = await _session_or_collection_branch(
+                    session_date,
+                    executor,
+                    session_close,
+                    universe,
+                    symbols_with_baseline,
+                    baseline,
+                    session=sess,
+                )
+
+            trade_task = asyncio.create_task(
+                _listen_trade_updates(executor, session=sess), name="orb-trade-updates"
+            )
+            recon_task = asyncio.create_task(
+                _periodic_reconciliation(executor, session=sess), name="orb-periodic-recon"
+            )
+            poll_task = asyncio.create_task(
+                _poll_orders_fallback(executor, session=sess), name="orb-poll-fallback"
+            )
+
+            await _session_eod_phase(
                 executor,
+                session_date,
                 session_close,
-                universe,
-                symbols_with_baseline,
-                baseline,
+                trade_task,
+                recon_task,
+                poll_task,
+                stream_task,
                 session=sess,
             )
-
-        trade_task = asyncio.create_task(
-            _listen_trade_updates(executor, session=sess), name="orb-trade-updates"
-        )
-        recon_task = asyncio.create_task(
-            _periodic_reconciliation(executor, session=sess), name="orb-periodic-recon"
-        )
-        poll_task = asyncio.create_task(
-            _poll_orders_fallback(executor, session=sess), name="orb-poll-fallback"
-        )
-
-        await _session_eod_phase(
-            executor,
-            session_date,
-            session_close,
-            trade_task,
-            recon_task,
-            poll_task,
-            stream_task,
-            session=sess,
-        )
-
-    await _session_post_cleanup(session_date, session=sess)
+    finally:
+        await _session_post_cleanup(session_date, session=sess)
 
 
 # ---------------------------------------------------------------------------
