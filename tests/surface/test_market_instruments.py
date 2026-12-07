@@ -175,41 +175,42 @@ async def test_get_latest_bar_symbol_mismatch_fails():
 # GET /market/corporate-actions
 # ---------------------------------------------------------------------------
 
-_MOCK_CA_LIST = [
-    {
-        "id": "ca-001",
-        "ca_type": "Dividend",
-        "ca_sub_type": "CashDividend",
-        "symbol": "AAPL",
-        "new_symbol": None,
-        "cusip": "037833100",
-        "new_cusip": None,
-        "initiating_symbol": None,
-        "initiating_original_cusip": None,
-        "ex_date": "2026-11-08",
-        "record_date": "2026-11-09",
-        "payable_date": "2026-11-14",
-        "cash": "0.25",
-        "old_rate": None,
-        "new_rate": None,
-    }
-]
+_MOCK_CA_PAGE = {
+    "corporate_actions": {
+        "cash_dividends": [
+            {
+                "id": "ca-001",
+                "symbol": "AAPL",
+                "cusip": "037833100",
+                "rate": "0.25",
+                "ex_date": "2026-11-08",
+                "record_date": "2026-11-09",
+                "payable_date": "2026-11-14",
+            }
+        ]
+    },
+    "next_page_token": None,
+}
 
 
 @pytest.mark.asyncio
 async def test_list_corporate_actions_returns_structured_data():
     from app.services.alpaca_market import corporate_actions
 
+    reader = AsyncMock(return_value=_MOCK_CA_PAGE)
     with (
         patch("app.services.alpaca_market.configured"),
-        patch("app.services.alpaca_market.read", new=AsyncMock(return_value=_MOCK_CA_LIST)),
+        patch("app.services.alpaca_market.read", new=reader),
     ):
         result = await corporate_actions()
 
+    assert reader.await_args.args[0] == "/corporate-actions"
+    assert reader.await_args.kwargs["version"] == "v1"
     assert result["count"] == 1
     ca = result["items"][0]
     assert ca["caId"] == "ca-001"
     assert ca["caType"] == "Dividend"
+    assert ca["caSubType"] == "Cash dividend"
     assert ca["symbol"] == "AAPL"
     assert ca["cashRateUsd"] == "0.25"
     assert ca["exDate"] == "2026-11-08"
@@ -221,7 +222,7 @@ async def test_list_corporate_actions_empty():
 
     with (
         patch("app.services.alpaca_market.configured"),
-        patch("app.services.alpaca_market.read", new=AsyncMock(return_value=[])),
+        patch("app.services.alpaca_market.read", new=AsyncMock(return_value={"corporate_actions": {}})),
     ):
         result = await corporate_actions()
 

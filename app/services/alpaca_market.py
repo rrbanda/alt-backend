@@ -231,7 +231,21 @@ async def market_movers(top_type: str = "gainers") -> dict:
 
 
 _VALID_ASSET_CLASSES = {"us_equity", "crypto", "us_option"}
-_VALID_CA_TYPES = {"Dividend", "MergerAcquisition", "StockSplit", "SpinOff", "CashDividend", "StockDividend"}
+_CA_GROUPS = {
+    "cash_dividends": ("Dividend", "Cash dividend"),
+    "stock_dividends": ("Dividend", "Stock dividend"),
+    "forward_splits": ("StockSplit", "Forward split"),
+    "reverse_splits": ("StockSplit", "Reverse split"),
+    "unit_splits": ("StockSplit", "Unit split"),
+    "cash_mergers": ("MergerAcquisition", "Cash merger"),
+    "stock_mergers": ("MergerAcquisition", "Stock merger"),
+    "stock_and_cash_mergers": ("MergerAcquisition", "Stock and cash merger"),
+    "spin_offs": ("SpinOff", "Spin-off"),
+    "redemptions": ("Redemption", "Redemption"),
+    "name_changes": ("NameChange", "Name change"),
+    "worthless_removals": ("WorthlessRemoval", "Worthless removal"),
+    "rights_distributions": ("RightsDistribution", "Rights distribution"),
+}
 
 
 async def asset_details(identifier: str) -> dict:
@@ -317,58 +331,89 @@ async def latest_bar(identifier: str) -> dict:
     )
 
 
+def _action_item(kind: str, row: dict) -> dict:
+    ca_type, ca_sub_type = _CA_GROUPS.get(kind, (kind, None))
+    cash = row.get("rate") if kind in {"cash_dividends", "stock_dividends"} else row.get("cash")
+    return dict(
+        caId=row.get("id"),
+        caType=ca_type,
+        caSubType=ca_sub_type,
+        symbol=row.get("symbol"),
+        newSymbol=row.get("new_symbol"),
+        cusip=row.get("cusip"),
+        newCusip=row.get("new_cusip"),
+        initiatingSymbol=row.get("initiating_symbol"),
+        initiatingOriginalCusip=row.get("initiating_original_cusip"),
+        exDate=row.get("ex_date") or row.get("effective_date") or row.get("process_date"),
+        recordDate=row.get("record_date"),
+        payableDate=row.get("payable_date"),
+        cashRateUsd=amount(cash) if cash is not None else None,
+        oldRate=amount(row["old_rate"]) if row.get("old_rate") is not None else None,
+        newRate=amount(row["new_rate"]) if row.get("new_rate") is not None else None,
+    )
+
+
 async def corporate_actions(
     symbol: str | None = None,
     ca_types: list[str] | None = None,
     since: date | None = None,
     until: date | None = None,
 ) -> dict:
-    """Corporate action announcements from Alpaca."""
-    resolved_types = ca_types or list(_VALID_CA_TYPES)
-    invalid = set(resolved_types) - _VALID_CA_TYPES
-    if invalid:
+    """Corporate actions from the Alpaca data feed."""
+    selected = set(ca_types) if ca_types else None
+    if selected is not None and not selected <= set(_CA_GROUPS):
         fail("INVALID_CA_TYPE", 400)
     configured()
     today = datetime.now(ET).date()
+    window_start = since or today - timedelta(days=90)
+    window_end = until or today
     params: dict = {
-        "ca_types": ",".join(resolved_types),
-        "since": (since or today - timedelta(days=90)).isoformat(),
-        "until": (until or today).isoformat(),
+        "start": window_start.isoformat(),
+        "end": window_end.isoformat(),
+        "limit": 1000,
     }
     if symbol:
         _, sym = await instrument(symbol)
-        params["symbol"] = sym
-    data = await read(
-        "/corporate-actions/announcements",
-        params,
-        market=True,
-        version="v1",
-        shape=list,
-    )
-    if not isinstance(data, list):
-        fail()
+        params["symbols"] = sym
     items = []
-    for ca in data:
-        if not isinstance(ca, dict):
-            continue
-        items.append(dict(
-            caId=ca.get("id"),
-            caType=ca.get("ca_type"),
-            caSubType=ca.get("ca_sub_type"),
-            symbol=ca.get("symbol"),
-            newSymbol=ca.get("new_symbol"),
-            cusip=ca.get("cusip"),
-            newCusip=ca.get("new_cusip"),
-            initiatingSymbol=ca.get("initiating_symbol"),
-            initiatingOriginalCusip=ca.get("initiating_original_cusip"),
-            exDate=ca.get("ex_date"),
-            recordDate=ca.get("record_date"),
-            payableDate=ca.get("payable_date"),
-            cashRateUsd=amount(ca["cash"]) if ca.get("cash") is not None else None,
-            oldRate=amount(ca["old_rate"]) if ca.get("old_rate") is not None else None,
-            newRate=amount(ca["new_rate"]) if ca.get("new_rate") is not None else None,
-        ))
-    return dict(items=items, count=len(items), since=params["since"], until=params["until"])
+    seen_ids: set[str] = set()
+    seen_pages: set[str] = set()
+    for _ in range(20):
+        data = await read("/corporate-actions", params, market=True, version="v1")
+        groups = data.get("corporate_actions") if isinstance(data, dict) else None
+        if not isinstance(groups, dict):
+            fail()
+        for kind, rows in groups.items():
+            if selected is not None and kind not in selected:
+                continue
+            if not isinstance(rows, list):
+                fail()
+            for row in rows:
+                if not isinstance(row, dict):
+                    fail()
+                item = _action_item(kind, row)
+                identity = str(item["caId"]) if item["caId"] else None
+                if identity:
+                    if identity in seen_ids:
+                        continue
+                    seen_ids.add(identity)
+                items.append(item)
+        token = data.get("next_page_token")
+        if not token:
+            break
+        token = str(token)
+        if token in seen_pages:
+            fail()
+        seen_pages.add(token)
+        params = {**params, "page_token": token}
+    else:
+        fail()
+    return dict(
+        items=items,
+        count=len(items),
+        since=window_start.isoformat(),
+        until=window_end.isoformat(),
+    )
 
 
 async def news(identifier, cursor):

@@ -24,6 +24,7 @@ info:
     1. GET /api/v1/live/worker-status          → session phase + countdown (30s)
     2. GET /api/v1/live/account                → equity + day P&L (10s)
     3. GET /api/v1/live/positions              → open positions + live P&L (5s)
+    3b. GET /api/v1/live/market/snapshots     → last trade and previous close for those symbols (5m)
 
     Historical (load once, refresh on session change):
     4. GET /intelligence/session/today         → market regime + catalyst + ranking
@@ -32,7 +33,7 @@ info:
     7. GET /reader/signals                     → breakout signals detected + decisions
     8. GET /reader/executions                  → position lifecycle with timestamps
     9. GET /reader/performance                 → realized P&L per trade
-   10. GET /reader/decisions                   → AI gate decision per candidate
+    10. GET /reader/decisions                   → AI gate decision per candidate
     ```
 
     ## Authentication
@@ -198,6 +199,55 @@ paths:
                   next_event_in_seconds: { type: integer }
                   next_event_at:         { type: string, format: date-time }
                   as_of:                 { type: string, format: date-time }
+
+  /api/v1/live/market/snapshots:
+    get:
+      operationId: getMarketSnapshots
+      summary: Last trade and previous close for held symbols
+      description: |
+        Batch quote for up to 50 symbols already on the book. Uses the reader
+        key. Returns the latest trade, previous daily close, and the change
+        between them. Works while the market is closed. Poll every 5 minutes,
+        and only for symbols returned by `/api/v1/live/positions`.
+      tags: [Live]
+      servers:
+        - url: http://localhost:18849
+      security:
+        - ReaderKey: []
+      parameters:
+        - name: symbols
+          in: query
+          required: true
+          description: Comma-separated symbols, maximum 50.
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Quotes for the requested symbols
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        symbol:       { type: string }
+                        lastPrice:    { type: number, nullable: true }
+                        lastTradeAt:  { type: string, nullable: true }
+                        prevClose:    { type: number, nullable: true }
+                        changeUsd:    { type: number, nullable: true }
+                        changePct:    { type: number, nullable: true }
+                        dailyOpen:    { type: number, nullable: true }
+                        dailyHigh:    { type: number, nullable: true }
+                        dailyLow:     { type: number, nullable: true }
+                        dailyClose:   { type: number, nullable: true }
+                        dailyVolume:  { type: integer, nullable: true }
+                  count: { type: integer }
+                  feed:  { type: string }
+                  as_of: { type: string, format: date-time }
 
 # ---------------------------------------------------------------------------
 # Intelligence service endpoints (alt-agi, port 8090)
