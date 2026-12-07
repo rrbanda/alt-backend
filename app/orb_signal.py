@@ -104,7 +104,11 @@ def _calculate_bracket_pricing(
 
     target_price: Decimal | None = None
     if stop_ref and stop_ref > 0:
-        risk_per_share = submitted_limit - stop_ref
+        # Always anchor risk to original entry_limit (= 0.10×ATR above OR high).
+        # On retests submitted_limit shifts up with ask, but position sizing was
+        # calculated against entry_limit — using submitted_limit would inflate the
+        # target and mismatch the actual dollar risk locked by the reservation.
+        risk_per_share = entry_limit - stop_ref
         if risk_per_share > 0:
             target_r = alt_orb.RULE_MANIFEST["profit_target_r"][0]
             target_price = alt_orb.tick_round_down(submitted_limit + target_r * risk_per_share)

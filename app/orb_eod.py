@@ -91,6 +91,24 @@ async def eod_liquidation(
             bid = p.get("broker_order_id")
             if bid:
                 await _eod_cancel_entry_order(sym, bid, executor)
+            # Partial fills: cancel only stops new shares; already-filled shares must be exited.
+            actual_qty = int(p.get("actual_quantity") or 0)
+            if actual_qty > 0:
+                logger.warning(
+                    "eod_submitted_partial_fill sym=%s qty=%d — submitting emergency exit",
+                    sym,
+                    actual_qty,
+                )
+                await _eod_exit_one_position(
+                    position_id=position_id,
+                    sym=sym,
+                    state=state,
+                    broker_order_id=p.get("broker_order_id"),
+                    stop_order_id=p.get("stop_order_id"),
+                    db_actual_qty=actual_qty,
+                    executor=executor,
+                    session=sess,
+                )
 
         elif state in ("FILLED", "PARTIAL_FILLED", "PROTECTED", "RECOVERING", "EXITING"):
             await _eod_exit_one_position(

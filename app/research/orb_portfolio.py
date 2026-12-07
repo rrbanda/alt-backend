@@ -107,7 +107,7 @@ def q_cash(cash_free: Decimal, worst_entry_price: Decimal) -> int:
 
 
 def q_symbol(equity: Decimal, symbol_used_usd: Decimal, worst_entry_price: Decimal) -> int:
-    """Max shares from per-symbol notional cap (20% of equity)."""
+    """Max shares from per-symbol notional cap (10% of equity)."""
     with localcontext() as ctx:
         ctx.prec = 60
         p = Decimal(worst_entry_price)
@@ -208,11 +208,7 @@ def allocate(
 
         result = max(0, min(constraints.values()))
 
-        if result == 0:
-            # Find first binding constraint at zero (lowest non-negative value)
-            binding = min(constraints, key=lambda k: constraints[k])
-        else:
-            binding = min(constraints, key=lambda k: constraints[k])
+        binding = min(constraints, key=lambda k: constraints[k])
 
         return AllocationResult(
             quantity=result,
@@ -259,9 +255,9 @@ if __name__ == "__main__":
     )
     # rshare = 50.00 - 49.50 + 0.01 = 0.51
     # q_trade = floor(0.0025 * 25000 / 0.51) = floor(122.5) = 122
-    # q_symbol = floor(0.20 * 25000 / 50.00) = floor(100) = 100  ← binding
+    # q_symbol = floor(0.10 * 25000 / 50.00) = floor(50) = 50  ← binding
     # q_liquidity = floor(0.01 * 1_000_000) = 10000
-    check("normal/q_symbol binding quantity", r.quantity, 100)
+    check("normal/q_symbol binding quantity", r.quantity, 50)
     check("normal/binding constraint", r.binding_constraint, "q_symbol")
 
     # 2. Portfolio risk exhausted — open_risk already at 2% of equity

@@ -76,11 +76,16 @@ def test_retest_entry_shifts_limit_to_ask():
     assert submitted == Decimal("101.10")
 
 
-def test_retest_entry_target_uses_shifted_limit():
-    """Retest target is based on shifted submitted_limit, not original entry_limit."""
+def test_retest_entry_target_uses_entry_limit_risk():
+    """Retest target anchors risk to entry_limit, not the shifted submitted_limit.
+
+    submitted_limit shifts up with ask on retests, but position sizing was
+    calculated against entry_limit (0.10×ATR risk). Using submitted_limit
+    would inflate the target and mismatch the actual dollar risk locked in.
+    """
     submitted, target = _price("100.00", "95.00", "99.50", "100.60", retest=True)
-    # submitted = 101.10; risk = 101.10 - 95.00 = 6.10
-    risk = submitted - Decimal("95.00")
+    # submitted = 101.10; risk anchored to entry_limit: 100.00 - 95.00 = 5.00
+    risk = Decimal("100.00") - Decimal("95.00")
     expected = tick_round_down(submitted + TARGET_R * risk)
     assert target == expected
 
