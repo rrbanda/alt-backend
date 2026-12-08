@@ -199,17 +199,28 @@ def _trade(price="101.5", age=2.0, nanos=True) -> dict:
 
 
 @pytest.mark.asyncio
+async def test_latest_trade_price_fresh():
+    # _trade() must be called at test execution time, not at parametrize collection time,
+    # because _latest_trade_price rejects trades older than 60 s and CI can take minutes
+    # between collection and execution.
+    from app.orb_signal import _latest_trade_price
+
+    ex = AsyncMock()
+    ex.get_latest_trade = AsyncMock(return_value=_trade())
+    assert await _latest_trade_price("X", "iex", ex) == Decimal("101.5")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("trade", "expected"),
     [
-        (_trade(), Decimal("101.5")),
-        (_trade(age=120), None),
-        (_trade(price="0"), None),
-        ({"p": "101.5"}, None),
-        ({}, None),
+        (_trade(age=120), None),     # always stale (120 s > 60 s threshold, can only grow)
+        (_trade(price="0"), None),   # zero price — rejected before age check
+        ({"p": "101.5"}, None),      # missing "t" key — no timestamp
+        ({}, None),                  # empty dict
     ],
 )
-async def test_latest_trade_price(trade, expected):
+async def test_latest_trade_price_rejects(trade, expected):
     from app.orb_signal import _latest_trade_price
 
     ex = AsyncMock()
