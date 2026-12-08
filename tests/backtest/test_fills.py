@@ -1,0 +1,254 @@
+"""Tests for backtest/fills.py.
+
+All expected values are hand-computed, not derived from the code under test.
+"""
+from __future__ import annotations
+
+from decimal import Decimal
+
+from backtest.fills import try_exit, try_stop_entry
+
+
+def _bar(ts: str, o: str, h: str, lo: str, c: str, sym: str = "X") -> dict:
+    return {
+        "ts": ts,
+        "open": Decimal(o),
+        "high": Decimal(h),
+        "low": Decimal(lo),
+        "close": Decimal(c),
+        "volume": 100,
+        "symbol": sym,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Stop entry tests
+# ---------------------------------------------------------------------------
+
+
+def test_long_stop_entry_trigger():
+    """Long stop triggers on first bar with high >= or_high + tick."""
+    # or_high = 100.00, tick = 0.01, trigger at high >= 100.01
+    bars = [
+        # high = 100.00 (not >= 100.01)
+        _bar("2024-01-02T14:35:00+00:00", "99.50", "100.00", "99.40", "99.80"),
+        # high = 100.05 → triggers
+        _bar("2024-01-02T14:36:00+00:00", "99.80", "100.05", "99.60", "100.00"),
+    ]
+    ef = try_stop_entry(bars, "long", Decimal("100.00"), Decimal("99.00"), slippage_ticks=0)
+    assert ef.filled is True
+    assert ef.bar_ts == "2024-01-02T14:36:00+00:00"
+    # fill = max(100.00, 99.80) + 0 slippage = 100.00
+    assert ef.price == Decimal("100.00")
+
+
+def test_long_stop_entry_gap_through():
+    """Gap-through: bar.open > or_high → fill at bar.open, not or_high."""
+    bars = [
+        # open > or_high=100
+        _bar("2024-01-02T14:35:00+00:00", "101.50", "102.00", "101.00", "101.80"),
+    ]
+    ef = try_stop_entry(bars, "long", Decimal("100.00"), Decimal("99.00"), slippage_ticks=0)
+    assert ef.filled is True
+    # fill = max(100.00, 101.50) = 101.50
+    assert ef.price == Decimal("101.50")
+
+
+def test_long_stop_entry_with_slippage():
+    """Slippage adds ticks to fill price."""
+    bars = [
+        _bar("2024-01-02T14:35:00+00:00", "100.00", "100.05", "99.90", "100.02"),
+    ]
+    ef = try_stop_entry(bars, "long", Decimal("100.00"), Decimal("99.00"), slippage_ticks=2)
+    assert ef.filled is True
+    # fill = max(100.00, 100.00) + 2 * 0.01 = 100.02
+    assert ef.price == Decimal("100.02")
+
+
+def test_short_stop_entry_trigger():
+    """Short stop triggers on first bar with low <= or_low - tick."""
+    # or_low = 50.00, tick = 0.01, trigger at low <= 49.99
+    bars = [
+        # low = 50.00 (not <= 49.99)
+        _bar("2024-01-02T14:35:00+00:00", "50.20", "50.30", "50.00", "50.10"),
+        # low = 49.95 → triggers
+        _bar("2024-01-02T14:36:00+00:00", "50.00", "50.10", "49.95", "50.05"),
+    ]
+    ef = try_stop_entry(bars, "short", Decimal("51.00"), Decimal("50.00"), slippage_ticks=0)
+    assert ef.filled is True
+    assert ef.bar_ts == "2024-01-02T14:36:00+00:00"
+    # fill = min(50.00, 50.00) = 50.00
+    assert ef.price == Decimal("50.00")
+
+
+def test_no_trigger_returns_no_fill():
+    bars = [
+        # never reaches 100.01
+        _bar("2024-01-02T14:35:00+00:00", "99.00", "99.80", "98.80", "99.50"),
+    ]
+    ef = try_stop_entry(bars, "long", Decimal("100.00"), Decimal("99.00"), slippage_ticks=0)
+    assert ef.filled is False
+    assert ef.rejection_reason == "NO_TRIGGER"
+
+
+def test_entry_cutoff_stops_entries():
+    """No entry after cutoff timestamp."""
+    bars = [
+        _bar("2024-01-02T20:00:00+00:00", "100.00", "100.05", "99.90", "100.02"),
+    ]
+    ef = try_stop_entry(
+        bars, "long", Decimal("100.00"), Decimal("99.00"), slippage_ticks=0,
+        entry_cutoff_ts="2024-01-02T19:00:00+00:00",
+    )
+    assert ef.filled is False
+    assert ef.rejection_reason == "ENTRY_CUTOFF"
+
+
+# ---------------------------------------------------------------------------
+# Exit tests
+# ---------------------------------------------------------------------------
+
+_ENTRY_TS = "2024-01-02T15:00:00+00:00"
+_ENTRY_BAR = _bar(_ENTRY_TS, "100.00", "100.50", "99.80", "100.20")
+_EOD_TS = "2024-01-02T20:55:00+00:00"
+
+
+def _make_exit_bars(*bars_tuples: tuple) -> list[dict]:
+    return [_bar(ts, o, h, lo, c) for ts, o, h, lo, c in bars_tuples]
+
+
+def test_stop_hit():
+    """Stop hit on first bar with low <= stop."""
+    # entry=100.00, stop=98.00
+    bars = _make_exit_bars(
+        ("2024-01-02T15:01:00+00:00", "99.50", "100.00", "97.80", "99.00"),  # low=97.80 <= 98.00
+    )
+    xf = try_exit(
+        bars=bars, side="long", entry_bar_ts=_ENTRY_TS, entry_bar=_ENTRY_BAR,
+        entry_price=Decimal("100.00"), stop=Decimal("98.00"), target=None,
+        breakeven_at_r=None, eod_ts=_EOD_TS, eod_exit_at_close=False, slippage_ticks_exit=0,
+    )
+    assert xf.exit_reason == "STOP"
+    # fill = min(98.00, 99.50) - 0 = 98.00
+    assert xf.exit_price == Decimal("98.00")
+
+
+def test_stop_gap_through():
+    """Stop gaps through: bar.open < stop → fill at bar.open."""
+    bars = _make_exit_bars(
+        ("2024-01-02T15:01:00+00:00", "96.00", "97.00", "95.00", "96.50"),  # opens below stop=98
+    )
+    xf = try_exit(
+        bars=bars, side="long", entry_bar_ts=_ENTRY_TS, entry_bar=_ENTRY_BAR,
+        entry_price=Decimal("100.00"), stop=Decimal("98.00"), target=None,
+        breakeven_at_r=None, eod_ts=_EOD_TS, eod_exit_at_close=False, slippage_ticks_exit=0,
+    )
+    assert xf.exit_reason == "STOP"
+    # fill = min(98.00, 96.00) = 96.00
+    assert xf.exit_price == Decimal("96.00")
+
+
+def test_target_hit():
+    """Target hit: bar.high >= target."""
+    bars = _make_exit_bars(
+        ("2024-01-02T15:01:00+00:00", "101.00", "104.00", "100.80", "103.00"),
+    )
+    xf = try_exit(
+        bars=bars, side="long", entry_bar_ts=_ENTRY_TS, entry_bar=_ENTRY_BAR,
+        entry_price=Decimal("100.00"), stop=Decimal("98.00"), target=Decimal("104.00"),
+        breakeven_at_r=None, eod_ts=_EOD_TS, eod_exit_at_close=False, slippage_ticks_exit=0,
+    )
+    assert xf.exit_reason == "TARGET"
+    # fill = max(104.00, 101.00) = 104.00 (limit)
+    assert xf.exit_price == Decimal("104.00")
+
+
+def test_same_bar_stop_wins_over_target():
+    """When stop and target both hit in the same bar, stop wins (conservative)."""
+    bars = _make_exit_bars(
+        # low=97.00 <= stop=98 AND high=105 >= target=104 → stop wins
+        ("2024-01-02T15:01:00+00:00", "100.00", "105.00", "97.00", "101.00"),
+    )
+    xf = try_exit(
+        bars=bars, side="long", entry_bar_ts=_ENTRY_TS, entry_bar=_ENTRY_BAR,
+        entry_price=Decimal("100.00"), stop=Decimal("98.00"), target=Decimal("104.00"),
+        breakeven_at_r=None, eod_ts=_EOD_TS, eod_exit_at_close=False, slippage_ticks_exit=0,
+    )
+    assert xf.exit_reason == "STOP"
+    assert xf.same_bar_ambiguity is True
+
+
+def test_same_bar_stop_rule_on_entry_bar():
+    """If the entry bar's low <= stop, stop is taken immediately (same-bar rule)."""
+    # Entry bar low = 97.50, stop = 98.00 → stop hit in entry bar
+    entry_bar_low = _bar(_ENTRY_TS, "100.00", "100.50", "97.50", "100.20")
+    xf = try_exit(
+        bars=[], side="long", entry_bar_ts=_ENTRY_TS, entry_bar=entry_bar_low,
+        entry_price=Decimal("100.00"), stop=Decimal("98.00"), target=None,
+        breakeven_at_r=None, eod_ts=_EOD_TS, eod_exit_at_close=False, slippage_ticks_exit=0,
+    )
+    assert xf.exit_reason == "STOP"
+    # fill = min(98.00, 100.00) = 98.00
+    assert xf.exit_price == Decimal("98.00")
+
+
+def test_eod_exit_at_close_uses_last_bar_close():
+    """eod_exit_at_close=True: exit at close of last bar."""
+    bars = _make_exit_bars(
+        ("2024-01-02T15:01:00+00:00", "100.50", "101.00", "100.00", "100.80"),
+        # last bar close = 101.00
+        ("2024-01-02T15:02:00+00:00", "100.80", "101.20", "100.60", "101.00"),
+    )
+    xf = try_exit(
+        bars=bars, side="long", entry_bar_ts=_ENTRY_TS, entry_bar=_ENTRY_BAR,
+        entry_price=Decimal("100.00"), stop=Decimal("98.00"), target=None,
+        breakeven_at_r=None, eod_ts=_EOD_TS, eod_exit_at_close=True, slippage_ticks_exit=0,
+    )
+    assert xf.exit_reason == "EOD"
+    assert xf.exit_price == Decimal("101.00")
+
+
+def test_eod_exit_at_bar_open():
+    """eod_exit_at_close=False: exit at open of bar >= eod_ts."""
+    bars = _make_exit_bars(
+        ("2024-01-02T15:01:00+00:00", "100.50", "101.00", "100.00", "100.80"),
+        ("2024-01-02T20:55:00+00:00", "100.90", "101.00", "100.70", "101.00"),  # = eod_ts
+    )
+    xf = try_exit(
+        bars=bars, side="long", entry_bar_ts=_ENTRY_TS, entry_bar=_ENTRY_BAR,
+        entry_price=Decimal("100.00"), stop=Decimal("98.00"), target=None,
+        breakeven_at_r=None, eod_ts="2024-01-02T20:55:00+00:00", eod_exit_at_close=False,
+        slippage_ticks_exit=0,
+    )
+    assert xf.exit_reason == "EOD"
+    # fill = open of eod bar = 100.90 (no slippage)
+    assert xf.exit_price == Decimal("100.90")
+
+
+def test_exit_slippage_applied():
+    """Exit slippage reduces fill price for long exits."""
+    bars = _make_exit_bars(
+        ("2024-01-02T15:01:00+00:00", "99.00", "99.50", "97.50", "99.00"),  # stop hit
+    )
+    xf = try_exit(
+        bars=bars, side="long", entry_bar_ts=_ENTRY_TS, entry_bar=_ENTRY_BAR,
+        entry_price=Decimal("100.00"), stop=Decimal("98.00"), target=None,
+        breakeven_at_r=None, eod_ts=_EOD_TS, eod_exit_at_close=False, slippage_ticks_exit=1,
+    )
+    # fill = min(98.00, 99.00) - 1 tick = 98.00 - 0.01 = 97.99
+    assert xf.exit_price == Decimal("97.99")
+
+
+def test_short_stop_exit():
+    """Short stop: bar.high >= stop → fill at max(stop, bar.open) + slippage."""
+    bars = _make_exit_bars(
+        ("2024-01-02T15:01:00+00:00", "50.20", "52.00", "50.00", "51.50"),  # high >= stop=51.00
+    )
+    xf = try_exit(
+        bars=bars, side="short", entry_bar_ts=_ENTRY_TS,
+        entry_bar=_bar(_ENTRY_TS, "51.00", "51.50", "50.80", "51.20"),
+        entry_price=Decimal("51.00"), stop=Decimal("51.00"), target=None,
+        breakeven_at_r=None, eod_ts=_EOD_TS, eod_exit_at_close=False, slippage_ticks_exit=0,
+    )
+    # Same-bar: entry_bar high=51.50 >= stop=51.00 → hits in entry bar
+    assert xf.exit_reason == "STOP"

@@ -1,0 +1,224 @@
+"""Per-day candidate universe from cached Parquet files.
+
+Reads prefilter/{year}.parquet and opening5/{year}.parquet.
+No network calls. No look-ahead: only uses data with date < d for prefilter,
+and opening5 bars for d itself (which are known at OR finalization time 09:35 ET).
+
+RVOL baseline: 14 previous sessions' opening5 volumes for the same symbol.
+If any baseline session is missing for a symbol, rvol is None → excluded.
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+from datetime import date
+from decimal import Decimal
+from typing import Literal
+
+logger = logging.getLogger(__name__)
+
+RVOL_LOOKBACK = 14
+
+
+@dataclass
+class Candidate:
+    symbol: str
+    side: Literal["long", "short"]
+    rvol: Decimal
+    rvol_rank: int
+    atr14: Decimal
+    or_open: Decimal
+    or_high: Decimal
+    or_low: Decimal
+    or_close: Decimal
+    or_volume: int
+    prior_close: Decimal
+
+
+def build_candidates(
+    d: date,
+    params: StrategyParams,  # type: ignore[name-defined]  # noqa: F821
+) -> list[Candidate]:
+    """Return ranked candidates for trading day d using cached data.
+
+    Steps:
+    1. Load prefilter data for d (uses only bars with date < d — no look-ahead).
+    2. Load opening5 bar for d and the 14 prior sessions.
+    3. Compute RVOL for each symbol.
+    4. Apply filters: or_open > min_open_price, rvol >= rvol_min.
+    5. Determine direction: or_close > or_open -> long; < -> short; == -> doji, skip.
+    6. Drop per allow_long / allow_short.
+    7. Sort by rvol desc, then symbol asc (deterministic tie-break), take top_n.
+    """
+    from backtest.cache import DATA_ROOT, read_parquet  # noqa: PLC0415
+    from backtest.calendar import trading_days  # noqa: PLC0415
+
+    d_iso = d.isoformat()
+    prefilter_path = DATA_ROOT / "prefilter" / f"{d.year}.parquet"
+    if not prefilter_path.exists():
+        logger.debug("build_candidates %s: no prefilter file", d_iso)
+        return []
+
+    try:
+        pf_df = read_parquet(prefilter_path)
+    except Exception as exc:
+        logger.warning("build_candidates %s: failed to read prefilter: %s", d_iso, exc)
+        return []
+
+    day_pf = pf_df[pf_df["date"] == d_iso]
+    if day_pf.empty:
+        return []
+
+    # Build prefilter lookup: symbol -> {atr14, adv14, prior_close}
+    pf_lookup: dict[str, dict] = {}  # type: ignore[type-arg]
+    for _, row in day_pf.iterrows():
+        sym = str(row["symbol"])
+        pf_lookup[sym] = {
+            "atr14": Decimal(str(row["atr14"])),
+            "adv14": Decimal(str(row["adv14"])),
+            "prior_close": Decimal(str(row["prior_close"])),
+        }
+
+    # Load opening5 for today and prior sessions (need 14 prior + today)
+    # Collect opening5 from prior 2 years to cover year boundaries
+    all_op5: dict[tuple[str, str], dict] = {}  # type: ignore[type-arg]
+    for yr in range(d.year - 1, d.year + 1):
+        p = DATA_ROOT / "opening5" / f"{yr}.parquet"
+        if p.exists():
+            try:
+                df = read_parquet(p)
+                for _, row in df.iterrows():
+                    key = (str(row["date"]), str(row["symbol"]))
+                    all_op5[key] = {
+                        "volume": int(row.get("volume", 0) or 0),
+                        "open": str(row.get("open", "")),
+                        "high": str(row.get("high", "")),
+                        "low": str(row.get("low", "")),
+                        "close": str(row.get("close", "")),
+                    }
+            except Exception as exc:
+                logger.warning("build_candidates: failed reading opening5 %d: %s", yr, exc)
+
+    # Get baseline dates: 14 trading days before d
+    # Use a window of 30 calendar days to get 14+ trading days
+    window_start = date.fromordinal(d.toordinal() - 30)
+    baseline_tdays = trading_days(window_start, date.fromordinal(d.toordinal() - 1))
+    baseline_dates = [dd.isoformat() for dd in baseline_tdays[-RVOL_LOOKBACK:]]
+
+    # Need exactly RVOL_LOOKBACK sessions for a valid rvol
+    has_full_baseline = len(baseline_dates) == RVOL_LOOKBACK
+
+    # Today's opening5 data
+    today_or: dict[str, dict] = {}  # type: ignore[type-arg]
+    for sym in pf_lookup:
+        key = (d_iso, sym)
+        if key in all_op5:
+            today_or[sym] = all_op5[key]
+
+    # Build candidates
+    from app.research.alt_orb import rvol as compute_rvol  # noqa: PLC0415
+
+    scored: list[tuple[Decimal, str, dict]] = []  # type: ignore[type-arg]
+
+    for sym, pf in pf_lookup.items():
+        or_data = today_or.get(sym)
+        if or_data is None:
+            continue  # no opening5 bar → no RVOL → excluded
+
+        or_open = Decimal(or_data["open"]) if or_data["open"] else None
+        or_high = Decimal(or_data["high"]) if or_data["high"] else None
+        or_low = Decimal(or_data["low"]) if or_data["low"] else None
+        or_close = Decimal(or_data["close"]) if or_data["close"] else None
+        or_volume = int(or_data["volume"])
+
+        if any(v is None for v in (or_open, or_high, or_low, or_close)):
+            continue
+
+        assert or_open is not None and or_high is not None
+        assert or_low is not None and or_close is not None
+
+        # Direction filter
+        if or_close == or_open:
+            continue  # doji — skip
+
+        side: Literal["long", "short"] = "long" if or_close > or_open else "short"
+        if side == "long" and not params.allow_long:
+            continue
+        if side == "short" and not params.allow_short:
+            continue
+
+        # Price filter
+        if or_open <= params.min_open_price:
+            continue
+
+        # RVOL computation
+        if not has_full_baseline:
+            continue
+
+        baseline_vols: list[int | None] = []
+        for bd in baseline_dates:
+            key = (bd, sym)
+            if key in all_op5:
+                baseline_vols.append(all_op5[key]["volume"])
+            else:
+                baseline_vols.append(None)  # missing session → rvol will be None
+
+        rv = compute_rvol(or_volume, baseline_vols)
+        if rv is None or rv < params.rvol_min:
+            continue
+
+        scored.append((rv, sym, {
+            "or_open": or_open,
+            "or_high": or_high,
+            "or_low": or_low,
+            "or_close": or_close,
+            "or_volume": or_volume,
+            "atr14": pf["atr14"],
+            "prior_close": pf["prior_close"],
+            "side": side,
+            "rvol": rv,
+        }))
+
+    # Sort: rvol desc, then symbol asc (deterministic)
+    scored.sort(key=lambda x: (-float(x[0]), x[1]))
+
+    # ETF floor: append SPY/QQQ with rvol=1.0 if configured and not already in list
+    if params.include_etf_floor:
+        present_syms = {s for _, s, _ in scored}
+        for etf in ("SPY", "QQQ"):
+            if etf not in present_syms and etf in pf_lookup:
+                or_data = today_or.get(etf)
+                if or_data:
+                    pf = pf_lookup[etf]
+                    scored.append((Decimal("1.0"), etf, {
+                        "or_open": Decimal(or_data["open"]) if or_data["open"] else Decimal("0"),
+                        "or_high": Decimal(or_data["high"]) if or_data["high"] else Decimal("0"),
+                        "or_low": Decimal(or_data["low"]) if or_data["low"] else Decimal("0"),
+                        "or_close": Decimal(or_data["close"]) if or_data["close"] else Decimal("0"),
+                        "or_volume": int(or_data["volume"]),
+                        "atr14": pf["atr14"],
+                        "prior_close": pf["prior_close"],
+                        "side": "long",
+                        "rvol": Decimal("1.0"),
+                    }))
+
+    top = scored[:params.top_n]
+
+    candidates = []
+    for rank, (rv, sym, data) in enumerate(top, start=1):
+        candidates.append(Candidate(
+            symbol=sym,
+            side=data["side"],
+            rvol=data["rvol"],
+            rvol_rank=rank,
+            atr14=data["atr14"],
+            or_open=data["or_open"],
+            or_high=data["or_high"],
+            or_low=data["or_low"],
+            or_close=data["or_close"],
+            or_volume=data["or_volume"],
+            prior_close=data["prior_close"],
+        ))
+
+    return candidates

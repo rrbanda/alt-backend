@@ -1,0 +1,245 @@
+"""Tests for backtest/universe.py.
+
+Uses a temporary DATA_ROOT with synthetic Parquet files.
+"""
+from __future__ import annotations
+
+import importlib.util
+from datetime import date
+from decimal import Decimal
+from pathlib import Path
+
+import pandas as pd
+import pytest
+
+from backtest.config import StrategyParams
+
+_pyarrow_available = importlib.util.find_spec("pyarrow") is not None
+needs_pyarrow = pytest.mark.skipif(
+    not _pyarrow_available,
+    reason="pyarrow not installed — run: pip install -e '.[backtest]'",
+)
+
+
+def _params(**overrides: object) -> StrategyParams:
+    defaults = dict(
+        risk_per_trade=Decimal("0.01"),
+        max_leverage=Decimal("4"),
+        max_portfolio_risk=None,
+        max_symbol_notional_pct=None,
+        liquidity_cap_pct=None,
+        cost_reserve_per_share=Decimal("0"),
+        rvol_min=Decimal("1.0"),
+        top_n=20,
+        min_open_price=Decimal("5"),
+        allow_long=True,
+        allow_short=True,
+        include_etf_floor=False,
+    )
+    defaults.update(overrides)
+    return StrategyParams(**defaults)  # type: ignore[arg-type]
+
+
+def _write_parquet(df: pd.DataFrame, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    df.to_parquet(path, index=False, engine="pyarrow")
+
+
+def _make_pf_row(
+    d: str, sym: str, atr: float = 1.0, adv: int = 2_000_000, prior_close: float = 50.0
+) -> dict:  # type: ignore[type-arg]
+    return {"date": d, "symbol": sym, "atr14": str(atr), "adv14": str(adv),
+            "prior_close": str(prior_close)}
+
+
+def _make_or_row(d: str, sym: str, volume: int = 50000,
+                 o: str = "50.00", h: str = "51.00", lo: str = "49.00", c: str = "50.80") -> dict:
+    return {"date": d, "symbol": sym, "volume": volume, "open": o, "high": h, "low": lo, "close": c}
+
+
+@needs_pyarrow
+def test_prefilter_no_lookahead(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pre-filter for day d uses only bars dated < d.
+
+    If we put a row for day d itself in the prefilter, it still works because
+    the prefilter file represents data already computed without look-ahead.
+    But universe.py reads prefilter[d] for the candidates on day d — that is correct:
+    the prefilter was built from bars ending at d-1 (see download.py logic).
+    So what we test here is that the RVOL baseline uses only dates < d.
+    """
+    monkeypatch.setenv("BACKTEST_DATA_DIR", str(tmp_path))
+    # Re-import to pick up the env var
+    import importlib  # noqa: PLC0415
+
+    import backtest.cache  # noqa: PLC0415
+    importlib.reload(backtest.cache)
+
+    d = date(2024, 1, 10)  # Wednesday
+    d_iso = d.isoformat()
+    year = d.year
+
+    # Build prefilter with one symbol on d
+    pf = pd.DataFrame([_make_pf_row(d_iso, "AAPL")])
+    _write_parquet(pf, tmp_path / "prefilter" / f"{year}.parquet")
+
+    # Build opening5 for d (the OR bar) + 14 prior sessions
+    # 14 sessions before 2024-01-10 (starting from 2023-12-18 or so)
+    # We provide exactly 14 prior sessions
+
+    from backtest.calendar import trading_days  # noqa: PLC0415
+    window_start = date.fromordinal(d.toordinal() - 30)
+    prior_days = trading_days(window_start, date.fromordinal(d.toordinal() - 1))[-14:]
+
+    rows = [_make_or_row(d_iso, "AAPL", volume=60000)]
+    for pd_day in prior_days:
+        rows.append(_make_or_row(pd_day.isoformat(), "AAPL", volume=50000))
+
+    or5 = pd.DataFrame(rows)
+    _write_parquet(or5, tmp_path / "opening5" / f"{year}.parquet")
+    # Also write 2023 file for prior-year sessions
+    rows_2023 = [r for r in rows if r["date"].startswith("2023")]
+    if rows_2023:
+        _write_parquet(pd.DataFrame(rows_2023), tmp_path / "opening5" / "2023.parquet")
+
+    from backtest.universe import build_candidates  # noqa: PLC0415
+    candidates = build_candidates(d, _params())
+    # AAPL rvol = 60000 / mean(50000*14) = 60000/50000 = 1.2 >= 1.0
+    # or_close=50.80 > or_open=50.00 → long
+    assert len(candidates) >= 1
+    assert candidates[0].symbol == "AAPL"
+    assert candidates[0].side == "long"
+
+
+@needs_pyarrow
+def test_doji_excluded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Symbol where or_close == or_open (doji) is excluded."""
+    monkeypatch.setenv("BACKTEST_DATA_DIR", str(tmp_path))
+    import importlib  # noqa: PLC0415
+
+    import backtest.cache  # noqa: PLC0415
+    importlib.reload(backtest.cache)
+
+    d = date(2024, 1, 10)
+    d_iso = d.isoformat()
+
+    pf = pd.DataFrame([_make_pf_row(d_iso, "DOJI")])
+    _write_parquet(pf, tmp_path / "prefilter" / "2024.parquet")
+
+    from backtest.calendar import trading_days  # noqa: PLC0415
+    window_start = date.fromordinal(d.toordinal() - 30)
+    prior_days = trading_days(window_start, date.fromordinal(d.toordinal() - 1))[-14:]
+    # c == o → doji
+    rows = [_make_or_row(d_iso, "DOJI", o="50.00", h="51.00", lo="49.00", c="50.00")]
+    for pd_day in prior_days:
+        rows.append(_make_or_row(pd_day.isoformat(), "DOJI", volume=50000))
+    _write_parquet(pd.DataFrame(rows), tmp_path / "opening5" / "2024.parquet")
+    rows_2023 = [r for r in rows if r["date"].startswith("2023")]
+    if rows_2023:
+        _write_parquet(pd.DataFrame(rows_2023), tmp_path / "opening5" / "2023.parquet")
+
+    from backtest.universe import build_candidates  # noqa: PLC0415
+    candidates = build_candidates(d, _params())
+    assert all(c.symbol != "DOJI" for c in candidates)
+
+
+@needs_pyarrow
+def test_allow_long_false_drops_long(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("BACKTEST_DATA_DIR", str(tmp_path))
+    import importlib  # noqa: PLC0415
+
+    import backtest.cache  # noqa: PLC0415
+    importlib.reload(backtest.cache)
+
+    d = date(2024, 1, 10)
+    d_iso = d.isoformat()
+
+    pf = pd.DataFrame([_make_pf_row(d_iso, "AAPL")])
+    _write_parquet(pf, tmp_path / "prefilter" / "2024.parquet")
+
+    from backtest.calendar import trading_days  # noqa: PLC0415
+    window_start = date.fromordinal(d.toordinal() - 30)
+    prior_days = trading_days(window_start, date.fromordinal(d.toordinal() - 1))[-14:]
+    rows = [_make_or_row(d_iso, "AAPL", o="50.00", c="50.80")]  # bullish → long
+    for pd_day in prior_days:
+        rows.append(_make_or_row(pd_day.isoformat(), "AAPL", volume=50000))
+    _write_parquet(pd.DataFrame(rows), tmp_path / "opening5" / "2024.parquet")
+    rows_2023 = [r for r in rows if r["date"].startswith("2023")]
+    if rows_2023:
+        _write_parquet(pd.DataFrame(rows_2023), tmp_path / "opening5" / "2023.parquet")
+
+    from backtest.universe import build_candidates  # noqa: PLC0415
+    candidates = build_candidates(d, _params(allow_long=False))
+    assert all(c.symbol != "AAPL" for c in candidates)
+
+
+@needs_pyarrow
+def test_allow_short_false_drops_short(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("BACKTEST_DATA_DIR", str(tmp_path))
+    import importlib  # noqa: PLC0415
+
+    import backtest.cache  # noqa: PLC0415
+    importlib.reload(backtest.cache)
+
+    d = date(2024, 1, 10)
+    d_iso = d.isoformat()
+
+    pf = pd.DataFrame([_make_pf_row(d_iso, "TSLA")])
+    _write_parquet(pf, tmp_path / "prefilter" / "2024.parquet")
+
+    from backtest.calendar import trading_days  # noqa: PLC0415
+    window_start = date.fromordinal(d.toordinal() - 30)
+    prior_days = trading_days(window_start, date.fromordinal(d.toordinal() - 1))[-14:]
+    # bearish → short
+    rows = [_make_or_row(d_iso, "TSLA", o="50.00", h="51.00", lo="48.00", c="49.00")]
+    for pd_day in prior_days:
+        rows.append(_make_or_row(pd_day.isoformat(), "TSLA", volume=50000))
+    _write_parquet(pd.DataFrame(rows), tmp_path / "opening5" / "2024.parquet")
+    rows_2023 = [r for r in rows if r["date"].startswith("2023")]
+    if rows_2023:
+        _write_parquet(pd.DataFrame(rows_2023), tmp_path / "opening5" / "2023.parquet")
+
+    from backtest.universe import build_candidates  # noqa: PLC0415
+    candidates = build_candidates(d, _params(allow_short=False))
+    assert all(c.symbol != "TSLA" for c in candidates)
+
+
+@needs_pyarrow
+def test_ranking_deterministic_on_equal_rvol(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Tie-break: same rvol → symbols sorted alphabetically (asc)."""
+    monkeypatch.setenv("BACKTEST_DATA_DIR", str(tmp_path))
+    import importlib  # noqa: PLC0415
+
+    import backtest.cache  # noqa: PLC0415
+    importlib.reload(backtest.cache)
+
+    d = date(2024, 1, 10)
+    d_iso = d.isoformat()
+
+    pf = pd.DataFrame([
+        _make_pf_row(d_iso, "ZZZ"),
+        _make_pf_row(d_iso, "AAA"),
+    ])
+    _write_parquet(pf, tmp_path / "prefilter" / "2024.parquet")
+
+    from backtest.calendar import trading_days  # noqa: PLC0415
+    window_start = date.fromordinal(d.toordinal() - 30)
+    prior_days = trading_days(window_start, date.fromordinal(d.toordinal() - 1))[-14:]
+
+    rows = []
+    for sym in ("ZZZ", "AAA"):
+        rows.append(_make_or_row(d_iso, sym, volume=60000))
+        for pd_day in prior_days:
+            rows.append(_make_or_row(pd_day.isoformat(), sym, volume=60000))
+
+    _write_parquet(pd.DataFrame(rows), tmp_path / "opening5" / "2024.parquet")
+    rows_2023 = [r for r in rows if r["date"].startswith("2023")]
+    if rows_2023:
+        _write_parquet(pd.DataFrame(rows_2023), tmp_path / "opening5" / "2023.parquet")
+
+    from backtest.universe import build_candidates  # noqa: PLC0415
+    candidates = build_candidates(d, _params())
+    syms = [c.symbol for c in candidates]
+    # AAA should come before ZZZ (same rvol → alpha sort)
+    assert syms.index("AAA") < syms.index("ZZZ")

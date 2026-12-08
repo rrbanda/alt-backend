@@ -5,8 +5,8 @@ Usage:
     python -m backtest.cli download --start 2016-01-04 --end 2023-02-28 --force
     python -m backtest.cli download --start 2016-01-04 --end 2023-02-28 --feed iex
     python -m backtest.cli data-report
-
-Stage 2+ commands (run, sweep-costs, ablation, holdout) are reserved for future stages.
+    python -m backtest.cli run --preset paper --start 2016-01-04 --end 2023-02-28
+    python -m backtest.cli sweep-costs --preset paper --start 2016-01-04 --end 2023-02-28
 """
 
 from __future__ import annotations
@@ -417,12 +417,129 @@ def _build_parser() -> argparse.ArgumentParser:
     # data-report
     sub.add_parser("data-report", help="Write backtest_runs/data_report.md")
 
-    # Stage 2+ placeholders — not yet implemented
-    for cmd in ("run", "sweep-costs", "ablation", "holdout"):
-        p = sub.add_parser(cmd, help=f"[Stage 2+] {cmd} — not yet implemented")
+    # run
+    run_p = sub.add_parser("run", help="Run the backtest for a preset")
+    run_p.add_argument("--preset", choices=["paper", "production"], default="paper",
+                       help="Config preset (default: paper)")
+    run_p.add_argument("--start", type=_parse_date, metavar="YYYY-MM-DD",
+                       help="Override start date")
+    run_p.add_argument("--end", type=_parse_date, metavar="YYYY-MM-DD",
+                       help="Override end date")
+    run_p.add_argument("--name", default=None, help="Run name (default: preset)")
+
+    # sweep-costs
+    sc_p = sub.add_parser("sweep-costs", help="Run cost sensitivity grid")
+    sc_p.add_argument("--preset", choices=["paper", "production"], default="paper")
+    sc_p.add_argument("--start", type=_parse_date, metavar="YYYY-MM-DD")
+    sc_p.add_argument("--end", type=_parse_date, metavar="YYYY-MM-DD")
+
+    # Stage 3+ placeholders
+    for cmd in ("ablation", "holdout"):
+        p = sub.add_parser(cmd, help=f"[Stage 3] {cmd}")
         p.add_argument("rest", nargs=argparse.REMAINDER)
 
     return parser
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    """Run the backtest for a preset."""
+    from backtest.config import paper, production  # noqa: PLC0415
+    from backtest.engine import run_backtest  # noqa: PLC0415
+    from backtest.metrics import compute_metrics  # noqa: PLC0415
+    from backtest.report import write_config_json, write_report  # noqa: PLC0415
+
+    if args.preset == "paper":
+        cfg = paper()
+    else:
+        cfg = production()
+
+    # Apply overrides
+    if args.start or args.end or args.name:
+        from dataclasses import replace  # noqa: PLC0415
+        kwargs = {}
+        if args.start:
+            kwargs["start"] = args.start
+        if args.end:
+            kwargs["end"] = args.end
+        if args.name:
+            kwargs["name"] = args.name
+        cfg = replace(cfg, **kwargs)
+
+    run_name = cfg.name
+    output_dir = RUNS_DIR / run_name
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    logger.info("Starting backtest run '%s' %s → %s", run_name, cfg.start, cfg.end)
+    write_config_json(cfg, output_dir)
+
+    day_results = run_backtest(cfg, output_dir)
+    metrics = compute_metrics(day_results, cfg.initial_equity)
+    write_report(cfg, metrics, day_results, output_dir)
+
+    logger.info(
+        "Run '%s' complete: %d trades, Sharpe=%.2f, return=%.2f%%",
+        run_name, metrics.trades, metrics.sharpe, 100 * metrics.total_return,
+    )
+    print(f"Report: {output_dir / 'report.md'}")
+    return 0
+
+
+def cmd_sweep_costs(args: argparse.Namespace) -> int:
+    """Cost sensitivity grid: slippage ticks {0,1,2,3} x commission {0, paper}."""
+    from dataclasses import replace  # noqa: PLC0415
+    from decimal import Decimal  # noqa: PLC0415
+
+    from backtest.config import CostModel, paper, production  # noqa: PLC0415
+    from backtest.engine import run_backtest  # noqa: PLC0415
+    from backtest.metrics import compute_metrics  # noqa: PLC0415
+    from backtest.report import write_config_json, write_report  # noqa: PLC0415
+
+    base_cfg = paper() if args.preset == "paper" else production()
+    if args.start:
+        base_cfg = replace(base_cfg, start=args.start)
+    if args.end:
+        base_cfg = replace(base_cfg, end=args.end)
+
+    slippage_values = [0, 1, 2, 3]
+    commission_values = [
+        ("zero", Decimal("0")),
+        ("paper", base_cfg.costs.commission_per_share),
+    ]
+
+    results_summary: list[str] = []
+    results_summary.append("# Cost Sensitivity Grid")
+    results_summary.append("")
+    results_summary.append("| Slippage ticks | Commission/share | Trades | Expectancy R | Sharpe |")
+    results_summary.append("|----------------|-----------------|--------|--------------|--------|")
+
+    for slip in slippage_values:
+        for comm_name, comm_val in commission_values:
+            cost_model = CostModel(
+                commission_per_share=comm_val,
+                commission_min_per_order=(
+                    base_cfg.costs.commission_min_per_order if comm_val > 0 else Decimal("0")
+                ),
+                slippage_ticks_entry=slip,
+                slippage_ticks_exit=slip,
+            )
+            run_name = f"sweep_slip{slip}_{comm_name}"
+            cfg = replace(base_cfg, name=run_name, costs=cost_model)
+            out = RUNS_DIR / run_name
+            out.mkdir(parents=True, exist_ok=True)
+            write_config_json(cfg, out)
+            logger.info("sweep: %s", run_name)
+            day_results = run_backtest(cfg, out)
+            m = compute_metrics(day_results, cfg.initial_equity)
+            write_report(cfg, m, day_results, out)
+            results_summary.append(
+                f"| {slip} | {comm_val} ({comm_name}) | {m.trades} | "
+                f"{m.expectancy_r:.3f} | {m.sharpe:.2f} |"
+            )
+
+    summary_path = RUNS_DIR / "sweep_costs_summary.md"
+    summary_path.write_text("\n".join(results_summary), encoding="utf-8")
+    print(f"Sweep complete. Summary: {summary_path}")
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -433,8 +550,12 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_download(args)
     if args.command == "data-report":
         return cmd_data_report(args)
-    if args.command in ("run", "sweep-costs", "ablation", "holdout"):
-        logger.error("'%s' is not yet implemented (stage 2+)", args.command)
+    if args.command == "run":
+        return cmd_run(args)
+    if args.command == "sweep-costs":
+        return cmd_sweep_costs(args)
+    if args.command in ("ablation", "holdout"):
+        logger.error("'%s' is not yet implemented (stage 3)", args.command)
         return 1
 
     parser.print_help()

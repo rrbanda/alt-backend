@@ -1,0 +1,258 @@
+"""Tests for backtest/engine.py.
+
+Uses a synthetic 3-day dataset with known expected trades.
+Tests determinism by running twice and comparing CSV output.
+"""
+from __future__ import annotations
+
+import importlib.util
+from datetime import date
+from decimal import Decimal
+from pathlib import Path
+
+import pandas as pd
+import pytest
+
+from backtest.config import CostModel, RunConfig, StrategyParams
+
+_pyarrow_available = importlib.util.find_spec("pyarrow") is not None
+needs_pyarrow = pytest.mark.skipif(
+    not _pyarrow_available,
+    reason="pyarrow not installed — run: pip install -e '.[backtest]'",
+)
+
+
+def _params(**kwargs: object) -> StrategyParams:
+    defaults = dict(
+        risk_per_trade=Decimal("0.01"),
+        max_leverage=Decimal("4"),
+        max_portfolio_risk=None,
+        max_symbol_notional_pct=None,
+        liquidity_cap_pct=None,
+        cost_reserve_per_share=Decimal("0"),
+        rvol_min=Decimal("1.0"),
+        top_n=20,
+        min_open_price=Decimal("5"),
+        allow_long=True,
+        allow_short=True,
+        entry_mode="stop_at_or",
+        eod_exit_min_before_close=0,
+        entry_cutoff_min_before_close=0,
+        profit_target_r=None,
+        breakeven_at_r=None,
+        dead_zone=None,
+        stop_atr_fraction=Decimal("0.10"),
+        stop_mode="atr_fraction",
+        feed="sip",
+        confirm_seconds=60,
+        entry_ttl_seconds=60,
+        retest_ttl_seconds=600,
+        rs_filter=False,
+        rs_tolerance=Decimal("0.005"),
+        range_filter=False,
+        include_etf_floor=False,
+        exclude_etfs=False,
+        universe_mode="full",
+        daily_loss_limit_usd=None,
+    )
+    defaults.update(kwargs)
+    return StrategyParams(**defaults)  # type: ignore[arg-type]
+
+
+def _costs_zero() -> CostModel:
+    return CostModel(
+        commission_per_share=Decimal("0"),
+        commission_min_per_order=Decimal("0"),
+        sec_fee_rate=Decimal("0"),
+        taf_per_share_sold=Decimal("0"),
+        taf_max_per_trade=Decimal("0"),
+        slippage_ticks_entry=0,
+        slippage_ticks_exit=0,
+        slippage_bps_extra=Decimal("0"),
+    )
+
+
+def _write_parquet(df: pd.DataFrame, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    df.to_parquet(path, index=False, engine="pyarrow")
+
+
+def _make_minute_bar(
+    ts_utc: str, sym: str, o: str, h: str, lo: str, c: str, vol: int = 10000
+) -> dict:  # type: ignore[type-arg]
+    return {
+        "ts": ts_utc, "symbol": sym, "open": o, "high": h,
+        "low": lo, "close": c, "volume": vol, "trade_count": 100, "vwap": o,
+    }
+
+
+def _or5_row(
+    d_iso: str, sym: str, volume: int = 50000,
+    o: str = "100.00", h: str = "101.00", lo: str = "99.00", c: str = "101.00",
+) -> dict:  # type: ignore[type-arg]
+    return {"date": d_iso, "symbol": sym, "open": o, "high": h,
+            "low": lo, "close": c, "volume": volume}
+
+
+def _pf_row(d_iso: str, sym: str, atr: str = "2.00") -> dict:  # type: ignore[type-arg]
+    return {"date": d_iso, "symbol": sym, "atr14": atr,
+            "adv14": "5000000", "prior_close": "100.00"}
+
+
+@needs_pyarrow
+def test_engine_3day_synthetic(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """3-day synthetic dataset:
+    Day 1 (2024-01-02): AAPL long, hits EOD exit at close (eod_exit_min=0)
+    Day 2 (2024-01-03): TSLA long, stopped out
+    Day 3 (2024-01-04): no candidates (no prefilter data)
+
+    Zero costs for exact P&L computation.
+    """
+    monkeypatch.setenv("BACKTEST_DATA_DIR", str(tmp_path))
+    import importlib  # noqa: PLC0415
+
+    import backtest.cache  # noqa: PLC0415
+    importlib.reload(backtest.cache)
+
+    from backtest.calendar import trading_days  # noqa: PLC0415
+
+    d1 = date(2024, 1, 2)
+    d2 = date(2024, 1, 3)
+    d3 = date(2024, 1, 4)
+
+    # Prefilter: AAPL on d1, TSLA on d2 only
+    pf_rows = [
+        _pf_row(d1.isoformat(), "AAPL"),
+        _pf_row(d2.isoformat(), "TSLA"),
+    ]
+    _write_parquet(pd.DataFrame(pf_rows), tmp_path / "prefilter" / "2024.parquet")
+
+    # Build 14-session RVOL baselines
+    window_start = date.fromordinal(d1.toordinal() - 30)
+    prior_d1 = trading_days(window_start, date.fromordinal(d1.toordinal() - 1))[-14:]
+    prior_d2 = trading_days(window_start, date.fromordinal(d2.toordinal() - 1))[-14:]
+
+    # Opening5: bullish candles for both
+    or5 = [
+        _or5_row(d1.isoformat(), "AAPL", o="100.00", h="101.00", lo="99.00", c="101.00"),
+        _or5_row(d2.isoformat(), "TSLA", o="200.00", h="201.00", lo="199.00", c="200.80"),
+    ]
+    for pd_day in prior_d1:
+        or5.append(_or5_row(pd_day.isoformat(), "AAPL"))
+    for pd_day in prior_d2:
+        or5.append(
+            _or5_row(pd_day.isoformat(), "TSLA",
+                     o="200.00", h="201.00", lo="199.00", c="200.50")
+        )
+
+    or5_df = pd.DataFrame(or5)
+    _write_parquet(
+        or5_df[or5_df["date"].str.startswith("2024")],
+        tmp_path / "opening5" / "2024.parquet",
+    )
+    rows_2023 = or5_df[or5_df["date"].str.startswith("2023")]
+    if not rows_2023.empty:
+        _write_parquet(rows_2023, tmp_path / "opening5" / "2023.parquet")
+
+    # Day 1 minute bars: AAPL enters at 09:35 ET (14:35 UTC in winter)
+    # or_high=101.00, atr=2.0 → stop=101.00-0.20=100.80
+    # Entry bar: high=101.05 → triggers at max(101.00, 101.00)=101.00
+    # Last bar close=102.00 → EOD exit
+    min_d1 = [
+        _make_minute_bar(
+            "2024-01-02T14:35:00+00:00", "AAPL",
+            "101.00", "101.05", "100.90", "101.02",
+        ),
+        _make_minute_bar(
+            "2024-01-02T14:36:00+00:00", "AAPL",
+            "101.02", "101.20", "100.95", "101.10",
+        ),
+        _make_minute_bar(
+            "2024-01-02T20:59:00+00:00", "AAPL",
+            "102.00", "102.10", "101.80", "102.00",
+        ),
+    ]
+    _write_parquet(
+        pd.DataFrame(min_d1),
+        tmp_path / "minute" / "2024" / f"{d1.isoformat()}.parquet",
+    )
+
+    # Day 2 minute bars: TSLA enters, then stop hit
+    # or_high=201.00, atr=2.0 → stop=201.00-0.20=200.80
+    # Entry bar: high=201.05 → triggers at 201.00
+    # Next bar: low=200.70 <= 200.80 → stop hit
+    min_d2 = [
+        _make_minute_bar(
+            "2024-01-03T14:35:00+00:00", "TSLA",
+            "201.00", "201.05", "200.90", "201.02",
+        ),
+        _make_minute_bar(
+            "2024-01-03T14:36:00+00:00", "TSLA",
+            "200.70", "200.80", "200.60", "200.75",
+        ),
+    ]
+    _write_parquet(
+        pd.DataFrame(min_d2),
+        tmp_path / "minute" / "2024" / f"{d2.isoformat()}.parquet",
+    )
+
+    # Day 3: no prefilter entry and no minute data → no candidates, no trades
+    _write_parquet(
+        pd.DataFrame([], columns=[
+            "ts", "symbol", "open", "high", "low", "close",
+            "volume", "trade_count", "vwap",
+        ]),
+        tmp_path / "minute" / "2024" / f"{d3.isoformat()}.parquet",
+    )
+
+    cfg = RunConfig(
+        name="test_3day",
+        start=d1,
+        end=d3,
+        initial_equity=Decimal("100000"),
+        compounding=True,
+        params=_params(),
+        costs=_costs_zero(),
+    )
+
+    output_dir = tmp_path / "runs" / "test_3day"
+    from backtest.engine import run_backtest  # noqa: PLC0415
+    results = run_backtest(cfg, output_dir)
+
+    # 3 day results
+    assert len(results) == 3
+
+    # Day 1: AAPL long, EOD exit
+    day1 = results[0]
+    assert day1.date == d1.isoformat()
+    assert len(day1.trades) == 1
+    assert day1.trades[0].symbol == "AAPL"
+    assert day1.trades[0].side == "long"
+    assert day1.trades[0].exit_reason == "EOD"
+
+    # Day 2: TSLA long, stopped
+    day2 = results[1]
+    assert day2.date == d2.isoformat()
+    assert len(day2.trades) == 1
+    assert day2.trades[0].symbol == "TSLA"
+    assert day2.trades[0].exit_reason == "STOP"
+
+    # Day 3: no trades
+    day3 = results[2]
+    assert day3.date == d3.isoformat()
+    assert len(day3.trades) == 0
+
+    # Determinism: run again and compare
+    output_dir2 = tmp_path / "runs" / "test_3day_v2"
+    results2 = run_backtest(cfg, output_dir2)
+
+    assert len(results) == len(results2)
+    for dr1, dr2 in zip(results, results2):
+        assert len(dr1.trades) == len(dr2.trades)
+        for t1, t2 in zip(dr1.trades, dr2.trades):
+            assert t1.entry_price == t2.entry_price
+            assert t1.exit_price == t2.exit_price
+            assert t1.exit_reason == t2.exit_reason
+            assert t1.qty == t2.qty
