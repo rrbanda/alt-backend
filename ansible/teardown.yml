@@ -67,6 +67,7 @@
       loop:
         - api
         - orb-worker
+        - orb-live-worker
         - alt-backend-reader
         - db
         - alt-agi
