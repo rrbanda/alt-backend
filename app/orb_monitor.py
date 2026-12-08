@@ -151,6 +151,12 @@ async def reconcile_position(
     )
 
     if remaining_shares == 0 and all_entries_terminal:
+        if not (avg_exit > 0 and avg_entry > 0):
+            logger.warning(
+                "pnl_missing_fill_price pos=%s sym=%s avg_entry=%s avg_exit=%s"
+                " buy_qty=%d sell_qty=%d — storing pnl=0, fill prices incomplete",
+                position_id[:8], sym, avg_entry, avg_exit, cum_buy_qty, cum_sell_qty,
+            )
         pnl_gross = (
             (avg_exit - avg_entry) * cum_buy_qty if avg_exit > 0 and avg_entry > 0 else Decimal("0")
         )

@@ -228,9 +228,14 @@ async def _session_post_cleanup(session_date: date, session: ORBSessionState | N
     for _sym, _task in list(sess.pending_confirmations.items()):
         _task.cancel()
     sess.pending_confirmations.clear()
-    # Cancel any in-flight attribution write tasks (prevent cross-session DB writes)
-    for _attr_task in list(sess.attribution_tasks):
-        _attr_task.cancel()
+    # Flush in-flight attribution writes — wait up to 5s, then cancel stragglers.
+    # Cancelling immediately (previous behaviour) dropped attribution rows that were
+    # mid-commit, causing the Record page to show all trades as "Unranked".
+    _pending_attr = [t for t in sess.attribution_tasks if not t.done()]
+    if _pending_attr:
+        _done, _still_pending = await asyncio.wait(_pending_attr, timeout=5.0)
+        for _t in _still_pending:
+            _t.cancel()
     sess.attribution_tasks.clear()
 
     logger.info(
