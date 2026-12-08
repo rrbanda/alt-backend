@@ -163,6 +163,22 @@ async def build_universe_from_premarket_scan(
         len(scan_candidates),
     )
 
+    # Exchange filter: exclude OTC/pink-sheet symbols. TradingView scans include OTC
+    # stocks that can show absurd gaps (e.g. 15,000%+). Fetch OTC asset list from
+    # Alpaca and reject any survivor on that exchange before bar fetching.
+    try:
+        otc_assets = await executor.get_assets(
+            status="active", asset_class="us_equity", exchange="OTC"
+        )
+        otc_symbols = {a["symbol"] for a in otc_assets if a.get("symbol")}
+        pre_otc = len(tv_filtered)
+        tv_filtered = [c for c in tv_filtered if c["symbol"] not in otc_symbols]
+        removed = pre_otc - len(tv_filtered)
+        if removed:
+            logger.info("universe_from_scan: otc_filtered removed=%d symbols", removed)
+    except Exception as exc:
+        logger.debug("universe_from_scan: otc_filter_failed err=%s — skipping OTC filter", exc)
+
     # Pass 2: split-adjusted SIP daily bars for survivors only (<=30 symbols, one request).
     # Refines ATR14 / ADV20 / prior_close; falls back to TradingView values when
     # Alpaca has no history.

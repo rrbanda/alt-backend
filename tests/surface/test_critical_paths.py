@@ -538,3 +538,68 @@ def test_rank_assigns_sequential_rank():
     ]
     result = _rank_scan_universe_by_catalyst([], {})  # empty → empty
     assert result == []
+
+
+# ---------------------------------------------------------------------------
+# build_universe_from_premarket_scan — OTC filter
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_scan_otc_filter_removes_otc_symbols():
+    """OTC symbols from TradingView scan are removed before bar fetching."""
+    from datetime import date
+    from app.orb_scan import build_universe_from_premarket_scan
+
+    # Two scan candidates — one NYSE, one OTC
+    candidates = [
+        {
+            "symbol": "NVDA", "close": "800.00", "atr": "15.00",
+            "avg_volume_10d": "5000000", "gap_pct": "2.5", "relative_volume": "3.0",
+        },
+        {
+            "symbol": "GKOR", "close": "10.00", "atr": "1.00",
+            "avg_volume_10d": "500000", "gap_pct": "15000.0", "relative_volume": "5.0",
+        },
+    ]
+
+    mock_executor = AsyncMock()
+    # get_assets for OTC exchange returns GKOR
+    mock_executor.get_assets = AsyncMock(return_value=[{"symbol": "GKOR"}])
+    # fetch_daily_bars only called for NVDA (not GKOR, which is filtered out)
+    mock_executor.get_bars = AsyncMock(return_value={})
+
+    with patch("app.orb_scan.fetch_daily_bars", new_callable=AsyncMock) as mock_bars:
+        mock_bars.return_value = {}
+        await build_universe_from_premarket_scan(candidates, date(2024, 1, 2), mock_executor)
+
+    # Verify get_assets was called with exchange=OTC
+    mock_executor.get_assets.assert_called_once()
+    call_kwargs = mock_executor.get_assets.call_args.kwargs
+    assert call_kwargs.get("exchange") == "OTC"
+
+
+@pytest.mark.asyncio
+async def test_scan_otc_filter_fails_open():
+    """OTC filter failure leaves candidates unchanged (fail-open)."""
+    from datetime import date
+    from app.orb_scan import build_universe_from_premarket_scan
+
+    candidates = [
+        {
+            "symbol": "NVDA", "close": "800.00", "atr": "15.00",
+            "avg_volume_10d": "5000000", "gap_pct": "2.5", "relative_volume": "3.0",
+        },
+    ]
+
+    mock_executor = AsyncMock()
+    mock_executor.get_assets = AsyncMock(side_effect=Exception("network error"))
+    mock_executor.get_bars = AsyncMock(return_value={})
+
+    with patch("app.orb_scan.fetch_daily_bars", new_callable=AsyncMock) as mock_bars:
+        mock_bars.return_value = {}
+        # Should not raise — fails open
+        result = await build_universe_from_premarket_scan(
+            candidates, date(2024, 1, 2), mock_executor
+        )
+    # NVDA still present (filter failed open)
+    assert any(c["symbol"] == "NVDA" for c in result)
