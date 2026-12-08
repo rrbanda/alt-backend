@@ -250,6 +250,7 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
             )
     finally:
         await _session_post_cleanup(session_date, session=sess)
+        _session = None  # let heartbeat revert to "idle" so probe passes during overnight sleep
 
 
 # ---------------------------------------------------------------------------
