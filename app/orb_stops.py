@@ -136,7 +136,7 @@ async def _emergency_close(
                 await executor.cancel_order(_stop_oid)
                 logger.info("emergency_bracket_stop_cancelled sym=%s broker=%s", sym, _stop_oid[:8])
             except Exception as _ce:
-                logger.debug("emergency_bracket_stop_cancel_failed sym=%s err=%s", sym, _ce)
+                logger.warning("emergency_bracket_stop_cancel_failed sym=%s err=%s — double-sell risk elevated", sym, _ce)
         for _tr in _target_rows:
             _p = _tr["payload"] if isinstance(_tr["payload"], dict) else json.loads(_tr["payload"] or "{}")
             _tbid = _p.get("broker_order_id") or _p.get("broker_id")
@@ -145,7 +145,7 @@ async def _emergency_close(
                     await executor.cancel_order(_tbid)
                     logger.info("emergency_bracket_target_cancelled sym=%s broker=%s", sym, _tbid[:8])
                 except Exception as _ce:
-                    logger.debug("emergency_bracket_target_cancel_failed sym=%s err=%s", sym, _ce)
+                    logger.warning("emergency_bracket_target_cancel_failed sym=%s err=%s — double-sell risk elevated", sym, _ce)
     except Exception as _exc:
         logger.debug("emergency_bracket_cancel_lookup_failed sym=%s err=%s", sym, _exc)
 
