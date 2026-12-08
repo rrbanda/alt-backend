@@ -86,7 +86,7 @@ class StrategyParams:
     entry_cutoff_min_before_close: int = 0     # paper: entries allowed until close
 
     # ── exits ────────────────────────────────────────────────────────────────
-    stop_mode: str = "atr_fraction"      # "atr_fraction" | "or_low"
+    stop_mode: str = "or_low"             # "atr_fraction" | "or_low" — paper uses OR boundary
     stop_atr_fraction: Decimal = Decimal("0.10")
     profit_target_r: Decimal | None = None     # production: Decimal("2.0")
     breakeven_at_r: Decimal | None = None      # currently dead in production

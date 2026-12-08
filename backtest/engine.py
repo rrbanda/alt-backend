@@ -252,8 +252,19 @@ def run_backtest(
                 # Sizing (worst entry = or_high for long, or_low for short)
                 worst_entry = cand.or_high if cand.side == "long" else cand.or_low
                 try:
-                    from app.research.alt_orb import stop_reference_price  # noqa: PLC0415
-                    stop_price = stop_reference_price(worst_entry, cand.atr14)
+                    from app.research.alt_orb import (  # noqa: PLC0415
+                        stop_at_or_low,
+                        stop_reference_price,
+                    )
+                    if params.stop_mode == "or_low":
+                        # stop at the OR boundary — natural ORB invalidation level
+                        stop_price = (
+                            stop_at_or_low(cand.or_low)
+                            if cand.side == "long"
+                            else stop_at_or_low(cand.or_high)
+                        )
+                    else:
+                        stop_price = stop_reference_price(worst_entry, cand.atr14)
                 except Exception:
                     _reject(sym, or_fin_ts, "STOP_CALC_ERROR")
                     continue
@@ -310,9 +321,12 @@ def run_backtest(
                 entry_ts = ef.bar_ts
                 assert entry_ts is not None
 
-                # Recompute stop from actual fill
+                # Recompute stop from actual fill (or_low mode: stop is fixed, not fill-relative)
                 try:
-                    actual_stop = stop_reference_price(entry_price, cand.atr14)
+                    if params.stop_mode == "or_low":
+                        actual_stop = stop_price  # already OR-low; fill doesn't change it
+                    else:
+                        actual_stop = stop_reference_price(entry_price, cand.atr14)
                 except Exception:
                     actual_stop = stop_price
 
