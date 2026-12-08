@@ -132,7 +132,7 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
 
     _created_executor = executor is None
     if _created_executor:
-        executor = AlpacaExecutor()
+        executor = AlpacaExecutor(base_url=settings.ALPACA_BASE_URL)
     assert executor is not None  # always set above when _created_executor
 
     # Bind session context so every log line in this session carries it.
@@ -166,9 +166,14 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
                 return
             session_close = schedule.close_utc
 
-            # Verify account identity
+            # Verify account identity (paper uses PAPER_ACCOUNT_ID; live uses LIVE_ACCOUNT_ID)
             account = await executor.get_account()
-            expected = settings.ALTOGUARDA_PAPER_ACCOUNT_ID
+            from app.config import TradingMode  # noqa: PLC0415
+            expected = (
+                settings.ALTOGUARDA_LIVE_ACCOUNT_ID
+                if settings.TRADING_MODE == TradingMode.LIVE
+                else settings.ALTOGUARDA_PAPER_ACCOUNT_ID
+            )
             if account.id != expected and account.account_number != expected:
                 logger.error(
                     "ACCOUNT_IDENTITY_MISMATCH expected=%s got=%s", expected[:8], str(account.id)[:8]
@@ -367,20 +372,26 @@ async def main() -> None:
 
 
 async def _main_loop() -> None:
+    from app.config import TradingMode  # noqa: PLC0415
     from app.execution.alpaca import AlpacaExecutor
-
+    _active_account = (
+        settings.ALTOGUARDA_LIVE_ACCOUNT_ID
+        if settings.TRADING_MODE == TradingMode.LIVE
+        else settings.ALTOGUARDA_PAPER_ACCOUNT_ID
+    )
     logger.info(
-        "orb_worker_start version=%s.%s feed_config=%s account=%s config_digest=%s",
+        "orb_worker_start version=%s.%s feed_config=%s account=%s config_digest=%s mode=%s",
         alt_orb.ID,
         alt_orb.VERSION,
         settings.ALTOGUARDA_PAPER_MARKET_DATA_FEED,
-        settings.ALTOGUARDA_PAPER_ACCOUNT_ID,
+        _active_account,
         alt_orb.config().get("digest", "unknown")[:8],
+        settings.TRADING_MODE.value,
     )
 
     # Separate lightweight executor for calendar/scheduling only.
     # run_session() creates its own executor per session.
-    async with AlpacaExecutor() as probe:
+    async with AlpacaExecutor(base_url=settings.ALPACA_BASE_URL) as probe:
         if not await _verify_alpaca_at_startup(probe):
             return
         while True:

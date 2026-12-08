@@ -84,17 +84,30 @@ def _resolve_feed() -> str:
 
 
 def _authorized() -> bool:
-    """Check all Paper authorization conditions per mandate §17 and §21."""
+    """Check authorization conditions per mandate §17 and §21.
+
+    Routes to the live check when TRADING_MODE=LIVE; paper otherwise.
+    """
+    from app.config import TradingMode  # noqa: PLC0415
     s = settings
-    checks = [
-        (s.ALTOGUARDA_PAPER_AUTONOMOUS_APPROVED, "AUTONOMOUS_APPROVED_FALSE"),
-        (s.ENVIRONMENT == "paper", "ENVIRONMENT_NOT_PAPER"),
-        (s.TRADING_MODE.value == "PAPER", "TRADING_MODE_NOT_PAPER"),
-        (bool(s.ALTOGUARDA_PAPER_ACCOUNT_ID), "PAPER_ACCOUNT_ID_MISSING"),
-        (bool(s.ALPACA_KEY_ID), "ALPACA_KEY_MISSING"),
-        (bool(s.ALPACA_SECRET_KEY), "ALPACA_SECRET_MISSING"),
-        (not s.ALTOGUARDA_LIVE_EXECUTION_ENABLED, "LIVE_EXECUTION_ENABLED"),
-    ]
+    if s.TRADING_MODE == TradingMode.LIVE:
+        checks = [
+            (s.ALTOGUARDA_LIVE_AUTONOMOUS_APPROVED, "LIVE_AUTONOMOUS_APPROVED_FALSE"),
+            (s.ALTOGUARDA_LIVE_EXECUTION_ENABLED, "LIVE_EXECUTION_NOT_ENABLED"),
+            (s.ENVIRONMENT == "live", "ENVIRONMENT_NOT_LIVE"),
+            (bool(s.ALTOGUARDA_LIVE_ACCOUNT_ID), "LIVE_ACCOUNT_ID_MISSING"),
+            (bool(s.ALPACA_KEY_ID), "ALPACA_KEY_MISSING"),
+            (bool(s.ALPACA_SECRET_KEY), "ALPACA_SECRET_MISSING"),
+        ]
+    else:
+        checks = [
+            (s.ALTOGUARDA_PAPER_AUTONOMOUS_APPROVED, "AUTONOMOUS_APPROVED_FALSE"),
+            (s.ENVIRONMENT == "paper", "ENVIRONMENT_NOT_PAPER"),
+            (s.TRADING_MODE.value == "PAPER", "TRADING_MODE_NOT_PAPER"),
+            (bool(s.ALTOGUARDA_PAPER_ACCOUNT_ID), "PAPER_ACCOUNT_ID_MISSING"),
+            (bool(s.ALPACA_KEY_ID), "ALPACA_KEY_MISSING"),
+            (bool(s.ALPACA_SECRET_KEY), "ALPACA_SECRET_MISSING"),
+        ]
     for ok, reason in checks:
         if not ok:
             logger.warning("ORB_AUTHORIZATION_FAILED reason=%s", reason)

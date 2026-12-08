@@ -151,8 +151,9 @@ class Settings(BaseSettings):
     ALTOGUARDA_PDT_MIN_EQUITY_USD: str = "25000"
     ALTOGUARDA_PAPER_MARKET_DATA_FEED: Literal["auto", "iex", "sip"] = "auto"
     ALTOGUARDA_PAPER_SMOKE_TEST_ENABLED: bool = False  # operational smoke test; default false
-    ALTOGUARDA_LIVE_EXECUTION_ENABLED: bool = False  # never true from this release
-    ALTOGUARDA_LIVE_AUTONOMOUS_APPROVED: bool = False  # separate Live authorization (future)
+    ALTOGUARDA_LIVE_EXECUTION_ENABLED: bool = False  # must be true when TRADING_MODE=LIVE
+    ALTOGUARDA_LIVE_AUTONOMOUS_APPROVED: bool = False  # owner authorization for live writes
+    ALTOGUARDA_LIVE_ACCOUNT_ID: str = ""  # verified live Alpaca account ID
 
     # --- alt-agi intelligence consumer configuration ---
     ALT_AGI_API_URL: str = ""  # e.g. http://alt-agi:8090; empty = disabled
@@ -203,9 +204,14 @@ class Settings(BaseSettings):
             raise ValueError("PAPER_AUTO_APPROVE must be false in LIVE mode (C10)")
         if self.BOT_MODE == BotMode.LIVE and self.TRADING_MODE != TradingMode.LIVE:
             raise ValueError("BOT_MODE=LIVE requires TRADING_MODE=LIVE")
-        if self.ALTOGUARDA_LIVE_EXECUTION_ENABLED:
+        if self.TRADING_MODE == TradingMode.LIVE and not self.ALTOGUARDA_LIVE_EXECUTION_ENABLED:
             raise ValueError(
-                "ALTOGUARDA_LIVE_EXECUTION_ENABLED must remain false — not authorized in this release"  # noqa: E501
+                "TRADING_MODE=LIVE requires ALTOGUARDA_LIVE_EXECUTION_ENABLED=true — "
+                "set both explicitly to authorize live trading"
+            )
+        if self.ALTOGUARDA_LIVE_EXECUTION_ENABLED and self.TRADING_MODE != TradingMode.LIVE:
+            raise ValueError(
+                "ALTOGUARDA_LIVE_EXECUTION_ENABLED=true requires TRADING_MODE=LIVE"
             )
         if self.ALTOGUARDA_PAPER_AUTONOMOUS_APPROVED and not self.INSTALLATION_ID:
             raise ValueError(
@@ -223,9 +229,11 @@ class Settings(BaseSettings):
         """True only when the correct key pair is configured for the active mode.
         Never infers mode from key text (be-settings).
         """
-        if self.TRADING_MODE == TradingMode.PAPER:
-            return bool(self.ALPACA_KEY_ID and self.ALPACA_SECRET_KEY)
-        return False  # LIVE path not opened until E05 and Q1 are resolved
+        if not (self.ALPACA_KEY_ID and self.ALPACA_SECRET_KEY):
+            return False
+        if self.TRADING_MODE == TradingMode.LIVE:
+            return bool(self.ALTOGUARDA_LIVE_EXECUTION_ENABLED and self.ALTOGUARDA_LIVE_ACCOUNT_ID)
+        return True  # PAPER
 
 
 settings = Settings()
