@@ -1,0 +1,95 @@
+# orb-live-worker pod — deployed MANUALLY after live credentials are provisioned.
+#
+# Prerequisites before applying this file:
+#   1. Replace PLACEHOLDER values in altoguarda-live-worker-env secret in secrets.yaml
+#      with real live Alpaca credentials (KEY_ID, SECRET_KEY, ACCOUNT_ID).
+#   2. Register the secret: podman secret create altoguarda-live-worker-env <(...)
+#      (kube/apply.sh handles this automatically when PAPER_IMAGE is set and
+#       altoguarda-live-worker-env is present in secrets.yaml).
+#   3. Fund the live Alpaca account and verify it is active.
+#
+# Apply via: bash kube/apply.sh  (auto-detects latest signed digest from GHCR)
+# The apply script substitutes PAPER_IMAGE_PLACEHOLDER with the latest signed digest.
+#
+---
+# ── orb-live-worker pod ────────────────────────────────────────────────────────
+apiVersion: v1
+kind: Pod
+metadata:
+  name: orb-live-worker
+  labels:
+    app: altoguarda-live
+    role: orb-worker
+spec:
+  restartPolicy: Always
+
+  initContainers:
+
+  - name: wait-for-db
+    image: docker.io/library/postgres:16-alpine
+    command:
+    - sh
+    - -c
+    - |
+      echo "Waiting for postgres at db:5432..."
+      until pg_isready -h db -U postgres -d observer -q; do
+        sleep 2
+      done
+      echo "Postgres is ready"
+    envFrom:
+    - secretRef:
+        name: altoguarda-pgpassword-env
+    volumeMounts:
+    - name: tmp
+      mountPath: /tmp
+    securityContext:
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      capabilities:
+        drop: [ALL]
+
+  containers:
+
+  - name: orb-live-worker
+    image: PAPER_IMAGE_PLACEHOLDER
+    command: ["python", "-IB", "/ops/runtime.py"]
+    args: ["orb-worker"]
+    envFrom:
+    - configMapRef:
+        name: altoguarda-paper-config
+    - secretRef:
+        name: altoguarda-live-worker-env
+    env:
+    - name: POSTGRES_USER
+      value: alt_paper_executor
+    - name: INSTALLATION_ID
+      value: live-01
+
+    livenessProbe:
+      exec:
+        command:
+        - python3
+        - -c
+        - |
+          import os, time
+          p = '/tmp/runtime-health'
+          if not os.path.exists(p):
+            exit(1)
+          exit(0 if time.time() - os.stat(p).st_mtime < 120 else 1)
+      initialDelaySeconds: 120
+      periodSeconds: 60
+      failureThreshold: 3
+
+    volumeMounts:
+    - name: tmp
+      mountPath: /tmp
+
+    securityContext:
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      capabilities:
+        drop: [ALL]
+
+  volumes:
+  - name: tmp
+    emptyDir: { medium: Memory }

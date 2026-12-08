@@ -1,4 +1,5 @@
 # Three service pods: api, orb-worker, alt-backend-reader
+# Live worker is in services-live.yaml — deployed separately after credentials are provisioned.
 #
 # Images (all GH Actions-built, pulled from GHCR):
 #   api + orb-worker: PAPER_IMAGE_PLACEHOLDER  → ghcr.io/rrbanda/alt-backend-paper@sha256:<digest>
@@ -165,92 +166,6 @@ spec:
   volumes:
   - name: tmp
     emptyDir: { medium: Memory }   # tmpfs — no named volume created
----
-# ── orb-live-worker pod ────────────────────────────────────────────────────────
-# Live execution of ALT-ORB-01. Same image as paper worker; different env.
-# Deploy only after: (1) PLACEHOLDER values in altoguarda-live-worker-env are
-# replaced with real live Alpaca credentials, (2) INSTALLATION_ID is set in
-# altoguarda-live-config ConfigMap, (3) live account is funded and verified.
-apiVersion: v1
-kind: Pod
-metadata:
-  name: orb-live-worker
-  labels:
-    app: altoguarda-live
-    role: orb-worker
-spec:
-  restartPolicy: Always
-
-  initContainers:
-
-  - name: wait-for-db
-    image: docker.io/library/postgres:16-alpine
-    command:
-    - sh
-    - -c
-    - |
-      echo "Waiting for postgres at db:5432..."
-      until pg_isready -h db -U postgres -d observer -q; do
-        sleep 2
-      done
-      echo "Postgres is ready"
-    envFrom:
-    - secretRef:
-        name: altoguarda-pgpassword-env
-    volumeMounts:
-    - name: tmp
-      mountPath: /tmp
-    securityContext:
-      allowPrivilegeEscalation: false
-      readOnlyRootFilesystem: true
-      capabilities:
-        drop: [ALL]
-
-  containers:
-
-  - name: orb-live-worker
-    image: PAPER_IMAGE_PLACEHOLDER
-    command: ["python", "-IB", "/ops/runtime.py"]
-    args: ["orb-worker"]
-    envFrom:
-    - configMapRef:
-        name: altoguarda-paper-config
-    - secretRef:
-        name: altoguarda-live-worker-env
-    env:
-    - name: POSTGRES_USER
-      value: alt_paper_executor
-    - name: INSTALLATION_ID
-      value: live-01
-
-    livenessProbe:
-      exec:
-        command:
-        - python3
-        - -c
-        - |
-          import os, time
-          p = '/tmp/runtime-health'
-          if not os.path.exists(p):
-            exit(1)
-          exit(0 if time.time() - os.stat(p).st_mtime < 120 else 1)
-      initialDelaySeconds: 120
-      periodSeconds: 60
-      failureThreshold: 3
-
-    volumeMounts:
-    - name: tmp
-      mountPath: /tmp
-
-    securityContext:
-      allowPrivilegeEscalation: false
-      readOnlyRootFilesystem: true
-      capabilities:
-        drop: [ALL]
-
-  volumes:
-  - name: tmp
-    emptyDir: { medium: Memory }
 ---
 # ── alt-backend-reader pod ─────────────────────────────────────────────────────
 # Uses ghcr.io/rrbanda/alt-backend-reader:latest — a separate, lighter image
