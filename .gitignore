@@ -4,3 +4,5 @@ __pycache__/
 .env.*
 !.env.example
 kube/secrets.yaml
+backtest_data/
+backtest_runs/

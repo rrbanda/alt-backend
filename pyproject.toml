@@ -54,6 +54,7 @@ dependencies = [
 
 [project.optional-dependencies]
 research = []  # Kept for existing CI and developer install commands.
+backtest = ["pyarrow>=15", "pandas>=2.2"]
 dev = [
     "jsonschema[format]>=4.25",
     "PyYAML>=6",
