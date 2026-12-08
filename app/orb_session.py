@@ -15,7 +15,7 @@ import asyncio
 import hashlib
 import json
 import logging
-from datetime import UTC, date, datetime, time, timedelta
+from datetime import UTC, date, datetime, time
 from decimal import Decimal
 from typing import Any
 
@@ -33,10 +33,14 @@ from app.orb_or_collection import (
     _finalize_or_from_stream,
     finalize_candidates,
 )
+from app.orb_risk import on_trading_status
 from app.orb_scan import _add_etf_floor_to_universe, build_universe_from_premarket_scan
 from app.orb_universe import (
+    STREAM_SYMBOL_CAP,
     _fetch_premarket_scan_symbols,
+    attach_iex_volume_share,
     build_universe,
+    fetch_daily_bars,
     fetch_or_baseline,
     fetch_sector_sma_state,
 )
@@ -70,11 +74,7 @@ async def _check_spy_regime(
     """
     sess = session if session is not None else _sess()
     try:
-        end_dt = session_date.isoformat()
-        start_dt = (session_date - timedelta(days=310)).isoformat()
-        bars = await executor.get_bars(
-            ["SPY"], start_dt, end_dt, timeframe="1Day", feed="iex", limit=250
-        )
+        bars = await fetch_daily_bars(executor, ["SPY"], session_date, 310)
         spy_bars = bars.get("SPY", [])
         if len(spy_bars) < 2:
             logger.warning("spy_context: insufficient bars=%d — skipping", len(spy_bars))
@@ -219,6 +219,24 @@ async def _persist_session_and_scan(
             logger.warning("premarket_scan_persist_failed err=%s", exc)
 
 
+def _fit_stream_cap(universe: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keep every symbol on the 30-slot IEX stream: ETF floor first, then stocks by rank.
+
+    Only streamed symbols can fire breakouts, so the universe is never larger than the
+    stream. ETF floor entries are appended last by _add_etf_floor_to_universe and were
+    previously the ones cut by a plain [:30] slice.
+    """
+    etfs = [u for u in universe if u.get("is_etf_floor")]
+    stocks = [u for u in universe if not u.get("is_etf_floor")]
+    kept = etfs + stocks[: max(0, STREAM_SYMBOL_CAP - len(etfs))]
+    if len(kept) < len(universe):
+        logger.info(
+            "universe_trimmed_to_stream_cap kept=%d dropped=%s",
+            len(kept), [u["symbol"] for u in stocks[STREAM_SYMBOL_CAP - len(etfs):]],
+        )
+    return kept
+
+
 async def _build_fresh_universe(
     session_date: date,
     executor: Executor,
@@ -248,10 +266,17 @@ async def _build_fresh_universe(
 
     # Add SPY/QQQ ETF floor candidates
     await _add_etf_floor_to_universe(universe, session_date, executor, feed)
+    universe = _fit_stream_cap(universe)
 
     if not universe:
         logger.warning("EMPTY_UNIVERSE session=%s", session_date)
         return None
+
+    # IEX share of full-market volume, for scaling the OR liquidity cap
+    try:
+        await attach_iex_volume_share(universe, session_date, executor)
+    except Exception as exc:
+        logger.warning("iex_volume_share_failed err=%s — liquidity cap uses raw IEX volume", exc)
 
     # Fetch OR baselines for WebSocket stream tracking
     symbols = [u["symbol"] for u in universe]
@@ -302,10 +327,11 @@ async def _session_or_collection_branch(
 
     if _ORBStream is not None:
         stream = _ORBStream(
-            symbols=symbols_with_baseline[:30],
+            symbols=symbols_with_baseline[:STREAM_SYMBOL_CAP],
             api_key=settings.ALPACA_KEY_ID,
             api_secret=settings.ALPACA_SECRET_KEY,
             on_breakout=lambda evt: asyncio.ensure_future(on_breakout_handler(evt, _brk_ctx)),
+            on_status=lambda s, c: on_trading_status(s, c, sess, executor),
         )
         stream_task = asyncio.create_task(stream.run(), name="orb-iex-stream")
 
@@ -331,6 +357,10 @@ async def _session_or_collection_branch(
             universe,
             session=sess,
         )
+    if stream is not None:
+        unstreamed = [c["symbol"] for c in sess.candidates if c["symbol"] not in stream._symbols]
+        if unstreamed:
+            logger.error("candidates_not_streamed symbols=%s — these cannot trigger", unstreamed)
     # Fetch sector rotation filter state BEFORE setting finalized_at so the
     # very first breakout processed by on_breakout_handler already has sector state.
     # Non-blocking: failure returns {} which means filter passes (fail-open).

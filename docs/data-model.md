@@ -100,7 +100,8 @@ The frozen 09:30–09:35 ET opening range for each candidate. Written once at 09
 | `session_id` | text FK | References `orb_sessions.id` |
 | `symbol` | text | Ticker |
 | `or_open`, `or_high`, `or_low`, `or_close` | numeric | Five-minute candle OHLC |
-| `or_volume` | bigint | Five-minute share volume |
+| `or_volume` | bigint | Five-minute share volume (IEX feed) |
+| `liquidity_volume` | bigint, nullable | `or_volume` scaled to full-market volume by the symbol's IEX share; used for the sizing liquidity cap (migration 0077) |
 | `rvol` | numeric | Relative volume vs 14-session baseline |
 | `rvol_rank` | int | 1-based rank by RVOL descending |
 | `is_bullish` | bool | `or_close > or_open` |

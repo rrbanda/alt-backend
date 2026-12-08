@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-from datetime import date
+from datetime import date, timedelta
 from typing import Any
 
 import structlog
@@ -239,39 +239,39 @@ async def _close_prior_session_residuals(executor: Executor, today: date) -> Non
             .all()
         )
 
-    if not rows:
-        return
+    if rows:
+        logger.warning("prior_session_residuals found=%d — closing", len(rows))
+        for p in rows:
+            await _close_one_residual_position(p, executor)
 
-    logger.warning("prior_session_residuals found=%d — closing", len(rows))
-    for p in rows:
-        await _close_one_residual_position(p, executor)
-
-    # Close broker positions with no DB record at all (true orphans).
-    # These arise when the entry filled but the DB insert failed, leaving a
-    # position in the broker account that the system can never auto-track.
-    # On a dedicated single-strategy paper account, any position absent from
-    # orb_positions is an orphan that must be closed before the new session.
+    # Close broker positions in symbols ORB traded recently whose rows are all
+    # terminal (e.g. a DB row marked CLOSED while shares remained, or a short left by
+    # a double sell). Symbols ORB never traded are other holdings and are left alone.
     try:
         broker_positions = await executor.get_all_positions()
         if broker_positions:
             async with _sessions() as db:
-                tracked = set(
+                sym_rows = (
                     (
                         await db.execute(
-                            text("""SELECT DISTINCT p.symbol
+                            text("""SELECT p.symbol, bool_or(
+                                     p.state NOT IN ('CLOSED','CANCELED','REJECTED')) AS active
                             FROM orb_positions p
                             JOIN orb_sessions s ON s.id = p.session_id
                             WHERE s.scope = :scope
-                              AND p.state NOT IN ('CLOSED','CANCELED','REJECTED')"""),
-                            {"scope": settings.gate_scope},
+                              AND s.session >= :since
+                            GROUP BY p.symbol"""),
+                            {"scope": settings.gate_scope, "since": today - timedelta(days=10)},
                         )
                     )
-                    .scalars()
+                    .mappings()
                     .all()
                 )
+            orb_traded = {r["symbol"] for r in sym_rows}
+            tracked = {r["symbol"] for r in sym_rows if r["active"]}
             for bp in broker_positions:
                 sym = bp.get("symbol")
-                if not sym or sym in tracked:
+                if not sym or sym in tracked or sym not in orb_traded:
                     continue
                 qty = int(float(bp.get("qty", 0) or 0))
                 if qty == 0:

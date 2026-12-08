@@ -461,8 +461,9 @@ async def test_add_etf_floor_adds_missing_etfs():
     from app.orb_scan import _add_etf_floor_to_universe
 
     universe: list[dict] = [{"symbol": "AAPL", "atr14": Decimal("5")}]
+    bars = [{"h": "500", "l": "495", "c": "498", "v": "50000000"}] * 20
     mock_executor = AsyncMock()
-    mock_executor.get_bars = AsyncMock(return_value={})  # no bar data → use defaults
+    mock_executor.get_bars = AsyncMock(return_value={"SPY": bars, "QQQ": bars})
 
     await _add_etf_floor_to_universe(universe, date(2026, 12, 4), mock_executor, "iex")
 
@@ -470,6 +471,22 @@ async def test_add_etf_floor_adds_missing_etfs():
     assert "SPY" in syms
     assert "QQQ" in syms
     assert all(u.get("is_etf_floor") for u in universe if u["symbol"] in ("SPY", "QQQ"))
+    kw = mock_executor.get_bars.call_args.kwargs
+    assert kw["feed"] == "sip" and kw["adjustment"] == "split" and kw["timeframe"] == "1Day"
+
+
+@pytest.mark.asyncio
+async def test_add_etf_floor_skips_etf_without_bars():
+    """No hard-coded fallback prices: an ETF without daily bars is not added."""
+    from app.orb_scan import _add_etf_floor_to_universe
+
+    universe: list[dict] = [{"symbol": "AAPL", "atr14": Decimal("5")}]
+    mock_executor = AsyncMock()
+    mock_executor.get_bars = AsyncMock(return_value={})
+
+    await _add_etf_floor_to_universe(universe, date(2026, 12, 4), mock_executor, "iex")
+
+    assert [u["symbol"] for u in universe] == ["AAPL"]
 
 
 @pytest.mark.asyncio

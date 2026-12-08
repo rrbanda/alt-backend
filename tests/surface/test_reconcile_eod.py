@@ -410,4 +410,4 @@ async def test_reconcile_broker_state_calls_terminal_on_canceled():
          patch("app.orb_worker._session", session):
         await _reconcile_broker_state(mock_executor, "sess-abc", session=session)
 
-    mock_term.assert_called_once_with("broker-222", "canceled", mock_executor)
+    mock_term.assert_called_once_with("broker-222", "canceled", mock_executor, session=session)

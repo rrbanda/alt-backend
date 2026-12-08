@@ -20,6 +20,7 @@ from app.execution.base import Executor
 from app.execution.intents import ORBPositionState, ORBSessionState
 from app.metrics import orb_fills, orb_positions_open
 from app.orb_cleanup import _cancel_residual_order
+from app.orb_utilities import ORDER_TERMINAL_STATUSES, ORDER_WORKING_STATUSES
 
 logger = structlog.get_logger(__name__)
 
@@ -98,38 +99,54 @@ async def _accumulate_fill_data(
                 has_active_stop = True
             continue
 
-        status = os.status
-        filled = os.filled_qty
-        avg_p = os.avg_price or Decimal("0")
-        is_terminal = status in ("filled", "canceled", "expired", "rejected")
         ctype = cmd["command_type"]
+        # Follow replace chains: the original keeps its own fills, the replacement carries
+        # the remaining quantity and may still be working.
+        hops = 0
+        while True:
+            status = os.status
+            filled = os.filled_qty
+            avg_p = os.avg_price or Decimal("0")
+            is_terminal = status in ORDER_TERMINAL_STATUSES
 
-        if ctype == "ENTRY":
-            cum_buy_qty += filled
-            if avg_p > 0:
-                cum_buy_cost += avg_p * filled
-            if not is_terminal:
-                all_entries_terminal = False
-        elif ctype in ("STOP", "EXIT", "EMERGENCY_EXIT", "TARGET"):
-            cum_sell_qty += filled
-            if avg_p > 0:
-                cum_sell_proceeds += avg_p * filled
-            if (
-                not is_terminal
-                and ctype != "TARGET"
-                and status in (
-                    "new", "partially_filled", "accepted", "pending_new", "held",
-                    "pending_replace",       # stop being amended (price/qty update in flight)
-                    "pending_cancel",        # cancel in-flight — stop is still live until confirmed
-                    "accepted_for_bidding",  # rare Alpaca status for stop orders on auction
-                )
-            ):
-                # "held" is the status Alpaca assigns to bracket stop/target legs
-                # before the bracket entry order fills. Recognising it as active
-                # prevents _place_or_restore_stop from firing in the narrow window
-                # between entry fill and bracket leg activation (which caused 403 storms).
-                has_active_stop = True
-                active_stop_broker_id = os.broker_order_id
+            if ctype == "ENTRY":
+                cum_buy_qty += filled
+                if avg_p > 0:
+                    cum_buy_cost += avg_p * filled
+                if not is_terminal:
+                    all_entries_terminal = False
+            elif ctype in ("STOP", "EXIT", "EMERGENCY_EXIT", "TARGET"):
+                cum_sell_qty += filled
+                if avg_p > 0:
+                    cum_sell_proceeds += avg_p * filled
+                if ctype != "TARGET" and status in ORDER_WORKING_STATUSES:
+                    # "held" is the status Alpaca assigns to bracket stop/target legs
+                    # before the bracket entry order fills. Recognising it as active
+                    # prevents _place_or_restore_stop from firing in the narrow window
+                    # between entry fill and bracket leg activation (which caused 403 storms).
+                    if status == "suspended":
+                        logger.warning(
+                            "stop_suspended cmd=%s broker_id=%s — counted as active, not re-placed",
+                            client_oid[:8], os.broker_order_id[:8],
+                        )
+                    has_active_stop = True
+                    active_stop_broker_id = os.broker_order_id
+
+            if status != "replaced" or not os.replaced_by or hops >= 3:
+                break
+            hops += 1
+            try:
+                nxt = await executor.get_order_state_by_broker_id(os.replaced_by)
+            except Exception as exc:
+                logger.debug("replacement_fetch_failed cmd=%s err=%s", client_oid[:8], exc)
+                if ctype == "ENTRY":
+                    all_entries_terminal = False
+                elif ctype in ("STOP", "EXIT"):
+                    has_active_stop = True
+                break
+            if nxt is None:
+                break
+            os = nxt
 
     return (
         cum_buy_qty,

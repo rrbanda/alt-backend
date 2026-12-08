@@ -141,8 +141,14 @@ class Settings(BaseSettings):
         "ACCOUNT_EQUITY"  # ceiling or "ACCOUNT_EQUITY"
     )
     ALTOGUARDA_ORB_MAX_DAILY_LOSS_USD: str = (
-        "NONE"  # "NONE" = unlimited; "500" = stop after $500 loss
+        "500"  # realized + unrealized; breach blocks entries and flattens; "NONE" = unlimited
     )
+    ALTOGUARDA_ORB_MAX_OPEN_POSITIONS: int = 20
+    # Daily bars (ATR, ADV, prior close): free plan allows historical SIP when the query
+    # ends >15 min ago; "iex" is the fallback. Intraday OR/RVOL data stays on the live feed.
+    ALTOGUARDA_ORB_DAILY_BARS_FEED: Literal["sip", "iex"] = "sip"
+    ALTOGUARDA_ALPACA_DATA_RPM: int = 180  # free plan limit is 200/min per API key
+    ALTOGUARDA_PDT_MIN_EQUITY_USD: str = "25000"
     ALTOGUARDA_PAPER_MARKET_DATA_FEED: Literal["auto", "iex", "sip"] = "auto"
     ALTOGUARDA_PAPER_SMOKE_TEST_ENABLED: bool = False  # operational smoke test; default false
     ALTOGUARDA_LIVE_EXECUTION_ENABLED: bool = False  # never true from this release

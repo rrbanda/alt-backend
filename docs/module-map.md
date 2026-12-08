@@ -22,7 +22,8 @@ The ALT-ORB-01 trading engine is split across **15 focused modules**, each with 
 | `orb_eod.py` | 254 | **EOD phase.** `_session_eod_phase` orchestrator, `eod_liquidation`, entry cutoff, post-cleanup. |
 | `orb_restore.py` | 325 | **F9 restart.** DB → memory restore, broker state reconciliation, IEX stream recreation. |
 | `orb_cleanup.py` | 288 | **Prior session cleanup.** Close residual positions from crashed prior sessions at startup. |
-| `orb_utilities.py` | 97 | **Pure helpers.** `ET` timezone, `_authorized()`, `_position_id()`, `_et()`, `_wait_until()`. |
+| `orb_utilities.py` | 97 | **Pure helpers.** `ET` timezone, `_authorized()`, `_position_id()`, `_et()`, `_wait_until()`, order-status sets, `classify_broker_rejection()`. |
+| `orb_risk.py` | 330 | **Risk controls.** Kill switch (`orb_controls`), entry gate (halts, PDT, account blocks, position cap), loss-limit monitor incl. unrealized + flatten, halt tracking, intraday broker/DB sweep. |
 
 ---
 
@@ -32,6 +33,8 @@ No cycles. Reading downward = "imports from".
 
 ```
 orb_utilities          (no ORB imports — pure helpers)
+orb_risk               ← orb_signal, orb_eod, orb_monitor (all lazy); imported by
+                         orb_entry, orb_stops, orb_monitor, orb_session, orb_restore, orb_worker
 orb_universe           ← orb_utilities
 orb_scan               ← orb_utilities, orb_universe (indirectly via caller)
 orb_or_collection      ← orb_utilities, orb_universe

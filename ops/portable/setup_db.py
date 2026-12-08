@@ -79,6 +79,8 @@ async def _setup_roles(engine, roles: list[tuple[str, str]]) -> None:
             "GRANT USAGE ON SEQUENCE public.orb_universe_id_seq, public.orb_volume_baseline_id_seq TO alt_paper_executor",
             "GRANT SELECT, INSERT, UPDATE ON public.orb_decision_attribution TO alt_paper_executor",
             "GRANT SELECT ON public.orb_decision_attribution TO alt_paper_reader",
+            "GRANT SELECT ON public.orb_controls TO alt_paper_executor",
+            "GRANT SELECT, UPDATE ON public.orb_controls TO alt_paper_control",
         ]
         for grant in grants:
             await conn.execute(text(grant))
@@ -122,9 +124,9 @@ async def main() -> None:
                 text("SELECT version_num FROM alembic_version")
             )).scalar_one()
         log.info("Schema version: %s", ver)
-        if ver != "0075_orb_signals_index":
+        if ver != "0077_orb_liquidity_volume":
             raise SystemExit(
-                f"UNEXPECTED_SCHEMA expected=0075_orb_signals_index got={ver}"
+                f"UNEXPECTED_SCHEMA expected=0077_orb_liquidity_volume got={ver}"
             )
 
         # 4. Create / update roles and grants

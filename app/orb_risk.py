@@ -1,0 +1,346 @@
+"""ORB risk controls — kill switch, daily loss limit, pre-trade account checks,
+trading-halt tracking, intraday broker/DB sweep, and session flatten.
+
+Kill switch: single row in orb_controls (id='global'), flipped by an operator:
+  entries_halted=true     → no new entry orders (protective stops/exits still allowed)
+  flatten_requested=true  → block entries and liquidate all ORB positions
+
+Imports from other orb_* modules are deferred to call time so that orb_entry,
+orb_stops and orb_monitor can import this module without a cycle.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import time as _time
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from typing import Any
+
+import structlog
+from sqlalchemy import text
+
+from app.config import settings
+from app.database import async_session_factory as _sessions
+from app.execution.base import Executor
+from app.execution.intents import AccountState, ORBSessionState
+
+logger = structlog.get_logger(__name__)
+
+KILL_SWITCH_MAX_AGE_SECONDS = 2.0
+RISK_TICK_SECONDS = 15
+SWEEP_EVERY_TICKS = 12  # 12 × 15 s = 3 minutes
+REFLATTEN_AFTER_SECONDS = 60
+SUSPECTED_HALT_TTL = timedelta(minutes=5)
+PDT_MAX_DAYTRADES = 3  # a 4th day trade in 5 business days triggers PDT protection
+
+# Alpaca trading-status codes (CTA/UTP). Q = quotation-only resumption window, not tradable.
+HALT_STATUS_CODES = frozenset({"H", "P", "Q"})
+RESUME_STATUS_CODES = frozenset({"T"})
+
+_TERMINAL_DB_STATES = ("CLOSED", "CANCELED", "REJECTED")
+
+
+@dataclass(frozen=True)
+class KillSwitch:
+    entries_halted: bool = False
+    flatten_requested: bool = False
+    reason: str = ""
+
+
+_kill_cache: tuple[float, KillSwitch] | None = None
+
+
+async def read_kill_switch(max_age: float = KILL_SWITCH_MAX_AGE_SECONDS) -> KillSwitch:
+    """Return the operator kill switch. Fails closed for entries if it cannot be read."""
+    global _kill_cache
+    now = _time.monotonic()
+    if _kill_cache is not None and now - _kill_cache[0] <= max_age:
+        return _kill_cache[1]
+    try:
+        async with _sessions() as db:
+            row = (
+                (
+                    await db.execute(
+                        text("""SELECT entries_halted, flatten_requested, reason
+                                FROM orb_controls WHERE id='global'""")
+                    )
+                )
+                .mappings()
+                .one_or_none()
+            )
+    except Exception as exc:
+        logger.error("kill_switch_read_failed err=%s — blocking new entries", exc)
+        return KillSwitch(entries_halted=True, reason="KILL_SWITCH_UNREADABLE")
+    ks = (
+        KillSwitch(
+            entries_halted=bool(row["entries_halted"]),
+            flatten_requested=bool(row["flatten_requested"]),
+            reason=str(row["reason"] or ""),
+        )
+        if row
+        else KillSwitch()
+    )
+    _kill_cache = (now, ks)
+    return ks
+
+
+def _reset_kill_cache() -> None:
+    global _kill_cache
+    _kill_cache = None
+
+
+# ── Halts ─────────────────────────────────────────────────────────────────────
+
+
+def is_halted(sess: ORBSessionState, sym: str) -> bool:
+    """True if the symbol is halted per the status feed or a recent broker rejection."""
+    if sym in sess.halted_symbols:
+        return True
+    since = sess.suspected_halts.get(sym)
+    return since is not None and datetime.now(UTC) - since < SUSPECTED_HALT_TTL
+
+
+def mark_suspected_halt(sess: ORBSessionState, sym: str) -> None:
+    """Fallback when the status feed is unavailable: a broker 'halted' rejection."""
+    if sym not in sess.suspected_halts:
+        logger.warning("halt_suspected sym=%s source=broker_rejection", sym)
+    sess.suspected_halts[sym] = datetime.now(UTC)
+
+
+async def on_trading_status(
+    sym: str, code: str, sess: ORBSessionState, executor: Executor
+) -> None:
+    """Apply a trading-status message from the market-data stream."""
+    if code in HALT_STATUS_CODES:
+        if sym not in sess.halted_symbols:
+            logger.warning("trading_halt sym=%s code=%s", sym, code)
+        sess.halted_symbols.add(sym)
+        return
+    if code in RESUME_STATUS_CODES and (sym in sess.halted_symbols or sym in sess.suspected_halts):
+        sess.halted_symbols.discard(sym)
+        sess.suspected_halts.pop(sym, None)
+        logger.warning("trading_resumed sym=%s — re-checking protection", sym)
+        from app.orb_monitor import reconcile_position
+
+        for pid, pos in list(sess.active_positions.items()):
+            if pos.symbol == sym and not pos.is_terminal():
+                asyncio.create_task(
+                    reconcile_position(pid, executor, session=sess),
+                    name=f"resume-reconcile-{pid[:8]}",
+                )
+
+
+# ── Pre-trade checks ──────────────────────────────────────────────────────────
+
+
+def _pdt_blocked(account: AccountState) -> bool:
+    try:
+        threshold = Decimal(settings.ALTOGUARDA_PDT_MIN_EQUITY_USD)
+    except Exception:
+        threshold = Decimal("25000")
+    if account.equity >= threshold:
+        return False
+    # Every ORB trade is closed the same day, so each entry becomes a day trade.
+    return account.pattern_day_trader or account.daytrade_count >= PDT_MAX_DAYTRADES
+
+
+def _open_position_count(sess: ORBSessionState) -> int:
+    return sum(1 for p in sess.active_positions.values() if not p.is_terminal())
+
+
+async def check_entry_allowed(
+    sym: str, account: AccountState, sess: ORBSessionState
+) -> str | None:
+    """Return a rejection reason if a new entry order must not be sent, else None."""
+    if sess.entries_halt_reason:
+        return sess.entries_halt_reason
+    ks = await read_kill_switch()
+    if ks.entries_halted or ks.flatten_requested:
+        return "KILL_SWITCH"
+    if is_halted(sess, sym):
+        return "SYMBOL_HALTED"
+    if account.trading_blocked or account.account_blocked:
+        return "ACCOUNT_BLOCKED"
+    if _pdt_blocked(account):
+        return "PDT_PROTECTION"
+    if _open_position_count(sess) >= settings.ALTOGUARDA_ORB_MAX_OPEN_POSITIONS:
+        return "MAX_OPEN_POSITIONS"
+    return None
+
+
+def session_pnl(sess: ORBSessionState) -> Decimal:
+    """Realized plus broker-reported unrealized P&L for the session's positions."""
+    return sess.realized_pnl + sess.unrealized_pnl
+
+
+def daily_loss_breached(sess: ORBSessionState) -> bool:
+    from app.orb_signal import _check_daily_loss_limit
+
+    return _check_daily_loss_limit(session_pnl(sess)) is not None
+
+
+# ── Flatten ───────────────────────────────────────────────────────────────────
+
+
+async def flatten_session(executor: Executor, sess: ORBSessionState, reason: str) -> None:
+    """Block entries for the rest of the session and liquidate every ORB position."""
+    from app.orb_eod import eod_liquidation
+
+    if not sess.entries_halt_reason:
+        sess.entries_halt_reason = reason
+    sess.new_entries_open = False
+    for task in list(sess.pending_confirmations.values()):
+        task.cancel()
+    sess.pending_confirmations.clear()
+    sess.last_flatten_at = datetime.now(UTC)
+    logger.error(
+        "session_flatten reason=%s realized=%s unrealized=%s",
+        reason, sess.realized_pnl, sess.unrealized_pnl,
+    )
+    if sess.session_id:
+        await eod_liquidation(sess.session_id, executor, session=sess)
+
+
+# ── Monitor loop ──────────────────────────────────────────────────────────────
+
+
+async def _refresh_unrealized(executor: Executor, sess: ORBSessionState) -> list[dict[str, Any]]:
+    positions = await executor.get_all_positions()
+    orb_syms = {p.symbol for p in sess.active_positions.values() if not p.is_terminal()}
+    total = Decimal("0")
+    for p in positions:
+        if p.get("symbol") in orb_syms:
+            total += Decimal(str(p.get("unrealized_pl") or "0"))
+    sess.unrealized_pnl = total
+    return positions
+
+
+async def risk_tick(executor: Executor, sess: ORBSessionState) -> None:
+    """One evaluation of the kill switch and the daily loss limit."""
+    ks = await read_kill_switch(max_age=0)
+    positions = await _refresh_unrealized(executor, sess)
+
+    reason: str | None = None
+    if ks.flatten_requested:
+        reason = f"KILL_SWITCH_FLATTEN:{ks.reason[:40]}" if ks.reason else "KILL_SWITCH_FLATTEN"
+    elif daily_loss_breached(sess):
+        reason = "DAILY_LOSS_LIMIT_FLATTEN"
+    if reason is None:
+        return
+
+    has_exposure = any(not p.is_terminal() for p in sess.active_positions.values()) or any(
+        p.get("symbol") in {a.symbol for a in sess.active_positions.values()} for p in positions
+    )
+    recently = sess.last_flatten_at is not None and (
+        datetime.now(UTC) - sess.last_flatten_at
+    ).total_seconds() < REFLATTEN_AFTER_SECONDS
+    if not has_exposure:
+        if not sess.entries_halt_reason:
+            sess.entries_halt_reason = reason
+            sess.new_entries_open = False
+            logger.error("entries_blocked reason=%s — no open exposure", reason)
+        return
+    if recently:
+        return
+    await flatten_session(executor, sess, reason)
+
+
+async def intraday_sweep(executor: Executor, sess: ORBSessionState) -> None:
+    """Compare broker state with the DB for symbols ORB traded today and repair drift.
+
+    Only symbols with an orb_positions row in this session are touched — other
+    holdings in the account are never sold.
+    """
+    if not sess.session_id:
+        return
+    async with _sessions() as db:
+        rows = (
+            (
+                await db.execute(
+                    text("""SELECT id, symbol, state, actual_quantity
+                            FROM orb_positions WHERE session_id=:sid"""),
+                    {"sid": sess.session_id},
+                )
+            )
+            .mappings()
+            .all()
+        )
+    if not rows:
+        return
+    touched = {r["symbol"] for r in rows}
+    active = {r["symbol"] for r in rows if r["state"] not in _TERMINAL_DB_STATES}
+
+    broker_qty: dict[str, int] = {}
+    for bp in await executor.get_all_positions():
+        sym = bp.get("symbol")
+        if sym:
+            broker_qty[sym] = int(float(bp.get("qty", 0) or 0))
+
+    try:
+        open_orders = await executor.get_all_orders(status="open", limit=500)
+    except Exception as exc:
+        logger.warning("sweep_orders_fetch_failed err=%s", exc)
+        open_orders = []
+    for o in open_orders:
+        sym = o.get("symbol")
+        if sym in touched and sym not in active:
+            oid = o.get("id", "")
+            logger.error("sweep_residual_order sym=%s side=%s id=%s — canceling",
+                         sym, o.get("side"), oid[:8])
+            try:
+                await executor.cancel_order(oid)
+            except Exception as exc:
+                logger.error("sweep_cancel_failed sym=%s err=%s", sym, exc)
+
+    for sym, qty in broker_qty.items():
+        if sym not in touched or qty == 0:
+            continue
+        if qty > 0 and sym in active:
+            continue
+        if sym in sess.short_cover_attempted:
+            continue
+        sess.short_cover_attempted.add(sym)
+        kind = "short" if qty < 0 else "orphan_long"
+        logger.error("sweep_untracked_position sym=%s qty=%d kind=%s — closing", sym, qty, kind)
+        try:
+            ok = await executor.close_position(sym)
+            if not ok:
+                logger.error("sweep_close_rejected sym=%s — MANUAL ACTION", sym)
+        except Exception as exc:
+            logger.error("sweep_close_failed sym=%s err=%s — MANUAL ACTION", sym, exc)
+
+    from app.orb_monitor import reconcile_position
+
+    for r in rows:
+        if r["state"] in _TERMINAL_DB_STATES or int(r["actual_quantity"] or 0) <= 0:
+            continue
+        if broker_qty.get(r["symbol"], 0) <= 0:
+            logger.warning("sweep_db_ahead_of_broker pid=%s sym=%s — reconciling",
+                           r["id"][:8], r["symbol"])
+            await reconcile_position(r["id"], executor, session=sess)
+
+
+async def risk_monitor_loop(executor: Executor, sess: ORBSessionState) -> None:
+    """Background task: risk tick every 15 s, broker/DB sweep every 3 minutes."""
+    tick = 0
+    while True:
+        try:
+            await asyncio.sleep(RISK_TICK_SECONDS)
+            tick += 1
+            try:
+                await risk_tick(executor, sess)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("risk_tick_failed err=%s", exc)
+            if tick % SWEEP_EVERY_TICKS == 0:
+                try:
+                    await intraday_sweep(executor, sess)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning("intraday_sweep_failed err=%s", exc)
+        except asyncio.CancelledError:
+            return

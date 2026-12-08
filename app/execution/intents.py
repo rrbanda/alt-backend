@@ -134,6 +134,20 @@ class ORBSessionState:
     # Aggregated counters for metrics/dashboard
     session_stats: dict[str, Any] = field(default_factory=dict)
 
+    # Symbols where a buy-to-cover was already sent for an accidental short — one attempt only,
+    # a second position-close could flip the account long.
+    short_cover_attempted: set[str] = field(default_factory=set)
+
+    # Risk controls
+    halted_symbols: set[str] = field(default_factory=set)  # trading halt / LULD pause active
+    suspected_halts: dict[str, datetime] = field(default_factory=dict)  # from broker rejections
+    entries_halt_reason: str | None = None  # set once entries are blocked for the session
+    unrealized_pnl: Decimal = Decimal("0")  # broker-reported, ORB symbols only
+    last_flatten_at: datetime | None = None
+    last_recon_at: datetime | None = None  # liveness: last periodic reconcile cycle
+    stop_forbidden_count: dict[str, int] = field(default_factory=dict)  # position_id → 403s
+    background_tasks: set[asyncio.Task[None]] = field(default_factory=set)
+
     def reset(self) -> None:
         """Clear all mutable state for a new session. Call at session start."""
         self.active_positions.clear()
@@ -154,6 +168,15 @@ class ORBSessionState:
         self.cand_digest = None
         self.intel_refresh_task = None
         self.attribution_tasks.clear()
+        self.short_cover_attempted.clear()
+        self.halted_symbols.clear()
+        self.suspected_halts.clear()
+        self.entries_halt_reason = None
+        self.unrealized_pnl = Decimal("0")
+        self.last_flatten_at = None
+        self.last_recon_at = None
+        self.stop_forbidden_count.clear()
+        self.background_tasks.clear()
 
 
 @dataclass(frozen=True)
@@ -223,6 +246,10 @@ class OrderState:
     filled_qty: int
     avg_price: Decimal | None
     planned_qty: int = 0  # original ordered quantity (needed for stop coverage checks)
+    # Bracket leg broker IDs — populated when the order is a bracket parent
+    stop_leg_id: str = ""
+    target_leg_id: str = ""
+    replaced_by: str = ""  # broker ID of the order that replaced this one (status "replaced")
 
 
 @dataclass(frozen=True)
@@ -234,6 +261,10 @@ class AccountState:
     equity: Decimal
     cash: Decimal
     buying_power: Decimal = Decimal("0")
+    pattern_day_trader: bool = False
+    daytrade_count: int = 0
+    trading_blocked: bool = False
+    account_blocked: bool = False
 
 
 @dataclass(frozen=True)

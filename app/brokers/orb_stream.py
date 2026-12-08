@@ -11,6 +11,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time
 from decimal import Decimal, InvalidOperation
+from typing import Any
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -93,6 +94,7 @@ class ORBStream:
         on_range_update: Callable[[str, "OROpeningRange"], Awaitable[None]] | None = None,
         ws_url: str = IEX_WS_URL,  # pass SIP_WS_URL for live trading with Algo Trader Plus
         symbol_cap: int = 30,  # IEX: 30, SIP: unlimited
+        on_status: Callable[[str, str], Awaitable[None]] | None = None,
     ) -> None:
         if len(symbols) > symbol_cap:
             raise ValueError(f"SYMBOL_CAP_EXCEEDED: {len(symbols)} > {symbol_cap}")
@@ -102,6 +104,9 @@ class ORBStream:
         self._api_secret = api_secret
         self._on_breakout = on_breakout
         self._on_range_update = on_range_update
+        self._on_status = on_status  # (symbol, Alpaca status code) — halts / resumptions
+        self._status_sub_pending = False
+        self.status_feed_available: bool | None = None  # None until the reply arrives
 
         # Per-session state — reset by reset_session()
         self._accum: dict[str, dict] = {}  # live accumulator during OR window
@@ -181,6 +186,13 @@ class ORBStream:
             sub_resp = json.loads(await ws.recv())
             logger.info("ORBStream subscribed: %s symbols, resp=%s", len(self._symbols), sub_resp)
 
+            # Trading statuses (halts / LULD pauses) go in a separate message so that a
+            # feed that rejects the channel cannot take the trade subscription down with it.
+            # The reply is handled asynchronously in _handle_messages.
+            if self._on_status is not None:
+                self._status_sub_pending = True
+                await ws.send(json.dumps({"action": "subscribe", "statuses": self._symbols}))
+
             self._connected = True
             logger.info("ORBStream connected to IEX for %d symbols", len(self._symbols))
 
@@ -202,9 +214,36 @@ class ORBStream:
                 t = msg.get("T", "")
                 if t == "t":
                     await self._handle_trade(msg)
+                elif t == "s":
+                    await self._handle_status(msg)
+                elif t in ("subscription", "error") and self._status_sub_pending:
+                    self._handle_status_subscription_reply(msg)
                 # bars ("b") not subscribed — trades only for real-time OR
             except Exception as exc:
                 logger.debug("ORBStream: message handling error: %s — %s", exc, msg)
+
+    def _handle_status_subscription_reply(self, msg: dict[str, Any]) -> None:
+        self._status_sub_pending = False
+        if msg.get("T") == "subscription" and msg.get("statuses"):
+            self.status_feed_available = True
+            logger.info("ORBStream trading-status feed active for %d symbols",
+                        len(msg.get("statuses") or []))
+            return
+        self.status_feed_available = False
+        logger.warning(
+            "halt_status_feed_unavailable resp=%s — halts detected only from broker rejections",
+            msg,
+        )
+
+    async def _handle_status(self, msg: dict[str, Any]) -> None:
+        symbol = msg.get("S", "")
+        code = str(msg.get("sc", ""))
+        if not symbol or not code or self._on_status is None:
+            return
+        try:
+            await self._on_status(symbol, code)
+        except Exception as exc:
+            logger.error("ORBStream: on_status callback error for %s: %s", symbol, exc)
 
     async def _handle_trade(self, t: dict) -> None:
         symbol = t.get("S", "")
@@ -366,6 +405,23 @@ class ORBStream:
 # ---------------------------------------------------------------------------
 
 
+def or_window_bars(bars: list[dict], session_date: date) -> list[dict]:  # type: ignore[type-arg]
+    """Keep only 1-minute bars stamped 09:30:00–09:34:59 ET on session_date.
+
+    The bars API treats `end` as inclusive, so a 09:30→09:35 query also returns the
+    09:35 bar; including it would build a 6-minute range.
+    """
+    kept = []
+    for b in bars:
+        try:
+            ts = datetime.fromisoformat(str(b["t"]).replace("Z", "+00:00")).astimezone(ET)
+        except (KeyError, ValueError):
+            continue
+        if ts.date() == session_date and _OR_START <= ts.time() < _OR_END:
+            kept.append(b)
+    return kept
+
+
 async def fetch_rest_opening_range(
     symbol: str,
     session_date: date,
@@ -414,7 +470,7 @@ async def fetch_rest_opening_range(
         return None
 
     bars_map = data.get("bars", {})
-    bars = bars_map.get(symbol, [])
+    bars = or_window_bars(bars_map.get(symbol, []), session_date)
     if not bars:
         return None
 

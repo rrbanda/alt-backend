@@ -26,9 +26,15 @@ from app.execution.intents import (
     StopIntent,
     TargetIntent,
 )
+from app.orb_risk import is_halted, mark_suspected_halt
+from app.orb_utilities import REJECT_HALTED, REJECT_INSUFFICIENT_QTY, classify_broker_rejection
 from app.research import alt_orb
 
 logger = structlog.get_logger(__name__)
+
+_MAX_STOP_QTY_RETRIES = 3
+_HALT_POLL_SECONDS = 5
+_HALT_WAIT_MAX_SECONDS = 3600
 
 
 def _sess() -> ORBSessionState:
@@ -65,6 +71,29 @@ def _should_move_to_breakeven(
     risk_per_share = avg_entry - actual_stop
     one_r_target = avg_entry + risk_per_share
     return bid >= one_r_target, risk_per_share, one_r_target
+
+
+_DEAD_ORDER_STATUSES = ("canceled", "expired", "rejected")
+
+
+async def _usable_stop_client_id(position_id: str, qty: int, executor: Executor) -> str:
+    """Return a deterministic stop client_order_id that is not bound to a dead broker order.
+
+    Alpaca rejects reuse of a client_order_id, so re-placing a stop for the same quantity
+    after the previous one was canceled needs a fresh suffix. A live order under the base
+    ID is reused so retries stay idempotent.
+    """
+    cid = ""
+    for n in range(10):
+        key = f"stop:{position_id}:{qty}" + (f":{n}" if n else "")
+        cid = hashlib.sha256(key.encode()).hexdigest()[:32]
+        try:
+            existing = await executor.get_order_state(cid)
+        except Exception:
+            return cid
+        if existing is None or existing.status not in _DEAD_ORDER_STATUSES:
+            return cid
+    return cid
 
 
 async def _emergency_close(
@@ -120,21 +149,34 @@ async def _emergency_close(
     except Exception as _exc:
         logger.debug("emergency_bracket_cancel_lookup_failed sym=%s err=%s", sym, _exc)
 
-    # Verify broker still holds shares — if already flat, reconcile instead of double-selling.
-    try:
-        _held = await executor.get_symbol_holding(sym)
-        if _held is not None and _held <= 0:
-            logger.warning(
-                "emergency_close_skip sym=%s — broker holds 0 shares, position already flat",
-                sym,
-            )
-            asyncio.create_task(reconcile_position(position_id, executor, session=sess))
-            return
-    except Exception as _exc:
-        logger.debug("emergency_close_holding_check_failed sym=%s err=%s — proceeding", sym, _exc)
+    # A halted symbol cannot trade; burning the retries now would leave nothing for when
+    # trading resumes. Wait (bounded) for the halt to lift.
+    waited = 0
+    while is_halted(sess, sym) and waited < _HALT_WAIT_MAX_SECONDS:
+        if waited == 0:
+            logger.warning("emergency_close_waiting_for_halt sym=%s", sym)
+        await asyncio.sleep(_HALT_POLL_SECONDS)
+        waited += _HALT_POLL_SECONDS
 
     for attempt in range(3):
         await asyncio.sleep(2**attempt)
+        # Re-check every attempt: the stop/target may fill while we back off, and a market
+        # sell against a flat position opens a short.
+        try:
+            _held = await executor.get_symbol_holding(sym)
+            if _held is None or _held <= 0:
+                logger.warning(
+                    "emergency_close_skip sym=%s held=%s — position already flat", sym, _held
+                )
+                asyncio.create_task(reconcile_position(position_id, executor, session=sess))
+                return
+            if _held < qty:
+                qty = _held
+                exit_cmd_id = hashlib.sha256(
+                    f"emergency:{position_id}:{qty}".encode()
+                ).hexdigest()[:32]
+        except Exception as _exc:
+            logger.debug("emergency_close_holding_check_failed sym=%s err=%s — proceeding", sym, _exc)
         try:
             async with _sessions.begin() as db:
                 await db.execute(
@@ -344,7 +386,7 @@ async def _place_or_restore_stop(
         asyncio.create_task(_emergency_close(position_id, sym, remaining_shares, executor, session=sess))
         return
 
-    stop_cmd_id = hashlib.sha256(f"stop:{position_id}:{remaining_shares}".encode()).hexdigest()[:32]
+    stop_cmd_id = await _usable_stop_client_id(position_id, remaining_shares, executor)
     oca_group_id = f"oca-{position_id[:24]}"
     try:
         broker_stop_id = await _submit_stop_and_persist(
@@ -363,15 +405,31 @@ async def _place_or_restore_stop(
         )
     except httpx.HTTPStatusError as exc:
         if exc.response.status_code == 403:
-            # 403 means Alpaca rejected the stop due to an existing OCA group — the
-            # bracket stop committed to DB mid-reconcile (race between fill event and
-            # _record_bracket_submission). Re-reconcile to pick up the active stop.
-            logger.warning(
-                "stop_submit_forbidden pid=%s sym=%s — OCA conflict; bracket stop likely"
-                " already active, re-reconciling",
-                position_id[:8], sym,
+            reason = classify_broker_rejection(exc)
+            attempts = sess.stop_forbidden_count.get(position_id, 0) + 1
+            sess.stop_forbidden_count[position_id] = attempts
+            if reason == REJECT_HALTED:
+                mark_suspected_halt(sess, sym)
+                logger.warning("stop_submit_rejected_halted pid=%s sym=%s", position_id[:8], sym)
+                return
+            if reason == REJECT_INSUFFICIENT_QTY and attempts <= _MAX_STOP_QTY_RETRIES:
+                # Shares are committed to another working sell (usually bracket legs whose
+                # IDs were not yet recorded). Reconcile adopts the legs; retry a bounded
+                # number of times so a persistent conflict cannot loop forever.
+                logger.warning(
+                    "stop_submit_forbidden pid=%s sym=%s reason=%s attempt=%d — re-reconciling",
+                    position_id[:8], sym, reason, attempts,
+                )
+                asyncio.create_task(reconcile_position(position_id, executor, session=sess))
+                return
+            logger.error(
+                "stop_submit_forbidden pid=%s sym=%s reason=%s attempt=%d body=%s"
+                " — escalating to emergency close",
+                position_id[:8], sym, reason, attempts, exc.response.text[:200],
             )
-            asyncio.create_task(reconcile_position(position_id, executor, session=sess))
+            asyncio.create_task(
+                _emergency_close(position_id, sym, remaining_shares, executor, session=sess)
+            )
             return
         logger.error("protection_failed symbol=%s err=%s", sym, exc)
         asyncio.create_task(_emergency_close(position_id, sym, remaining_shares, executor, session=sess))
@@ -405,9 +463,7 @@ async def _reissue_stop_after_cancel(
         actual_stop = Decimal(str(pos_row["planned_stop_price"]))
     if not actual_stop:
         return
-    new_stop_cid = hashlib.sha256(
-        f"stop:{position_id}:{remaining_shares}".encode()
-    ).hexdigest()[:32]
+    new_stop_cid = await _usable_stop_client_id(position_id, remaining_shares, executor)
     async with _sessions.begin() as db:
         await db.execute(
             text("""INSERT INTO orb_commands

@@ -27,6 +27,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from datetime import UTC, date, datetime, time, timedelta
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -45,6 +46,7 @@ from app.orb_monitor import (
     handle_fill,
 )
 from app.orb_restore import _session_restore_branch
+from app.orb_risk import risk_monitor_loop
 from app.orb_session import (
     _build_fresh_universe,
     _check_spy_regime,
@@ -227,6 +229,9 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
             poll_task = asyncio.create_task(
                 _poll_orders_fallback(executor, session=sess), name="orb-poll-fallback"
             )
+            sess.background_tasks.add(
+                asyncio.create_task(risk_monitor_loop(executor, sess), name="orb-risk-monitor")
+            )
 
             await _session_eod_phase(
                 executor,
@@ -314,15 +319,55 @@ async def _verify_alpaca_at_startup(probe: Executor) -> bool:
     return False
 
 
+HEALTH_FILE = Path("/tmp/runtime-health")
+HEALTH_INTERVAL_SECONDS = 30
+RECON_STALE_SECONDS = 120
+
+
+def _worker_health_status() -> str | None:
+    """Liveness verdict; None means unhealthy (the file is not refreshed, the probe fails)."""
+    s = _session
+    if s is None:
+        return "idle"
+    if s.last_recon_at is None:
+        return "session_starting"
+    if (datetime.now(UTC) - s.last_recon_at).total_seconds() > RECON_STALE_SECONDS:
+        return None
+    return "session_ok"
+
+
+async def _health_heartbeat(path: Path = HEALTH_FILE) -> None:
+    """Refresh the liveness file while the worker loop is responsive."""
+    while True:
+        status = _worker_health_status()
+        if status is None:
+            logger.error("health_stale — periodic reconciliation has not run for >%ds",
+                         RECON_STALE_SECONDS)
+        else:
+            try:
+                path.write_text(f"{datetime.now(UTC).isoformat()} {status}\n")
+            except OSError as exc:
+                logger.warning("health_write_failed err=%s", exc)
+        await asyncio.sleep(HEALTH_INTERVAL_SECONDS)
+
+
 async def main() -> None:
     """Main loop — runs every trading day, driven by Alpaca exchange calendar."""
-    from app.execution.alpaca import AlpacaExecutor
-
     _configure_worker_logging()
 
     if not _authorized():
         logger.error("ORB_NOT_AUTHORIZED — check ALTOGUARDA_PAPER_AUTONOMOUS_APPROVED")
         return
+
+    _heartbeat = asyncio.create_task(_health_heartbeat(), name="orb-health-heartbeat")
+    try:
+        await _main_loop()
+    finally:
+        _heartbeat.cancel()
+
+
+async def _main_loop() -> None:
+    from app.execution.alpaca import AlpacaExecutor
 
     logger.info(
         "orb_worker_start version=%s.%s feed_config=%s account=%s config_digest=%s",

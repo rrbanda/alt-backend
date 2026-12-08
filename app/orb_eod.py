@@ -112,6 +112,18 @@ async def eod_liquidation(
                     )
 
             elif state in ("FILLED", "PARTIAL_FILLED", "PROTECTED", "RECOVERING", "EXITING"):
+                # Bracket rows are PROTECTED from submission, before any fill — a still-working
+                # parent could fill after liquidation and leave an overnight position.
+                bid = p.get("broker_order_id")
+                if bid and state in ("PROTECTED", "RECOVERING"):
+                    try:
+                        entry_os = await executor.get_order_state_by_broker_id(bid)
+                        if entry_os and entry_os.status in (
+                            "new", "accepted", "pending_new", "partially_filled", "held",
+                        ):
+                            await _eod_cancel_entry_order(sym, bid, executor)
+                    except Exception as exc:
+                        logger.warning("eod_entry_state_check_failed sym=%s err=%s", sym, exc)
                 await _eod_exit_one_position(
                     position_id=position_id,
                     sym=sym,
@@ -199,7 +211,7 @@ async def _session_eod_phase(
         logger.warning("post_session_reconcile_error err=%s", exc)
 
     # Cancel background tasks
-    for t in (trade_task, recon_task, poll_task):
+    for t in (trade_task, recon_task, poll_task, *sess.background_tasks):
         t.cancel()
         try:
             await t
@@ -228,6 +240,9 @@ async def _session_post_cleanup(session_date: date, session: ORBSessionState | N
     for _sym, _task in list(sess.pending_confirmations.items()):
         _task.cancel()
     sess.pending_confirmations.clear()
+    for _bg in sess.background_tasks:
+        _bg.cancel()
+    sess.background_tasks.clear()
     # Flush in-flight attribution writes — wait up to 5s, then cancel stragglers.
     # Cancelling immediately (previous behaviour) dropped attribution rows that were
     # mid-commit, causing the Record page to show all trades as "Unranked".

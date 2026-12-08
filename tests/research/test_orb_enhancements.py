@@ -151,9 +151,8 @@ def test_breakeven_new_stop_is_at_entry():
 # ── Daily loss limit ─────────────────────────────────────────────────────────
 
 def test_daily_loss_limit_config_default():
-    from app.config import settings
-    limit = getattr(settings, "ALTOGUARDA_ORB_MAX_DAILY_LOSS_USD", "NONE")
-    assert limit == "NONE"
+    from app.config import Settings
+    assert Settings.model_fields["ALTOGUARDA_ORB_MAX_DAILY_LOSS_USD"].default == "500"
 
 
 def test_daily_loss_limit_not_reached():

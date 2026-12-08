@@ -530,31 +530,42 @@ async def test_fetch_or_baseline_uses_cache_when_14_sessions_available():
 async def test_fetch_or_baseline_fetches_from_alpaca_when_cache_miss():
     """fetch_or_baseline calls Alpaca when symbol has fewer than 14 cached sessions."""
     from app.orb_universe import fetch_or_baseline
-    from datetime import date, timedelta, time
+    from datetime import date, datetime, time
     from zoneinfo import ZoneInfo
 
     ET = ZoneInfo("America/New_York")
 
-    # Only 5 cached sessions — not enough, must fetch from Alpaca
-    base = date(2026, 11, 1)
-    cached_spy = {base + timedelta(days=i): 1000000 for i in range(5)}
+    # Only 5 cached sessions (the 5 most recent weekdays) — must fetch the rest
+    session = date(2026, 12, 7)  # Monday
+    cached_days = [date(2026, 12, 4), date(2026, 12, 3), date(2026, 12, 2),
+                   date(2026, 12, 1), date(2026, 11, 30)]
+    cached_spy = {d: 1_000_000 for d in cached_days}
 
-    # Build Alpaca bar response with 14 sessions of OR data
-    bars_by_sym = {}
-    full_dates = [base + timedelta(days=i) for i in range(14)]
-    bars_by_sym["SPY"] = [
-        {"t": f"{d.isoformat()}T09:31:00-05:00", "v": 100000}
-        for d in full_dates
-    ]
+    def bars_for_day(symbols, start, end, **kw):
+        day = datetime.fromisoformat(start).astimezone(ET).date()
+        assert datetime.fromisoformat(start).astimezone(ET).time() == time(9, 30)
+        assert datetime.fromisoformat(end).astimezone(ET).time() == time(9, 34)
+        if day == date(2026, 11, 26):  # Thanksgiving — market closed, no bars
+            return {s: [] for s in symbols}
+        return {s: [{"t": f"{day.isoformat()}T09:3{m}:00-05:00", "v": 20_000} for m in range(5)]
+                for s in symbols}
 
     mock_executor = AsyncMock()
-    mock_executor.get_bars = AsyncMock(return_value=bars_by_sym)
+    mock_executor.get_bars = AsyncMock(side_effect=bars_for_day)
 
     with patch("app.orb_universe._read_cached_baseline", AsyncMock(return_value={"SPY": cached_spy})), \
          patch("app.orb_universe._write_baseline_cache", AsyncMock()) as mock_write:
-        result = await fetch_or_baseline(["SPY"], date(2026, 12, 7), mock_executor, "iex")
+        result = await fetch_or_baseline(["SPY"], session, mock_executor, "iex")
 
-    # Should have called Alpaca since cache was insufficient
-    mock_executor.get_bars.assert_called_once()
-    # Should have written to cache
-    mock_write.assert_called_once()
+    assert len(result["SPY"]) == 14
+    assert result["SPY"][-5:] == [1_000_000] * 5  # cached days kept
+    assert 100_000 in result["SPY"]  # fetched days summed over 5 one-minute bars
+    # 9 missing sessions + 1 holiday; cached days are never re-requested
+    requested_days = {
+        datetime.fromisoformat(c.args[1]).astimezone(ET).date()
+        for c in mock_executor.get_bars.call_args_list
+    }
+    assert not requested_days & set(cached_days)
+    assert mock_executor.get_bars.call_count == 10
+    written = mock_write.call_args[0][0]["SPY"]
+    assert len(written) == 9 and not set(written) & set(cached_days)

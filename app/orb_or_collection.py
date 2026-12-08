@@ -16,6 +16,7 @@ from typing import Any
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.brokers.orb_stream import or_window_bars
 from app.config import settings
 from app.execution.base import Executor
 from app.execution.intents import ORBSessionState
@@ -51,43 +52,36 @@ def _compute_ranked_candidates(
         u = universe_by_sym[sym]
         atr = u["atr14"]
 
-        # IEX RVOL: computed from OR volume vs 14-day IEX baseline at the same time.
-        # Accurate within the IEX universe but represents only ~5% of the consolidated
-        # tape — systematically understates real RVOL, especially for large-cap stocks.
-        # For symbols without 14-day IEX history (recently listed or low IEX coverage),
-        # iex_rv is None — TV RVOL carries the candidate if it qualifies.
+        # Opening-range RVOL, like for like: today's 09:30–09:35 IEX volume over the
+        # 14-session average of 09:30–09:35 IEX volume. TradingView's relative volume
+        # measures a different window on a different tape, so it is used only as the
+        # pre-market scan filter (orb_scan) — never compared with or substituted for this.
+        tv_rv: Decimal | None = u.get("tv_rvol")  # logged for analytics only
         iex_rv = alt_orb.rvol(snap["or_volume"], baseline[sym]) if sym in baseline else None
-
-        # TV RVOL: TradingView pre-market relative_volume_10d_calc (full consolidated
-        # tape, SIP-equivalent). Present only for candidates from the pre-market scan.
-        # Pre-market RVOL is the leading indicator that creates the opening range spike
-        # the ORB strategy is designed to trade — research confirms strong correlation
-        # (>0.75) between pre-market RVOL and 09:30-09:35 opening RVOL for gap stocks.
-        tv_rv: Decimal | None = u.get("tv_rvol")
-
-        # Effective RVOL: take the higher of the two data sources.
-        # For catalyst-first candidates: TV RVOL is authoritative (full tape).
-        # For ADV fallback candidates: IEX RVOL only (tv_rv is None).
-        # Using max() means a stock that qualifies on either source is included —
-        # never exclude a catalyst stock because IEX underrepresented its OR volume.
-        if tv_rv is not None and tv_rv > 0:
-            effective_rv = max(iex_rv or Decimal("0"), tv_rv)
-            rvol_source = "tv" if tv_rv >= (iex_rv or Decimal("0")) else "iex"
-        else:
-            effective_rv = iex_rv or Decimal("0")
-            rvol_source = "iex"
-
-        if effective_rv < threshold:
+        if iex_rv is None:
+            logger.debug("candidate_filtered symbol=%s reason=NO_IEX_BASELINE tv_rvol=%s",
+                         sym, tv_rv)
+            continue
+        effective_rv = iex_rv
+        # ETF floor names are watched every day regardless of RVOL; they rank by it.
+        if effective_rv < threshold and not u.get("is_etf_floor"):
             logger.debug(
                 "candidate_filtered symbol=%s reason=RVOL_BELOW_THRESHOLD "
-                "effective_rvol=%s iex_rvol=%s tv_rvol=%s source=%s",
+                "iex_rvol=%s tv_rvol=%s",
                 sym,
-                effective_rv,
                 iex_rv,
                 tv_rv,
-                rvol_source,
             )
             continue
+
+        # The IEX feed carries a few percent of consolidated volume; the 1% liquidity
+        # cap is meant against full-market OR volume. Scale by this symbol's IEX share.
+        share = u.get("iex_volume_share")
+        liquidity_volume = (
+            int(Decimal(snap["or_volume"]) / Decimal(str(share)))
+            if share and Decimal(str(share)) > 0
+            else int(snap["or_volume"])
+        )
 
         # OR range validity filter — ATR-scaled max (research-confirmed superior to price %)
         range_ok, range_reason = alt_orb.is_range_valid(snap["or_high"], snap["or_low"], atr=atr)
@@ -109,7 +103,8 @@ def _compute_ranked_candidates(
                 "or_low": snap["or_low"],
                 "or_close": snap["or_close"],
                 "or_volume": snap["or_volume"],
-                "rvol": effective_rv,  # best available RVOL; used for ranking
+                "liquidity_volume": liquidity_volume,  # estimated full-market OR volume
+                "rvol": effective_rv,  # IEX OR RVOL; used for ranking
                 "is_bullish": snap["is_bullish"],
                 "atr14": atr,
                 "entry_limit": entry_lim,
@@ -119,12 +114,11 @@ def _compute_ranked_candidates(
             }
         )
         logger.debug(
-            "candidate_qualified symbol=%s effective_rvol=%s source=%s iex=%s tv=%s",
+            "candidate_qualified symbol=%s iex_rvol=%s tv_rvol=%s liquidity_volume=%d",
             sym,
-            effective_rv,
-            rvol_source,
             iex_rv,
             tv_rv,
+            liquidity_volume,
         )
 
     candidates_raw.sort(key=lambda x: (-x["rvol"], x["symbol"]))
@@ -157,12 +151,12 @@ async def finalize_candidates(
             text("""
                 INSERT INTO orb_opening_ranges
                     (id, session_id, symbol, asset_id,
-                     or_open, or_high, or_low, or_close, or_volume,
+                     or_open, or_high, or_low, or_close, or_volume, liquidity_volume,
                      rvol, rvol_rank, is_bullish, atr14,
                      entry_limit, stop_reference, source, observed_at, finalized_at)
                 VALUES
                     (:id, :sid, :symbol, :asset_id,
-                     :or_open, :or_high, :or_low, :or_close, :or_volume,
+                     :or_open, :or_high, :or_low, :or_close, :or_volume, :liquidity_volume,
                      :rvol, :rvol_rank, :is_bullish, :atr14,
                      :entry_limit, :stop_reference, :source, now(), now())
                 ON CONFLICT (session_id, symbol) DO NOTHING
@@ -177,6 +171,7 @@ async def finalize_candidates(
                 or_low=str(c["or_low"]),
                 or_close=str(c["or_close"]),
                 or_volume=c["or_volume"],
+                liquidity_volume=c.get("liquidity_volume"),
                 rvol=str(c["rvol"]),
                 rvol_rank=c["rvol_rank"],
                 is_bullish=c["is_bullish"],
@@ -280,7 +275,8 @@ async def _collect_or_rest_batch(
                     feed=sess.resolved_feed,
                     limit=10,
                 )
-                for sym, sym_bars in bars.items():
+                for sym, raw_bars in bars.items():
+                    sym_bars = or_window_bars(raw_bars, session_date)
                     if not sym_bars:
                         continue
                     opens = [Decimal(str(b["o"])) for b in sym_bars]
@@ -323,7 +319,17 @@ async def _finalize_or_from_stream(
     For REST-only mode (stream=None), fetches all symbols via REST directly.
     """
     sess = session if session is not None else _sess()
-    from app.brokers.orb_stream import fetch_rest_opening_range
+    from app.brokers.orb_stream import OROpeningRange, fetch_rest_opening_range
+
+    def _from_batch(sym: str) -> Any:
+        d = sess.or_data.get(sym)
+        if not d:
+            return None
+        return OROpeningRange(
+            symbol=sym, or_open=d["or_open"], or_high=d["or_high"], or_low=d["or_low"],
+            or_close=d["or_close"], or_volume=d["or_volume"], observed_at=datetime.now(UTC),
+            is_bullish=d["is_bullish"], trade_count=0,
+        )
 
     def _snap_to_dict(snap: Any) -> dict[str, Any]:
         return {
@@ -339,6 +345,8 @@ async def _finalize_or_from_stream(
         for sym in symbols_with_baseline:
             rest_snap = None
             if sym not in stream._accum:
+                rest_snap = _from_batch(sym)  # already fetched by _collect_or_rest_batch
+            if sym not in stream._accum and rest_snap is None:
                 try:
                     rest_snap = await fetch_rest_opening_range(
                         sym,
@@ -356,6 +364,8 @@ async def _finalize_or_from_stream(
                 sess.or_data[sym] = _snap_to_dict(snap)
     else:
         for sym in symbols_with_baseline:
+            if sym in sess.or_data:
+                continue  # already fetched by _collect_or_rest_batch
             try:
                 snap = await fetch_rest_opening_range(
                     sym,

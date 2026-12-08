@@ -146,9 +146,9 @@ spec:
           import os, time
           p = '/tmp/runtime-health'
           if not os.path.exists(p):
-            exit(0)
+            exit(1)
           exit(0 if time.time() - os.stat(p).st_mtime < 120 else 1)
-      initialDelaySeconds: 30
+      initialDelaySeconds: 120
       periodSeconds: 60
       failureThreshold: 3
 

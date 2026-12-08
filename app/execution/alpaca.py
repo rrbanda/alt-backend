@@ -36,9 +36,72 @@ PAPER_BASE = "https://paper-api.alpaca.markets"
 LIVE_BASE = "https://api.alpaca.markets"
 DATA_BASE = "https://data.alpaca.markets"
 ET_ZONE = __import__("zoneinfo").ZoneInfo("America/New_York")
+
+
+class _RateLimiter:
+    """Sliding-window limiter for market-data requests.
+
+    Alpaca's free plan allows 200 requests/minute per API key across all clients,
+    so one limiter is shared by every executor in the process.
+    """
+
+    def __init__(self, per_minute: int) -> None:
+        self.per_minute = max(1, per_minute)
+        self._sent: list[float] = []
+        self._lock = asyncio.Lock()
+
+    async def acquire(self) -> None:
+        async with self._lock:
+            while True:
+                now = asyncio.get_running_loop().time()
+                self._sent = [t for t in self._sent if now - t < 60.0]
+                if len(self._sent) < self.per_minute:
+                    self._sent.append(now)
+                    return
+                await asyncio.sleep(60.0 - (now - self._sent[0]) + 0.01)
+
+
+_data_limiter = _RateLimiter(settings.ALTOGUARDA_ALPACA_DATA_RPM)
+_MAX_429_RETRIES = 5
 logger = logging.getLogger(__name__)
 
 _ORDER_RETRY_DELAYS = (1.0, 2.0, 4.0)  # seconds; 3 attempts total
+
+# An existing order in one of these states cannot satisfy a new submission with the same
+# client_order_id — returning it would report protection that does not exist.
+_DEAD_ORDER_STATUSES = frozenset({"canceled", "expired", "rejected"})
+
+
+def _bracket_leg_ids(d: dict[str, Any]) -> tuple[str, str]:
+    """Return (stop_leg_id, target_leg_id) from an Alpaca order dict with nested legs."""
+    stop_id = target_id = ""
+    for leg in d.get("legs") or []:
+        if leg.get("type") in ("stop", "stop_limit"):
+            stop_id = leg.get("id", "")
+        elif leg.get("type") == "limit" and leg.get("side") == "sell":
+            target_id = leg.get("id", "")
+    return stop_id, target_id
+
+
+async def _existing_live_order(
+    client: httpx.AsyncClient, base: str, client_order_id: str
+) -> dict[str, Any] | None:
+    """After a 422 on submit, return the existing order for client_order_id if still usable."""
+    vr = await client.get(
+        f"{base}/v2/orders:by_client_order_id",
+        params={"client_order_id": client_order_id, "nested": "true"},
+    )
+    if vr.status_code != 200:
+        return None
+    d: dict[str, Any] = vr.json()
+    if d.get("status") in _DEAD_ORDER_STATUSES:
+        logger.error(
+            "duplicate_client_order_id_dead_order cid=%s status=%s — treating submit as failed",
+            client_order_id,
+            d.get("status"),
+        )
+        return None
+    return d
 
 
 async def _post_with_retry(client: httpx.AsyncClient, url: str, **kwargs: Any) -> httpx.Response:
@@ -118,6 +181,10 @@ class AlpacaExecutor(Executor):
             equity=Decimal(str(d["equity"])),
             cash=Decimal(str(d["cash"])),
             buying_power=Decimal(str(d.get("buying_power", d["cash"]))),
+            pattern_day_trader=bool(d.get("pattern_day_trader", False)),
+            daytrade_count=int(d.get("daytrade_count", 0) or 0),
+            trading_blocked=bool(d.get("trading_blocked", False)),
+            account_blocked=bool(d.get("account_blocked", False)),
         )
 
     # ── Calendar ───────────────────────────────────────────────────────────
@@ -182,27 +249,21 @@ class AlpacaExecutor(Executor):
 
         r = await _post_with_retry(self._client, f"{self._base}/v2/orders", json=body)
         if r.status_code == 422 and not is_market:
-            vr = await self._client.get(
-                f"{self._base}/v2/orders:by_client_order_id",
-                params={"client_order_id": intent.client_order_id},
+            existing = await _existing_live_order(
+                self._client, self._base, intent.client_order_id
             )
-            if vr.status_code == 200:
-                d = vr.json()
+            if existing is not None:
+                ex_stop, ex_target = _bracket_leg_ids(existing)
                 return SubmittedOrder(
-                    broker_order_id=d.get("id", ""),
+                    broker_order_id=existing.get("id", ""),
                     client_order_id=intent.client_order_id,
-                    status=d.get("status", "new"),
+                    stop_broker_id=ex_stop,
+                    target_broker_id=ex_target,
+                    status=existing.get("status", "new"),
                 )
         r.raise_for_status()
         d = r.json()
-        # Extract bracket leg IDs if this was a bracket order
-        stop_bid = target_bid = ""
-        if is_bracket:
-            for leg in d.get("legs") or []:
-                if leg.get("type") == "stop":
-                    stop_bid = leg.get("id", "")
-                elif leg.get("type") == "limit" and leg.get("side") == "sell":
-                    target_bid = leg.get("id", "")
+        stop_bid, target_bid = _bracket_leg_ids(d) if is_bracket else ("", "")
         return SubmittedOrder(
             broker_order_id=d.get("id", ""),
             client_order_id=d.get("client_order_id", intent.client_order_id),
@@ -226,17 +287,14 @@ class AlpacaExecutor(Executor):
             body["oca_type"] = "CANCEL_ON_FILL"
         r = await _post_with_retry(self._client, f"{self._base}/v2/orders", json=body)
         if r.status_code == 422:
-            # Idempotent: order may already exist — verify before treating as failure
-            vr = await self._client.get(
-                f"{self._base}/v2/orders:by_client_order_id",
-                params={"client_order_id": intent.client_order_id},
+            existing = await _existing_live_order(
+                self._client, self._base, intent.client_order_id
             )
-            if vr.status_code == 200:
-                d = vr.json()
+            if existing is not None:
                 return SubmittedOrder(
-                    broker_order_id=d.get("id", ""),
+                    broker_order_id=existing.get("id", ""),
                     client_order_id=intent.client_order_id,
-                    status=d.get("status", "new"),
+                    status=existing.get("status", "new"),
                 )
         r.raise_for_status()
         d = r.json()
@@ -260,16 +318,14 @@ class AlpacaExecutor(Executor):
             },
         )
         if r.status_code == 422:
-            vr = await self._client.get(
-                f"{self._base}/v2/orders:by_client_order_id",
-                params={"client_order_id": intent.client_order_id},
+            existing = await _existing_live_order(
+                self._client, self._base, intent.client_order_id
             )
-            if vr.status_code == 200:
-                d = vr.json()
+            if existing is not None:
                 return SubmittedOrder(
-                    broker_order_id=d.get("id", ""),
+                    broker_order_id=existing.get("id", ""),
                     client_order_id=intent.client_order_id,
-                    status=d.get("status", "new"),
+                    status=existing.get("status", "new"),
                 )
         r.raise_for_status()
         d = r.json()
@@ -294,16 +350,14 @@ class AlpacaExecutor(Executor):
             body["oca_type"] = "CANCEL_ON_FILL"
         r = await _post_with_retry(self._client, f"{self._base}/v2/orders", json=body)
         if r.status_code == 422:
-            vr = await self._client.get(
-                f"{self._base}/v2/orders:by_client_order_id",
-                params={"client_order_id": intent.client_order_id},
+            existing = await _existing_live_order(
+                self._client, self._base, intent.client_order_id
             )
-            if vr.status_code == 200:
-                d = vr.json()
+            if existing is not None:
                 return SubmittedOrder(
-                    broker_order_id=d.get("id", ""),
+                    broker_order_id=existing.get("id", ""),
                     client_order_id=intent.client_order_id,
-                    status=d.get("status", "new"),
+                    status=existing.get("status", "new"),
                 )
         r.raise_for_status()
         d = r.json()
@@ -322,7 +376,7 @@ class AlpacaExecutor(Executor):
     async def get_order_state(self, client_order_id: str) -> OrderState | None:
         r = await self._client.get(
             f"{self._base}/v2/orders:by_client_order_id",
-            params={"client_order_id": client_order_id},
+            params={"client_order_id": client_order_id, "nested": "true"},
         )
         if r.status_code == 404:
             return None
@@ -330,7 +384,9 @@ class AlpacaExecutor(Executor):
         return self._order_state_from_dict(r.json(), client_order_id=client_order_id)
 
     async def get_order_state_by_broker_id(self, broker_order_id: str) -> OrderState | None:
-        r = await self._client.get(f"{self._base}/v2/orders/{broker_order_id}")
+        r = await self._client.get(
+            f"{self._base}/v2/orders/{broker_order_id}", params={"nested": "true"}
+        )
         if r.status_code == 404:
             return None
         r.raise_for_status()
@@ -340,6 +396,7 @@ class AlpacaExecutor(Executor):
     @staticmethod
     def _order_state_from_dict(d: dict[str, Any], client_order_id: str = "") -> OrderState:
         avg_str = d.get("filled_avg_price")
+        stop_leg, target_leg = _bracket_leg_ids(d)
         return OrderState(
             broker_order_id=d.get("id", ""),
             client_order_id=client_order_id or d.get("client_order_id", ""),
@@ -347,6 +404,9 @@ class AlpacaExecutor(Executor):
             filled_qty=int(float(d.get("filled_qty", 0) or 0)),
             avg_price=Decimal(str(avg_str)) if avg_str and float(avg_str) > 0 else None,
             planned_qty=int(float(d.get("qty", 0) or 0)),
+            stop_leg_id=stop_leg,
+            target_leg_id=target_leg,
+            replaced_by=d.get("replaced_by") or "",
         )
 
     async def get_symbol_holding(self, symbol: str) -> int | None:
@@ -390,8 +450,14 @@ class AlpacaExecutor(Executor):
         timeframe: str = "1Day",
         feed: str = "iex",
         limit: int = 50,
+        adjustment: str | None = None,
     ) -> dict[str, list[dict[str, Any]]]:
-        """Fetch historical bars from Alpaca data API."""
+        """Fetch historical bars from Alpaca data API.
+
+        `limit` is the page size (max 10000) — pagination continues until all bars
+        in [start, end] are returned. `adjustment` ("raw" | "split" | "dividend" | "all")
+        is omitted when None, which Alpaca treats as raw.
+        """
         params: dict[str, Any] = {
             "symbols": ",".join(symbols),
             "timeframe": timeframe,
@@ -401,14 +467,21 @@ class AlpacaExecutor(Executor):
             "limit": limit,
             "sort": "asc",
         }
+        if adjustment:
+            params["adjustment"] = adjustment
         result: dict[str, list[dict[str, Any]]] = {s: [] for s in symbols}
         next_token: str | None = None
+        throttled = 0
         while True:
             if next_token:
                 params["page_token"] = next_token
+            await _data_limiter.acquire()
             r = await self._client.get(f"{DATA_BASE}/v2/stocks/bars", params=params)
-            if r.status_code == 429:
-                await asyncio.sleep(1)
+            if r.status_code == 429 and throttled < _MAX_429_RETRIES:
+                throttled += 1
+                logger.warning("alpaca_bars_rate_limited attempt=%d backoff=%ds",
+                               throttled, 2**throttled)
+                await asyncio.sleep(2**throttled)
                 continue
             r.raise_for_status()
             body = r.json()
@@ -425,12 +498,22 @@ class AlpacaExecutor(Executor):
         return list(r.json())
 
     async def get_latest_quote(self, symbol: str, feed: str = "iex") -> dict[str, Any]:
+        await _data_limiter.acquire()
         r = await self._client.get(
             f"{DATA_BASE}/v2/stocks/{symbol}/quotes/latest",
             params={"feed": feed},
         )
         r.raise_for_status()
         return dict(r.json().get("quote", {}))
+
+    async def get_latest_trade(self, symbol: str, feed: str = "iex") -> dict[str, Any]:
+        await _data_limiter.acquire()
+        r = await self._client.get(
+            f"{DATA_BASE}/v2/stocks/{symbol}/trades/latest",
+            params={"feed": feed},
+        )
+        r.raise_for_status()
+        return dict(r.json().get("trade", {}))
 
     # ── Event subscriptions ─────────────────────────────────────────────────
 

@@ -12,6 +12,7 @@ from datetime import UTC, datetime
 from decimal import Decimal, localcontext
 from typing import Any
 
+import httpx
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -33,16 +34,23 @@ from app.orb_persist_entry import (
     _persist_signal_rejection,
     _record_bracket_submission,
 )
+from app.orb_risk import check_entry_allowed, is_halted, mark_suspected_halt, session_pnl
 from app.orb_signal import (
     _calculate_bracket_pricing,
     _check_daily_loss_limit,
     _check_entry_preconditions,
     _check_symbol_exclusion,
     _fetch_and_classify_quote,
+    _latest_trade_price,
     _query_live_exposure,
 )
 from app.orb_universe import is_sector_allowed
-from app.orb_utilities import _position_id
+from app.orb_utilities import (
+    ORDER_DEAD_STATUSES,
+    REJECT_HALTED,
+    _position_id,
+    classify_broker_rejection,
+)
 from app.research import alt_orb, orb_portfolio
 
 logger = __import__("structlog").get_logger(__name__)
@@ -62,6 +70,8 @@ async def on_breakout_handler(event: Any, ctx: BreakoutCallback) -> None:
     closure variables. Called via lambda from ORBStream on_breakout callback.
     """
     if not ctx.session.new_entries_open or not ctx.is_finalized():
+        return
+    if ctx.session.entries_halt_reason or is_halted(ctx.session, event.symbol):
         return
 
     cand = next((c for c in ctx.session.candidates if c["symbol"] == event.symbol), None)
@@ -116,12 +126,11 @@ async def _check_relative_strength(
     """
     _RS_TOLERANCE = Decimal("0.005")  # 0.5% slack
     try:
-        spy_qt = await executor.get_latest_quote("SPY", resolved_feed)
-        spy_ask = Decimal(str(spy_qt.get("ap", 0) or 0))
+        spy_last = await _latest_trade_price("SPY", resolved_feed, executor)
         stock_prior = candidate.get("prior_close")
-        if spy_ask > 0 and stock_prior and Decimal(str(stock_prior)) > 0:
+        if spy_last is not None and stock_prior and Decimal(str(stock_prior)) > 0:
             stock_move = (latest_price - Decimal(str(stock_prior))) / Decimal(str(stock_prior))
-            spy_move = (spy_ask - spy_prior_close) / spy_prior_close
+            spy_move = (spy_last - spy_prior_close) / spy_prior_close
             if stock_move < spy_move - _RS_TOLERANCE:
                 logger.info(
                     "confirmation_rejected symbol=%s reason=RELATIVE_WEAKNESS "
@@ -164,17 +173,16 @@ async def _confirm_and_enter(
         return
 
     or_high = candidate["or_high"]
-    latest_price = Decimal("0")
-    try:
-        qt = await executor.get_latest_quote(sym, sess.resolved_feed)
-        latest_price = Decimal(str(qt.get("ap", 0) or 0))
-    except Exception as exc:
-        logger.warning(
-            "confirmation_quote_failed symbol=%s err=%s — using entry_limit as trigger", sym, exc
+    last = await _latest_trade_price(sym, sess.resolved_feed, executor)
+    if last is None:
+        logger.info("confirmation_failed symbol=%s reason=NO_FRESH_LAST_TRADE", sym)
+        await _persist_signal_rejection(
+            session_id, candidate, trigger_price, trigger_time, "LAST_TRADE_UNAVAILABLE"
         )
-        latest_price = candidate.get("entry_limit") or Decimal("0")
+        return
+    latest_price = last
 
-    if latest_price <= 0 or latest_price <= or_high:
+    if latest_price <= or_high:
         logger.info(
             "confirmation_failed symbol=%s latest=%.4f or_high=%.4f — false breakout discarded",
             sym,
@@ -220,6 +228,7 @@ async def _confirm_and_enter(
         executor=executor,
         session_close=session_close,
         finalized_at=finalized_at,
+        session=sess,
     )
 
 
@@ -278,7 +287,7 @@ async def _compute_entry_allocation(
             gross_used_usd=gross_used,
             worst_entry_price=entry_limit,
             stop_price=stop_ref,
-            or_volume=candidate["or_volume"],
+            or_volume=candidate.get("liquidity_volume") or candidate["or_volume"],
             capital_ceiling=settings.ALTOGUARDA_PAPER_MAX_ALLOCATED_CAPITAL_USD,
         )
 
@@ -291,6 +300,30 @@ async def _compute_entry_allocation(
         await _persist_signal_rejection(
             session_id, candidate, trigger_price, trigger_time,
             f"ZERO_QUANTITY:{alloc.binding_constraint}",
+        )
+        return None
+
+    open_count = await db.scalar(
+        text("""SELECT count(*) FROM orb_positions
+                WHERE session_id=:sid AND state NOT IN ('CLOSED','CANCELED','REJECTED')"""),
+        {"sid": session_id},
+    )
+    if int(open_count or 0) >= settings.ALTOGUARDA_ORB_MAX_OPEN_POSITIONS:
+        logger.warning("signal_rejected symbol=%s reason=MAX_OPEN_POSITIONS open=%s", sym, open_count)
+        await _persist_signal_rejection(
+            session_id, candidate, trigger_price, trigger_time, "MAX_OPEN_POSITIONS"
+        )
+        return None
+
+    notional = entry_limit * alloc.quantity
+    buying_power = Decimal(str(account.buying_power or 0))
+    if buying_power > 0 and notional > buying_power - _reserved_notional:
+        logger.warning(
+            "signal_rejected symbol=%s reason=INSUFFICIENT_BUYING_POWER notional=%s bp=%s reserved=%s",
+            sym, notional, buying_power, _reserved_notional,
+        )
+        await _persist_signal_rejection(
+            session_id, candidate, trigger_price, trigger_time, "INSUFFICIENT_BUYING_POWER"
         )
         return None
 
@@ -318,6 +351,51 @@ async def _compute_entry_allocation(
             return None
 
     return alloc, planned_risk
+
+
+async def _entry_definitively_rejected(
+    position_id: str,
+    sym: str,
+    exc: Exception,
+    executor: Executor,
+    sess: ORBSessionState,
+) -> bool:
+    """Mark the position REJECTED when the broker refused the entry and no order exists.
+
+    403/422 (buying power, PDT protection, invalid price) are final — leaving them in
+    RECOVERING holds the reservation and planned risk for the rest of the session.
+    Returns False (caller falls back to lost-ack recovery) when the outcome is ambiguous.
+    """
+    if not isinstance(exc, httpx.HTTPStatusError) or exc.response.status_code not in (403, 422):
+        return False
+    try:
+        if await executor.get_order_state(position_id) is not None:
+            return False
+    except Exception:
+        return False
+    reason = classify_broker_rejection(exc)
+    body = exc.response.text[:200]
+    if reason == REJECT_HALTED:
+        mark_suspected_halt(sess, sym)
+    async with _sessions.begin() as db:
+        await db.execute(
+            text("""UPDATE orb_positions SET state='REJECTED', closed_at=now()
+                    WHERE id=:pid AND state NOT IN ('CLOSED','CANCELED','REJECTED')"""),
+            {"pid": position_id},
+        )
+        await db.execute(
+            text("""UPDATE orb_reservations SET state='RELEASED', released_at=now()
+                    WHERE position_id=:pid AND state!='RELEASED'"""),
+            {"pid": position_id},
+        )
+    if position_id in sess.active_positions:
+        sess.active_positions[position_id].transition(ORBPositionState.REJECTED)
+    sess.session_stats["rejected"] = sess.session_stats.get("rejected", 0) + 1
+    logger.error(
+        "entry_rejected_by_broker symbol=%s status=%d reason=%s body=%s",
+        sym, exc.response.status_code, reason, body,
+    )
+    return True
 
 
 async def _submit_bracket_with_recovery(
@@ -368,6 +446,8 @@ async def _submit_bracket_with_recovery(
         )
     except Exception as exc:
         logger.error("order_submit_failed symbol=%s err=%s", sym, exc)
+        if await _entry_definitively_rejected(position_id, sym, exc, executor, sess):
+            return
         async with _sessions.begin() as db:
             await db.execute(
                 text("UPDATE orb_positions SET state='RECOVERING' WHERE id=:pid"),
@@ -439,17 +519,27 @@ async def process_breakout_signal(
 
     # VWAP gate removed — see _check_entry_preconditions docstring for math proof.
 
-    # ── Daily session loss limit (pure, no I/O) ───────────────────────────────
-    loss_rejection = _check_daily_loss_limit(sess.realized_pnl)
+    # ── Daily session loss limit: realized + broker-reported unrealized ──────
+    loss_rejection = _check_daily_loss_limit(session_pnl(sess))
     if loss_rejection:
         logger.info(
-            "signal_rejected symbol=%s reason=%s pnl=%s",
+            "signal_rejected symbol=%s reason=%s realized=%s unrealized=%s",
             sym,
             loss_rejection,
             sess.realized_pnl,
+            sess.unrealized_pnl,
         )
         await _persist_signal_rejection(
             session_id, candidate, trigger_price, trigger_time, loss_rejection
+        )
+        return
+
+    # ── Kill switch, halts, account restrictions, position cap ───────────────
+    risk_rejection = await check_entry_allowed(sym, account, sess)
+    if risk_rejection:
+        logger.warning("signal_rejected symbol=%s reason=%s", sym, risk_rejection)
+        await _persist_signal_rejection(
+            session_id, candidate, trigger_price, trigger_time, risk_rejection
         )
         return
 
@@ -663,7 +753,7 @@ async def _poll_cancel_until_terminal(
                     )
                 return
 
-            if status in ("canceled", "expired", "rejected"):
+            if status in ORDER_DEAD_STATUSES:
                 if filled_qty_i > 0 and avg_p:
                     # Partial fill before cancel landed — protect actual shares
                     await handle_fill(

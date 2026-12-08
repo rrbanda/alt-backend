@@ -6,7 +6,6 @@ apply filters, and collect opening range data. No session state dependency.
 
 from __future__ import annotations
 
-import asyncio
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
@@ -24,6 +23,114 @@ if TYPE_CHECKING:
     pass
 
 logger = structlog.get_logger(__name__)
+
+DAILY_BARS_PAGE_LIMIT = 10000  # Alpaca max page size — one page per 100-symbol batch
+BARS_SYMBOLS_PER_REQUEST = 100
+BASELINE_SESSIONS = 14
+BASELINE_MAX_LOOKBACK_WEEKDAYS = 25  # ~5 weeks; covers holidays and missing IEX days
+STREAM_SYMBOL_CAP = 30  # IEX websocket limit
+ETF_FLOOR_SYMBOLS = ("QQQ", "SPY")
+STOCK_SLOTS = STREAM_SYMBOL_CAP - len(ETF_FLOOR_SYMBOLS)  # ETF floor slots are reserved
+IEX_SHARE_MIN = Decimal("0.01")  # cap the IEX→full-market scale-up at 100×
+
+
+def _daily_bars_end(session_date: date) -> str:
+    """End timestamp that returns the prior session as the last daily bar.
+
+    Daily bars are stamped 00:00 ET, so one minute before the session date's midnight
+    excludes any partial bar for today. It also keeps a SIP query far older than the
+    free plan's 15-minute restriction.
+    """
+    return (_et(session_date, time(0, 0)) - timedelta(minutes=1)).isoformat()
+
+
+async def fetch_daily_bars(
+    executor: Any,
+    symbols: list[str],
+    session_date: date,
+    lookback_days: int,
+    feed: str | None = None,
+) -> dict[str, list[dict[str, Any]]]:
+    """Split-adjusted daily bars ending at the prior session, 100 symbols per request.
+
+    Defaults to ALTOGUARDA_ORB_DAILY_BARS_FEED (historical SIP — the full consolidated
+    tape). Falls back to IEX if the SIP request is refused.
+    """
+    use_feed = feed or settings.ALTOGUARDA_ORB_DAILY_BARS_FEED
+    start = (session_date - timedelta(days=lookback_days)).isoformat()
+    end = _daily_bars_end(session_date)
+    out: dict[str, list[dict[str, Any]]] = {}
+    for i in range(0, len(symbols), BARS_SYMBOLS_PER_REQUEST):
+        batch = symbols[i : i + BARS_SYMBOLS_PER_REQUEST]
+        try:
+            out.update(
+                await executor.get_bars(
+                    batch, start, end, timeframe="1Day", feed=use_feed,
+                    limit=DAILY_BARS_PAGE_LIMIT, adjustment="split",
+                )
+            )
+        except httpx.HTTPStatusError as exc:
+            if use_feed == "sip" and exc.response.status_code in (401, 403, 422):
+                logger.warning(
+                    "daily_bars_sip_refused status=%d — falling back to iex for daily bars",
+                    exc.response.status_code,
+                )
+                return await fetch_daily_bars(executor, symbols, session_date, lookback_days, "iex")
+            logger.warning("daily_bars_fetch_error batch_start=%d err=%s", i, exc)
+        except Exception as exc:
+            logger.warning("daily_bars_fetch_error batch_start=%d err=%s", i, exc)
+    return out
+
+
+def daily_bar_stats(bars: list[dict[str, Any]]) -> dict[str, Decimal] | None:
+    """prior_close, atr14, adv_shares (20d), adv20 (20d dollar), gap_pct proxy. None if <15 bars."""
+    if len(bars) < 15:
+        return None
+
+    class _Bar:
+        __slots__ = ("high", "low", "close", "volume")
+
+        def __init__(self, b: dict[str, Any]) -> None:
+            self.high = Decimal(str(b["h"]))
+            self.low = Decimal(str(b["l"]))
+            self.close = Decimal(str(b["c"]))
+            self.volume = int(b["v"])
+
+    bar_objs = [_Bar(b) for b in bars]
+    lookback = bar_objs[-20:]
+    prev = bar_objs[-2].close
+    return {
+        "prior_close": bar_objs[-1].close,
+        "atr14": alt_orb.atr14(bar_objs),
+        "adv_shares": Decimal(sum(b.volume for b in lookback)) / Decimal(len(lookback)),
+        "adv20": Decimal(sum(b.close * b.volume for b in lookback)) / Decimal(len(lookback)),
+        "gap_pct": (bar_objs[-1].close - prev) / prev if prev > 0 else Decimal("0"),
+    }
+
+
+async def attach_iex_volume_share(
+    universe: list[dict[str, Any]], session_date: date, executor: Any
+) -> None:
+    """Set u["iex_volume_share"] = IEX 20-day ADV / full-market 20-day ADV per symbol.
+
+    Opening-range volume comes from the live IEX feed, which carries only a few percent
+    of consolidated volume. Dividing IEX OR volume by this share estimates full-market
+    OR volume for the liquidity cap. Symbols without data get no share (cap stays on
+    raw IEX volume — conservative).
+    """
+    syms = [u["symbol"] for u in universe if u.get("adv_shares")]
+    if not syms:
+        return
+    iex_bars = await fetch_daily_bars(executor, syms, session_date, 45, feed="iex")
+    for u in universe:
+        bars = (iex_bars.get(u["symbol"]) or [])[-20:]
+        full_adv = Decimal(str(u.get("adv_shares") or 0))
+        if not bars or full_adv <= 0:
+            continue
+        iex_adv = Decimal(sum(int(b["v"]) for b in bars)) / Decimal(len(bars))
+        if iex_adv <= 0:
+            continue
+        u["iex_volume_share"] = min(Decimal("1"), max(IEX_SHARE_MIN, iex_adv / full_adv))
 
 # ---------------------------------------------------------------------------
 # Sector rotation filter
@@ -180,25 +287,14 @@ def _filter_assets_by_bars(
     """
     universe: list[dict[str, Any]] = []
     for sym, bars in bar_data.items():
-        if len(bars) < 15:
-            continue
         try:
-
-            class _Bar:
-                __slots__ = ("high", "low", "close", "volume")
-
-                def __init__(self, b: dict[str, Any]) -> None:
-                    self.high = Decimal(str(b["h"]))
-                    self.low = Decimal(str(b["l"]))
-                    self.close = Decimal(str(b["c"]))
-                    self.volume = int(b["v"])
-
-            bar_objs = [_Bar(b) for b in bars]
-            prior_close = bar_objs[-1].close
-            atr_val = alt_orb.atr14(bar_objs)
-            lookback = bar_objs[-20:]
-            adv_shares = Decimal(sum(b.volume for b in lookback)) / Decimal(len(lookback))
-            adv_dollar = Decimal(sum(b.close * b.volume for b in lookback)) / Decimal(len(lookback))
+            stats = daily_bar_stats(bars)
+            if stats is None:
+                continue
+            prior_close = stats["prior_close"]
+            atr_val = stats["atr14"]
+            adv_shares = stats["adv_shares"]
+            adv_dollar = stats["adv20"]
 
             if (
                 prior_close <= Decimal("5")
@@ -211,11 +307,7 @@ def _filter_assets_by_bars(
             if not a:
                 continue
 
-            gap_pct = (
-                (bar_objs[-1].close - bar_objs[-2].close) / bar_objs[-2].close
-                if len(bar_objs) >= 2
-                else Decimal("0")
-            )
+            gap_pct = stats["gap_pct"]
             universe.append(
                 {
                     "symbol": sym,
@@ -263,37 +355,19 @@ async def build_universe(
         len(common),
     )
 
-    # F7: process ALL common stocks, not capped at 500
+    # F7: process ALL common stocks, not capped at 500. One request per 100 symbols
+    # (page size 10000 covers 45 days × 100 symbols), paced by the executor's limiter.
     syms = [a["symbol"] for a in common]
-    end_dt = session_date.isoformat()
-    start_dt = (session_date - timedelta(days=45)).isoformat()
-    bar_data: dict[str, list[dict[str, Any]]] = {}
-
-    batch_size = 100  # Alpaca allows up to 100 symbols per bars request
-    for i in range(0, len(syms), batch_size):
-        batch = syms[i : i + batch_size]
-        try:
-            bars = await executor.get_bars(
-                batch,
-                start_dt,
-                end_dt,
-                timeframe="1Day",
-                feed=feed,
-                limit=1000,
-            )
-            bar_data.update(bars)
-        except Exception as exc:
-            logger.warning("universe_bar_fetch_error batch_start=%d err=%s", i, exc)
-        await asyncio.sleep(0.12)  # ~8 req/s — stay within rate limits
+    bar_data = await fetch_daily_bars(executor, syms, session_date, 45)
 
     asset_by_symbol = {a["symbol"]: a for a in common}
     universe = _filter_assets_by_bars(syms, bar_data, asset_by_symbol)
 
     universe.sort(key=lambda x: x["adv20"], reverse=True)
-    universe = universe[:30]  # IEX cap: 30 WebSocket symbols
+    universe = universe[:STOCK_SLOTS]
 
     # Catalyst-first slot allocation: stocks with >= 2% gap from prior close get priority
-    # slots (top 20). Remaining 10 slots filled by ADV rank. Ensures high-catalyst names
+    # slots (top 20). Remaining slots filled by ADV rank. Ensures high-catalyst names
     # are watched even if they don't rank by historical ADV.
     gap_min = alt_orb.RULE_MANIFEST["premarket_gap_min_pct"][0]
     gap_stocks = sorted(
@@ -302,7 +376,8 @@ async def build_universe(
         reverse=True,
     )[:20]
     gap_syms = {u["symbol"] for u in gap_stocks}
-    adv_stocks = [u for u in universe if u["symbol"] not in gap_syms][:10]
+    adv_slots = STOCK_SLOTS - len(gap_stocks)
+    adv_stocks = [u for u in universe if u["symbol"] not in gap_syms][:adv_slots]
     universe = gap_stocks + adv_stocks
     for i, item in enumerate(universe):
         item["rank"] = i + 1
@@ -319,7 +394,7 @@ async def build_universe(
             premarket_end,
             timeframe="1Min",
             feed=feed,
-            limit=200,
+            limit=DAILY_BARS_PAGE_LIMIT,
         )
         for item in universe:
             bars_today = pm_bars.get(item["symbol"], [])
@@ -429,11 +504,11 @@ async def fetch_or_baseline(
       2. Fetch missing sessions from Alpaca bars API.
       3. Write newly fetched data back to cache for future use.
 
-    This reduces pre-market Alpaca bar calls from 30+ to 0 once the cache
-    is populated (after ~14 trading days). Falls back gracefully on any error.
+    Alpaca requests are one per prior weekday per 100 symbols, each covering only
+    09:30–09:34 (5 one-minute bars per symbol): ~16 requests on a cold cache instead
+    of paging through every minute of 35 days. Zero once the cache is warm.
+    Falls back gracefully on any error.
     """
-    end_dt = session_date.isoformat()
-    start_dt = (session_date - timedelta(days=35)).isoformat()
     result: dict[str, list[int]] = {}
 
     # Layer 1: read DB cache
@@ -446,43 +521,58 @@ async def fetch_or_baseline(
     # Symbols that already have 14+ cached sessions don't need Alpaca calls
     symbols_needing_fetch = [
         s for s in symbols
-        if len(cached.get(s, {})) < 14
+        if len(cached.get(s, {})) < BASELINE_SESSIONS
     ]
     symbols_from_cache = [s for s in symbols if s not in symbols_needing_fetch]
     if symbols_from_cache:
         logger.debug("or_baseline_cache_hit symbols=%d", len(symbols_from_cache))
 
-    # Layer 2: fetch missing symbols from Alpaca
-    newly_fetched: dict[str, dict[date, int]] = {}
-    batch_size = 10
-    for i in range(0, len(symbols_needing_fetch), batch_size):
-        batch = symbols_needing_fetch[i : i + batch_size]
-        try:
-            bars = await executor.get_bars(
-                batch,
-                _et(datetime.strptime(start_dt, "%Y-%m-%d").date(), time(9, 30)).isoformat(),
-                _et(datetime.strptime(end_dt, "%Y-%m-%d").date(), time(9, 35)).isoformat(),
-                timeframe="1Min",
-                feed=feed,
-                limit=500,
-            )
+    # Layer 2: walk back one weekday at a time, fetching only the opening window for
+    # symbols still short of 14 sessions that lack that date. Holidays return no bars.
+    newly_fetched: dict[str, dict[date, int]] = {
+        s: {d: v for d, v in cached.get(s, {}).items() if d < session_date}
+        for s in symbols_needing_fetch
+    }
+    new_rows: dict[str, dict[date, int]] = {}
+    pending = set(symbols_needing_fetch)
+    day = session_date
+    requests = 0
+    for _ in range(BASELINE_MAX_LOOKBACK_WEEKDAYS):
+        if not pending:
+            break
+        day -= timedelta(days=1)
+        while day.weekday() >= 5:
+            day -= timedelta(days=1)
+        need = sorted(s for s in pending if day not in newly_fetched[s])
+        for i in range(0, len(need), BARS_SYMBOLS_PER_REQUEST):
+            batch = need[i : i + BARS_SYMBOLS_PER_REQUEST]
+            requests += 1
+            try:
+                bars = await executor.get_bars(
+                    batch,
+                    _et(day, time(9, 30)).isoformat(),
+                    _et(day, time(9, 34)).isoformat(),  # end is inclusive: bars 09:30–09:34
+                    timeframe="1Min",
+                    feed=feed,
+                    limit=DAILY_BARS_PAGE_LIMIT,
+                )
+            except Exception as exc:
+                logger.warning("or_baseline_fetch_error day=%s err=%s", day, exc)
+                continue
             for sym, sym_bars in bars.items():
-                by_date: dict[date, int] = {}
+                vol = 0
                 for b in sym_bars:
-                    ts = datetime.fromisoformat(b["t"]).astimezone(ET)
-                    if time(9, 30) <= ts.time() < time(9, 35):
-                        d = ts.date()
-                        by_date[d] = by_date.get(d, 0) + int(b["v"])
-                # Merge with any cached data we already have for this symbol
-                merged = {**cached.get(sym, {}), **by_date}
-                newly_fetched[sym] = {d: v for d, v in merged.items() if d < session_date}
-        except Exception as exc:
-            logger.warning("or_baseline_fetch_error batch=%s err=%s", batch, exc)
-        await asyncio.sleep(0.2)
+                    ts = datetime.fromisoformat(str(b["t"]).replace("Z", "+00:00")).astimezone(ET)
+                    if ts.date() == day and time(9, 30) <= ts.time() < time(9, 35):
+                        vol += int(b["v"])
+                if vol > 0 and sym in newly_fetched:
+                    newly_fetched[sym][day] = vol
+                    new_rows.setdefault(sym, {})[day] = vol
+        pending = {s for s in pending if len(newly_fetched[s]) < BASELINE_SESSIONS}
 
     # Layer 3: write newly fetched data to cache for future sessions
-    if newly_fetched:
-        await _write_baseline_cache(newly_fetched, feed)
+    if new_rows:
+        await _write_baseline_cache(new_rows, feed)
 
     # Build final result — need 14+ sessions to qualify
     for sym in symbols:
@@ -493,14 +583,16 @@ async def fetch_or_baseline(
         else:
             continue
         dates = sorted(d for d in by_date if d < session_date)
-        if len(dates) >= 14:
-            result[sym] = [by_date[d] for d in dates[-14:]]
+        if len(dates) >= BASELINE_SESSIONS:
+            result[sym] = [by_date[d] for d in dates[-BASELINE_SESSIONS:]]
 
     logger.info(
-        "or_baseline_fetched session=%s symbols_with_baseline=%d cache_hits=%d alpaca_fetched=%d",
+        "or_baseline_fetched session=%s symbols_with_baseline=%d cache_hits=%d "
+        "alpaca_fetched=%d requests=%d",
         session_date,
         len(result),
         len(symbols_from_cache),
         len(symbols_needing_fetch),
+        requests,
     )
     return result

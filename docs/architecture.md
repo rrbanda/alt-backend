@@ -455,8 +455,30 @@ INSTALLATION_ID=<string>                   # required when PAPER_AUTONOMOUS_APPR
 
 ```bash
 ALTOGUARDA_PAPER_MAX_ALLOCATED_CAPITAL_USD=ACCOUNT_EQUITY  # or a dollar cap
-ALTOGUARDA_ORB_MAX_DAILY_LOSS_USD=NONE                     # or a dollar threshold
+ALTOGUARDA_ORB_MAX_DAILY_LOSS_USD=500                      # realized + unrealized; breach flattens; NONE = unlimited
+ALTOGUARDA_ORB_MAX_OPEN_POSITIONS=20                       # non-terminal positions per session
+ALTOGUARDA_PDT_MIN_EQUITY_USD=25000                        # below this, block entries at 3 day trades
 ```
+
+**Market data:**
+
+```bash
+ALTOGUARDA_ORB_DAILY_BARS_FEED=sip   # split-adjusted daily bars; free SIP history, falls back to iex if refused
+ALTOGUARDA_ALPACA_DATA_RPM=180       # client-side cap on market-data requests (Alpaca free limit is 200/min)
+```
+
+Data sources by purpose:
+
+| Purpose | Source |
+|---|---|
+| ATR14, 20-day ADV, prior close, gap | SIP daily bars, `adjustment=split`, ending the prior session |
+| Relative volume | IEX 09:30–09:35 volume ÷ 14-session IEX 09:30–09:35 baseline (TradingView RVOL is only a pre-market scan filter) |
+| Liquidity cap in sizing | `liquidity_volume` = IEX OR volume ÷ (IEX 20-day ADV ÷ SIP 20-day ADV), share clamped to [0.01, 1] |
+| Breakout confirmation and limit check | IEX last trade, must be under 60 s old; otherwise the signal is rejected |
+| Opening range | Stream bars, or REST bars filtered to 09:30:00–09:34:59 ET |
+
+The stream is capped at 30 symbols. QQQ and SPY get reserved slots and stocks fill the
+remaining 28, so every frozen candidate is streamed.
 
 **Intelligence:**
 

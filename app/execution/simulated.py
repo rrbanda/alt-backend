@@ -191,6 +191,7 @@ class SimulatedExecutor(Executor):
         timeframe: str = "1Day",
         feed: str = "iex",
         limit: int = 50,
+        adjustment: str | None = None,
     ) -> dict[str, Any]:
         return {s: [] for s in symbols}
 
@@ -198,6 +199,9 @@ class SimulatedExecutor(Executor):
         return []
 
     async def get_latest_quote(self, symbol: str, feed: str = "iex") -> dict[str, Any]:
+        return {}
+
+    async def get_latest_trade(self, symbol: str, feed: str = "iex") -> dict[str, Any]:
         return {}
 
     # ── Event subscriptions ─────────────────────────────────────────────────

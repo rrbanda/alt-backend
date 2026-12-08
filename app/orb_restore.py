@@ -24,10 +24,14 @@ from app.execution.intents import (
 from app.orb_entry import _cancel_if_unfilled, on_breakout_handler
 from app.orb_monitor import _handle_order_terminal, handle_fill
 from app.orb_or_collection import _fetch_intel_tiers_at_freeze
+from app.orb_risk import on_trading_status
+from app.orb_utilities import ORDER_DEAD_STATUSES
 from app.research import alt_orb
 from app.services.orb_snapshot import candidate_content_digest, candidate_snap_id
 
 logger = __import__("structlog").get_logger(__name__)
+
+_UNFILLED_LIVE_STATUSES = ("new", "accepted", "pending_new", "held")
 
 
 def _sess() -> ORBSessionState:
@@ -50,10 +54,14 @@ async def _reconcile_broker_state(
         rows = (
             (
                 await db.execute(
-                    text("""SELECT id, symbol, broker_order_id, stop_order_id, state
-                    FROM orb_positions
-                    WHERE session_id=:sid
-                      AND state NOT IN ('CLOSED','CANCELED','REJECTED')"""),
+                    text("""SELECT p.id, p.symbol, p.broker_order_id, p.stop_order_id, p.state,
+                           p.submitted_at, p.actual_quantity,
+                           COALESCE((c.payload->>'is_retest')::boolean, false) AS is_retest
+                    FROM orb_positions p
+                    LEFT JOIN orb_commands c
+                           ON c.position_id=p.id AND c.command_type='ENTRY'
+                    WHERE p.session_id=:sid
+                      AND p.state NOT IN ('CLOSED','CANCELED','REJECTED')"""),
                     {"sid": session_id},
                 )
             )
@@ -62,9 +70,13 @@ async def _reconcile_broker_state(
         )
 
     default_ttl = int(alt_orb.RULE_MANIFEST["entry_ttl_seconds"][0])
+    retest_ttl = int(alt_orb.RULE_MANIFEST["entry_retest_ttl_seconds"][0])
 
     for p in rows:
         bid = p.get("broker_order_id")
+        if p.get("state") == "RESERVED":
+            await _resolve_reserved_after_restart(p["id"], p["symbol"], executor, sess)
+            continue
         if not bid:
             continue
         try:
@@ -84,19 +96,25 @@ async def _reconcile_broker_state(
                         "price": str(os.avg_price),
                     },
                     executor,
+                    session=sess,
                 )
-            elif os.status in ("canceled", "expired", "rejected"):
-                await _handle_order_terminal(bid, os.status, executor)
-            elif os.status == "new" and p.get("state") == "SUBMITTED":
+            elif os.status in ORDER_DEAD_STATUSES:
+                await _handle_order_terminal(bid, os.status, executor, session=sess)
+            elif os.status in _UNFILLED_LIVE_STATUSES and os.filled_qty == 0 and (
+                p.get("state") == "SUBMITTED"
+                # Bracket entries are marked PROTECTED at submission, before any fill.
+                or (p.get("state") == "PROTECTED" and int(p.get("actual_quantity") or 0) == 0)
+            ):
                 # Still pending at restart — re-arm the cancel TTL task.
                 # If TTL already elapsed, cancel immediately; otherwise schedule for remainder.
+                ttl = retest_ttl if p.get("is_retest") else default_ttl
                 submitted_at = p.get("submitted_at")
                 elapsed = (
                     (datetime.now(UTC) - submitted_at).total_seconds()
                     if submitted_at
-                    else default_ttl + 1
+                    else ttl + 1
                 )
-                remaining_ttl = max(0, int(default_ttl - elapsed))
+                remaining_ttl = max(0, int(ttl - elapsed))
                 position_id = p["id"]
                 sym = p["symbol"]
                 asyncio.create_task(
@@ -113,6 +131,53 @@ async def _reconcile_broker_state(
                 )
         except Exception as exc:
             logger.warning("reconcile_failed symbol=%s err=%s", p["symbol"], exc)
+
+
+async def _resolve_reserved_after_restart(
+    position_id: str, sym: str, executor: Executor, sess: ORBSessionState
+) -> None:
+    """A RESERVED row means the process died around submit_entry. Ask the broker.
+
+    Order found → RECOVERING (reconcile adopts it via the deterministic client_order_id).
+    No order → CANCELED and the reservation is released so the symbol can re-arm.
+    """
+    try:
+        os = await executor.get_order_state(position_id)
+    except Exception as exc:
+        logger.warning("restart_reserved_lookup_failed symbol=%s err=%s — left RESERVED", sym, exc)
+        return
+    async with _sessions.begin() as db:
+        if os is not None:
+            await db.execute(
+                text("""UPDATE orb_positions SET state='RECOVERING', broker_order_id=:bid
+                        WHERE id=:pid AND state='RESERVED'"""),
+                {"pid": position_id, "bid": os.broker_order_id},
+            )
+        else:
+            await db.execute(
+                text("""UPDATE orb_positions SET state='CANCELED', closed_at=now()
+                        WHERE id=:pid AND state='RESERVED'"""),
+                {"pid": position_id},
+            )
+            await db.execute(
+                text("""UPDATE orb_reservations SET state='RELEASED', released_at=now()
+                        WHERE position_id=:pid AND state!='RELEASED'"""),
+                {"pid": position_id},
+            )
+    pos = sess.active_positions.get(position_id)
+    if os is not None:
+        logger.warning("restart_reserved_found_at_broker symbol=%s — recovering", sym)
+        sess.session_entries.add(sym)
+        if pos is not None:
+            pos.broker_order_id = os.broker_order_id
+            pos.transition(ORBPositionState.RECOVERING)
+        from app.orb_monitor import reconcile_position
+
+        await reconcile_position(position_id, executor, session=sess)
+    else:
+        logger.info("restart_reserved_never_submitted symbol=%s — canceled", sym)
+        if pos is not None:
+            pos.transition(ORBPositionState.CANCELED)
 
 
 async def _restore_session_state_from_db(
@@ -133,6 +198,7 @@ async def _restore_session_state_from_db(
         "atr14",
         "entry_limit",
         "stop_reference",
+        "prior_close",
     }
     async with _sessions() as db:
         # Restore candidates with OR data and ETF floor flag
@@ -140,8 +206,9 @@ async def _restore_session_state_from_db(
             (
                 await db.execute(
                     text("""SELECT o.symbol, o.asset_id, o.or_open, o.or_high, o.or_low,
-                           o.or_close, o.or_volume, o.rvol, o.rvol_rank,
+                           o.or_close, o.or_volume, o.liquidity_volume, o.rvol, o.rvol_rank,
                            o.is_bullish, o.atr14, o.entry_limit, o.stop_reference,
+                           u.prior_close,
                            COALESCE(u.source, 'scan') AS universe_source
                     FROM   orb_opening_ranges o
                     LEFT JOIN orb_universe u
@@ -176,6 +243,10 @@ async def _restore_session_state_from_db(
             .all()
         )
         for p in pos_rows:
+            # Position IDs are derived from (session, symbol, attempt); the next attempt
+            # index is the number of rows already written for the symbol. Without this a
+            # re-arm after restart computes attempt 0 again and collides with the old row.
+            sess.session_rearm_count[p["symbol"]] = sess.session_rearm_count.get(p["symbol"], 0) + 1
             if p["state"] not in ("CANDIDATE", "RESERVED"):
                 # RESERVED means the entry was never submitted to the broker (crashed between
                 # _insert_entry_to_db and executor.submit_entry). Excluding it from
@@ -315,6 +386,7 @@ async def _session_restore_branch(
                 api_key=settings.ALPACA_KEY_ID,
                 api_secret=settings.ALPACA_SECRET_KEY,
                 on_breakout=lambda evt: asyncio.ensure_future(on_breakout_handler(evt, _brk_ctx)),
+                on_status=lambda s, c: on_trading_status(s, c, sess, executor),
             )
             # Seed finalized OR data so crossing detector is armed
             for c in sess.candidates:

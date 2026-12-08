@@ -13,6 +13,7 @@ import hashlib
 import json
 from datetime import UTC, datetime
 from decimal import Decimal
+from typing import Any
 
 import structlog
 from sqlalchemy import text
@@ -29,6 +30,7 @@ from app.orb_fills import (
     _process_position_close,
     handle_fill,
 )
+from app.orb_risk import is_halted
 from app.orb_stops import (
     _check_and_move_breakeven,
     _emergency_close,
@@ -37,6 +39,7 @@ from app.orb_stops import (
     _submit_stop_and_persist,
     _update_active_position_quantity,
 )
+from app.orb_utilities import ORDER_DEAD_STATUSES, ORDER_TERMINAL_STATUSES
 
 logger = structlog.get_logger(__name__)
 
@@ -68,24 +71,8 @@ def _sess() -> ORBSessionState:
     return _worker_sess()
 
 
-async def reconcile_position(
-    position_id: str,
-    executor: Executor,
-    session: ORBSessionState | None = None,
-) -> None:
-    """Single authoritative reconciliation for all order types (ENTRY/STOP/EXIT/EMERGENCY_EXIT).
-
-    Fetches all orb_commands for the position, queries the broker for each by
-    client_order_id, accumulates cumulative buy and sell fills, computes
-    remaining_shares = SUM(ENTRY fills) - SUM(STOP+EXIT fills), then:
-    - If remaining == 0 and all ENTRY orders terminal → CLOSED + P&L + release reservations.
-    - If remaining > 0 and all ENTRY terminal but no active stop → place/restore stop.
-    - If remaining > 0 and active stop present → update DB actual_quantity.
-
-    Never uses planned_quantity or event-level quantities. Never substitutes
-    client_order_id for broker_order_id in DB records.
-    """
-    sess = session if session is not None else _sess()
+async def _load_position_records(position_id: str) -> tuple[list[Any], Any]:
+    """Return (orb_commands rows, orb_positions row or None) for a position."""
     async with _sessions() as db:
         cmd_rows = (
             (
@@ -112,9 +99,160 @@ async def reconcile_position(
             .mappings()
             .one_or_none()
         )
+    return list(cmd_rows), pos_row
 
+
+async def _adopt_bracket_legs(
+    position_id: str,
+    cmd_rows: list[Any],
+    pos_row: Any,
+    executor: Executor,
+    sess: ORBSessionState,
+) -> bool:
+    """Record broker-assigned bracket leg IDs that were never persisted (lost entry ack).
+
+    Alpaca gives bracket stop/target legs their own client_order_ids, so they cannot be
+    found by our deterministic IDs. Without this, reconcile sees no stop, tries to place a
+    standalone one (403: shares held by the legs) and the position is never protected or
+    exitable. Returns True when legs were adopted and the caller should reload records.
+    """
+    if pos_row.get("state") not in ("SUBMITTED", "RECOVERING"):
+        return False
+    if any(c["command_type"] in ("STOP", "TARGET") for c in cmd_rows):
+        return False
+    if not any(c["command_type"] == "ENTRY" for c in cmd_rows):
+        return False
+    try:
+        entry_os = await executor.get_order_state(position_id)
+    except Exception as exc:
+        logger.debug("bracket_leg_lookup_failed pos=%s err=%s", position_id[:8], exc)
+        return False
+    if entry_os is None or not entry_os.stop_leg_id:
+        return False
+
+    sym = pos_row["symbol"]
+    qty = int(pos_row.get("planned_quantity") or entry_os.planned_qty or 0)
+    stop_price = pos_row.get("actual_stop_price") or pos_row.get("planned_stop_price")
+    legs = [("STOP", "stop", entry_os.stop_leg_id)]
+    if entry_os.target_leg_id:
+        legs.append(("TARGET", "target", entry_os.target_leg_id))
+    async with _sessions.begin() as db:
+        for ctype, prefix, leg_id in legs:
+            await db.execute(
+                text("""INSERT INTO orb_commands (id, position_id, command_type, payload, submitted_at)
+                        VALUES (:id, :pid, :ctype, :payload, now()) ON CONFLICT (id) DO NOTHING"""),
+                dict(
+                    id=hashlib.sha256(f"{prefix}:{position_id}:{qty}".encode()).hexdigest()[:32],
+                    pid=position_id,
+                    ctype=ctype,
+                    payload=json.dumps(
+                        {"symbol": sym, "qty": qty, "broker_order_id": leg_id, "adopted": True}
+                    ),
+                ),
+            )
+        await db.execute(
+            text("""UPDATE orb_positions
+                    SET state='PROTECTED', broker_order_id=coalesce(broker_order_id, :oid),
+                        stop_order_id=:soid,
+                        actual_stop_price=coalesce(actual_stop_price, :stop),
+                        submitted_at=coalesce(submitted_at, now()),
+                        protected_at=coalesce(protected_at, now())
+                    WHERE id=:pid AND state IN ('SUBMITTED','RECOVERING')"""),
+            dict(
+                oid=entry_os.broker_order_id,
+                soid=entry_os.stop_leg_id,
+                stop=str(stop_price) if stop_price else None,
+                pid=position_id,
+            ),
+        )
+    logger.warning(
+        "bracket_legs_adopted pos=%s sym=%s entry=%s stop=%s target=%s",
+        position_id[:8], sym, entry_os.broker_order_id[:8],
+        entry_os.stop_leg_id[:8], entry_os.target_leg_id[:8] if entry_os.target_leg_id else "-",
+    )
+
+    pos = sess.active_positions.get(position_id)
+    if pos is not None:
+        pos.broker_order_id = pos.broker_order_id or entry_os.broker_order_id
+        pos.stop_order_id = entry_os.stop_leg_id
+        if pos.state == ORBPositionState.RECOVERING:
+            pos.transition(ORBPositionState.SUBMITTED)
+    entry_open = entry_os.status not in ORDER_TERMINAL_STATUSES
+    if pos_row.get("state") == "RECOVERING" and entry_open and entry_os.filled_qty == 0:
+        # The lost-ack path never scheduled the entry TTL cancel.
+        from app.orb_entry import _cancel_if_unfilled
+
+        asyncio.create_task(
+            _cancel_if_unfilled(
+                position_id, entry_os.broker_order_id, sym, executor, session=sess
+            ),
+            name=f"cancel-adopted-{sym}",
+        )
+    return True
+
+
+async def _cover_oversold(
+    position_id: str,
+    sym: str,
+    excess: int,
+    executor: Executor,
+    sess: ORBSessionState,
+) -> None:
+    """Buy back an accidental short created by overlapping sells (stop/target/exit races).
+
+    Long-only strategy: a negative broker holding in an ORB symbol is always an error.
+    """
+    logger.error(
+        "oversold_detected pos=%s sym=%s excess_sold=%d", position_id[:8], sym, excess
+    )
+    orb_reconcile_errors.inc()
+    if sym in sess.short_cover_attempted:
+        return
+    try:
+        held = await executor.get_symbol_holding(sym)
+    except Exception as exc:
+        logger.error("oversold_holding_check_failed sym=%s err=%s", sym, exc)
+        return
+    if held is None or held >= 0:
+        return
+    sess.short_cover_attempted.add(sym)
+    try:
+        accepted = await executor.close_position(sym)
+    except Exception as exc:
+        logger.error("short_cover_failed sym=%s qty=%d err=%s — MANUAL ACTION", sym, held, exc)
+        return
+    if accepted:
+        logger.error("short_cover_submitted sym=%s qty=%d", sym, -held)
+    else:
+        logger.error("short_cover_rejected sym=%s qty=%d — MANUAL ACTION", sym, -held)
+
+
+async def reconcile_position(
+    position_id: str,
+    executor: Executor,
+    session: ORBSessionState | None = None,
+) -> None:
+    """Single authoritative reconciliation for all order types (ENTRY/STOP/EXIT/EMERGENCY_EXIT).
+
+    Fetches all orb_commands for the position, queries the broker for each by
+    client_order_id, accumulates cumulative buy and sell fills, computes
+    remaining_shares = SUM(ENTRY fills) - SUM(STOP+EXIT fills), then:
+    - If remaining == 0 and all ENTRY orders terminal → CLOSED + P&L + release reservations.
+    - If remaining > 0 and all ENTRY terminal but no active stop → place/restore stop.
+    - If remaining > 0 and active stop present → update DB actual_quantity.
+
+    Never uses planned_quantity or event-level quantities. Never substitutes
+    client_order_id for broker_order_id in DB records.
+    """
+    sess = session if session is not None else _sess()
+    cmd_rows, pos_row = await _load_position_records(position_id)
     if not pos_row:
         return
+
+    if await _adopt_bracket_legs(position_id, cmd_rows, pos_row, executor, sess):
+        cmd_rows, pos_row = await _load_position_records(position_id)
+        if not pos_row:
+            return
 
     sym = pos_row["symbol"]
 
@@ -135,6 +273,8 @@ async def reconcile_position(
         has_active_stop,
         active_stop_broker_id,
     ) = await _accumulate_fill_data(list(cmd_rows), pos_row, executor)
+    if cum_sell_qty > cum_buy_qty:
+        await _cover_oversold(position_id, sym, cum_sell_qty - cum_buy_qty, executor, sess)
     remaining_shares = max(0, cum_buy_qty - cum_sell_qty)
     avg_entry = (cum_buy_cost / cum_buy_qty) if cum_buy_qty > 0 else Decimal("0")
     avg_exit = (cum_sell_proceeds / cum_sell_qty) if cum_sell_qty > 0 else Decimal("0")
@@ -285,7 +425,7 @@ async def _poll_orders_fallback(
                                 },
                                 executor,
                             )
-                        elif status in ("canceled", "expired", "rejected"):
+                        elif status in ORDER_DEAD_STATUSES:
                             await _handle_order_terminal(oid, status, executor, session=sess)
 
                 # --- Stop fill check (PROTECTED positions) ---
@@ -334,9 +474,11 @@ async def _periodic_reconciliation(
     """
     sess = session if session is not None else _sess()
     _heartbeat_cycle = 0
+    sess.last_recon_at = datetime.now(UTC)
     while True:
         try:
             await asyncio.sleep(30)
+            sess.last_recon_at = datetime.now(UTC)
             active_pids = [
                 pid for pid, pos in list(sess.active_positions.items()) if not pos.is_terminal()
             ]
@@ -381,7 +523,10 @@ async def _periodic_reconciliation(
 
                 # RECOVERING watchdog: alert if position stuck in RECOVERING > 2 minutes
                 pos = sess.active_positions.get(pid)
-                if pos and pos.state == ORBPositionState.RECOVERING:
+                if pos and pos.state == ORBPositionState.RECOVERING and is_halted(sess, pos.symbol):
+                    # Orders cannot execute during a halt — restart the clock on resume.
+                    pos.recovering_since = None
+                elif pos and pos.state == ORBPositionState.RECOVERING:
                     recovering_since = pos.recovering_since
                     if recovering_since is None:
                         sess.active_positions[pid].recovering_since = datetime.now(UTC)
@@ -467,7 +612,7 @@ async def _eod_cancel_target_order(position_id: str, sym: str, executor: Executo
                 (
                     await db.execute(
                         text(
-                            "SELECT id FROM orb_commands WHERE position_id=:pid AND command_type='TARGET'"  # noqa: E501
+                            "SELECT id, payload FROM orb_commands WHERE position_id=:pid AND command_type='TARGET'"  # noqa: E501
                         ),
                         {"pid": position_id},
                     )
@@ -477,7 +622,14 @@ async def _eod_cancel_target_order(position_id: str, sym: str, executor: Executo
             )
         for tr in target_rows:
             try:
-                t_state = await executor.get_order_state(tr["id"])
+                # Bracket target legs carry broker-assigned client IDs — look up by broker ID.
+                raw = tr.get("payload")
+                payload = raw if isinstance(raw, dict) else json.loads(raw or "{}")
+                t_bid = payload.get("broker_order_id") or payload.get("broker_id")
+                if t_bid:
+                    t_state = await executor.get_order_state_by_broker_id(t_bid)
+                else:
+                    t_state = await executor.get_order_state(tr["id"])
                 if t_state and t_state.status not in ("canceled", "expired", "rejected", "filled"):
                     cancelled = await executor.cancel_order(t_state.broker_order_id)
                     if cancelled:
@@ -512,7 +664,7 @@ async def _eod_cancel_stop_and_wait(
             if st_os.status == "filled":
                 asyncio.create_task(reconcile_position(position_id, executor, session=sess))
                 return True
-            if st_os.status in ("canceled", "expired", "rejected"):
+            if st_os.status in ORDER_DEAD_STATUSES:
                 return False
             logger.debug("eod_stop_waiting symbol=%s status=%s", sym, st_os.status)
         # 30s elapsed — do one final check before proceeding with market exit.

@@ -12,13 +12,19 @@ Pure functions are fully testable in isolation. Async functions need an Executor
 
 from __future__ import annotations
 
-import asyncio
 import logging
-from datetime import date, timedelta
+from datetime import date
 from decimal import Decimal
 from typing import Any
 
 from app.execution.base import Executor
+from app.orb_universe import (
+    ETF_FLOOR_SYMBOLS,
+    STOCK_SLOTS,
+    STREAM_SYMBOL_CAP,
+    daily_bar_stats,
+    fetch_daily_bars,
+)
 from app.research import alt_orb
 
 logger = logging.getLogger(__name__)
@@ -90,7 +96,7 @@ def _rank_scan_universe_by_catalyst(
     Pure function — no I/O, testable in isolation.
     """
     universe: list[dict[str, Any]] = []
-    for entry in tv_filtered[:30]:
+    for entry in tv_filtered[:STREAM_SYMBOL_CAP]:
         sym = entry["symbol"]
         r = refined.get(sym, {})
         universe.append(
@@ -117,7 +123,7 @@ def _rank_scan_universe_by_catalyst(
         [u for u in universe if u["symbol"] not in gap_syms],
         key=lambda x: x["adv20"],
         reverse=True,
-    )[:10]
+    )[: STOCK_SLOTS - len(gap_stocks)]
     universe = gap_stocks + adv_stocks
     for i, item in enumerate(universe):
         item["rank"] = i + 1
@@ -150,27 +156,6 @@ async def build_universe_from_premarket_scan(
         "universe_from_scan: processing %d scan candidates session=%s", len(symbols), session_date
     )
 
-    end_dt = session_date.isoformat()
-    start_dt = (session_date - timedelta(days=60)).isoformat()
-    bar_data: dict[str, Any] = {}
-
-    batch_size = 100
-    for i in range(0, len(symbols), batch_size):
-        batch = symbols[i : i + batch_size]
-        try:
-            bars = await executor.get_bars(
-                batch,
-                start_dt,
-                end_dt,
-                timeframe="1Day",
-                feed=feed,
-                limit=1000,
-            )
-            bar_data.update(bars)
-        except Exception as exc:
-            logger.warning("universe_from_scan: bar fetch failed batch_start=%d err=%s", i, exc)
-        await asyncio.sleep(0.12)
-
     tv_filtered = _filter_scan_candidates_by_tv_data(scan_candidates)
     logger.info(
         "universe_from_scan: tv_pass1 survivors=%d from %d scan symbols",
@@ -178,38 +163,22 @@ async def build_universe_from_premarket_scan(
         len(scan_candidates),
     )
 
-    # Pass 2: targeted Alpaca bar fetch for survivors only (<=30 symbols).
-    # Refines ATR14 / ADV20 / prior_close with Alpaca's authoritative daily bars
-    # where available. Falls back to TradingView values when Alpaca has no history.
-    survivor_syms = [u["symbol"] for u in tv_filtered[:30]]
+    # Pass 2: split-adjusted SIP daily bars for survivors only (<=30 symbols, one request).
+    # Refines ATR14 / ADV20 / prior_close; falls back to TradingView values when
+    # Alpaca has no history.
+    survivor_syms = [u["symbol"] for u in tv_filtered[:STREAM_SYMBOL_CAP]]
     refined: dict[str, dict[str, Any]] = {}
-    if survivor_syms and bar_data:
-
-        class _ScanBar:
-            __slots__ = ("high", "low", "close", "volume")
-
-            def __init__(self, b: Any) -> None:
-                self.high = Decimal(str(b["h"]))
-                self.low = Decimal(str(b["l"]))
-                self.close = Decimal(str(b["c"]))
-                self.volume = int(b["v"])
-
+    if survivor_syms:
+        bar_data = await fetch_daily_bars(executor, survivor_syms, session_date, 60)
         for sym in survivor_syms:
-            bars = bar_data.get(sym, [])
-            if len(bars) < 15:
-                continue
             try:
-                bar_objs = [_ScanBar(b) for b in bars]
-                lookback = bar_objs[-20:]
-                refined[sym] = {
-                    "prior_close": bar_objs[-1].close,
-                    "atr14": alt_orb.atr14(bar_objs),
-                    "adv_shares": Decimal(sum(b.volume for b in lookback)) / Decimal(len(lookback)),
-                    "adv20": Decimal(sum(b.close * b.volume for b in lookback))
-                    / Decimal(len(lookback)),
-                }
+                stats = daily_bar_stats(bar_data.get(sym, []))
             except Exception as exc:
                 logger.debug("adv_calc_failed symbol=%s err=%s", sym, exc)
+                continue
+            if stats is not None:
+                keys = ("prior_close", "atr14", "adv_shares", "adv20")
+                refined[sym] = {k: stats[k] for k in keys}
 
     universe = _rank_scan_universe_by_catalyst(tv_filtered, refined)
     logger.info(
@@ -229,62 +198,41 @@ async def _add_etf_floor_to_universe(
     ETFs have valid ORB setups on 100% of trading days (QQQ: 61% win rate,
     +0.26R/trade — ORB Setups research 2026). They are added after the scan
     universe so rank-based sorting places higher-RVOL individual stocks first;
-    ETFs only fill remaining candidate slots. tv_rvol=1.0 sets the minimum
-    qualifying threshold. Modifies `universe` in place.
+    ETFs only fill remaining candidate slots and are exempt from the RVOL threshold
+    (see _compute_ranked_candidates). Modifies `universe` in place.
+
+    An ETF without daily bars is skipped — sizing from hard-coded prices/ATR would
+    size real orders on stale numbers.
     """
     etf_syms_in_universe = {u["symbol"] for u in universe}
-    etf_floor_needed = [sym for sym in ("QQQ", "SPY") if sym not in etf_syms_in_universe]
+    etf_floor_needed = [s for s in ETF_FLOOR_SYMBOLS if s not in etf_syms_in_universe]
     if not etf_floor_needed:
         return
 
-    try:
-        etf_bars = await executor.get_bars(
-            etf_floor_needed,
-            (session_date - timedelta(days=30)).isoformat(),
-            session_date.isoformat(),
-            timeframe="1Day",
-            feed=feed,
-            limit=100,
-        )
-    except Exception as exc:
-        logger.warning("etf_floor_bar_fetch_failed err=%s — using defaults", exc)
-        etf_bars = {}
-
-    class _EtfBar:
-        __slots__ = ("high", "low", "close", "volume")
-
-        def __init__(self, b: Any) -> None:
-            self.high = Decimal(str(b["h"]))
-            self.low = Decimal(str(b["l"]))
-            self.close = Decimal(str(b["c"]))
-            self.volume = int(b["v"])
-
+    etf_bars = await fetch_daily_bars(executor, etf_floor_needed, session_date, 45)
+    added: list[str] = []
     for etf_sym in etf_floor_needed:
-        bars = etf_bars.get(etf_sym, [])
-        atr_val = Decimal("7") if etf_sym == "SPY" else Decimal("8")
-        prior_close = Decimal("550") if etf_sym == "SPY" else Decimal("480")
-        adv_shares = Decimal("80000000") if etf_sym == "SPY" else Decimal("50000000")
-        if len(bars) >= 15:
-            try:
-                bar_objs = [_EtfBar(b) for b in bars]
-                prior_close = bar_objs[-1].close
-                atr_val = alt_orb.atr14(bar_objs)
-                lookback = bar_objs[-20:]
-                adv_shares = Decimal(sum(b.volume for b in lookback)) / Decimal(len(lookback))
-            except Exception as exc:
-                logger.debug("etf_atr_calc_failed sym=%s err=%s — using defaults", etf_sym, exc)
+        try:
+            stats = daily_bar_stats(etf_bars.get(etf_sym, []))
+        except Exception as exc:
+            logger.debug("etf_atr_calc_failed sym=%s err=%s", etf_sym, exc)
+            stats = None
+        if stats is None:
+            logger.warning("etf_floor_skipped sym=%s reason=NO_DAILY_BARS", etf_sym)
+            continue
         universe.append(
             {
                 "symbol": etf_sym,
                 "asset_id": etf_sym,
-                "atr14": atr_val,
-                "adv20": adv_shares * prior_close,
-                "adv_shares": adv_shares,
-                "prior_close": prior_close,
+                "atr14": stats["atr14"],
+                "adv20": stats["adv20"],
+                "adv_shares": stats["adv_shares"],
+                "prior_close": stats["prior_close"],
                 "gap_pct": Decimal("0"),
-                "tv_rvol": Decimal("1.0"),
+                "tv_rvol": None,
                 "from_scan": False,
                 "is_etf_floor": True,
             }
         )
-    logger.info("etf_floor_added symbols=%s", etf_floor_needed)
+        added.append(etf_sym)
+    logger.info("etf_floor_added symbols=%s", added)

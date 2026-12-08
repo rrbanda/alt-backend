@@ -96,6 +96,7 @@ class Executor:
         timeframe: str = "1Min",
         feed: str = "iex",
         limit: int = 500,
+        adjustment: str | None = None,
     ) -> dict[str, Any]:
         """Return OHLCV bars for symbols between start and end (ISO strings).
         Result is {symbol: [Bar, ...]} — Bar objects have .open/.high/.low/.close/.volume.
@@ -104,6 +105,10 @@ class Executor:
 
     async def get_latest_quote(self, symbol: str, feed: str = "iex") -> dict[str, Any]:
         """Return latest NBBO quote for symbol as {bp: bid_price, ap: ask_price, ...}."""
+        raise NotImplementedError
+
+    async def get_latest_trade(self, symbol: str, feed: str = "iex") -> dict[str, Any]:
+        """Return the latest trade for symbol as {p: price, s: size, t: timestamp, ...}."""
         raise NotImplementedError
 
     async def get_assets(self, **params: Any) -> list[dict[str, Any]]:

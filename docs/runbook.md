@@ -79,8 +79,10 @@ podman logs orb-worker-orb-worker 2>&1 | grep "stop_placed\|protection\|bracket_
 
 `_close_prior_session_residuals` runs at session startup before OR collection. It:
 1. Queries all positions from the orb-worker's scope that are not CLOSED/CANCELED/REJECTED in DB
-2. Checks the Alpaca account for any positions with no DB record (true orphans)
-3. Submits market EXIT orders for orphans via `executor.submit_exit`
+2. Checks the Alpaca account for positions in symbols ORB traded in the last 10 days whose ORB rows are all terminal
+3. Submits market EXIT orders for those (buy-to-cover for shorts). Symbols ORB never traded are left alone.
+
+During the session the risk monitor repeats a narrower version every 3 minutes (`sweep_*` log lines): for symbols ORB traded today it cancels open orders whose position is terminal, closes leftover shares or shorts (one attempt per symbol), and reconciles DB-active positions the broker no longer holds.
 
 **To verify it was handled:**
 
@@ -129,11 +131,15 @@ print('pending_replace fix present:', 'pending_replace' in src)
 
 ---
 
+**403 handling now:** the broker message is classified. "insufficient qty" (shares held by another working sell, usually bracket legs) re-reconciles up to 3 times, then escalates to emergency close. A "halted" rejection marks the symbol halted and waits. Any other 403 escalates to emergency close immediately. Look for `stop_submit_forbidden ... reason=`.
+
+---
+
 ## 4. Daily Loss Limit Triggered
 
-**Symptoms:** New entries are blocked despite breakout signals. Log shows `signal_rejected reason=DAILY_LOSS_LIMIT`.
+**Symptoms:** New entries are blocked and open ORB positions were liquidated. Log shows `session_flatten reason=DAILY_LOSS_LIMIT_FLATTEN` and later `signal_rejected reason=DAILY_LOSS_LIMIT_FLATTEN`.
 
-**What happened:** `sess.realized_pnl` dropped below the configured `ALTOGUARDA_ORB_MAX_DAILY_LOSS_USD` threshold (or the equivalent in-session loss).
+**What happened:** realized P&L plus broker-reported unrealized P&L on open ORB positions reached `-ALTOGUARDA_ORB_MAX_DAILY_LOSS_USD` (default 500). The risk monitor checks every 15 s; on breach it blocks entries for the rest of the session and runs the EOD liquidation path. It re-runs liquidation at most every 60 s while ORB exposure remains.
 
 **To verify:**
 
@@ -149,6 +155,46 @@ podman logs orb-worker-orb-worker 2>&1 | grep "session_pnl_update" | tail -3
 
 ---
 
+## 4a. Kill Switch (stop trading now)
+
+One row in `orb_controls`, read before every entry order (cached ≤2 s) and every 15 s by the risk monitor. Protective stops and exits are never blocked.
+
+```sql
+-- Stop new entries (existing positions keep their stops and exit at EOD)
+UPDATE orb_controls SET entries_halted=true, reason='why', updated_by='you', updated_at=now()
+ WHERE id='global';
+
+-- Stop new entries AND liquidate all ORB positions now
+UPDATE orb_controls SET flatten_requested=true, reason='why', updated_by='you', updated_at=now()
+ WHERE id='global';
+
+-- Resume (entries_halted can be lifted mid-session; a flatten blocks entries until next session)
+UPDATE orb_controls SET entries_halted=false, flatten_requested=false, reason=NULL,
+       updated_by='you', updated_at=now() WHERE id='global';
+
+SELECT * FROM orb_controls;
+```
+
+Run as `postgres` or `alt_paper_control`. If the worker cannot read the table it blocks new entries (`kill_switch_read_failed`). Log lines: `signal_rejected reason=KILL_SWITCH`, `session_flatten reason=KILL_SWITCH_FLATTEN:...`.
+
+Remember to clear `flatten_requested` before the next session, or it will block entries and flatten again on the first risk tick.
+
+## 4b. Other entry blocks
+
+| Log reason | Meaning |
+|---|---|
+| `SYMBOL_HALTED` | Trading halt / LULD pause from the status stream, or a broker "halted" rejection in the last 5 min |
+| `MAX_OPEN_POSITIONS` | `ALTOGUARDA_ORB_MAX_OPEN_POSITIONS` (default 20) non-terminal positions this session |
+| `INSUFFICIENT_BUYING_POWER` | Order notional exceeds broker buying power minus RESERVED notional |
+| `PDT_PROTECTION` | Equity below `ALTOGUARDA_PDT_MIN_EQUITY_USD` (25000) and 3+ day trades in 5 days, or PDT-flagged |
+| `ACCOUNT_BLOCKED` | Alpaca `trading_blocked` or `account_blocked` |
+| `LAST_TRADE_UNAVAILABLE` | No IEX trade in the last 60 s at confirmation time; the breakout is not taken |
+| `INVALID_QUOTE` | Same check at signal time, just before the order is built |
+
+If startup logs `halt_status_feed_unavailable`, the market-data feed refused the trading-status channel and halts are detected only from broker rejections.
+
+---
+
 ## 5. DB Migration Failure (UNEXPECTED_SCHEMA)
 
 **Symptoms:** `api` pod shows `Degraded` status. `api-setup-db` init container exited with code 1.
@@ -161,7 +207,7 @@ podman logs api-setup-db 2>&1 | tail -20
 
 **Common output:**
 ```
-UNEXPECTED_SCHEMA expected=0074_orb_data_retention got=0071_orb_executor_grants
+UNEXPECTED_SCHEMA expected=0077_orb_liquidity_volume got=0076_orb_controls
 ```
 
 **What it means:** `ops/portable/setup_db.py` has a hardcoded expected schema version that is out of date with the actual DB. This happens when:
@@ -249,6 +295,9 @@ asyncio.run(check())
 
 ## 8. Key Log Lines Reference
 
+For the first paper mornings after the data pass, also work through
+[paper-verification-checklist.md](paper-verification-checklist.md).
+
 | Log message | Phase | Meaning |
 |-------------|-------|---------|
 | `orb_worker_start version=...` | Startup | Worker process booting |
@@ -259,6 +308,14 @@ asyncio.run(check())
 | `premarket_scan: fetched N candidates` | Pre-market | TradingView scan retrieved |
 | `universe_from_scan: built N candidates` | Pre-market | Scan filtered to trading universe |
 | `etf_floor_added symbols=['QQQ','SPY']` | Pre-market | ETF floor candidates appended |
+| `etf_floor_skipped sym=... reason=NO_DAILY_BARS` | Pre-market | ETF left out because daily bars could not be fetched |
+| `daily_bars_sip_refused status=...` | Pre-market | Free SIP history refused; ATR/ADV come from IEX bars (understated volume) |
+| `universe_trimmed_to_stream_cap kept=N dropped=[...]` | Pre-market | Universe cut to the 30-symbol stream limit (ETFs kept first) |
+| `iex_volume_share_failed` | Pre-market | Liquidity cap falls back to raw IEX volume (much tighter sizing) |
+| `or_baseline_fetched ... requests=N` | Pre-market | RVOL baselines loaded; a cold start needs about 16 requests |
+| `alpaca_bars_rate_limited attempt=N` | Any | Alpaca returned 429 on bars; backing off (up to 5 times) |
+| `candidates_not_streamed symbols=[...]` | 09:35 ET | Error: these candidates are not on the stream and cannot trigger |
+| `candidate_filtered ... reason=NO_IEX_BASELINE` | 09:35 ET (debug) | No 14-session IEX baseline, so RVOL cannot be computed; symbol excluded |
 | `or_window_open` | 09:30 ET | OR collection begins |
 | `or_window_closed — finalizing` | 09:35 ET | OR collection ends, finalization starts |
 | `candidates_finalized count=N` | 09:35 ET | N symbols frozen as candidates |

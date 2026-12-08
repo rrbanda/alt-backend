@@ -21,6 +21,52 @@ from app.config import settings
 logger = structlog.get_logger(__name__)
 ET = ZoneInfo("America/New_York")
 
+# Alpaca order statuses. "replaced" ends this order but its replacement (replaced_by) may
+# still be working; "done_for_day" cannot fill again today; "calculated" is a completed fill.
+ORDER_TERMINAL_STATUSES = frozenset(
+    {"filled", "canceled", "expired", "rejected", "replaced", "done_for_day", "calculated"}
+)
+ORDER_DEAD_STATUSES = frozenset({"canceled", "expired", "rejected", "done_for_day"})
+ORDER_WORKING_STATUSES = frozenset(
+    {
+        "new", "partially_filled", "accepted", "pending_new", "held", "pending_replace",
+        "pending_cancel", "accepted_for_bidding", "stopped", "suspended",
+    }
+)
+
+# Broker rejection reasons (from the HTTP error body of a 403/422)
+REJECT_INSUFFICIENT_QTY = "INSUFFICIENT_QTY"
+REJECT_BUYING_POWER = "INSUFFICIENT_BUYING_POWER"
+REJECT_PDT = "PATTERN_DAY_TRADER"
+REJECT_HALTED = "SYMBOL_HALTED"
+REJECT_OTHER = "BROKER_REJECTED"
+
+
+def classify_broker_rejection(exc: BaseException) -> str:
+    """Map an Alpaca 403/422 error to a rejection reason using its message text.
+
+    Alpaca reuses numeric codes across causes (e.g. 40310000), so the message is the
+    discriminator. Unknown messages map to REJECT_OTHER rather than being guessed.
+    """
+    response = getattr(exc, "response", None)
+    if response is None:
+        return REJECT_OTHER
+    try:
+        body = response.json()
+        message = str(body.get("message", "")) if isinstance(body, dict) else str(body)
+    except Exception:
+        message = getattr(response, "text", "") or ""
+    m = message.lower()
+    if "insufficient qty" in m or "held_for_orders" in m or "insufficient quantity" in m:
+        return REJECT_INSUFFICIENT_QTY
+    if "buying power" in m:
+        return REJECT_BUYING_POWER
+    if "pattern day" in m or "day trad" in m or "pdt" in m:
+        return REJECT_PDT
+    if "halt" in m:
+        return REJECT_HALTED
+    return REJECT_OTHER
+
 
 @contextlib.asynccontextmanager
 async def _nullctx(obj: object) -> collections.abc.AsyncGenerator[object, None]:

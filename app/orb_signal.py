@@ -207,6 +207,56 @@ async def _check_symbol_exclusion(sym: str, session_id: str, executor: Executor)
         return True
 
 
+LAST_TRADE_MAX_AGE_SECONDS = 60
+
+
+def _parse_alpaca_ts(raw: str) -> datetime:
+    """Parse an RFC-3339 timestamp; Alpaca sends nanoseconds, Python accepts microseconds."""
+    s = raw.replace("Z", "+00:00")
+    if "." in s:
+        head, rest = s.split(".", 1)
+        frac = rest
+        tz = ""
+        for sep in ("+", "-"):
+            if sep in rest:
+                frac, tz = rest.split(sep, 1)
+                tz = sep + tz
+                break
+        s = f"{head}.{frac[:6]}{tz}"
+    dt = datetime.fromisoformat(s)
+    return dt if dt.tzinfo else dt.replace(tzinfo=UTC)
+
+
+async def _latest_trade_price(sym: str, feed: str, executor: Executor) -> Decimal | None:
+    """Price of the latest trade, or None if unavailable, non-positive, undated or stale.
+
+    A printed trade is evidence the price actually traded there; a single-venue IEX ask
+    can sit far from the market when IEX has no displayed liquidity.
+    """
+    try:
+        tr = await executor.get_latest_trade(sym, feed)
+    except Exception as exc:
+        logger.warning("last_trade_fetch_failed symbol=%s err=%s", sym, exc)
+        return None
+    price = Decimal(str(tr.get("p", 0) or 0))
+    if price <= 0:
+        logger.info("last_trade_invalid symbol=%s price=%s", sym, price)
+        return None
+    raw_ts = tr.get("t")
+    if not raw_ts:
+        logger.info("last_trade_undated symbol=%s", sym)
+        return None
+    try:
+        age = (datetime.now(UTC) - _parse_alpaca_ts(str(raw_ts))).total_seconds()
+    except ValueError:
+        logger.info("last_trade_bad_timestamp symbol=%s t=%s", sym, raw_ts)
+        return None
+    if age > LAST_TRADE_MAX_AGE_SECONDS:
+        logger.info("last_trade_stale symbol=%s age=%.1fs", sym, age)
+        return None
+    return price
+
+
 async def _fetch_and_classify_quote(
     sym: str,
     entry_limit: Decimal,
@@ -214,31 +264,18 @@ async def _fetch_and_classify_quote(
     resolved_feed: str,
     executor: Executor,
 ) -> tuple[bool, str, Decimal] | None:
-    """Fetch the current ask and classify the entry type.
+    """Fetch the latest trade price and classify the entry type.
 
-    Returns (is_retest_entry, order_type, ask) or None if the quote is invalid
-    (ask == 0 or bad data). Logs staleness and retest classification.
-
-    Fails open on network errors — a missing quote is not a reason to skip
-    the entry; the limit order itself caps the fill price regardless.
+    Returns (is_retest_entry, order_type, last_price), or None when no fresh trade
+    is available — the caller rejects the signal rather than trading blind.
     """
     order_type = "market" if is_etf_floor else "limit"
-    try:
-        qt = await executor.get_latest_quote(sym, resolved_feed)
-        ask = Decimal(str(qt.get("ap", 0) or 0))
-        if ask <= 0:
-            logger.info("signal_rejected symbol=%s reason=INVALID_QUOTE ask=%s", sym, ask)
-            return None
-        is_retest = ask > entry_limit
-        if is_retest:
-            logger.info("quote_above_limit symbol=%s ask=%s limit=%s — retest entry, ttl=10min",
-                        sym, ask, entry_limit)
-        qt_ts = qt.get("t", "")
-        if qt_ts:
-            age = (datetime.now(UTC) - datetime.fromisoformat(qt_ts.replace("Z", "+00:00"))).total_seconds()
-            if age > 30:
-                logger.info("quote_stale symbol=%s age=%.1fs — proceeding", sym, age)
-        return is_retest, order_type, ask
-    except Exception as exc:
-        logger.warning("quote_fetch_failed symbol=%s err=%s — proceeding (fail open)", sym, exc)
-        return False, order_type, entry_limit  # fail open with entry_limit as ask
+    last = await _latest_trade_price(sym, resolved_feed, executor)
+    if last is None:
+        logger.info("signal_rejected symbol=%s reason=INVALID_QUOTE (no fresh last trade)", sym)
+        return None
+    is_retest = last > entry_limit
+    if is_retest:
+        logger.info("last_trade_above_limit symbol=%s last=%s limit=%s — retest entry, ttl=10min",
+                    sym, last, entry_limit)
+    return is_retest, order_type, last
