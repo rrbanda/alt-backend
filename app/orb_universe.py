@@ -183,13 +183,16 @@ async def fetch_sector_sma_state(
     for sym in etf_symbols:
         sym_bars = sorted(
             [b for b in (bars.get(sym) or [])],
-            key=lambda b: getattr(b, "timestamp", b) if hasattr(b, "timestamp") else b,
+            key=lambda b: b.get("t", "") if isinstance(b, dict) else getattr(b, "timestamp", ""),
         )
         if len(sym_bars) < sma_days + 1:
             result[sym] = True  # insufficient data → allow (fail-open)
             continue
         recent = sym_bars[-sma_days - 1 :]  # last N+1 bars
-        closes = [float(getattr(b, "close", 0)) for b in recent]
+        closes = [
+            float(b.get("c", 0) if isinstance(b, dict) else getattr(b, "close", 0))
+            for b in recent
+        ]
         sma = sum(closes[:-1]) / sma_days  # SMA of the N bars before today
         latest_close = closes[-1]
         result[sym] = latest_close >= sma
