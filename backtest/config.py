@@ -180,11 +180,13 @@ def production(
         rs_tolerance=Decimal("0.005"),
         range_filter=True,
         entry_cutoff_min_before_close=int(rm["entry_cutoff_min_before_close"][0]),
-        # exits
-        stop_mode="atr_fraction",
-        stop_atr_fraction=Decimal(str(rm["stop_atr_multiple"][0])),
-        profit_target_r=None,       # production has no fixed target currently
-        breakeven_at_r=None,        # currently dead in production
+        # exits — live system uses OR-low stop (orb_or_collection.py:94 → stop_at_or_low)
+        # and a 2R profit target (orb_signal.py → _calculate_bracket_pricing).
+        # dead_zone blocks 10:00–10:30 ET, the lowest-win-rate ORB window (RULE_MANIFEST).
+        stop_mode="or_low",
+        profit_target_r=Decimal(str(rm["profit_target_r"][0])),
+        breakeven_at_r=None,
+        dead_zone=(rm["dead_zone_start_et"][0], rm["dead_zone_end_et"][0]),
         eod_exit_min_before_close=int(rm["eod_liquidation_min_before_close"][0]),
         # sizing — read from orb_portfolio module constants
         risk_per_trade=orb_portfolio.RISK_PER_TRADE,
