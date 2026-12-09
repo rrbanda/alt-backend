@@ -430,12 +430,27 @@ async def _submit_bracket_with_recovery(
                 take_profit_price=target_price,
             )
         )
+        _stop_bid = getattr(result, "stop_broker_id", "")
+        _target_bid = getattr(result, "target_broker_id", "")
+        # When a bracket order fills immediately (retest limit above ask), Alpaca's POST
+        # response omits the legs array. Fetch the full order to recover the child IDs so
+        # the STOP/TARGET commands are inserted and reconcile skips re-placement.
+        if target_price and stop_ref and not (_stop_bid and _target_bid):
+            try:
+                _full = await executor.get_order_state_by_broker_id(result.broker_order_id)
+                if _full:
+                    _stop_bid = _full.stop_leg_id or _stop_bid
+                    _target_bid = _full.target_leg_id or _target_bid
+            except Exception as _leg_exc:
+                logger.warning(
+                    "bracket_leg_fetch_fallback sym=%s err=%s — will reconcile", sym, _leg_exc
+                )
         await _record_bracket_submission(
             position_id=position_id,
             sym=sym,
             broker_order_id=result.broker_order_id,
-            stop_broker_id=getattr(result, "stop_broker_id", ""),
-            target_broker_id=getattr(result, "target_broker_id", ""),
+            stop_broker_id=_stop_bid,
+            target_broker_id=_target_bid,
             stop_ref=stop_ref,
             target_price=target_price,
             qty=actual_qty,
@@ -691,7 +706,7 @@ async def process_breakout_signal(
             async with _sessions.begin() as _upd_db:
                 await _upd_db.execute(
                     text("""UPDATE orb_commands
-                            SET payload = payload || jsonb_build_object('limit_price', :lp)
+                            SET payload = payload || jsonb_build_object('limit_price', :lp::text)
                             WHERE id = :pid AND command_type = 'ENTRY'"""),
                     {"lp": str(_submitted_limit), "pid": position_id},
                 )
