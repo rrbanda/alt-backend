@@ -258,22 +258,25 @@ async def test_emergency_close_does_not_sell_when_position_went_flat():
          patch("app.orb_stops.asyncio.sleep", new=AsyncMock()), \
          patch("app.orb_stops.reconcile_position", new=AsyncMock()):
         await _emergency_close("pos-1", "AAPL", 10, executor, session=_session())
-    executor.submit_exit.assert_not_called()
+    executor.close_position.assert_not_called()
 
 
 @pytest.mark.asyncio
-async def test_emergency_close_sells_only_broker_held_quantity():
+async def test_emergency_close_uses_position_close_api():
+    """close_position is used instead of submit_exit so Alpaca resolves direction
+    atomically — a flat position at request time returns non-200 without opening a short."""
     from app.orb_stops import _emergency_close
 
     executor = AsyncMock()
-    executor.get_symbol_holding.return_value = 4
+    executor.get_symbol_holding.return_value = 10
+    executor.close_position.return_value = True
     factory, _ = _db_factory()
     with patch("app.orb_stops._sessions", factory), \
          patch("app.orb_stops.asyncio.sleep", new=AsyncMock()), \
          patch("app.orb_stops.reconcile_position", new=AsyncMock()):
         await _emergency_close("pos-1", "AAPL", 10, executor, session=_session())
-    intent = executor.submit_exit.call_args.args[0]
-    assert intent.quantity == 4
+    executor.close_position.assert_called_once_with("AAPL")
+    executor.submit_exit.assert_not_called()
 
 
 @pytest.mark.asyncio

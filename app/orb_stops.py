@@ -105,10 +105,12 @@ async def _emergency_close(
 ) -> None:
     """Emergency market close when stop submission fails.
 
-    Cancels any bracket stop/target orders BEFORE selling to prevent the OCA
-    from firing after the emergency sell and creating a short position.
+    Cancels any bracket stop/target orders BEFORE closing to prevent the OCA
+    from firing after the emergency close and creating a short position.
     Persists a deterministic EXIT command BEFORE posting to broker.
-    Uses client_order_id to recover ambiguous submissions without duplicates.
+    Uses Alpaca's position-close API (DELETE /v2/positions/{sym}) so Alpaca
+    resolves direction and quantity atomically — if the position is already flat
+    when the request arrives, Alpaca returns a non-200 and no second sell fires.
     Routes through reconcile_position() after submission to verify closure.
     """
     sess = session if session is not None else _sess()
@@ -209,9 +211,7 @@ async def _emergency_close(
                     ),
                     {"pid": position_id},
                 )
-            await executor.submit_exit(
-                ExitIntent(symbol=sym, quantity=qty, client_order_id=exit_cmd_id)
-            )
+            await executor.close_position(sym)
             logger.warning("emergency_close_submitted symbol=%s attempt=%d", sym, attempt)
             asyncio.create_task(
                 reconcile_position(position_id, executor, session=sess),
