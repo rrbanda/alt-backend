@@ -135,12 +135,15 @@ RULE_MANIFEST: dict[str, tuple] = {
     "sector_rotation_filter_enabled": (
         True,
         ALT_ADAPTATION,
-        "Block stock entries when sector ETF < 5-day SMA. ETF floor (SPY/QQQ) exempt.",
+        "Block stock entries when sector ETF < 20-day SMA. ETF floor (SPY/QQQ) exempt.",
     ),
     "sector_sma_period_days": (
-        5,
+        20,
         ALT_ADAPTATION,
-        "5-day SMA period for sector ETF rotation filter",
+        "20-day SMA period for sector ETF rotation filter — 1 month of sessions, the standard"
+        " short-term trend reference used by day and swing traders (stock above/below 20MA)."
+        " Blocks entries only when a sector is in a sustained downtrend, not on routine 2-3 day"
+        " pullbacks. 5-day was flipping entire sector blocks off on single weak sessions.",
     ),
 }
 

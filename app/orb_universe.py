@@ -156,7 +156,7 @@ _SECTOR_ETF_MAP: dict[str, str] = {
 async def fetch_sector_sma_state(
     executor: Any,  # AlpacaExecutor at runtime
     session_date: date,
-    sma_days: int = 5,
+    sma_days: int = 20,
 ) -> dict[str, bool]:
     """Return a dict mapping sector ETF symbol → True if ETF is above its N-day SMA.
 
@@ -168,6 +168,11 @@ async def fetch_sector_sma_state(
     enabled = cfg["rules"].get("sector_rotation_filter_enabled", {}).get("value", "False")
     if enabled.lower() != "true":
         return {}
+
+    try:
+        sma_days = int(cfg["rules"].get("sector_sma_period_days", {}).get("value", sma_days))
+    except (ValueError, TypeError):
+        pass
 
     etf_symbols = list(set(_SECTOR_ETF_MAP.values()))
     start = (session_date - timedelta(days=sma_days * 2)).isoformat()  # extra buffer for holidays
