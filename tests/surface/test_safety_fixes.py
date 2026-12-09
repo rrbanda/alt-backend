@@ -276,6 +276,31 @@ async def test_emergency_close_sells_only_broker_held_quantity():
     assert intent.quantity == 4
 
 
+@pytest.mark.asyncio
+async def test_emergency_close_waits_longer_when_cancel_fails():
+    """When bracket cancel throws, first sleep must be >= 5s to let the unfilled stop settle."""
+    from app.orb_stops import _emergency_close
+
+    executor = AsyncMock()
+    executor.cancel_order.side_effect = RuntimeError("reject")
+    executor.get_symbol_holding.return_value = 10
+    factory, db = _db_factory()
+    db.scalar = AsyncMock(return_value="stop-oid-abc")
+
+    sleep_calls = []
+
+    async def _capture_sleep(secs: float) -> None:
+        sleep_calls.append(secs)
+
+    with patch("app.orb_stops._sessions", factory), \
+         patch("app.orb_stops.asyncio.sleep", new=_capture_sleep), \
+         patch("app.orb_stops.reconcile_position", new=AsyncMock()):
+        await _emergency_close("pos-1", "AAPL", 10, executor, session=_session())
+
+    # First sleep after a failed cancel must be at least 5 seconds.
+    assert sleep_calls[0] >= 5, f"expected >=5s on first attempt, got {sleep_calls[0]}"
+
+
 # ── Stop client_order_id reuse ─────────────────────────────────────────────────
 
 

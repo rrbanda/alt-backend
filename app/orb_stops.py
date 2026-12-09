@@ -116,6 +116,7 @@ async def _emergency_close(
 
     # Cancel bracket stop and target orders before the emergency sell.
     # If both the emergency sell and the OCA stop fire, the account ends up short.
+    _any_cancel_failed = False
     try:
         async with _sessions() as _db:
             _stop_oid = await _db.scalar(
@@ -136,6 +137,7 @@ async def _emergency_close(
                 await executor.cancel_order(_stop_oid)
                 logger.info("emergency_bracket_stop_cancelled sym=%s broker=%s", sym, _stop_oid[:8])
             except Exception as _ce:
+                _any_cancel_failed = True
                 logger.warning("emergency_bracket_stop_cancel_failed sym=%s err=%s — double-sell risk elevated", sym, _ce)
         for _tr in _target_rows:
             _p = _tr["payload"] if isinstance(_tr["payload"], dict) else json.loads(_tr["payload"] or "{}")
@@ -145,6 +147,7 @@ async def _emergency_close(
                     await executor.cancel_order(_tbid)
                     logger.info("emergency_bracket_target_cancelled sym=%s broker=%s", sym, _tbid[:8])
                 except Exception as _ce:
+                    _any_cancel_failed = True
                     logger.warning("emergency_bracket_target_cancel_failed sym=%s err=%s — double-sell risk elevated", sym, _ce)
     except Exception as _exc:
         logger.debug("emergency_bracket_cancel_lookup_failed sym=%s err=%s", sym, _exc)
@@ -159,7 +162,11 @@ async def _emergency_close(
         waited += _HALT_POLL_SECONDS
 
     for attempt in range(3):
-        await asyncio.sleep(2**attempt)
+        # When a bracket cancel failed the unfilled stop/target is still live at the broker.
+        # Wait longer on the first attempt so the holdings re-check below catches it flat
+        # before we submit a second sell that would create a short position.
+        _wait = 5 if (attempt == 0 and _any_cancel_failed) else 2 ** attempt
+        await asyncio.sleep(_wait)
         # Re-check every attempt: the stop/target may fill while we back off, and a market
         # sell against a flat position opens a short.
         try:
