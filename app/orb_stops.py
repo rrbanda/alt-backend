@@ -20,7 +20,6 @@ from sqlalchemy import text
 from app.database import async_session_factory as _sessions
 from app.execution.base import Executor
 from app.execution.intents import (
-    ExitIntent,
     ORBPositionState,
     ORBSessionState,
     StopIntent,
