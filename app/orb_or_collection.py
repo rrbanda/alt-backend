@@ -90,6 +90,9 @@ def _compute_ranked_candidates(
             continue
         or_high = snap["or_high"]
         entry_lim = alt_orb.entry_limit_price(or_high, atr)
+        if entry_lim is None:
+            logger.debug("candidate_filtered symbol=%s reason=no_tradable_entry_above_or_high", sym)
+            continue
         # Use OR low as stop (structural invalidation level) instead of 0.10×ATR
         stop_ref = alt_orb.stop_at_or_low(snap["or_low"])
         # OR VWAP proxy: typical price = (high + low + close) / 3
