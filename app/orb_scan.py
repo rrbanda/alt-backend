@@ -181,7 +181,10 @@ async def build_universe_from_premarket_scan(
 
     # Pass 2: split-adjusted SIP daily bars for survivors only (<=30 symbols, one request).
     # Refines ATR14 / ADV20 / prior_close; falls back to TradingView values when
-    # Alpaca has no history.
+    # Alpaca has no history. After refinement, apply production quality floors
+    # (ATR > $0.50, price > $5) using Alpaca's computed values — these match the
+    # ADV-path floors in orb_universe.py and prevent low-ATR stocks from reaching
+    # OR collection where entry_limit_price() can return None.
     survivor_syms = [u["symbol"] for u in tv_filtered[:STREAM_SYMBOL_CAP]]
     refined: dict[str, dict[str, Any]] = {}
     if survivor_syms:
@@ -195,6 +198,24 @@ async def build_universe_from_premarket_scan(
             if stats is not None:
                 keys = ("prior_close", "atr14", "adv_shares", "adv20")
                 refined[sym] = {k: stats[k] for k in keys}
+
+    # Apply production floors using final (Alpaca-refined or TV fallback) values.
+    _ATR_FLOOR = Decimal("0.50")
+    _PRICE_FLOOR = Decimal("5.00")
+    passing: list[dict[str, Any]] = []
+    for entry in tv_filtered:
+        sym = entry["symbol"]
+        r = refined.get(sym)
+        final_atr = r["atr14"] if r else entry["atr14"]
+        final_close = r["prior_close"] if r else entry["prior_close"]
+        if final_atr <= _ATR_FLOOR or final_close <= _PRICE_FLOOR:
+            logger.debug(
+                "universe_from_scan: quality_floor_filtered sym=%s atr=%s close=%s",
+                sym, final_atr, final_close,
+            )
+            continue
+        passing.append(entry)
+    tv_filtered = passing
 
     universe = _rank_scan_universe_by_catalyst(tv_filtered, refined)
     logger.info(
