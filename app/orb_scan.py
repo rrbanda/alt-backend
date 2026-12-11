@@ -43,6 +43,7 @@ def _filter_scan_candidates_by_tv_data(
     Pure function — no I/O, no side effects, testable in isolation.
     """
     tv_filtered: list[dict[str, Any]] = []
+    _reject: dict[str, int] = {"no_data": 0, "price": 0, "adv": 0, "atr": 0, "rvol": 0}
     for c in scan_candidates:
         sym = c.get("symbol")
         if not sym:
@@ -54,6 +55,7 @@ def _filter_scan_candidates_by_tv_data(
             gap_raw = c.get("gap_pct")
             tv_rvol_raw = c.get("relative_volume")
             if close_raw is None or atr_raw is None:
+                _reject["no_data"] += 1
                 continue
             prior_close = Decimal(str(close_raw))
             atr_val = Decimal(str(atr_raw))
@@ -61,12 +63,17 @@ def _filter_scan_candidates_by_tv_data(
             adv_dollar = adv_shares * prior_close
             tv_rvol = Decimal(str(tv_rvol_raw)) if tv_rvol_raw is not None else None
             min_rvol = alt_orb.RULE_MANIFEST["rvol_threshold"][0]
-            if (
-                prior_close <= Decimal("5")
-                or adv_shares < Decimal("300000")
-                or atr_val <= Decimal("0.10")
-                or (tv_rvol is not None and tv_rvol < min_rvol)
-            ):
+            if prior_close <= Decimal("5"):
+                _reject["price"] += 1
+                continue
+            if adv_shares < Decimal("300000"):
+                _reject["adv"] += 1
+                continue
+            if atr_val <= Decimal("0.10"):
+                _reject["atr"] += 1
+                continue
+            if tv_rvol is not None and tv_rvol < min_rvol:
+                _reject["rvol"] += 1
                 continue
             tv_filtered.append(
                 {
@@ -81,6 +88,13 @@ def _filter_scan_candidates_by_tv_data(
             )
         except Exception as exc:
             logger.debug("universe_from_scan: skip_tv sym=%s err=%s", sym, exc)
+    if any(_reject.values()):
+        logger.info(
+            "universe_from_scan: tv_pass1_rejections total=%d "
+            "no_data=%d price=%d adv=%d atr=%d rvol=%d",
+            sum(_reject.values()), _reject["no_data"], _reject["price"],
+            _reject["adv"], _reject["atr"], _reject["rvol"],
+        )
     return tv_filtered
 
 

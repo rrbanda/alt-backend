@@ -303,6 +303,18 @@ async def _compute_entry_allocation(
         )
         return None
 
+    _MIN_QUANTITY = 5
+    if alloc.quantity < _MIN_QUANTITY:
+        logger.info(
+            "signal_rejected symbol=%s reason=BELOW_MIN_QUANTITY qty=%d binding=%s",
+            sym, alloc.quantity, alloc.binding_constraint,
+        )
+        await _persist_signal_rejection(
+            session_id, candidate, trigger_price, trigger_time,
+            f"BELOW_MIN_QUANTITY:{alloc.quantity}:{alloc.binding_constraint}",
+        )
+        return None
+
     open_count = await db.scalar(
         text("""SELECT count(*) FROM orb_positions
                 WHERE session_id=:sid AND state NOT IN ('CLOSED','CANCELED','REJECTED')"""),
