@@ -179,6 +179,7 @@ info "Secrets applied"
 step "4. alt-agi pod"
 sed "s|AGI_IMAGE_PLACEHOLDER|${AGI_IMAGE}|g" "$SCRIPT_DIR/agi.yaml" \
     > /tmp/altoguarda_agi.yaml
+podman kube play --down /tmp/altoguarda_agi.yaml 2>/dev/null || true
 podman kube play /tmp/altoguarda_agi.yaml \
     --configmap "$SCRIPT_DIR/agi-configmap.yaml" \
     --network intelligence-bridge
@@ -191,6 +192,7 @@ info "✓ alt-agi healthy: $(curl -sf http://127.0.0.1:8090/health 2>/dev/null)"
 # ── 5. PostgreSQL pod ──────────────────────────────────────────────────────────
 step "5. PostgreSQL pod"
 cp "$SCRIPT_DIR/db.yaml" /tmp/altoguarda_db.yaml
+podman kube play --down /tmp/altoguarda_db.yaml 2>/dev/null || true
 podman kube play /tmp/altoguarda_db.yaml \
     --configmap "$SCRIPT_DIR/configmap.yaml" \
     --network altoguarda-paper
@@ -212,7 +214,7 @@ sed \
     -e "s|READER_IMAGE_PLACEHOLDER|${READER_IMAGE}|g" \
     "$SCRIPT_DIR/services.yaml" \
     > /tmp/altoguarda_services_applied.yaml
-
+podman kube play --down /tmp/altoguarda_services_applied.yaml 2>/dev/null || true
 podman kube play /tmp/altoguarda_services_applied.yaml \
     --configmap "$SCRIPT_DIR/configmap.yaml" \
     --network altoguarda-paper \
