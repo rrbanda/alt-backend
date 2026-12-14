@@ -363,8 +363,7 @@ def test_case_2_shadow_mode_gate_not_active():
     ])
     tiers = consumer.get_candidate_tiers(candidates, ranking, threshold=0.5)
     assert tiers["TSLA"] == "doubtful"
-    # In shadow mode, the gate is not active — both candidates would be watched
-    # (the _on_breakout callback checks gate_active before blocking)
+    # In shadow mode, gate_active=False — no size reduction applied; full size for all
     assert not consumer.gate_active, "Shadow mode must not activate the gate"
 
 
@@ -380,7 +379,7 @@ def test_case_3_active_paper_gate_excludes_doubtful():
     ])
     tiers = consumer.get_candidate_tiers(candidates, ranking, threshold=0.33)
     # Only AAPL approved; TSLA and NVDA are doubtful
-    # In active_paper mode, _on_breakout would skip TSLA/NVDA signals
+    # In active_paper mode, doubtful candidates get 50% position size (not skipped)
     assert tiers["AAPL"] == "approved"
     assert tiers["TSLA"] == "doubtful"
     assert tiers["NVDA"] == "doubtful"

@@ -56,6 +56,8 @@ from app.research import alt_orb, orb_portfolio
 logger = __import__("structlog").get_logger(__name__)
 _logger = logger
 
+_MIN_QUANTITY = 5  # Minimum economically meaningful position size (shares)
+
 
 def _sess() -> ORBSessionState:
     """Module-local alias to orb_worker._sess() for the backward-compat fallback."""
@@ -77,12 +79,6 @@ async def on_breakout_handler(event: Any, ctx: BreakoutCallback) -> None:
     cand = next((c for c in ctx.session.candidates if c["symbol"] == event.symbol), None)
     if not cand:
         return
-
-    if ctx.session.intel_consumer and getattr(ctx.session.intel_consumer, "gate_active", False):
-        tier = ctx.session.intel_tier.get(event.symbol, "unranked")
-        if tier == "doubtful":
-            logger.info("intel_gate_blocked sym=%s tier=doubtful — skipping", event.symbol)
-            return
 
     if not is_sector_allowed(cand, ctx.session.sector_sma_state):
         return
@@ -303,7 +299,6 @@ async def _compute_entry_allocation(
         )
         return None
 
-    _MIN_QUANTITY = 5
     if alloc.quantity < _MIN_QUANTITY:
         logger.info(
             "signal_rejected symbol=%s reason=BELOW_MIN_QUANTITY qty=%d binding=%s",
@@ -627,17 +622,47 @@ async def process_breakout_signal(
             return
         alloc, planned_risk = _alloc_result
 
-        # Record intelligence tier for attribution (no quantity modification)
+        # Apply intelligence tier as a position size modifier.
+        # doubtful → 50% of allocated size; approved/unranked → full size.
+        # The hard entry block was removed: a confirmed price breakout with high RVOL
+        # is the market's vote — intel tier informs sizing, not whether to trade at all.
         _intel_tier_for_sym = sess.intel_tier.get(sym, "unranked")
-        if sess.intel_consumer and getattr(sess.intel_consumer, "enabled", False):
+        _gate_active = (
+            sess.intel_consumer is not None
+            and getattr(sess.intel_consumer, "gate_active", False)
+        )
+        _baseline_qty = int(alloc.quantity)
+        if _gate_active and _intel_tier_for_sym == "doubtful":
+            _actual_qty = max(0, _baseline_qty // 2)
+            planned_risk = planned_risk / 2
             logger.info(
-                "intel_tier sym=%s tier=%s mode=%s — baseline_qty=%d (unchanged)",
+                "intel_tier sym=%s tier=doubtful mode=%s — size_reduced baseline=%d actual=%d",
                 sym,
-                _intel_tier_for_sym,
                 getattr(settings, "ALT_AGI_CONSUMER_MODE", "disabled"),
-                alloc.quantity,
+                _baseline_qty,
+                _actual_qty,
             )
-        _actual_qty = alloc.quantity  # intelligence never modifies position size
+            if _actual_qty < _MIN_QUANTITY:
+                logger.info(
+                    "signal_rejected symbol=%s reason=BELOW_MIN_QUANTITY_AFTER_INTEL "
+                    "qty=%d tier=doubtful",
+                    sym, _actual_qty,
+                )
+                await _persist_signal_rejection(
+                    session_id, candidate, trigger_price, trigger_time,
+                    f"BELOW_MIN_QUANTITY_AFTER_INTEL:{_actual_qty}",
+                )
+                return
+        else:
+            _actual_qty = _baseline_qty
+            if sess.intel_consumer and getattr(sess.intel_consumer, "enabled", False):
+                logger.info(
+                    "intel_tier sym=%s tier=%s mode=%s — baseline_qty=%d",
+                    sym,
+                    _intel_tier_for_sym,
+                    getattr(settings, "ALT_AGI_CONSUMER_MODE", "disabled"),
+                    _actual_qty,
+                )
 
         # F3: insert signal → position → reservation → command in FK dependency order
         await _insert_entry_to_db(
@@ -666,7 +691,7 @@ async def process_breakout_signal(
     # Records which intelligence tier this symbol was in at freeze time.
     _mode = getattr(settings, "ALT_AGI_CONSUMER_MODE", "disabled")
     if sess.intel_consumer and getattr(sess.intel_consumer, "enabled", False):
-        _consumption = f"GATE_{_intel_tier_for_sym.upper()}"  # e.g. GATE_APPROVED, GATE_UNRANKED
+        _consumption = f"GATE_{_intel_tier_for_sym.upper()}"  # e.g. GATE_APPROVED, GATE_DOUBTFUL
     else:
         _consumption = "DISABLED"
 
@@ -678,7 +703,7 @@ async def process_breakout_signal(
             symbol=sym,
             intelligence_tier=_intel_tier_for_sym,
             consumption_result=_consumption,
-            baseline_quantity=_actual_qty,  # intelligence never modifies qty; baseline == actual
+            baseline_quantity=_baseline_qty,
             actual_quantity=_actual_qty,
             candidate_snapshot_id=sess.cand_snap_id,
             candidate_content_digest=sess.cand_digest,
