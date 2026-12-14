@@ -25,6 +25,7 @@ from app.config import settings
 from app.database import async_session_factory as _sessions
 from app.execution.base import Executor
 from app.execution.intents import AccountState, ORBSessionState
+from app.orb_utilities import is_fomc_announcement_day
 
 logger = structlog.get_logger(__name__)
 
@@ -154,6 +155,8 @@ async def check_entry_allowed(
     sym: str, account: AccountState, sess: ORBSessionState
 ) -> str | None:
     """Return a rejection reason if a new entry order must not be sent, else None."""
+    if is_fomc_announcement_day(sess.session_date):
+        return "FOMC_ANNOUNCEMENT_DAY"
     if sess.entries_halt_reason:
         return sess.entries_halt_reason
     ks = await read_kill_switch()

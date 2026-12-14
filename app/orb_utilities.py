@@ -21,6 +21,38 @@ from app.config import settings
 logger = structlog.get_logger(__name__)
 ET = ZoneInfo("America/New_York")
 
+# FOMC rate-decision announcement dates (second day of each 2-day meeting, 2 PM ET release).
+# ORB false-breakout rate spikes on these days due to pre-announcement positioning and the
+# 2 PM volatility spike. No new entries are placed; open positions manage normally via stops.
+# Update annually when the Fed publishes the following year's schedule:
+#   https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm
+FOMC_ANNOUNCEMENT_DATES: frozenset[date] = frozenset({
+    # 2026
+    date(2026, 1, 29),
+    date(2026, 3, 19),
+    date(2026, 5, 7),
+    date(2026, 6, 18),
+    date(2026, 7, 30),
+    date(2026, 9, 17),
+    date(2026, 10, 29),
+    date(2026, 12, 10),
+    # 2027 — verify against federalreserve.gov before the year begins
+    date(2027, 1, 29),
+    date(2027, 3, 18),
+    date(2027, 5, 6),
+    date(2027, 6, 17),
+    date(2027, 7, 29),
+    date(2027, 9, 16),
+    date(2027, 10, 28),
+    date(2027, 12, 15),
+})
+
+
+def is_fomc_announcement_day(session_date: date) -> bool:
+    """True if session_date is an FOMC rate-decision day — no new ORB entries."""
+    return session_date in FOMC_ANNOUNCEMENT_DATES
+
+
 # Alpaca order statuses. "replaced" ends this order but its replacement (replaced_by) may
 # still be working; "done_for_day" cannot fill again today; "calculated" is a completed fill.
 ORDER_TERMINAL_STATUSES = frozenset(
