@@ -2,7 +2,7 @@
 """Refuse a Mac deploy during US market hours unless explicitly forced.
 
 The Mac deploy workflow tears down and recreates every pod (orb-worker included).
-Run mid-session that would kill the live trading stack, so a deploy between 09:00 and
+Run mid-session that would kill the live trading stack, so a deploy between 07:30 and
 16:15 America/New_York on a weekday is skipped unless it is a manual
 workflow_dispatch with force=true. A push to main (workflow_run) can never force.
 
@@ -21,12 +21,12 @@ from datetime import UTC, datetime, time
 from zoneinfo import ZoneInfo
 
 ET = ZoneInfo("America/New_York")
-BLOCK_START_ET = time(9, 0)
+BLOCK_START_ET = time(7, 30)   # worker premarket work (scan, universe, regime) starts ~08:00 ET
 BLOCK_END_ET = time(16, 15)
 
 
 def in_market_window(now: datetime) -> bool:
-    """True on a weekday between 09:00 and 16:15 ET (inclusive). ``now`` must be aware."""
+    """True on a weekday between 07:30 and 16:15 ET (inclusive). ``now`` must be aware."""
     local = now.astimezone(ET)
     return local.weekday() < 5 and BLOCK_START_ET <= local.time() <= BLOCK_END_ET
 

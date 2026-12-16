@@ -209,8 +209,9 @@ def _guard():
 
 
 @pytest.mark.parametrize("when,event,force,proceed", [
-    ("2026-12-16 08:59", "workflow_run", None, True),          # Wed pre-market
-    ("2026-12-16 09:00", "workflow_run", None, False),         # window opens
+    ("2026-12-16 07:29", "workflow_run", None, True),          # Wed, before worker premarket work
+    ("2026-12-16 07:30", "workflow_run", None, False),         # window opens (premarket session starts ~08:00)
+    ("2026-12-16 08:30", "workflow_run", None, False),         # premarket scan/universe in progress
     ("2026-12-16 12:00", "workflow_run", "true", False),       # push can never force
     ("2026-12-16 12:00", "workflow_dispatch", "false", False),
     ("2026-12-16 12:00", "workflow_dispatch", "true", True),   # explicit force

@@ -8,7 +8,7 @@ name: Mac deploy + test
 #
 # GitHub Actions posts the JSON report as a rich markdown summary.
 #
-# Market-hours guard: a deploy tears down the live trading stack, so between 09:00 and
+# Market-hours guard: a deploy tears down the live trading stack, so between 07:30 and
 # 16:15 America/New_York on weekdays it is SKIPPED (scripts/deploy_window_guard.py)
 # unless dispatched manually with force=true. A push to main can never force.
 # Vault preflight (ansible/preflight.yml) runs before teardown, so a vault missing the
@@ -27,7 +27,7 @@ on:
         required: true
         default: ''
       force:
-        description: 'Deploy even during US market hours (09:00-16:15 ET weekdays) — restarts the live stack'
+        description: 'Deploy even during US market hours (07:30-16:15 ET weekdays) — restarts the live stack'
         type: boolean
         required: false
         default: false
@@ -52,7 +52,7 @@ permissions:
 
 # Serialise all Mac deploys — only one runs at a time.
 # cancel-in-progress: false — cancelling a run mid-teardown would leave the stack DOWN
-# (and a newer run started at 09:00+ would then be refused by the market-hours guard).
+# (and a newer run started at 07:30+ would then be refused by the market-hours guard).
 # GitHub keeps at most one pending run per group (a newer one replaces it), so runs
 # cannot pile up; the latest commit still deploys next.
 concurrency:
@@ -81,7 +81,7 @@ jobs:
           sparse-checkout: scripts/deploy_window_guard.py
           sparse-checkout-cone-mode: false
 
-      - name: Market-hours guard (09:00-16:15 ET weekdays)
+      - name: Market-hours guard (07:30-16:15 ET weekdays)
         id: window
         run: python3 scripts/deploy_window_guard.py
         env:
