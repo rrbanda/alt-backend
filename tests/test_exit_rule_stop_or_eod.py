@@ -106,6 +106,8 @@ async def test_place_or_restore_stop_never_places_a_target():
 
 
 def test_backtest_production_preset_has_no_profit_target():
-    from backtest.config import production
+    # The backtest package is a repository tool, not shipped in the runtime image the
+    # paper-release signer tests — skip there.
+    production = pytest.importorskip("backtest.config").production
 
     assert production().params.profit_target_r is None

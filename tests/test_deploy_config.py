@@ -22,6 +22,14 @@ jinja2 = pytest.importorskip("jinja2")
 
 ROOT = Path(__file__).resolve().parents[1]
 ANSIBLE = ROOT / "ansible"
+
+# These are repository-level checks of the deploy configuration (kube/, ansible/,
+# .github/). The paper-release signer runs the suite inside the built image, which
+# intentionally ships none of those directories — skip there rather than fail.
+pytestmark = pytest.mark.skipif(
+    not (ANSIBLE.is_dir() and (ROOT / ".github" / "workflows").is_dir() and (ROOT / "kube").is_dir()),
+    reason="deploy configuration (kube/, ansible/, .github/) is not part of the runtime image",
+)
 WORKFLOW = ROOT / ".github" / "workflows" / "mac-deploy.yml"
 ET = ZoneInfo("America/New_York")
 TOKEN_RE = r"^[A-Za-z0-9_-]{32,}$"
