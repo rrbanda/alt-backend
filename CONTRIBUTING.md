@@ -214,9 +214,8 @@ alembic revision --autogenerate -m "short_description"
 # 3. Run migrations locally to verify
 alembic upgrade head
 
-# 4. Update the expected schema version in two places:
+# 4. Update the expected schema version:
 #    - ops/portable/setup_db.py  (line: if ver != "NNNN_description":)
-#    - kube/apply.sh             (line: [[ "$MIG" == "NNNN_description" ]])
 ```
 
 The setup_db.py check is a correctness guard — it ensures the image and the database agree on the expected final migration. If you skip updating it, the deployment init container will exit with `UNEXPECTED_SCHEMA`.
@@ -230,7 +229,7 @@ Before requesting review:
 - [ ] `python -m ruff check app/` — zero errors
 - [ ] `python -m mypy app/orb_*.py --ignore-missing-imports` — zero errors
 - [ ] `python -m pytest -q ...` (unit suite) — all pass
-- [ ] If DB schema changed: `setup_db.py` and `kube/apply.sh` updated
+- [ ] If DB schema changed: `setup_db.py` expected version updated
 - [ ] If trading-path function added: at least one unit test in `tests/surface/`
 - [ ] If `inspect.getsource()` tests exist for refactored code: check that they inspect the helper as well (see [`docs/testing-guide.md`](docs/testing-guide.md#source-inspection-tests))
 - [ ] CI green on the PR branch (Migrated backend tests ✅ + Build and publish reader image ✅)
@@ -262,12 +261,14 @@ gh workflow run "Isolated Paper release signer" --ref main
 
 The reader image (`ghcr.io/rrbanda/alt-backend-reader`) is built automatically on every push to `main`.
 
-After a new paper image is published, deploy it with:
+After a new paper image is published, deploy that digest (CI never deploys; see
+[`ops/DEPLOYMENT.md`](ops/DEPLOYMENT.md)):
 
 ```bash
-bash kube/apply.sh   # auto-detects latest digest from GHCR
-# or with explicit digest:
-PAPER_IMAGE="ghcr.io/rrbanda/alt-backend-paper@sha256:<digest>" bash kube/apply.sh
+ansible-playbook -i ansible/inventory.ini ansible/deploy.yml \
+  --vault-password-file ~/.altoguarda-vault-pass \
+  -e paper_image=ghcr.io/rrbanda/alt-backend-paper@sha256:<digest> \
+  -e agi_image=ghcr.io/rrbanda/alt-agi@sha256:<digest>
 ```
 
 ---
@@ -309,8 +310,7 @@ alt-backend/
 │   ├── surface/               Unit tests — no DB or Alpaca required
 │   └── research/              Strategy math tests
 ├── kube/
-│   ├── apply.sh               Canonical deploy script — pulls GHCR, starts all pods
-│   └── *.yaml                 Kubernetes-compatible pod manifests
+│   └── *.yaml                 Pod manifests (deployed by ansible/deploy.yml)
 ├── ops/
 │   ├── DEPLOYMENT.md          Authoritative deployment reference
 │   └── portable/setup_db.py  Init container — migrations + DB role creation

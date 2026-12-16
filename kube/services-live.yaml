@@ -1,15 +1,9 @@
 # orb-live-worker pod — deployed MANUALLY after live credentials are provisioned.
 #
 # Prerequisites before applying this file:
-#   1. Replace PLACEHOLDER values in altoguarda-live-worker-env secret in secrets.yaml
-#      with real live Alpaca credentials (KEY_ID, SECRET_KEY, ACCOUNT_ID).
-#   2. Register the secret: podman secret create altoguarda-live-worker-env <(...)
-#      (kube/apply.sh handles this automatically when PAPER_IMAGE is set and
-#       altoguarda-live-worker-env is present in secrets.yaml).
-#   3. Fund the live Alpaca account and verify it is active.
-#
-# Apply via: bash kube/apply.sh  (auto-detects latest signed digest from GHCR)
-# The apply script substitutes PAPER_IMAGE_PLACEHOLDER with the latest signed digest.
+#   NOT DEPLOYED. Live execution is permanently disabled (ALTOGUARDA_LIVE_EXECUTION_ENABLED
+#   =true raises ValueError at startup). ansible/deploy.yml does not render or apply
+#   this file, and there is no live-worker secret in the vault template. Kept for reference only.
 #
 ---
 # ── orb-live-worker pod ────────────────────────────────────────────────────────

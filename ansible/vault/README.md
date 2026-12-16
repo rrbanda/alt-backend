@@ -26,9 +26,9 @@ tokens described below):
 ### Scoped alt-agi tokens (required since the scoped-principal model)
 
 alt-agi authenticates each consumer with its own token and scope. The vault must
-define one token per principal; `ansible/preflight.yml` (run before teardown in CI)
-and `ansible/deploy.yml` fail fast if any is missing or not a URL-safe token
-matching `^[A-Za-z0-9_-]{32,}$`.
+define one token per principal. `ansible/deploy.yml` fails in its preflight, before
+changing anything, if any is missing or is not a URL-safe token matching
+`^[A-Za-z0-9_-]{32,}$`.
 
 | Ansible variable | Principal | Scope | Delivered to | Podman secret registered |
 |---|---|---|---|---|
@@ -42,51 +42,26 @@ matching `^[A-Za-z0-9_-]{32,}$`.
 
 alt-agi itself receives only the SHA-256 digests (`ALT_AGI_API_TOKENS`, built by
 `templates/kube-secrets.yml.j2`) plus `ALT_AGI_DETERMINISTIC_PRODUCERS=pipeline`.
-The podman secret names are the ones `kube/apply.sh` uses, so both deploy paths
-share the same tokens.
+All seven are already in the vault (copied from the podman secrets on 2026-12-16, same
+values, so alt-ui and Hermes did not need reconfiguring).
 
-Add them (once) — do not commit plaintext; the file stays encrypted:
+To add a new principal, generate a value (`python3 -c 'import secrets;
+print(secrets.token_urlsafe(32))'`), add it with `ansible-vault edit`, and add it to
+`ansible/vars/agi_tokens.yml` and `templates/kube-secrets.yml.j2`.
 
-```bash
-# Generate one value per principal (each command prints a fresh 43-char token)
-python3 -c 'import secrets; print(secrets.token_urlsafe(32))'
-
-ansible-vault edit \
-  --vault-password-file ~/.altoguarda-vault-pass \
-  ansible/vault/secrets.yml
-# then add, one fresh value each:
-#   vault_alt_agi_token_pipeline: "<token>"
-#   vault_alt_agi_token_orb_worker: "<token>"
-#   vault_alt_agi_token_api: "<token>"
-#   vault_alt_agi_token_reader: "<token>"
-#   vault_alt_agi_token_alt_ui: "<token>"
-#   vault_alt_agi_token_hermes: "<token>"
-#   vault_alt_agi_token_operator: "<token>"
-```
-
-To keep tokens that `kube/apply.sh` already generated on this Mac (so alt-ui and
-Hermes need no reconfiguration), paste each existing value into the vault instead
-of generating a new one: `podman secret inspect --showsecret --format
-'{{.SecretData}}' alt-agi-token-<name>` (run it locally; do not paste the output
-anywhere else). Otherwise the next deploy replaces the podman secrets with the
-vault values, and alt-ui / Hermes must be given the new `alt-ui` / `hermes` tokens.
-
-**Rotate one principal:** replace its value with `ansible-vault edit`, redeploy
-(`deploy.yml` re-registers `alt-agi-token-<name>` with `force: true` and re-renders
-the digests), then hand the new token to that consumer (alt-ui, Hermes, operator).
+**Rotate one principal:** replace its value with `ansible-vault edit` and re-run
+`deploy.yml`. It rewrites `alt-agi-token-<name>` and the digest list, and recreates the
+pods that use them. Then hand the new token to that consumer (alt-ui, Hermes, operator).
 
 The 6 `altoguarda-*-env` secrets (db-env, api-env, worker-env, reader-env,
-pgpassword-env, agi-runtime-env) are kube-managed — `kube/apply.sh` and
-`ansible/deploy.yml` recreate them on every deploy.
+pgpassword-env, agi-runtime-env) are rendered from the vault by `deploy.yml` in memory
+and rewritten only when their content changes.
 
 ## Vault password
 
 The vault password is stored in `~/.altoguarda-vault-pass` on each Mac.
 
-For CI (GitHub Actions self-hosted runner):
-1. Add a repository secret named `ANSIBLE_VAULT_PASSWORD`
-2. Value: contents of `~/.altoguarda-vault-pass` on your Mac
-3. The deploy workflow writes it to a temp file at runtime
+CI never deploys, so CI does not need the vault password.
 
 ## Rotating secrets
 
@@ -99,7 +74,8 @@ ansible-vault edit \
 # 2. Run deploy to register updated secrets as podman secrets
 ansible-playbook -i ansible/inventory.ini ansible/deploy.yml \
   --vault-password-file ~/.altoguarda-vault-pass \
-  -e "paper_image=..." -e "repo_dir=$(pwd)"
+  -e paper_image=ghcr.io/rrbanda/alt-backend-paper@sha256:<digest> \
+  -e agi_image=ghcr.io/rrbanda/alt-agi@sha256:<digest>
 ```
 
 ## Adding a new secret
@@ -110,6 +86,6 @@ ansible-vault edit \
   --vault-password-file ~/.altoguarda-vault-pass \
   ansible/vault/secrets.yml
 
-# 2. Add an entry in ansible/deploy.yml under "Register secrets from vault"
-# 3. Add the secret name to ansible/setup.yml required_secrets list
+# 2. Use it: a base podman secret goes in deploy.yml "Base podman secrets"; a pod env
+#    value goes in templates/kube-secrets.yml.j2 (and the pod's secretKeyRef).
 ```

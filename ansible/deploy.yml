@@ -1,72 +1,129 @@
 ---
-# Deploy the altoguarda trading stack — 100% Ansible, no shell scripts.
-# Assumes teardown.yml has already run (clean slate: no pods, no images).
+# Deploy / converge the altoguarda paper trading stack. THE single deploy path.
 #
-# Usage:
+# Idempotent: re-running with the same inputs changes nothing. A pod group is
+# recreated only when its rendered manifest, configmap or secrets changed, or it
+# is not running. Data volumes (altoguarda-paper-data, alt-agi-data) are never
+# removed. Nothing is torn down up front: every check that can fail (market hours,
+# inputs, vault, image pulls) runs before the first pod is touched.
+#
+# Usage (images pinned by digest; read them from GHCR after CI publishes):
 #   ansible-playbook -i ansible/inventory.ini ansible/deploy.yml \
 #     --vault-password-file ~/.altoguarda-vault-pass \
-#     -e paper_image="ghcr.io/rrbanda/alt-backend-paper@sha256:..." \
-#     -e repo_dir="/path/to/alt-backend"
+#     -e paper_image=ghcr.io/rrbanda/alt-backend-paper@sha256:<digest> \
+#     -e agi_image=ghcr.io/rrbanda/alt-agi@sha256:<digest>
 #
-# alt-agi image: env ALT_AGI_IMAGE (or -e agi_image=...) pins a verified digest, e.g.
-#   ALT_AGI_IMAGE=ghcr.io/rrbanda/alt-agi@sha256:<digest>; default ghcr.io/rrbanda/alt-agi:latest.
+# Optional:
+#   -e reader_image=ghcr.io/rrbanda/alt-backend-reader@sha256:<digest>  (default :latest)
+#   -e force_market_hours=true   deploy inside 07:30-16:15 ET (restarts orb-worker!)
+#   -e force_recreate=true       recreate every pod even if nothing changed
+#   --check --diff               show what would change, change nothing
 #
-# alt-agi principals: the vault must define vault_alt_agi_token_{pipeline,orb_worker,api,
-# reader,alt_ui,hermes,operator} (see ansible/vault/README.md). The play fails fast if not.
-#
-# kube/apply.sh is NOT called — all functionality replaced by proper modules:
-#   Secret YAML   → Jinja2 template + podman_play: kube_file_content
-#   Image subs    → ansible.builtin.copy with replace() filter
-#   kube play     → containers.podman.podman_play per manifest
-#   Health checks → ansible.builtin.uri with retries
+# A remote/prod host: add it to ansible/inventory.ini under [mac] (or a new group)
+# with ansible_connection=ssh; the play runs the same tasks there.
 
-- name: Deploy altoguarda trading stack
+- name: Converge altoguarda trading stack
   hosts: mac
   gather_facts: false
 
   vars:
-    repo_dir: "{{ lookup('env', 'GITHUB_WORKSPACE') | default(playbook_dir + '/..', true) }}"
-    paper_image: "{{ lookup('env', 'PAPER_IMAGE') }}"
+    repo_dir: "{{ playbook_dir }}/.."
+    kube_dir: "{{ repo_dir }}/kube"
+    state_dir: "{{ lookup('env', 'HOME') }}/.altoguarda/deploy"
+    paper_image: ""
+    agi_image: ""
     reader_image: "ghcr.io/rrbanda/alt-backend-reader:latest"
-    agi_image:    "{{ lookup('env', 'ALT_AGI_IMAGE') | default('ghcr.io/rrbanda/alt-agi:latest', true) }}"
-    data_volumes:
-      - altoguarda-paper-data
-      - alt-agi-data
+    force_market_hours: false
+    force_recreate: false
+    digest_re: '^[a-z0-9.-]+(:[0-9]+)?/[a-z0-9._/-]+@sha256:[0-9a-f]{64}$'
+    stack_pods: [alt-agi, db, api, orb-worker, alt-backend-reader]
+    service_pods: [api, orb-worker, alt-backend-reader]
+    # pod group → pod secrets it consumes (secretKeyRef names in kube/*.yaml)
+    group_secrets:
+      agi: [altoguarda-agi-runtime-env]
+      db: [altoguarda-db-env]
+      services: [altoguarda-db-env, altoguarda-api-env, altoguarda-worker-env,
+                 altoguarda-reader-env, altoguarda-pgpassword-env]
 
   vars_files:
-    - vault/secrets.yml   # AES256 encrypted
-    - vars/agi_tokens.yml # scoped alt-agi principal → vault variable map
+    - vault/secrets.yml   # AES256 encrypted — the single source of credentials
+    - vars/agi_tokens.yml
 
   pre_tasks:
-    - name: Ensure Podman machine is running
-      ansible.builtin.script: "{{ playbook_dir }}/ensure_podman_running.sh"
-      changed_when: true
+    # ── Preflight: nothing below changes the stack until all of this passes ──
+    - name: Refuse to deploy during market hours (07:30-16:15 ET weekdays)
+      ansible.builtin.command:
+        argv: >-
+          {{ ['python3', repo_dir + '/scripts/deploy_window_guard.py']
+             + (['--force'] if force_market_hours | bool else []) }}
+      changed_when: false
+      check_mode: false
 
-    - name: Validate paper_image is provided
-      ansible.builtin.fail:
-        msg: "paper_image must be set via env PAPER_IMAGE or -e paper_image=..."
-      when: not paper_image
+    - name: Require pinned images
+      ansible.builtin.assert:
+        that:
+          - paper_image is match(digest_re)
+          - agi_image is match(digest_re) or agi_image is match('^localhost/')
+        fail_msg: >-
+          Pin images by digest: -e paper_image=ghcr.io/rrbanda/alt-backend-paper@sha256:<digest>
+          -e agi_image=ghcr.io/rrbanda/alt-agi@sha256:<digest> (or a localhost/ image for agi).
+          Latest paper digest: gh api 'users/rrbanda/packages/container/alt-backend-paper/versions?per_page=1' --jq '.[0].name'
+        quiet: true
 
-    # Also run by ansible/preflight.yml BEFORE teardown in CI, so a missing token cannot
-    # leave the stack torn down; repeated here for manual deploy.yml runs.
     - name: Assert scoped alt-agi tokens are defined in the vault
       ansible.builtin.include_tasks: tasks/assert_agi_tokens.yml
 
+    - name: Ensure the Podman machine is running
+      ansible.builtin.script: "{{ playbook_dir }}/ensure_podman_running.sh"
+      register: podman_up
+      changed_when: "'started' in podman_up.stdout or 'cycling' in podman_up.stdout"
+      check_mode: false
+
+    - name: Pull images (no-op when the pinned digest is already present)
+      containers.podman.podman_image:
+        name: "{{ item }}"
+        state: present
+        force: false
+      loop: "{{ [paper_image, reader_image] + ([] if agi_image is match('^localhost/') else [agi_image]) }}"
+
+    - name: Check local alt-agi image exists
+      containers.podman.podman_image_info:
+        name: "{{ agi_image }}"
+      register: agi_local
+      failed_when: agi_local.images | length == 0
+      when: agi_image is match('^localhost/')
+
+    - name: Check alt-agi-data volume exists
+      ansible.builtin.command:
+        cmd: podman volume inspect alt-agi-data
+      register: agi_volume
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    # The hardened alt-agi pod runs as uid/gid 999 with a read-only root fs; DuckDB
+    # cannot open an unwritable volume and the pod would crash-loop.
+    - name: Check alt-agi-data is writable by uid 999
+      ansible.builtin.command:
+        cmd: >
+          podman run --rm --user 999:999 --entrypoint /bin/sh -v alt-agi-data:/data {{ agi_image }}
+          -c 'test -w /data && touch /data/.uid999-write-check && rm -f /data/.uid999-write-check'
+      register: agi_volume_check
+      changed_when: false
+      failed_when: agi_volume_check.rc != 0
+      check_mode: false
+      when: agi_volume.rc == 0
+
   tasks:
-
-    # ── 0. Ensure networks exist ───────────────────────────────────────────────
-    - name: Ensure altoguarda-paper network exists
+    # ── 1. Networks ──────────────────────────────────────────────────────────
+    - name: Ensure networks exist
       containers.podman.podman_network:
-        name: altoguarda-paper
+        name: "{{ item }}"
         state: present
+      loop: [altoguarda-paper, intelligence-bridge]
 
-    - name: Ensure intelligence-bridge network exists
-      containers.podman.podman_network:
-        name: intelligence-bridge
-        state: present
-
-    # ── 1. Register base podman secrets from vault ────────────────────────────
-    - name: Register base podman secrets from vault
+    # ── 2. Credentials from the vault (podman ≥ 4.7 compares data: no-op if equal) ─
+    - name: Base podman secrets
       containers.podman.podman_secret:
         name: "{{ item.name }}"
         data: "{{ item.value }}"
@@ -80,273 +137,234 @@
         - { name: alpharadar-paper-conformance-alpaca-secret-key,              value: "{{ vault_alpaca_secret_key }}" }
         - { name: alpharadar-paper-conformance-alpaca-expected-account-number, value: "{{ vault_alpaca_account_number }}" }
         - { name: alpharadar-strategy-shadow-hermes-api-key,                   value: "{{ vault_agent_api_key }}" }
+      loop_control:
+        label: "{{ item.name }}"
       no_log: true
 
-    # Scoped alt-agi tokens as podman secrets alt-agi-token-<name> — the same names
-    # kube/apply.sh uses, so both deploy paths agree and operators can read the alt-ui
-    # and operator tokens with: podman secret inspect --showsecret alt-agi-token-<name>.
-    # force: the vault is the source of truth, so a rotated vault value replaces the secret.
-    - name: Register scoped alt-agi token secrets from vault
+    # alt-agi-token-<name>: operators read the alt-ui/operator tokens from here.
+    - name: Scoped alt-agi token secrets
       containers.podman.podman_secret:
         name: "alt-agi-token-{{ item.key }}"
         data: "{{ lookup('vars', item.value) }}"
         state: present
-        force: true
+        force: false
       loop: "{{ agi_token_vars | dict2items }}"
+      loop_control:
+        label: "{{ item.key }}"
       no_log: true
 
-    # ── 2. Pull fresh images ───────────────────────────────────────────────────
-    - name: Pull paper image (api + orb-worker)
-      containers.podman.podman_image:
-        name: "{{ paper_image }}"
+    # Pod secrets: Kubernetes Secret documents stored as podman secrets — exactly what
+    # `kube play` resolves secretKeyRef against. Rendered in memory, never on disk.
+    - name: Render pod secrets from the vault
+      ansible.builtin.set_fact:
+        pod_secret_docs: "{{ lookup('ansible.builtin.template', 'templates/kube-secrets.yml.j2') | from_yaml_all | list }}"
+      no_log: true
+
+    - name: Pod secrets
+      containers.podman.podman_secret:
+        name: "{{ item.metadata.name }}"
+        data: "{{ item | to_nice_yaml(indent=2, sort_keys=true, width=100000) }}"
         state: present
-        force: true
+        force: false
+      loop: "{{ pod_secret_docs }}"
+      loop_control:
+        label: "{{ item.metadata.name }}"
+      register: pod_secrets
+      no_log: true
 
-    - name: Pull reader image
-      containers.podman.podman_image:
-        name: "{{ reader_image }}"
-        state: present
-        force: true
+    - name: Pod secrets that changed
+      ansible.builtin.set_fact:
+        changed_secrets: "{{ pod_secrets.results | selectattr('changed') | map(attribute='item.metadata.name') | list }}"
 
-    - name: Pull AGI image
-      containers.podman.podman_image:
-        name: "{{ agi_image }}"
-        state: present
-        force: true
+    # ── 3. Rendered manifests (stable paths → change detection) ───────────────
+    - name: Ensure state directory
+      ansible.builtin.file:
+        path: "{{ state_dir }}"
+        state: directory
+        mode: "0700"
 
-    # ── 3. Apply kube-managed secrets via podman_play ─────────────────────────
-    # Template generates 6 Kubernetes Secret objects from vault vars.
-    # Written to temp file (mode 0600) and played — never logged.
-    # block/always: the plaintext file is removed even when `kube play` fails.
-    - name: Apply kube secrets (temp file always removed)
-      block:
-        - name: Generate kube secrets from vault template
-          ansible.builtin.template:
-            src: templates/kube-secrets.yml.j2
-            dest: /tmp/altoguarda-kube-secrets.yml
-            mode: '0600'
-          no_log: true
+    - name: Render manifests and configmaps
+      ansible.builtin.copy:
+        dest: "{{ state_dir }}/{{ item.dest }}"
+        content: "{{ lookup('file', kube_dir + '/' + item.src) | replace('AGI_IMAGE_PLACEHOLDER', agi_image)
+                     | replace('PAPER_IMAGE_PLACEHOLDER', paper_image)
+                     | replace('READER_IMAGE_PLACEHOLDER', reader_image) }}\n"
+        mode: "0600"
+      loop:
+        - { key: agi,      src: agi.yaml,           dest: agi.yaml }
+        - { key: agi_cm,   src: agi-configmap.yaml, dest: agi-configmap.yaml }
+        - { key: db,       src: db.yaml,            dest: db.yaml }
+        - { key: cm,       src: configmap.yaml,     dest: configmap.yaml }
+        - { key: services, src: services.yaml,      dest: services.yaml }
+      loop_control:
+        label: "{{ item.dest }}"
+      register: rendered
 
-        # podman_play module uses yaml.safe_load() which cannot handle multi-document
-        # YAML (multiple Secret objects separated by ---). Using command module to
-        # call podman kube play directly — podman handles multi-doc YAML natively.
-        - name: Apply kube secrets
-          ansible.builtin.command:
-            cmd: podman kube play /tmp/altoguarda-kube-secrets.yml
-          no_log: true
-          changed_when: true
-      always:
-        - name: Remove secrets temp file
-          ansible.builtin.file:
-            path: /tmp/altoguarda-kube-secrets.yml
-            state: absent
+    - name: Current pods
+      containers.podman.podman_pod_info:
+      register: pod_info
+      check_mode: false
 
-    # ── 4. Deploy alt-agi pod ─────────────────────────────────────────────────
-    # Use sed for image substitution — preserves exact file format that podman
-    # requires (ansible.builtin.copy alters whitespace/encoding slightly).
-    - name: Generate agi YAML with image substitution
-      ansible.builtin.shell:
-        cmd: "sed 's|AGI_IMAGE_PLACEHOLDER|{{ agi_image }}|g' {{ repo_dir }}/kube/agi.yaml > /tmp/altoguarda-agi.yml"
-      changed_when: true
+    - name: Decide which pod groups to recreate
+      ansible.builtin.set_fact:
+        file_changed: "{{ dict(rendered.results | map(attribute='item.key') | zip(rendered.results | map(attribute='changed'))) }}"
+        running: "{{ pod_info.pods | selectattr('State', 'equalto', 'Running') | map(attribute='Name') | list }}"
 
-    # podman_play module uses yaml.safe_load() which cannot handle multi-document
-    # YAML (PVC + Pod in one file). Using command module for all kube play calls
-    # so podman handles the multi-doc parsing natively.
-    # Pre-flight (parity with kube/apply.sh): the hardened pod runs as uid/gid 999 with a
-    # read-only root fs, so alt-agi-data must be writable by 999 or DuckDB cannot open.
-    - name: Check alt-agi-data volume exists
-      ansible.builtin.command:
-        cmd: podman volume inspect alt-agi-data
-      register: agi_volume
-      changed_when: false
-      failed_when: false
+    - name: Decide which pod groups to recreate (cont.)
+      ansible.builtin.set_fact:
+        recreate_agi: >-
+          {{ force_recreate | bool or file_changed.agi or file_changed.agi_cm
+             or (group_secrets.agi | intersect(changed_secrets) | length > 0)
+             or 'alt-agi' not in running }}
+        recreate_db: >-
+          {{ force_recreate | bool or file_changed.db or file_changed.cm
+             or (group_secrets.db | intersect(changed_secrets) | length > 0)
+             or 'db' not in running }}
 
-    - name: Pre-flight alt-agi-data is writable by uid 999
+    - name: Decide which pod groups to recreate (services follow a db restart)
+      ansible.builtin.set_fact:
+        recreate_services: >-
+          {{ force_recreate | bool or recreate_db | bool or file_changed.services or file_changed.cm
+             or (group_secrets.services | intersect(changed_secrets) | length > 0)
+             or (service_pods | difference(running) | length > 0) }}
+
+    - name: Plan
+      ansible.builtin.debug:
+        msg:
+          - "recreate alt-agi:   {{ recreate_agi }}"
+          - "recreate db:        {{ recreate_db }}"
+          - "recreate services:  {{ recreate_services }}"
+          - "changed secrets:    {{ changed_secrets | join(', ') or 'none' }}"
+
+    # ── 4. alt-agi ───────────────────────────────────────────────────────────
+    - name: Recreate alt-agi pod
       ansible.builtin.command:
         cmd: >
-          podman run --rm --user 999:999 --entrypoint /bin/sh -v alt-agi-data:/data {{ agi_image }}
-          -c 'test -w /data && touch /data/.uid999-write-check && rm -f /data/.uid999-write-check'
-      register: agi_volume_check
-      changed_when: false
-      failed_when: false
-      when: agi_volume.rc == 0
-
-    - name: Fail when alt-agi-data is not writable by uid 999
-      ansible.builtin.fail:
-        msg: >-
-          alt-agi-data is not writable by uid 999. Fix ownership first, e.g.:
-          podman unshare chown -R 999:999 "$(podman volume inspect -f '{% raw %}{{.Mountpoint}}{% endraw %}' alt-agi-data)"
-      when: agi_volume.rc == 0 and agi_volume_check.rc != 0
-
-    - name: Deploy alt-agi pod
-      ansible.builtin.command:
-        cmd: >
-          podman kube play /tmp/altoguarda-agi.yml
-          --configmap {{ repo_dir }}/kube/agi-configmap.yaml
+          podman kube play --replace {{ state_dir }}/agi.yaml
+          --configmap {{ state_dir }}/agi-configmap.yaml
           --network intelligence-bridge
-          --replace
-      changed_when: true
+      when: recreate_agi | bool
 
-    - name: Wait for AGI to be ready
+    - name: Wait for alt-agi health
       ansible.builtin.uri:
         url: http://127.0.0.1:8090/health
         return_content: true
         timeout: 10
-        status_code: 200
-      register: agi_ready
-      until: "'ok' in (agi_ready.content | default(''))"
-      retries: 60   # 180 s, same bound as kube/apply.sh
+      register: agi_health
+      until: "'ok' in (agi_health.content | default(''))"
+      retries: 60
       delay: 3
+      check_mode: false
 
-    # ── 5. Deploy PostgreSQL pod ──────────────────────────────────────────────
-    - name: Deploy db pod
+    # ── 5. PostgreSQL ────────────────────────────────────────────────────────
+    - name: Recreate db pod
       ansible.builtin.command:
         cmd: >
-          podman kube play {{ repo_dir }}/kube/db.yaml
-          --configmap {{ repo_dir }}/kube/configmap.yaml
+          podman kube play --replace {{ state_dir }}/db.yaml
+          --configmap {{ state_dir }}/configmap.yaml
           --network altoguarda-paper
-          --replace
-      changed_when: true
+      when: recreate_db | bool
 
-    - name: Wait for PostgreSQL to be ready
-      ansible.builtin.wait_for:
-        host: 127.0.0.1
-        port: 5432
-        timeout: 60
-        delay: 3
-        state: started
-      ignore_errors: true   # port not exposed; rely on readiness probe instead
-
-    - name: Verify PostgreSQL is accepting queries
+    - name: Wait for PostgreSQL
       containers.podman.podman_container_exec:
         name: db-db
         command: pg_isready -U postgres -d observer -q
       register: pg_ready
       until: pg_ready.rc == 0
-      retries: 20
-      delay: 3
+      retries: 30
+      delay: 2
       changed_when: false
+      check_mode: false
 
-    # ── 6. Deploy service pods (api + orb-worker + reader) ───────────────────
-    - name: Generate services YAML with image substitution
-      ansible.builtin.shell:
-        cmd: >
-          sed
-          -e 's|PAPER_IMAGE_PLACEHOLDER|{{ paper_image }}|g'
-          -e 's|READER_IMAGE_PLACEHOLDER|{{ reader_image }}|g'
-          {{ repo_dir }}/kube/services.yaml > /tmp/altoguarda-services.yml
-      changed_when: true
-
-    - name: Deploy service pods
+    # ── 6. api + orb-worker + reader ─────────────────────────────────────────
+    - name: Recreate service pods
       ansible.builtin.command:
         cmd: >
-          podman kube play /tmp/altoguarda-services.yml
-          --configmap {{ repo_dir }}/kube/configmap.yaml
+          podman kube play --replace {{ state_dir }}/services.yaml
+          --configmap {{ state_dir }}/configmap.yaml
           --network altoguarda-paper
           --network intelligence-bridge
-          --replace
-      changed_when: true
+      when: recreate_services | bool
 
-    # ── 7. Remove orphan volumes created by kube play ────────────────────────
-    - name: Get all volume names
-      ansible.builtin.command:
-        cmd: podman volume ls --format "{% raw %}{{.Name}}{% endraw %}"
-      register: current_volumes
-      changed_when: false
-
-    - name: Compute orphan volumes
-      ansible.builtin.set_fact:
-        orphan_volumes: "{{ current_volumes.stdout_lines | difference(data_volumes) | select | list }}"
-
-    - name: Remove orphan volumes
-      containers.podman.podman_volume:
-        name: "{{ item }}"
-        state: absent
-      loop: "{{ orphan_volumes }}"
-      when: orphan_volumes | length > 0
-
-    # ── 8. Wait for all services and verify health ────────────────────────────
-    - name: Wait for API (port 18849)
-      ansible.builtin.wait_for:
-        host: 127.0.0.1
-        port: 18849
-        timeout: 90
-        delay: 5
-        state: started
-
-    - name: Wait for reader (port 18851)
-      ansible.builtin.wait_for:
-        host: 127.0.0.1
-        port: 18851
-        timeout: 90
-        state: started
-
-    - name: Verify API health
+    - name: Wait for API health
       ansible.builtin.uri:
         url: http://127.0.0.1:18849/api/v1/health
         return_content: true
         timeout: 10
-        status_code: 200
       register: api_health
-      until: "'UP' in api_health.content"
-      retries: 10
+      until: "'UP' in (api_health.content | default(''))"
+      retries: 40
       delay: 3
+      check_mode: false
 
-    - name: Verify reader health
+    - name: Wait for reader health
       ansible.builtin.uri:
         url: http://127.0.0.1:18851/health
         return_content: true
         timeout: 10
-        status_code: 200
       register: reader_health
-      until: "'UP' in reader_health.content"
-      retries: 10
+      until: "'UP' in (reader_health.content | default(''))"
+      retries: 40
       delay: 3
+      check_mode: false
 
-    # ── 9. Assert pods and volumes ────────────────────────────────────────────
-    - name: Gather pod info
-      containers.podman.podman_pod_info:
-      register: pod_info
-
-    - name: Assert all 5 pods running
-      ansible.builtin.assert:
-        that: pod_info.pods | selectattr('Name', 'equalto', item) | list | length == 1
-        fail_msg: "Pod '{{ item }}' not found"
-        success_msg: "Pod '{{ item }}' running"
-      loop:
-        - db
-        - api
-        - orb-worker
-        - alt-agi
-        - alt-backend-reader
-
-    - name: Get final volume count
+    # ── 7. Housekeeping: only dangling, anonymous (64-hex) volumes ────────────
+    # Never other volumes: the host may run unrelated projects.
+    - name: Find dangling anonymous volumes
       ansible.builtin.command:
-        cmd: podman volume ls --format "{% raw %}{{.Name}}{% endraw %}"
-      register: final_volumes
+        cmd: podman volume ls --filter dangling=true --format "{% raw %}{{.Name}}{% endraw %}"
+      register: dangling
       changed_when: false
+      check_mode: false
 
-    # ── 10. Apply DB retention CronJob ────────────────────────────────────────
-    # Runs orb_archive_old_sessions(90) every Monday 05:00 UTC.
-    # Applied after service pods are healthy so the network exists.
-    - name: Apply DB retention CronJob
+    - name: Remove dangling anonymous volumes
+      containers.podman.podman_volume:
+        name: "{{ item }}"
+        state: absent
+      loop: "{{ dangling.stdout_lines | select('match', '^[0-9a-f]{64}$') | list }}"
+
+    # ── 8. Verify ────────────────────────────────────────────────────────────
+    - name: Final pod state
+      containers.podman.podman_pod_info:
+      register: final_pods
+      check_mode: false
+
+    - name: Assert all pods are running
+      ansible.builtin.assert:
+        that: item in (final_pods.pods | selectattr('State', 'equalto', 'Running') | map(attribute='Name') | list)
+        fail_msg: "Pod '{{ item }}' is not running"
+        quiet: true
+      loop: "{{ stack_pods }}"
+
+    - name: Running images
       ansible.builtin.command:
-        cmd: >
-          podman kube play {{ repo_dir }}/kube/orb-retention-cronjob.yaml
-          --network altoguarda-paper
-          --replace
-      ignore_errors: true
-      changed_when: true
+        cmd: podman ps --format "{% raw %}{{.Names}} {{.Image}}{% endraw %}"
+      register: running_images
+      changed_when: false
+      check_mode: false
 
-    - name: Deployment summary
+    - name: Assert pods run the pinned images
+      ansible.builtin.assert:
+        that:
+          - running_images.stdout is search('orb-worker-orb-worker ' + (paper_image | regex_escape))
+          - running_images.stdout is search('api-api ' + (paper_image | regex_escape))
+          - running_images.stdout is search('alt-agi-alt-agi ' + (agi_image | regex_escape))
+        fail_msg: "A pod is not running the pinned image:\n{{ running_images.stdout }}"
+        quiet: true
+
+    - name: Schema version
+      ansible.builtin.command:
+        argv: [podman, exec, db-db, sh, -c,
+               'PGPASSWORD="$POSTGRES_PASSWORD" psql -h 127.0.0.1 -U postgres -d observer -XAt -c "SELECT version_num FROM alembic_version"']
+      register: schema
+      changed_when: false
+      check_mode: false
+
+    - name: Summary
       ansible.builtin.debug:
         msg:
-          - "════════════════════════════════════════"
-          - "Stack deployed successfully (100% Ansible)"
-          - "Paper:   {{ paper_image.split('@')[1][:20] | default('') }}..."
-          - "Reader:  {{ reader_image }}"
-          - "AGI:     {{ agi_image }}"
-          - "Pods:    {{ pod_info.pods | map(attribute='Name') | list | join(', ') }}"
-          - "Volumes: {{ final_volumes.stdout_lines | join(', ') }}"
-          - "Retention: CronJob applied (Monday 05:00 UTC)"
-          - "════════════════════════════════════════"
+          - "paper:    {{ paper_image }}"
+          - "alt-agi:  {{ agi_image }}"
+          - "reader:   {{ reader_image }}"
+          - "schema:   {{ schema.stdout | default('?') }}"
+          - "recreated: alt-agi={{ recreate_agi }} db={{ recreate_db }} services={{ recreate_services }}"

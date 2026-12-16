@@ -19,7 +19,7 @@
 - [ ] No schema change
 - [ ] Yes — migration file: `migrations/versions/XXXX_description.py`
   - [ ] `ops/portable/setup_db.py` expected schema version updated
-  - [ ] `kube/apply.sh` schema check updated
+  - [ ] `ops/portable/setup_db.py` expected schema version updated
   - [ ] DB roles granted on new tables
 
 ---

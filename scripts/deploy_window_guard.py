@@ -1,21 +1,19 @@
 #!/usr/bin/env python3
-"""Refuse a Mac deploy during US market hours unless explicitly forced.
+"""Refuse a deploy during US market hours unless explicitly forced.
 
-The Mac deploy workflow tears down and recreates every pod (orb-worker included).
-Run mid-session that would kill the live trading stack, so a deploy between 07:30 and
-16:15 America/New_York on a weekday is skipped unless it is a manual
-workflow_dispatch with force=true. A push to main (workflow_run) can never force.
+ansible/deploy.yml calls this before changing anything. Recreating the service pods
+restarts orb-worker, and doing that mid-session would interrupt live paper trading.
+So a deploy between 07:30 and 16:15 America/New_York on a weekday is refused unless
+``--force`` is given (pass ``-e force_market_hours=true`` to the playbook).
 
-Usage (GitHub Actions step):
-    DEPLOY_EVENT=${{ github.event_name }} DEPLOY_FORCE=<input> \
-        python3 scripts/deploy_window_guard.py
-Writes ``proceed=true|false`` to $GITHUB_OUTPUT and always exits 0, so callers gate
-later steps on the output. Stdlib only.
+Usage:
+    python3 scripts/deploy_window_guard.py            # exit 0 = proceed, 1 = refused
+    python3 scripts/deploy_window_guard.py --force    # always exit 0, warns in window
+
+Stdlib only.
 """
-
 from __future__ import annotations
 
-import os
 import sys
 from datetime import UTC, datetime, time
 from zoneinfo import ZoneInfo
@@ -31,36 +29,25 @@ def in_market_window(now: datetime) -> bool:
     return local.weekday() < 5 and BLOCK_START_ET <= local.time() <= BLOCK_END_ET
 
 
-def decide(now: datetime, event_name: str, force: str | bool | None) -> tuple[bool, str]:
-    """(proceed, reason). force is honoured only for workflow_dispatch."""
-    forced = str(force).strip().lower() == "true"
+def decide(now: datetime, force: bool = False) -> tuple[bool, str]:
+    """(proceed, reason). Pure."""
     stamp = now.astimezone(ET).strftime("%a %Y-%m-%d %H:%M %Z")
     if not in_market_window(now):
         return True, f"outside market hours ({stamp})"
-    if event_name == "workflow_dispatch" and forced:
-        return True, f"FORCED deploy during market hours ({stamp}) — live stack will restart"
+    if force:
+        return True, f"FORCED deploy during market hours ({stamp}) — orb-worker will restart"
     return False, (
         f"refused: {stamp} is inside the market-hours window "
-        f"{BLOCK_START_ET:%H:%M}-{BLOCK_END_ET:%H:%M} ET on a weekday. A deploy tears down "
-        "the trading stack; re-run after 16:15 ET or dispatch manually with force=true."
+        f"{BLOCK_START_ET:%H:%M}-{BLOCK_END_ET:%H:%M} ET on a weekday. A deploy restarts "
+        "the trading stack; re-run after 16:15 ET or pass -e force_market_hours=true."
     )
 
 
-def main() -> int:
-    proceed, reason = decide(
-        datetime.now(UTC), os.environ.get("DEPLOY_EVENT", ""), os.environ.get("DEPLOY_FORCE")
-    )
-    out = os.environ.get("GITHUB_OUTPUT")
-    if out:
-        with open(out, "a", encoding="utf-8") as f:
-            f.write(f"proceed={'true' if proceed else 'false'}\n")
-    summary = os.environ.get("GITHUB_STEP_SUMMARY")
-    if summary and not proceed:
-        with open(summary, "a", encoding="utf-8") as f:
-            f.write(f"## Deploy skipped\n{reason}\n")
-    prefix = "" if proceed else "::warning::"
-    print(f"{prefix}deploy window: {reason}")
-    return 0
+def main(argv: list[str] | None = None) -> int:
+    args = sys.argv[1:] if argv is None else argv
+    proceed, reason = decide(datetime.now(UTC), force="--force" in args)
+    print(f"deploy window: {reason}")
+    return 0 if proceed else 1
 
 
 if __name__ == "__main__":

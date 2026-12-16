@@ -1,5 +1,5 @@
 ---
-# Scoped alt-agi principals — one token per consumer (mirrors kube/apply.sh ensure_token).
+# Scoped alt-agi principals — one token per consumer.
 # name → vault variable (defined in ansible/vault/secrets.yml, see ansible/vault/README.md).
 # deploy.yml registers each as podman secret alt-agi-token-<name> and
 # templates/kube-secrets.yml.j2 builds ALT_AGI_API_TOKENS (SHA-256 digests + scopes).

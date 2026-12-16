@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Ensure the Podman machine is running and its tunnel is healthy.
-# Called by teardown.yml and deploy.yml as the first step.
+# Called by deploy.yml in its preflight.
 set -euo pipefail
 
 # Fast path: already up and tunnel is live

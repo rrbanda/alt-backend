@@ -1,236 +1,136 @@
-# ALT-ORB-01 Container Deployment
+# ALT-ORB-01 Deployment
 
-This document is the authoritative reference for deploying the backend.
-
----
-
-## Architecture — What runs and why
-
-```
-┌─────────────────── same OCI image ──────────────────────┐
-│  ghcr.io/rrbanda/alt-backend-paper:<sha>                │
-│                                                          │
-│  CMD: api         → FastAPI REST (port 8000)            │
-│  CMD: orb-worker  → ALT-ORB-01 trading executor        │
-│  CMD: migrate     → alembic upgrade head (exits)        │
-└──────────────────────────────────────────────────────────┘
-
-┌─────────────────── separate image ──────────────────────┐
-│  ghcr.io/rrbanda/alt-backend-reader:<sha>               │
-│                                                          │
-│  Read-only intelligence export API for alt-agi          │
-│  Connects to the same postgres as the trading backend   │
-└──────────────────────────────────────────────────────────┘
-
-Both images share one authoritative postgres database.
-```
+This is the authoritative deployment reference. There is **one** deploy path:
+`ansible/deploy.yml`, run by an operator against an image that CI has already
+built and published to GHCR. CI never deploys.
 
 ---
 
-## Prerequisites (one-time, per machine)
+## How a release goes out
 
-```bash
-# 1. Create the egress network (outbound to Alpaca, IEX WebSocket)
-podman network create alpaca-egress
-
-# 2. Create the internal postgres network (if not already created by compose)
-#    compose.paper.orb.yaml creates 'default' (internal) automatically.
-
-# 3. Create the secrets directory
-mkdir -p /path/to/secrets
-chmod 700 /path/to/secrets
-
-# 4. Write secret files (one value per file, no trailing newline)
-echo -n "STRONG_DB_ADMIN_PASSWORD"   > /path/to/secrets/db_admin
-echo -n "EXECUTOR_ROLE_PASSWORD"     > /path/to/secrets/executor_db
-echo -n "READER_ROLE_PASSWORD"       > /path/to/secrets/read_db
-echo -n "YOUR_ALPACA_API_KEY_ID"     > /path/to/secrets/broker_key
-echo -n "YOUR_ALPACA_API_SECRET"     > /path/to/secrets/broker_secret
-echo -n "YOUR_ALPACA_ACCOUNT_NUMBER" > /path/to/secrets/broker_number
-chmod 600 /path/to/secrets/*
 ```
+push to main ──► CI: tests                                    (every push)
+date > .github/paper-release-request; push
+            ──► CI: "Request qualified Paper image"            builds, tests in the
+                                                               image, signs, publishes
+                                                               ghcr.io/rrbanda/alt-backend-paper@sha256:…
+operator    ──► ansible-playbook ansible/deploy.yml -e paper_image=…@sha256:…
+```
+
+1. Merge to `main` and confirm CI is green.
+2. Request a paper image (or `gh workflow run "Isolated Paper release signer" --ref main`):
+   ```bash
+   date > .github/paper-release-request
+   git add .github/paper-release-request && git commit -m "ci: request paper release" && git push
+   ```
+3. When "Request qualified Paper image" has succeeded (~10 min), read the digest:
+   ```bash
+   gh api 'users/rrbanda/packages/container/alt-backend-paper/versions?per_page=1' --jq '.[0].name'
+   ```
+4. Deploy it (outside 07:30–16:15 ET, after the worker logs `orb_session_complete`):
+   ```bash
+   ansible-playbook -i ansible/inventory.ini ansible/deploy.yml \
+     --vault-password-file ~/.altoguarda-vault-pass \
+     -e paper_image=ghcr.io/rrbanda/alt-backend-paper@sha256:<digest> \
+     -e agi_image=ghcr.io/rrbanda/alt-agi@sha256:<digest>
+   ```
+   Before a real run, `--check` shows the plan without changing anything.
 
 ---
 
-## Environment variables (create a .env file)
+## What `deploy.yml` guarantees
 
-```bash
-# Copy the template
-cp .env.example .env.paper.orb
+- **Idempotent.** It converges the stack. Re-running with the same inputs reports
+  `changed=0` and restarts nothing. A pod group is recreated only when its rendered
+  manifest, configmap or secrets changed, or it is not running. A db restart also
+  recreates the service pods.
+- **Fails before it changes anything.** These run first: the market-hours guard
+  (`scripts/deploy_window_guard.py`), pinned-digest checks for the paper and alt-agi
+  images, the vault token checks, the image pulls, and the alt-agi volume permission
+  check. Any failure leaves the running stack untouched.
+- **Pinned images.** `paper_image` and `agi_image` must be `…@sha256:<digest>` (a
+  `localhost/…` image is also accepted for agi). At the end it asserts the pods run
+  exactly those images.
+- **One source of credentials.** All credentials come from the encrypted vault
+  `ansible/vault/secrets.yml` (AES256). Podman secrets are written from it with
+  data comparison, so unchanged values are not rewritten. Pod secrets are rendered in
+  memory, never written to disk.
+- **Data is never removed.** `altoguarda-paper-data` (PostgreSQL) and `alt-agi-data`
+  (DuckDB) are kept. Housekeeping removes only dangling anonymous (64-hex) volumes,
+  never other volumes on the host.
 
-# Then set these values:
-PAPER_IMAGE=ghcr.io/rrbanda/alt-backend-paper@sha256:<current-digest>
-SECRET_DIR=/path/to/secrets
-PAPER_EGRESS_NETWORK=alpaca-egress
-API_PORT=18849
+| Option | Effect |
+|---|---|
+| `-e reader_image=…@sha256:…` | Pin the reader (default `alt-backend-reader:latest`) |
+| `-e force_market_hours=true` | Deploy inside 07:30–16:15 ET. **Restarts orb-worker mid-session.** |
+| `-e force_recreate=true` | Recreate every pod even if nothing changed |
+| `--check` | Show the plan; change nothing |
 
-# Required — ORB trading authorization
-ALTOGUARDA_PAPER_AUTONOMOUS_APPROVED=true
-ALTOGUARDA_PAPER_ACCOUNT_ID=<verified-alpaca-paper-account-uuid>
-ALTOGUARDA_PAPER_MARKET_DATA_FEED=iex
-
-# Recommended — stop after this cumulative loss per session
-ALTOGUARDA_ORB_MAX_DAILY_LOSS_USD=500
-
-# Intelligence integration (optional but strongly recommended)
-# Start alt-agi first, then set:
-AGENT_API_KEY=<shared-bearer-token>          # same token in both stacks
-ALT_AGI_API_URL=http://alt-agi:8090          # or container/host name
-ALT_AGI_CONSUMER_MODE=shadow                 # shadow first, active_paper after validation
-INTELLIGENCE_NETWORK=intelligence-bridge     # podman network create intelligence-bridge
-```
-
-**DATA_VOLUME note:** For a **fresh deployment** (no existing DB), skip DATA_VOLUME
-and remove the `external: true` from the volumes section — compose will create a
-new volume automatically. For an **existing commissioned DB**, find the volume name:
-```bash
-podman volume ls | grep data
-```
+Stop the stack: `ansible-playbook -i ansible/inventory.ini ansible/down.yml`. This
+removes the pods and keeps the data volumes, images and secrets; `deploy.yml` brings
+the stack back as it was.
 
 ---
 
-## First-time deployment (fresh database)
+## What runs
 
-```bash
-# 1. Pull the latest image
-podman pull ghcr.io/rrbanda/alt-backend-paper@sha256:<current-digest>
+Five pods are started with `podman kube play` from `kube/*.yaml`:
 
-# 2. Start db and run setup-db (migrations + DB roles — handled by init container)
-#    setup-db runs automatically as an init container in the api pod.
-PAPER_IMAGE="ghcr.io/rrbanda/alt-backend-paper@sha256:<digest>" bash kube/apply.sh
+| Pod | Image | Port |
+|---|---|---|
+| `db` | `postgres:16-alpine` (volume `altoguarda-paper-data`) | internal 5432 |
+| `api` | paper image, `CMD api`; init container `setup-db` runs migrations and DB roles | 18849 |
+| `orb-worker` | paper image, `CMD orb-worker` | — |
+| `alt-backend-reader` | `alt-backend-reader` | 18851 |
+| `alt-agi` | alt-agi image (volume `alt-agi-data`) | 8090 |
 
-# See kube/README.md for full deployment instructions.
-```
+Networks: `altoguarda-paper` (db, api, worker, reader) and `intelligence-bridge`
+(to alt-agi). Rendered manifests live in `~/.altoguarda/deploy/` (mode 0700); they
+are how the play detects changes.
 
-## Restarting on existing commissioned database
-
-```bash
-# Data volume is preserved on --down. Just redeploy:
-bash kube/apply.sh --down
-PAPER_IMAGE="ghcr.io/rrbanda/alt-backend-paper@sha256:<digest>" bash kube/apply.sh
-```
+Live execution is permanently disabled: `ALTOGUARDA_LIVE_EXECUTION_ENABLED=true`
+raises `ValueError` at config load.
 
 ---
 
-## Reader API deployment (for alt-agi)
+## One-time host setup
 
-The reader connects to the SAME postgres as the trading backend.
+On macOS: install Podman (`podman machine init && podman machine start`),
+`ansible` with the `containers.podman` collection (`ansible-galaxy collection
+install containers.podman`), and `gh`. Then place the vault password in
+`~/.altoguarda-vault-pass` (mode 0600). The playbook creates the networks, podman
+secrets and volumes itself.
+
+**Another host (prod):** add it to `ansible/inventory.ini` with
+`ansible_connection=ssh` and run the same playbook. Nothing in it is specific to
+this Mac apart from the inventory entry.
+
+Vault contents and rotation: see `ansible/vault/README.md`.
+
+---
+
+## Verifying a deployment
+
+The play already checks health, the running images and the schema, and prints a
+summary. For deeper functional checks run
+`ansible-playbook -i ansible/inventory.ini ansible/test.yml --vault-password-file ~/.altoguarda-vault-pass`.
 
 ```bash
-# Set in .env.reader:
-POSTGRES_HOST=<db-container-or-hostname>
-POSTGRES_DB=observer
-POSTGRES_USER=alt_paper_reader
-POSTGRES_PASSWORD=<same as reader_password in secrets>
-ENVIRONMENT=paper
-INSTALLATION_ID=local-strategy-shadow
-ALTOGUARDA_PAPER_ACCOUNT_ID=<alpaca-paper-account-uuid>
-AGENT_API_KEY=<shared token with alt-agi>
-NETWORK_NAME=alpharadar-basic-observe   # or the actual network name
-
-podman-compose -f compose.reader.yaml up -d
+podman ps --format '{{.Names}} {{.Image}} {{.Status}}'
+podman logs --tail 20 orb-worker-orb-worker      # orb_worker_start … mode=PAPER, alpaca_connected
+curl -s http://127.0.0.1:18849/api/v1/health
+curl -s http://127.0.0.1:8090/health
 ```
 
 ---
 
-## Intelligence integration (alt-agi)
+## Images
 
-The orb-worker can consume intelligence from alt-agi to gate candidates by catalyst quality and use a catalyst-first pre-market universe instead of the ADV top-30.
+| Image | Built by | Used by |
+|---|---|---|
+| `ghcr.io/rrbanda/alt-backend-paper` | `paper-release-signer.yml` (multi-arch, tested inside the image, signed + attested) | api, orb-worker |
+| `ghcr.io/rrbanda/alt-backend-reader` | `build-reader.yml` (every push to main) | alt-backend-reader |
+| `ghcr.io/rrbanda/alt-agi` | alt-agi repo CI | alt-agi |
 
-**Setup:**
-```bash
-# 1. Create the intelligence bridge network (once)
-podman network create intelligence-bridge
-
-# 2. Start alt-agi (joins the intelligence-bridge network automatically)
-cd /path/to/alt-agi
-podman-compose up -d alt-agi
-
-# 3. Set env vars in .env.paper.orb (see above)
-# 4. Start the trading stack — reader and orb-worker connect automatically
-podman-compose -f compose.paper.yaml up -d
-```
-
-**Validation (run after first session):**
-```bash
-# Check intelligence tiers were assigned (shadow mode — no gating yet)
-podman exec <db-container> psql -U alt_paper_reader -d observer -XAt \
-  -c "SELECT symbol, intelligence_tier, consumption_result, decision_timestamp
-      FROM orb_decision_attribution ORDER BY decision_timestamp DESC LIMIT 10"
-
-# When tiers look correct, switch to active_paper mode:
-# ALT_AGI_CONSUMER_MODE=active_paper
-```
-
----
-
-## Compose files — Three canonical files
-
-| File | Use |
-|------|-----|
-| `compose.paper.yaml` | **Production** — db + setup-db (exits) + api + orb-worker |
-| `compose.dev.yaml` | Local development — fresh postgres, no secrets needed |
-| `compose.reader.yaml` | Intelligence reader sidecar — connects to same db as trading |
-
-The `archive/` directory preserves the old compose variants for reference.
-They are not used in deployment.
-
----
-
-## GitHub Actions — What each workflow does
-
-| Workflow | Trigger | Produces |
-|----------|---------|---------|
-| `backend-tests.yml` | every push/PR | Runs unit tests; builds + verifies both images |
-| `paper-release-signer.yml` | `workflow_dispatch` or via caller | Builds multi-arch paper image (arm64+amd64), tests on ARM64, publishes to GHCR with provenance attestation |
-| `request-paper-release.yml` | push to `.github/paper-release-request` | Calls the signer automatically on main |
-| `build-reader.yml` | push to main | Builds and publishes `alt-backend-reader` image |
-
-### Getting a new paper image
-
-```bash
-# Option A: Trigger via file (automatic release pipeline)
-date > .github/paper-release-request
-git add .github/paper-release-request && git commit -m "ci: request paper release" && git push
-
-# Option B: Manual trigger
-gh workflow run "Isolated Paper release signer" --ref main
-```
-
----
-
-## Verifying a running deployment
-
-```bash
-# Worker is running
-podman ps | grep orb-worker
-
-# Worker reached Alpaca successfully
-podman logs altoguarda-orb-worker | grep -E "calendar|sleeping|AUTHORIZED"
-
-# DB migration is current
-podman exec <db-container> psql -U observer -d observer -XAt \
-  -c "SELECT version_num FROM alembic_version"
-# Expected: 0071_orb_executor_grants
-
-# DB roles exist
-podman exec <db-container> psql -U observer -d observer -XAt \
-  -c "SELECT rolname FROM pg_roles WHERE rolname LIKE 'alt_paper_%' ORDER BY rolname"
-
-# API health
-curl -s http://127.0.0.1:18849/api/v1/health | jq
-```
-
----
-
-## Images summary
-
-| Image | Registry | Used by |
-|-------|----------|---------|
-| `alt-backend-paper` | `ghcr.io/rrbanda/alt-backend-paper` | Trading: db-migrate, api, orb-worker |
-| `alt-backend-reader` | `ghcr.io/rrbanda/alt-backend-reader` | Intelligence: reader API for alt-agi |
-
-Both are multi-platform (linux/arm64 + linux/amd64) as of commit `089a74d`.
-
-Live execution is permanently disabled. `ALTOGUARDA_LIVE_EXECUTION_ENABLED=true`
-raises a `ValueError` at config load time.
+The compose files (`compose.paper.yaml`, `compose.dev.yaml`, `compose.reader.yaml`)
+are for local development only. They are not a deploy path.

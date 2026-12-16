@@ -29,7 +29,7 @@ spec:
 
   containers:
   - name: alt-agi
-    image: AGI_IMAGE_PLACEHOLDER   # ghcr.io/rrbanda/alt-agi:latest (substituted by apply.sh)
+    image: AGI_IMAGE_PLACEHOLDER   # pinned digest, substituted by ansible/deploy.yml
     envFrom:
     - configMapRef:
         name: altoguarda-agi-config

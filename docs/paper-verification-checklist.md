@@ -51,8 +51,7 @@ python -m pytest tests/surface/ -v
 ```
 
 On the paper deployment, the `api-setup-db` init container applies migrations. It
-expects `0077_orb_liquidity_volume`, set in `ops/portable/setup_db.py` and
-`kube/apply.sh`. If it exits with `UNEXPECTED_SCHEMA`, see runbook section 5. After
+expects `0077_orb_liquidity_volume`, set in `ops/portable/setup_db.py`. If it exits with `UNEXPECTED_SCHEMA`, see runbook section 5. After
 deploy, confirm the worker role can read the kill switch. This should print nothing:
 
 ```bash

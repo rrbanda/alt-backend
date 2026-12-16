@@ -25,7 +25,7 @@ Autonomous paper trading backend for the **ALT-ORB-01** opening range breakout s
 
 ## Two strategies — only one is active
 
-**ALT-ORB-01** (active): `app/orb_*.py` — 16 modules, deployed via `kube/apply.sh`.
+**ALT-ORB-01** (active): `app/orb_*.py` — 16 modules, deployed via `ansible/deploy.yml`.
 
 **ALT-MOM-01** (inactive): `app/momentum_worker.py`, `app/validation_worker.py`, `app/strategy_worker.py`, `app/standing_read_api.py`, `app/services/momentum_*.py`, `app/research/alt_mom.py`, `app/brokers/momentum_*.py`. All execution flags default `False`. **Not deployed.** Ignore these files unless working on ALT-MOM-01 specifically. See `STRATEGIES.md`.
 
@@ -158,8 +158,7 @@ Patching only `app.orb_worker._sessions` will hit the real DB in other modules a
 1. `alembic revision --autogenerate -m "description"` → review generated file
 2. Add `GRANT INSERT, UPDATE ON new_table TO alt_paper_executor;` in the upgrade function
 3. Update `ops/portable/setup_db.py:125` → change expected schema version string
-4. Update `kube/apply.sh:235` → same version string
-5. Run tests with a live DB to confirm migrations apply cleanly
+4. Run tests with a live DB to confirm migrations apply cleanly
 
 ---
 
@@ -186,7 +185,18 @@ git push
 # CI: Request qualified Paper image → ~10 min → pushes to GHCR
 ```
 
-Deploy with: `bash kube/apply.sh` (auto-detects latest signed digest from GHCR).
+CI never deploys. Once the image is published, deploy that exact digest with the single,
+idempotent playbook (outside 07:30–16:15 ET; see `ops/DEPLOYMENT.md`):
+
+```bash
+gh api 'users/rrbanda/packages/container/alt-backend-paper/versions?per_page=1' --jq '.[0].name'
+ansible-playbook -i ansible/inventory.ini ansible/deploy.yml \
+  --vault-password-file ~/.altoguarda-vault-pass \
+  -e paper_image=ghcr.io/rrbanda/alt-backend-paper@sha256:<digest> \
+  -e agi_image=ghcr.io/rrbanda/alt-agi@sha256:<digest>
+```
+
+Re-running with the same inputs is a no-op (`changed=0`). Stop: `ansible/down.yml` (keeps data).
 
 ---
 
@@ -199,7 +209,8 @@ Deploy with: `bash kube/apply.sh` (auto-detects latest signed digest from GHCR).
 | `app/execution/alpaca.py` | AlpacaExecutor — ALL Alpaca HTTP calls, only here |
 | `app/research/alt_orb.py` | RULE_MANIFEST, signal math, ATR14, RVOL |
 | `app/research/orb_portfolio.py` | Position sizing — 6 capital constraints |
-| `kube/apply.sh` | Canonical deploy script |
+| `ansible/deploy.yml` | The single deploy path — idempotent converge from GHCR digests + vault |
+| `ansible/vault/secrets.yml` | Encrypted (AES256) single source of all credentials |
 | `ops/portable/setup_db.py` | DB migration + role setup (runs in init container) |
 | `ops/DEPLOYMENT.md` | Authoritative deployment reference |
 | `docs/module-map.md` | Detailed module ownership and routing |

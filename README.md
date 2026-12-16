@@ -252,11 +252,14 @@ tier fetch (09:35:30, 09:39:30, 10:30) because alt-agi publishes it at ~09:35 ET
 ## Deployment
 
 ```bash
-# Deploy (auto-detects latest image from GHCR)
-bash kube/apply.sh
+# Deploy a published image (idempotent; see ops/DEPLOYMENT.md)
+ansible-playbook -i ansible/inventory.ini ansible/deploy.yml \
+  --vault-password-file ~/.altoguarda-vault-pass \
+  -e paper_image=ghcr.io/rrbanda/alt-backend-paper@sha256:<digest> \
+  -e agi_image=ghcr.io/rrbanda/alt-agi@sha256:<digest>
 
-# Tear down (data volumes preserved)
-bash kube/apply.sh --down
+# Stop (data volumes preserved)
+ansible-playbook -i ansible/inventory.ini ansible/down.yml
 
 # Monitor
 podman logs -f orb-worker-orb-worker
@@ -357,8 +360,8 @@ graph LR
     PUSH --> READER["Build Reader Image"]
     TESTS --> |pass| PAPER["Build Paper Image<br/>(ARM64 + multi-arch)"]
     PAPER --> GHCR["Push to GHCR"]
-    GHCR --> DEPLOY["Deploy to Mac<br/>(self-hosted runner)"]
-    DEPLOY --> SMOKE["Functional Tests<br/>(8 API test groups)"]
+    GHCR --> DEPLOY["Operator deploys digest<br/>(ansible/deploy.yml)"]
+    DEPLOY --> SMOKE["Functional Tests<br/>(ansible/test.yml)"]
 
     style TESTS fill:#e8f5e9
     style PAPER fill:#e3f2fd

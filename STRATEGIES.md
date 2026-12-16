@@ -12,7 +12,7 @@ This repo contains two independent trading strategies. Only one is active.
 **Authorization:** `ALTOGUARDA_PAPER_AUTONOMOUS_APPROVED=true`  
 **Docs:** `docs/` — architecture, module-map, data-model, runbook, testing-guide  
 
-This is the only strategy deployed in `kube/apply.sh`. All ORB code shares no imports with ALT-MOM-01.
+This is the only strategy deployed (by `ansible/deploy.yml`). All ORB code shares no imports with ALT-MOM-01.
 
 ---
 

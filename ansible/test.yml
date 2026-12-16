@@ -1,7 +1,7 @@
 ---
 # Functional test suite for the altoguarda trading stack.
 # Uses Ansible modules throughout — not raw curl — for proper idiomatic testing.
-# Generates /tmp/altoguarda-test-report.json for GH Actions to consume.
+# Optional post-deploy check after ansible/deploy.yml. Writes /tmp/altoguarda-test-report.json.
 #
 # Usage:
 #   ansible-playbook -i ansible/inventory.ini ansible/test.yml \

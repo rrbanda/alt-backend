@@ -1,8 +1,9 @@
-"""Deploy configuration: CI (ansible) and kube/apply.sh use the same scoped alt-agi tokens.
+"""Deploy configuration: ansible/deploy.yml is the single, idempotent deploy path.
 
 Renders ansible/templates/kube-secrets.yml.j2 with dummy vault values (Ansible's
-``hash`` and ``to_json`` filters are re-implemented here), parses every playbook and the
-Mac deploy workflow, and checks the market-hours guard. No ansible, podman or vault.
+``hash`` and ``to_json`` filters are re-implemented here), parses the playbooks, checks
+the properties that keep deploys safe and idempotent, and the market-hours guard.
+No ansible, podman or vault needed.
 """
 
 from __future__ import annotations
@@ -23,14 +24,13 @@ jinja2 = pytest.importorskip("jinja2")
 ROOT = Path(__file__).resolve().parents[1]
 ANSIBLE = ROOT / "ansible"
 
-# These are repository-level checks of the deploy configuration (kube/, ansible/,
-# .github/). The paper-release signer runs the suite inside the built image, which
-# intentionally ships none of those directories — skip there rather than fail.
+# These are repository-level checks of the deploy configuration (kube/, ansible/).
+# The paper-release signer runs the suite inside the built image, which intentionally
+# ships neither directory unless mounted — skip there rather than fail.
 pytestmark = pytest.mark.skipif(
-    not (ANSIBLE.is_dir() and (ROOT / ".github" / "workflows").is_dir() and (ROOT / "kube").is_dir()),
-    reason="deploy configuration (kube/, ansible/, .github/) is not part of the runtime image",
+    not (ANSIBLE.is_dir() and (ROOT / "kube").is_dir()),
+    reason="deploy configuration (kube/, ansible/) is not part of the runtime image",
 )
-WORKFLOW = ROOT / ".github" / "workflows" / "mac-deploy.yml"
 ET = ZoneInfo("America/New_York")
 TOKEN_RE = r"^[A-Za-z0-9_-]{32,}$"
 
@@ -131,28 +131,43 @@ def test_template_fails_when_a_token_is_missing():
         _render(vault)
 
 
-def test_principals_match_kube_apply_sh():
-    """Same principal names and scopes in both deploy paths."""
-    src = (ROOT / "kube" / "apply.sh").read_text()
-    entries = re.findall(r'_entry\("([\w-]+)",\s*"\w+",\s*\[([^\]]*)\](?:,\s*\[([^\]]*)\])?\)', src)
-    from_apply = {n: [s.strip().strip('"') for s in sc.split(",")] for n, sc, _ in entries}
-    envs_apply = {n: [e.strip().strip('"') for e in ev.split(",")] for n, _, ev in entries if ev}
-    assert from_apply == EXPECTED_SCOPES
-    assert envs_apply == EXPECTED_ENVIRONMENTS
-    for name in EXPECTED_SCOPES:
-        assert f"ensure_token {name})" in src
-
-
 # ── playbooks ───────────────────────────────────────────────────────────────
 
 
+def _play(name: str) -> dict:
+    return yaml.safe_load((ANSIBLE / name).read_text())[0]
+
+
+def _all_tasks(doc: dict) -> list[dict]:
+    return doc.get("pre_tasks", []) + doc.get("tasks", [])
+
+
+def _task(doc: dict, name: str) -> dict:
+    return next(t for t in _all_tasks(doc) if t.get("name") == name)
+
+
 @pytest.mark.parametrize("path", sorted(
-    [*ANSIBLE.glob("*.yml"), *ANSIBLE.glob("vars/*.yml"), *ANSIBLE.glob("tasks/*.yml"),
-     WORKFLOW], key=str), ids=lambda p: str(p.relative_to(ROOT)))
+    [*ANSIBLE.glob("*.yml"), *ANSIBLE.glob("vars/*.yml"), *ANSIBLE.glob("tasks/*.yml")],
+    key=str), ids=lambda p: str(p.relative_to(ROOT)))
 def test_yaml_parses(path):
     if path.name == "secrets.yml":
         pytest.skip("ansible-vault encrypted")
     assert yaml.safe_load(path.read_text()) is not None
+
+
+def test_vault_file_is_encrypted():
+    assert (ANSIBLE / "vault" / "secrets.yml").read_text().startswith("$ANSIBLE_VAULT;1.1;AES256")
+
+
+def test_single_deploy_path():
+    """One way to deploy: ansible/deploy.yml (stop: ansible/down.yml). No shell deploy
+    script, no teardown-first playbooks, no CI workflow that deploys."""
+    for gone in ("kube/apply.sh", "ansible/teardown.yml", "ansible/preflight.yml",
+                 "ansible/setup.yml", ".github/workflows/mac-deploy.yml"):
+        assert not (ROOT / gone).exists(), gone
+    for wf in (ROOT / ".github" / "workflows").glob("*.y*ml"):
+        text = wf.read_text()
+        assert "ansible-playbook" not in text and "kube play" not in text, wf.name
 
 
 def test_agi_token_vars_cover_every_template_variable():
@@ -175,79 +190,105 @@ def test_token_assert_regex_and_wiring():
         assert re.match(TOKEN_RE, good)
     for bad in ("short", "x" * 31, "has space " * 4, "[apply] created podman secret x" * 2):
         assert not re.match(TOKEN_RE, bad)
-    for play in ("deploy.yml", "preflight.yml"):
-        doc = yaml.safe_load((ANSIBLE / play).read_text())[0]
-        assert "vars/agi_tokens.yml" in doc["vars_files"], play
-        tasks_ = doc.get("pre_tasks", []) + doc.get("tasks", [])
-        assert any(t.get("ansible.builtin.include_tasks") == "tasks/assert_agi_tokens.yml"
-                   for t in tasks_), play
+    doc = _play("deploy.yml")
+    assert "vars/agi_tokens.yml" in doc["vars_files"]
+    assert any(t.get("ansible.builtin.include_tasks") == "tasks/assert_agi_tokens.yml"
+               for t in doc["pre_tasks"])
 
 
-def test_deploy_registers_token_secrets_and_image_is_configurable():
-    doc = yaml.safe_load((ANSIBLE / "deploy.yml").read_text())[0]
-    assert doc["vars"]["agi_image"] == (
-        "{{ lookup('env', 'ALT_AGI_IMAGE') | default('ghcr.io/rrbanda/alt-agi:latest', true) }}"
-    )
-    reg = next(t for t in doc["tasks"]
-               if t.get("name") == "Register scoped alt-agi token secrets from vault")
-    assert reg["containers.podman.podman_secret"]["name"] == "alt-agi-token-{{ item.key }}"
-    assert reg["no_log"] is True
-    apply_sh = (ROOT / "kube" / "apply.sh").read_text()
-    assert 'AGI_IMAGE="${ALT_AGI_IMAGE:-ghcr.io/rrbanda/alt-agi:latest}"' in apply_sh
+def test_preflight_runs_before_any_change():
+    """Market-hours guard first; pinned-image, vault and pull checks all in pre_tasks,
+    so a failure leaves the running stack untouched."""
+    doc = _play("deploy.yml")
+    pre = [t["name"] for t in doc["pre_tasks"]]
+    assert pre[0].startswith("Refuse to deploy during market hours")
+    assert "deploy_window_guard.py" in str(doc["pre_tasks"][0]["ansible.builtin.command"])
+    for name in ("Require pinned images", "Assert scoped alt-agi tokens are defined in the vault",
+                 "Pull images (no-op when the pinned digest is already present)",
+                 "Check alt-agi-data is writable by uid 999"):
+        assert name in pre, name
+    # nothing that mutates pods/secrets/networks lives in pre_tasks
+    for t in doc["pre_tasks"]:
+        for mod in ("containers.podman.podman_secret", "containers.podman.podman_network",
+                    "containers.podman.podman_volume"):
+            assert mod not in t, t["name"]
 
 
-def test_preflight_resolves_every_deploy_image_before_teardown():
-    pre = yaml.safe_load((ANSIBLE / "preflight.yml").read_text())[0]
-    dep = yaml.safe_load((ANSIBLE / "deploy.yml").read_text())[0]
-    for k in ("paper_image", "reader_image", "agi_image"):
-        assert pre["vars"][k] == dep["vars"][k], k
-    task = next(t for t in pre["tasks"]
-                if t.get("name") == "Assert every image reference resolves in its registry")
-    assert task["loop"] == ["{{ paper_image }}", "{{ reader_image }}", "{{ agi_image }}"]
-    assert "skopeo inspect" in task["ansible.builtin.shell"]
-    wf = yaml.safe_load(WORKFLOW.read_text())
-    steps = wf["jobs"]["deploy"]["steps"]
-    names = [s.get("name", "") for s in steps]
-    pre_idx = names.index("Ansible: Preflight (vault tokens present, images resolvable)")
-    assert names.index("Resolve paper image digest") < pre_idx
-    assert "paper_image=$PAPER_IMAGE" in steps[pre_idx]["run"]
+def test_images_must_be_pinned_by_digest():
+    doc = _play("deploy.yml")
+    assert doc["vars"]["paper_image"] == "" and doc["vars"]["agi_image"] == ""
+    digest_re = doc["vars"]["digest_re"]
+    good = "ghcr.io/rrbanda/alt-backend-paper@sha256:" + "a" * 64
+    assert re.match(digest_re, good)
+    for bad in ("ghcr.io/rrbanda/alt-backend-paper:latest",
+                "ghcr.io/rrbanda/alt-agi@sha256:abc", ""):
+        assert not re.match(digest_re, bad), bad
+    that = _task(doc, "Require pinned images")["ansible.builtin.assert"]["that"]
+    assert "paper_image is match(digest_re)" in that
+    assert any("agi_image is match(digest_re)" in c for c in that)
 
 
-def test_apply_sh_secrets_file_is_private_and_paper_url_hardcoded():
-    src = (ROOT / "kube" / "apply.sh").read_text()
-    assert "/tmp/altoguarda_secrets.yaml" not in src           # no fixed, guessable path
-    assert 'SECRETS_FILE=$(umask 077; mktemp' in src
-    assert "trap 'rm -f \"$SECRETS_FILE\"' EXIT" in src
-    assert "D.get('ALPACA_BASE_URL'" not in src                  # never inherited from shell
-    assert "'ALPACA_BASE_URL':'https://paper-api.alpaca.markets'" in src
+def test_converge_is_idempotent_by_construction():
+    doc = _play("deploy.yml")
+    tasks = _all_tasks(doc)
+    for t in tasks:
+        sec = t.get("containers.podman.podman_secret")
+        if sec:
+            assert sec.get("force") is False, t["name"]      # data compare, no recreate
+            assert t.get("no_log") is True, t["name"]
+        img = t.get("containers.podman.podman_image")
+        if img:
+            assert img.get("force") is False, t["name"]      # pull only if missing
+        assert "ignore_errors" not in t, t["name"]
+    plays = [t for t in tasks if "kube play" in str(t.get("ansible.builtin.command", ""))]
+    assert {t["name"] for t in plays} == {
+        "Recreate alt-agi pod", "Recreate db pod", "Recreate service pods"}
+    for t in plays:
+        assert str(t["when"]).startswith("recreate_"), t["name"]
+        assert "--replace" in t["ansible.builtin.command"]["cmd"]
+    # pod secrets rendered in memory, never written to disk
+    assert not any("ansible.builtin.template" in t for t in tasks)   # no template module
+    render = _task(doc, "Render pod secrets from the vault")
+    assert render["no_log"] is True
+    assert "from_yaml_all" in render["ansible.builtin.set_fact"]["pod_secret_docs"]
 
 
-def test_ansible_secrets_file_removed_even_on_failure():
-    doc = yaml.safe_load((ANSIBLE / "deploy.yml").read_text())[0]
-    blk = next(t for t in doc["tasks"]
-               if t.get("name") == "Apply kube secrets (temp file always removed)")
-    assert [t["name"] for t in blk["always"]] == ["Remove secrets temp file"]
-    assert all(t.get("no_log") for t in blk["block"])
+def test_recreate_decisions_cover_files_secrets_and_liveness():
+    doc = _play("deploy.yml")
+    agi_db = _task(doc, "Decide which pod groups to recreate (cont.)")["ansible.builtin.set_fact"]
+    svc = _task(doc, "Decide which pod groups to recreate (services follow a db restart)")[
+        "ansible.builtin.set_fact"]
+    agi, db, services = agi_db["recreate_agi"], agi_db["recreate_db"], svc["recreate_services"]
+    assert "file_changed.agi" in agi and "'alt-agi' not in running" in agi
+    assert "group_secrets.agi" in agi
+    assert "file_changed.db" in db and "'db' not in running" in db
+    assert "recreate_db" in services and "file_changed.services" in services
+    gs = doc["vars"]["group_secrets"]
+    rendered = {d["metadata"]["name"] for d in _render(_vault())}
+    assert set(gs["agi"]) | set(gs["db"]) | set(gs["services"]) == rendered
 
 
-# ── workflow ────────────────────────────────────────────────────────────────
+def test_volume_cleanup_never_touches_named_volumes():
+    doc = _play("deploy.yml")
+    t = _task(doc, "Remove dangling anonymous volumes")
+    assert "select('match', '^[0-9a-f]{64}$')" in t["loop"]
+    find = _task(doc, "Find dangling anonymous volumes")
+    assert "dangling=true" in find["ansible.builtin.command"]["cmd"]
+    down = _play("down.yml")
+    assert "podman_volume" not in str(down) and "volume rm" not in str(down.get("tasks"))
 
 
-def test_workflow_guard_gates_every_step_and_never_cancels_mid_deploy():
-    wf = yaml.safe_load(WORKFLOW.read_text())
-    on = wf.get("on", wf.get(True))  # PyYAML parses bare `on` as True
-    assert on["workflow_dispatch"]["inputs"]["force"]["default"] is False
-    assert wf["concurrency"]["cancel-in-progress"] is False
-    steps = wf["jobs"]["deploy"]["steps"]
-    guard_idx = next(i for i, s in enumerate(steps) if s.get("id") == "window")
-    assert "deploy_window_guard.py" in steps[guard_idx]["run"]
-    for s in steps[guard_idx + 1:]:
-        if s.get("name") == "Remove vault password temp file":
-            continue
-        assert "steps.window.outputs.proceed == 'true'" in s.get("if", ""), s.get("name")
-    names = [s.get("name", "") for s in steps]
-    assert names.index("Ansible: Preflight (vault tokens present, images resolvable)") < next(
-        i for i, n in enumerate(names) if n.startswith("Ansible: Teardown"))
+def test_deploy_asserts_pinned_images_running():
+    doc = _play("deploy.yml")
+    that = _task(doc, "Assert pods run the pinned images")["ansible.builtin.assert"]["that"]
+    assert any("orb-worker-orb-worker" in c and "paper_image" in c for c in that)
+    assert any("alt-agi-alt-agi" in c and "agi_image" in c for c in that)
+
+
+def test_down_is_guarded_and_keeps_data():
+    down = _play("down.yml")
+    assert down["tasks"][0]["name"].startswith("Refuse to stop the stack during market hours")
+    assert set(down["vars"]["stack_pods"]) == set(_play("deploy.yml")["vars"]["stack_pods"])
 
 
 # ── market-hours guard ──────────────────────────────────────────────────────
@@ -261,36 +302,30 @@ def _guard():
     return mod
 
 
-@pytest.mark.parametrize("when,event,force,proceed", [
-    ("2026-12-16 07:29", "workflow_run", None, True),          # Wed, before worker premarket work
-    ("2026-12-16 07:30", "workflow_run", None, False),         # window opens (premarket session starts ~08:00)
-    ("2026-12-16 08:30", "workflow_run", None, False),         # premarket scan/universe in progress
-    ("2026-12-16 12:00", "workflow_run", "true", False),       # push can never force
-    ("2026-12-16 12:00", "workflow_dispatch", "false", False),
-    ("2026-12-16 12:00", "workflow_dispatch", "true", True),   # explicit force
-    ("2026-12-16 16:15", "workflow_run", None, False),         # inclusive end
-    ("2026-12-16 16:16", "workflow_run", None, True),
-    ("2026-12-19 12:00", "workflow_run", None, True),          # Saturday
-    ("2026-07-15 10:00", "workflow_run", None, False),         # EDT
+@pytest.mark.parametrize("when,force,proceed", [
+    ("2026-12-16 07:29", False, True),    # Wed, before worker premarket work
+    ("2026-12-16 07:30", False, False),   # window opens (premarket session starts ~08:00)
+    ("2026-12-16 08:30", False, False),   # premarket scan/universe in progress
+    ("2026-12-16 12:00", False, False),
+    ("2026-12-16 12:00", True, True),     # explicit force
+    ("2026-12-16 16:15", False, False),   # inclusive end
+    ("2026-12-16 16:16", False, True),
+    ("2026-12-19 12:00", False, True),    # Saturday
+    ("2026-07-15 10:00", False, False),   # EDT
 ])
-def test_guard_decision(when, event, force, proceed):
+def test_guard_decision(when, force, proceed):
     g = _guard()
     now = datetime.strptime(when, "%Y-%m-%d %H:%M").replace(tzinfo=ET)
-    ok, reason = g.decide(now, event, force)
+    ok, reason = g.decide(now, force)
     assert ok is proceed, reason
 
 
-def test_guard_writes_output(tmp_path, monkeypatch):
+def test_guard_exit_codes(monkeypatch):
     g = _guard()
-    out, summ = tmp_path / "out", tmp_path / "summary"
-    monkeypatch.setenv("GITHUB_OUTPUT", str(out))
-    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summ))
-    monkeypatch.setenv("DEPLOY_EVENT", "workflow_run")
     monkeypatch.setattr(g, "datetime", type("D", (), {
         "now": staticmethod(lambda tz=None: datetime(2026, 12, 16, 11, 0, tzinfo=ET))}))
-    assert g.main() == 0
-    assert out.read_text() == "proceed=false\n"
-    assert "Deploy skipped" in summ.read_text()
+    assert g.main([]) == 1            # refused inside the window
+    assert g.main(["--force"]) == 0
 
 
 def test_alt_agi_liveness_probe_does_not_need_curl():

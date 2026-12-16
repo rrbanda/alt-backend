@@ -41,7 +41,7 @@ All credentials are stored as **podman secrets** — never as environment variab
 | `alpharadar-paper-conformance-alpaca-secret-key` | Alpaca API secret |
 | `alpharadar-paper-conformance-alpaca-expected-account-number` | Alpaca account number |
 
-Secrets are injected into containers at runtime by `kube/apply.sh` using `podman secret inspect --showsecret`. They exist only in the podman secret store; they are never written to disk in plaintext or passed through environment variables in compose files.
+The single source of credentials is the encrypted Ansible vault (`ansible/vault/secrets.yml`, AES256). `ansible/deploy.yml` writes them into the podman secret store, rendering pod secrets in memory, and podman injects them into containers at runtime. They are never written to disk in plaintext or passed through environment variables in compose files.
 
 ### In development
 
@@ -55,15 +55,17 @@ If an Alpaca API key pair is suspected compromised:
 
 1. **Immediately revoke the key** in the Alpaca Paper dashboard under API Keys.
 2. Generate a new key pair in the dashboard.
-3. Update the podman secret on each deployment machine:
+3. Update the vault (the deploy would otherwise restore the old value):
    ```bash
-   printf '%s' 'NEW_KEY_ID'     | podman secret create --replace alpharadar-paper-conformance-alpaca-key-id -
-   printf '%s' 'NEW_SECRET_KEY' | podman secret create --replace alpharadar-paper-conformance-alpaca-secret-key -
+   ansible-vault edit --vault-password-file ~/.altoguarda-vault-pass ansible/vault/secrets.yml
+   # vault_alpaca_key_id / vault_alpaca_secret_key
    ```
-4. Redeploy the stack:
+4. Re-run the deploy with the currently deployed digests. It rewrites the changed secrets and recreates only the pods that use them:
    ```bash
-   bash kube/apply.sh --down
-   bash kube/apply.sh
+   ansible-playbook -i ansible/inventory.ini ansible/deploy.yml \
+     --vault-password-file ~/.altoguarda-vault-pass \
+     -e paper_image=ghcr.io/rrbanda/alt-backend-paper@sha256:<digest> \
+     -e agi_image=ghcr.io/rrbanda/alt-agi@sha256:<digest>
    ```
 5. Verify `alpaca_connected account=...` appears in the orb-worker log within 60 seconds.
 

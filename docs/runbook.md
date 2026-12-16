@@ -228,7 +228,7 @@ podman run --rm --network altoguarda-paper \
 grep -n "UNEXPECTED_SCHEMA\|expected=" ops/portable/setup_db.py
 ```
 
-The expected version in `setup_db.py` and `kube/apply.sh` must match the head migration. After changing, rebuild and redeploy the paper image.
+The expected version in `setup_db.py` must match the head migration. After changing, rebuild and redeploy the paper image.
 
 ---
 
@@ -341,11 +341,13 @@ For the first paper mornings after the data pass, also work through
 
 ## 9. Teardown and Redeploy
 
-**Normal redeploy (data preserved):**
+**Normal redeploy (data preserved)**: re-run the deploy with the target digests. It is idempotent and recreates only the pods that changed (`-e force_recreate=true` restarts all of them):
 
 ```bash
-bash kube/apply.sh --down
-bash kube/apply.sh
+ansible-playbook -i ansible/inventory.ini ansible/deploy.yml \
+  --vault-password-file ~/.altoguarda-vault-pass \
+  -e paper_image=ghcr.io/rrbanda/alt-backend-paper@sha256:<digest> \
+  -e agi_image=ghcr.io/rrbanda/alt-agi@sha256:<digest>
 ```
 
 The DB volume (`altoguarda-paper-data`) is preserved. The next session on the restored DB will find the existing frozen session and use F9 restart path.
@@ -353,17 +355,20 @@ The DB volume (`altoguarda-paper-data`) is preserved. The next session on the re
 **Fresh database (nuclear option — loses all trading history):**
 
 ```bash
-bash kube/apply.sh --down
+ansible-playbook -i ansible/inventory.ini ansible/down.yml
 podman volume rm altoguarda-paper-data  # DESTROYS ALL TRADING DATA
-bash kube/apply.sh
+ansible-playbook -i ansible/inventory.ini ansible/deploy.yml \
+  --vault-password-file ~/.altoguarda-vault-pass \
+  -e paper_image=ghcr.io/rrbanda/alt-backend-paper@sha256:<digest> \
+  -e agi_image=ghcr.io/rrbanda/alt-agi@sha256:<digest>
 ```
 
 Only do this if the DB is corrupted or you explicitly want a clean slate. All ORB sessions, positions, and P&L history is gone.
 
-**To deploy a specific paper image:**
+**To find the latest published paper image:**
 
 ```bash
-PAPER_IMAGE="ghcr.io/rrbanda/alt-backend-paper@sha256:<digest>" bash kube/apply.sh
+gh api 'users/rrbanda/packages/container/alt-backend-paper/versions?per_page=1' --jq '.[0].name'
 ```
 
 **To trigger a new paper image build from current main:**
@@ -371,9 +376,11 @@ PAPER_IMAGE="ghcr.io/rrbanda/alt-backend-paper@sha256:<digest>" bash kube/apply.
 ```bash
 date > .github/paper-release-request
 git add .github/paper-release-request && git commit -m "ci: request paper release" && git push
-# Wait ~10 minutes for paper-release-signer CI to complete
-# Then redeploy
-bash kube/apply.sh --down && bash kube/apply.sh
+# Wait ~10 minutes for paper-release-signer CI to complete, read the digest, then deploy it
+ansible-playbook -i ansible/inventory.ini ansible/deploy.yml \
+  --vault-password-file ~/.altoguarda-vault-pass \
+  -e paper_image=ghcr.io/rrbanda/alt-backend-paper@sha256:<digest> \
+  -e agi_image=ghcr.io/rrbanda/alt-agi@sha256:<digest>
 ```
 
 ---

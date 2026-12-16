@@ -9,6 +9,29 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+**Deploy — one idempotent path: `ansible/deploy.yml`**
+
+- `ansible/deploy.yml` converges the stack from pinned GHCR digests and the encrypted
+  vault. Re-running with the same inputs reports `changed=0`. Pods are recreated only
+  when their rendered manifest, configmap or secrets changed, or they are not running.
+- The market-hours guard, pinned-digest, vault-token, image-pull and volume checks run
+  before anything changes.
+- Pod secrets are rendered in memory and stored with data comparison; no plaintext
+  file is written.
+- Volume cleanup is limited to dangling anonymous volumes. The old cleanup removed every
+  non-data volume on the host, including other projects' volumes.
+- `ansible/down.yml` stops the stack and keeps the data volumes.
+- The vault is now the single source of credentials. The scoped alt-agi tokens were
+  added to it with the same values.
+- Removed: `kube/apply.sh`, `ansible/teardown.yml`, `ansible/preflight.yml`,
+  `ansible/setup.yml`, `kube/secrets.yaml.example`, the CI deploy workflow
+  `.github/workflows/mac-deploy.yml` and its runner doc. CI builds images; an operator
+  deploys them.
+- The DB retention `CronJob` is no longer "applied". `podman kube play` does not support
+  `CronJob`, and the old task hid that failure with `ignore_errors`.
+
 ### Added
 
 **Universe — alt-agi eligibility as hard exclusions (`RULE_MANIFEST["eligibility_hard_exclusions"]`)**
