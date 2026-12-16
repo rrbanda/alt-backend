@@ -162,7 +162,8 @@ class Settings(BaseSettings):
     # Eligibility hard exclusions (alt-agi EligibilityAssessment, RULE_MANIFEST
     # eligibility_hard_exclusions): at the 09:25 universe freeze (and the 09:35 full-universe
     # selection) drop symbols alt-agi marked eligible=false for one of these reason codes.
-    # Can only remove symbols; missing/stale/malformed/non-deterministic record → no exclusions.
+    # Missing/stale/malformed/non-deterministic record → no exclusions. A newer record can
+    # lift a HALTED exclusion (entry gate only; dropped names are not re-added).
     ALTOGUARDA_ORB_ELIGIBILITY_EXCLUSIONS: bool = True
     # Comma-separated alt-agi reason codes (alt_agi/pipeline/event_risk.py BLOCKING_REASONS ⊇
     # these). PRICE_BELOW_MIN is omitted: the worker's own $5 price floor already applies.

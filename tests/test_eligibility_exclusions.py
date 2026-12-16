@@ -371,7 +371,7 @@ async def test_flag_off_restores_baseline_behaviour(monkeypatch):
     assert consumer.calls == []
 
 
-async def test_recheck_accumulates_and_never_lifts_exclusions():
+async def test_recheck_accumulates_and_does_not_lift_without_newer_record():
     sess = ORBSessionState(session_id="sid-1", session_date=D)
     sess.intel_consumer = _FakeConsumer(EligibilityFetch(status="MISSING"))
     assert await orb_session._load_eligibility_exclusions(D, "freeze_0925", session=sess) == {}
@@ -381,7 +381,8 @@ async def test_recheck_accumulates_and_never_lifts_exclusions():
         symbols={"HALT": (False, ["HALTED"]), "NVDA": (True, [])}))
     new = await orb_session._load_eligibility_exclusions(D, "recheck_0930", session=sess)
     assert new == {"HALT": ["HALTED"]}
-    # a later record that clears HALT (or a failed fetch) cannot lift the exclusion
+    # a record that clears HALT but cannot be proven newer (no recorded_at, no supersedes
+    # link) — or a failed fetch — does not lift the exclusion
     sess.intel_consumer = _FakeConsumer(EligibilityFetch(
         status="OK", intelligence_id="e2", record_status="COMPLETE",
         symbols={"HALT": (True, ["RESUMED_TODAY_AFTER_HALT"])}))
@@ -529,3 +530,145 @@ async def test_persist_eligibility_stats_times_out_and_continues(monkeypatch, se
     assert loop.time() - t0 < 2.0
     assert any("eligibility_stats_persist_timeout" in m and "timeout=0.05" in m
                for m in session_log)
+
+
+# ── lifting HALTED exclusions on a newer record ─────────────────────────────
+
+T1 = "2026-12-16T14:20:00+00:00"
+T2 = "2026-12-16T14:29:00+00:00"
+
+
+def _elig(iid: str, recorded_at: str | None, symbols: dict[str, tuple[bool, list[str]]],
+          halt: dict[str, str] | None = None, supersedes_id: str | None = None,
+          ) -> EligibilityFetch:
+    return EligibilityFetch(status="OK", intelligence_id=iid, record_status="COMPLETE",
+                            symbols=symbols, recorded_at=recorded_at,
+                            supersedes_id=supersedes_id, halt_status=halt or {})
+
+
+FIRST = {"HALT": (False, ["HALTED"]), "SPLT": (False, ["SPLIT_WITHIN_2_SESSIONS"]),
+         "THIN": (False, ["ILLIQUID"]), "HALT2": (False, ["HALTED"])}
+ALL_CLEAR = {s: (True, []) for s in FIRST}
+
+
+async def _first(sess: ORBSessionState) -> None:
+    sess.intel_consumer = _FakeConsumer(_elig("e1", T1, FIRST, {"HALT": "HALTED",
+                                                                "HALT2": "HALTED"}))
+    await orb_session._load_eligibility_exclusions(D, "freeze_0925", session=sess)
+    assert set(sess.eligibility_excluded) == {"HALT", "SPLT", "THIN", "HALT2"}
+
+
+async def test_fetch_exposes_recorded_at_supersedes_and_halt_status():
+    rec = _record(iid="e2", supersedes_id="e1")
+    rec["recorded_at"] = T2
+    res = await _consumer([rec]).fetch_eligibility(SD)
+    assert res.recorded_at == T2 and res.supersedes_id == "e1"
+    assert res.halt_status["HALT"] == "HALTED" and res.halt_status["NVDA"] == "NOT_HALTED"
+
+
+async def test_newer_record_lifts_only_halted_split_and_illiquid_stay_sticky(session_log):
+    sess = ORBSessionState(session_id="sid-1", session_date=D)
+    await _first(sess)
+    sess.intel_consumer = _FakeConsumer(_elig("e2", T2, ALL_CLEAR))
+    await orb_session._load_eligibility_exclusions(D, "recheck_0930", session=sess)
+    assert sess.eligibility_excluded == {"SPLT": ["SPLIT_WITHIN_2_SESSIONS"],
+                                         "THIN": ["ILLIQUID"]}
+    stats = sess.session_stats["eligibility"]
+    assert set(stats["excluded"]) == {"SPLT", "THIN"}
+    assert stats["lifted"]["HALT"] == {
+        "reason": "ELIGIBLE", "stage": "recheck_0930", "intelligence_id": "e2",
+        "previous_reasons": ["HALTED"]}
+    assert set(stats["lifted"]) == {"HALT", "HALT2"}
+    assert stats["intelligence_id"] == "e2" and stats["recorded_at"] == T2
+    assert any("eligibility_lifted symbol=HALT reason=ELIGIBLE" in m for m in session_log)
+
+
+async def test_newer_record_lifts_on_halt_resumed_via_supersedes():
+    sess = ORBSessionState(session_id="sid-1", session_date=D)
+    await _first(sess)
+    # no recorded_at, but e2 supersedes e1; HALT eligible=false only for a non-hard code
+    sess.intel_consumer = _FakeConsumer(_elig(
+        "e2", None, {"HALT": (False, ["PRICE_BELOW_MIN"]), "HALT2": (False, ["HALTED"])},
+        {"HALT": "RESUMED_TODAY", "HALT2": "HALTED"}, supersedes_id="e1"))
+    await orb_session._load_eligibility_exclusions(D, "recheck_0930", session=sess)
+    assert "HALT" not in sess.eligibility_excluded
+    assert sess.session_stats["eligibility"]["lifted"]["HALT"]["reason"] == "HALT_RESUMED"
+    assert sess.eligibility_excluded["HALT2"] == ["HALTED"]
+
+
+@pytest.mark.parametrize("res", [
+    _elig("e1", T1, ALL_CLEAR),                        # same record re-read
+    _elig("e0", "2026-12-16T14:10:00+00:00", ALL_CLEAR),  # older record
+    _elig("e2", None, ALL_CLEAR),                      # ordering unknown
+    _elig("e2", T2, {"HALT": (False, ["HALTED", "ILLIQUID"])}, {"HALT": "RESUMED_TODAY"}),
+    _elig("e2", T2, {"NVDA": (True, [])}),             # symbol not assessed
+])
+async def test_no_lift_without_newer_clean_assessment(res):
+    sess = ORBSessionState(session_id="sid-1", session_date=D)
+    await _first(sess)
+    sess.intel_consumer = _FakeConsumer(res)
+    await orb_session._load_eligibility_exclusions(D, "recheck_0930", session=sess)
+    assert "HALT" in sess.eligibility_excluded
+    assert "HALT" not in sess.session_stats["eligibility"].get("lifted", {})
+
+
+async def test_lifted_symbol_not_reexcluded_by_older_record():
+    sess = ORBSessionState(session_id="sid-1", session_date=D)
+    await _first(sess)
+    sess.intel_consumer = _FakeConsumer(_elig("e2", T2, ALL_CLEAR))
+    await orb_session._load_eligibility_exclusions(D, "recheck_0930", session=sess)
+    sess.intel_consumer = _FakeConsumer(_elig("e1", T1, FIRST))  # stale read-back
+    assert await orb_session._load_eligibility_exclusions(D, "late", session=sess) == {}
+    assert "HALT" not in sess.eligibility_excluded
+
+
+async def test_after_candidate_freeze_lift_only_clears_candidates():
+    sess = ORBSessionState(session_id="sid-1", session_date=D)
+    await _first(sess)
+    sess.candidates = [{"symbol": "HALT"}, {"symbol": "NVDA"}]
+    sess.intel_consumer = _FakeConsumer(_elig("e2", T2, ALL_CLEAR))
+    await orb_session._load_eligibility_exclusions(
+        D, "post_freeze", session=sess, after_candidate_freeze=True)
+    assert "HALT" not in sess.eligibility_excluded
+    assert sess.eligibility_excluded["HALT2"] == ["HALTED"]  # not a candidate → stays
+
+
+async def test_dropped_symbol_stays_out_of_full_universe_after_lift(monkeypatch):
+    """A symbol removed from the universe list at 09:25 is never re-added, even if lifted."""
+    sess, syms = await _build(monkeypatch, _FakeConsumer(_elig(
+        "e1", T1, {"HALT": (False, ["HALTED"]), "NVDA": (True, [])})))
+    assert "HALT" not in syms and sess.eligibility_dropped == {"HALT"}
+    sess.intel_consumer = _FakeConsumer(_elig("e2", T2, {"HALT": (True, [])}))
+    await orb_session._load_eligibility_exclusions(D, "recheck_0930", session=sess)
+    assert "HALT" not in sess.eligibility_excluded
+    assert sess.session_stats["eligibility"]["lifted"]["HALT"]["universe_dropped"] is True
+
+    async def _done():
+        return FullUniverse(D, {}, {})
+
+    sess.full_universe_task = asyncio.ensure_future(_done())
+    await sess.full_universe_task
+    sel = AsyncMock(return_value=None)
+    monkeypatch.setattr(orb_session, "select_full_universe", sel)
+    await orb_session._apply_full_universe_selection(D, object(), None, [], [], {}, session=sess)
+    assert "HALT" in sel.await_args.kwargs["excluded"]
+
+
+async def test_post_freeze_recheck_loop_lifts_and_persists(monkeypatch):
+    sess = ORBSessionState(session_id="sid-1", session_date=D)
+    await _first(sess)
+    sess.candidates = [{"symbol": "HALT"}]
+    sess.intel_consumer = _FakeConsumer(_elig("e2", T2, ALL_CLEAR))
+    monkeypatch.setattr(orb_session, "_ELIGIBILITY_POST_FREEZE_INTERVAL_SECONDS", 0.01)
+    persist = AsyncMock()
+    monkeypatch.setattr(orb_session, "_persist_eligibility_stats", persist)
+    task = asyncio.create_task(orb_session._eligibility_post_freeze_loop(D, session=sess))
+    for _ in range(100):
+        await asyncio.sleep(0.01)
+        if "HALT" not in sess.eligibility_excluded:
+            break
+    sess.new_entries_open = False
+    await asyncio.wait_for(task, 1)
+    assert "HALT" not in sess.eligibility_excluded
+    assert sess.session_stats["eligibility"]["lifted"]["HALT"]["stage"] == "post_freeze"
+    assert persist.await_count >= 1

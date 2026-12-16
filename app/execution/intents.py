@@ -175,6 +175,10 @@ class ORBSessionState:
     # alt-agi EligibilityAssessment hard exclusions (ALTOGUARDA_ORB_ELIGIBILITY_EXCLUSIONS):
     # symbol → alt-agi reason codes. Removed from the universe at freeze; entries refused.
     eligibility_excluded: dict[str, list[str]] = field(default_factory=dict)
+    # Symbols removed from the universe LIST by an exclusion (09:25 freeze / 09:30 re-check).
+    # Never re-added, even when a newer record lifts the exclusion (no baseline/stream slot,
+    # and the 09:35:30 full-universe ranking also skips them).
+    eligibility_dropped: set[str] = field(default_factory=set)
 
     def reset(self) -> None:
         """Clear all mutable state for a new session. Call at session start."""
@@ -209,6 +213,7 @@ class ORBSessionState:
         self.universe_source = "premarket"
         self.full_universe_sectors.clear()
         self.eligibility_excluded.clear()
+        self.eligibility_dropped.clear()
         self.attribution_tasks.clear()
         self.processed_fill_ids.clear()
         self.short_cover_attempted.clear()

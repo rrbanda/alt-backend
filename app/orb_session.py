@@ -390,6 +390,62 @@ async def _refreeze_universe_from_latest_scan(
 _ELIGIBILITY_FETCH_TIMEOUT_SECONDS = 8.0
 # The orb_sessions stats merge also runs at 09:30; it must not hold up OR collection.
 _ELIGIBILITY_PERSIST_TIMEOUT_SECONDS = 3.0
+# After the 09:35:30 candidate freeze, re-read eligibility in the background while entries
+# are open: a newer record can block entries (new exclusion) or lift a HALTED one.
+_ELIGIBILITY_POST_FREEZE_INTERVAL_SECONDS = 300.0
+# Only a halt can clear intraday; split / liquidity exclusions are data-quality reasons
+# that do not change within a session and stay sticky.
+_ELIGIBILITY_LIFTABLE_REASON = "HALTED"
+_ELIGIBILITY_RESUMED_HALT_STATUSES = frozenset({"RESUMED_TODAY", "RESUMED"})
+
+
+def _parse_ts(raw: object) -> datetime | None:
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        ts = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return ts if ts.tzinfo is not None else None
+
+
+def _eligibility_record_order(res: EligibilityFetch, stats: dict[str, Any]) -> str:
+    """Order ``res`` against the record last applied: "newer" | "older" | "same" | "unknown".
+
+    "newer" needs proof: ``res`` supersedes the applied record, or both carry a
+    recorded_at and ``res`` is strictly later. Only a "newer" record can lift.
+    """
+    prev_iid = stats.get("intelligence_id")
+    if prev_iid is None:
+        return "unknown"
+    if res.intelligence_id == prev_iid:
+        return "same"
+    if res.supersedes_id and res.supersedes_id == prev_iid:
+        return "newer"
+    new_ts, prev_ts = _parse_ts(res.recorded_at), _parse_ts(stats.get("recorded_at"))
+    if new_ts is not None and prev_ts is not None:
+        return "newer" if new_ts > prev_ts else "older"
+    return "unknown"
+
+
+def _eligibility_lift_reason(
+    prev_reasons: list[str], entry: tuple[bool, list[str]] | None, halt_status: str | None,
+    hard: frozenset[str],
+) -> str | None:
+    """Why a HALTED-only exclusion can be lifted ("ELIGIBLE" | "HALT_RESUMED"), else None."""
+    prev_hard = set(prev_reasons) & hard
+    if prev_hard != {_ELIGIBILITY_LIFTABLE_REASON}:  # split/illiquid (or unknown) → sticky
+        return None
+    if entry is None:  # not assessed by the newer record → unknown, keep
+        return None
+    eligible, reasons = entry
+    if set(reasons) & (hard - {_ELIGIBILITY_LIFTABLE_REASON}):  # now split/illiquid → keep
+        return None
+    if eligible:
+        return "ELIGIBLE"
+    if halt_status in _ELIGIBILITY_RESUMED_HALT_STATUSES:
+        return "HALT_RESUMED"
+    return None
 
 
 def eligibility_exclusions_enabled() -> bool:
@@ -401,12 +457,20 @@ def eligibility_hard_reasons() -> frozenset[str]:
 
 
 async def _load_eligibility_exclusions(
-    session_date: date, stage: str, session: ORBSessionState | None = None
+    session_date: date,
+    stage: str,
+    session: ORBSessionState | None = None,
+    after_candidate_freeze: bool = False,
 ) -> dict[str, list[str]]:
     """Fetch alt-agi eligibility and merge hard exclusions into sess.eligibility_excluded.
 
-    Returns the newly excluded {symbol: reasons}. Exclusions only accumulate within a
-    session (a later record can add exclusions, never lift one). FAIL OPEN: flag off,
+    Returns the newly excluded {symbol: reasons}. A later record can add exclusions; a
+    provably NEWER record (supersedes the applied one, or a later recorded_at) lifts a
+    HALTED-only exclusion when the symbol is now eligible or its halt_status is resumed.
+    SPLIT_WITHIN_2_SESSIONS / ILLIQUID exclusions are sticky for the session. Lifting
+    clears the entry-gate block; it never re-adds a symbol already removed from the
+    universe list (sess.eligibility_dropped). After the candidate freeze
+    (``after_candidate_freeze``) only candidates are lifted. FAIL OPEN: flag off,
     no consumer, fetch error/timeout, or a missing/stale/malformed/non-deterministic
     record → no new exclusions, a warning, and an ELIGIBILITY_<STATUS> limitation in
     session_stats["eligibility"]. Never raises.
@@ -448,17 +512,51 @@ async def _load_eligibility_exclusions(
         )
         return {}
 
+    order = _eligibility_record_order(res, stats)
+    lifted_stats: dict[str, Any] = stats.setdefault("lifted", {})
+    if order == "newer":
+        cand_syms = {c.get("symbol") for c in sess.candidates if isinstance(c, dict)}
+        for sym, prev in sorted(sess.eligibility_excluded.items()):
+            if after_candidate_freeze and sym not in cand_syms:
+                continue
+            why = _eligibility_lift_reason(
+                prev, (res.symbols or {}).get(sym), res.halt_status.get(sym), hard
+            )
+            if why is None:
+                continue
+            del sess.eligibility_excluded[sym]
+            lifted_stats[sym] = {
+                "reason": why, "stage": stage, "intelligence_id": res.intelligence_id,
+                "previous_reasons": list(prev),
+            }
+            if sym in sess.eligibility_dropped:
+                lifted_stats[sym]["universe_dropped"] = True
+            logger.warning(
+                "eligibility_lifted symbol=%s reason=%s stage=%s intelligence_id=%s "
+                "previous_reasons=%s universe_dropped=%s",
+                sym, why, stage, res.intelligence_id, ",".join(prev),
+                sym in sess.eligibility_dropped,
+            )
+
     excluded = eligibility_exclusions(res.symbols, hard)
-    new = {s: r for s, r in excluded.items() if s not in sess.eligibility_excluded}
+    new = {
+        s: r for s, r in excluded.items()
+        if s not in sess.eligibility_excluded
+        # a stale read-back (same/older record) must not undo a lift
+        and not (s in lifted_stats and order in ("same", "older"))
+    }
     sess.eligibility_excluded.update(new)
     for sym, reasons in sorted(new.items()):
+        lifted_stats.pop(sym, None)
         logger.warning(
             "eligibility_excluded symbol=%s reasons=%s stage=%s intelligence_id=%s",
             sym, ",".join(reasons), stage, res.intelligence_id,
         )
     stats["status"] = "APPLIED"
     stats["applied_stage"] = stats.get("applied_stage") or stage
-    stats["intelligence_id"] = res.intelligence_id
+    if order != "older":
+        stats["intelligence_id"] = res.intelligence_id
+        stats["recorded_at"] = res.recorded_at
     stats["record_status"] = res.record_status
     stats["assessed"] = len(res.symbols or {})
     stats["excluded"] = {s: list(r) for s, r in sorted(sess.eligibility_excluded.items())}
@@ -477,13 +575,22 @@ async def _load_eligibility_exclusions(
 
 
 def _drop_eligibility_excluded(
-    universe: list[dict[str, Any]], excluded: dict[str, list[str]] | set[str], stage: str
+    universe: list[dict[str, Any]],
+    excluded: dict[str, list[str]] | set[str],
+    stage: str,
+    dropped_into: set[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Remove excluded symbols from a universe list. Pure apart from logging; never adds."""
+    """Remove excluded symbols from a universe list; never adds.
+
+    Dropped symbols are recorded in ``dropped_into`` (sess.eligibility_dropped) so a later
+    lift cannot re-admit them to the universe.
+    """
     if not excluded:
         return universe
     kept = [u for u in universe if u.get("symbol") not in excluded]
     dropped = [u.get("symbol") for u in universe if u.get("symbol") in excluded]
+    if dropped_into is not None:
+        dropped_into.update(str(s) for s in dropped if s)
     if dropped:
         logger.info(
             "eligibility_universe_dropped stage=%s dropped=%s kept=%d", stage, dropped, len(kept)
@@ -525,6 +632,29 @@ async def _persist_eligibility_stats(session: ORBSessionState | None = None) -> 
         )
     except Exception as exc:
         logger.warning("eligibility_stats_persist_failed err=%r", exc)
+
+
+async def _eligibility_post_freeze_loop(
+    session_date: date, session: ORBSessionState | None = None
+) -> None:
+    """Background re-check after the candidate freeze while entries are open.
+
+    Each pass is the bounded fetch in _load_eligibility_exclusions (fail open) plus the
+    bounded stats persist; new exclusions block entries, lifts clear the entry gate for
+    candidates only. Never raises (except cancellation at EOD teardown).
+    """
+    sess = session if session is not None else _sess()
+    while sess.new_entries_open:
+        await asyncio.sleep(_ELIGIBILITY_POST_FREEZE_INTERVAL_SECONDS)
+        if not sess.new_entries_open:
+            break
+        try:
+            await _load_eligibility_exclusions(
+                session_date, "post_freeze", session=sess, after_candidate_freeze=True
+            )
+            await _persist_eligibility_stats(session=sess)
+        except Exception as exc:  # defensive: the helpers already never raise
+            logger.warning("eligibility_post_freeze_recheck_failed err=%r", exc)
 
 
 def _remember_scan_sectors(
@@ -601,7 +731,9 @@ async def _build_fresh_universe(
     # Only removes; fails open (no exclusions) when the record is unavailable.
     if eligibility_exclusions_enabled():
         await _load_eligibility_exclusions(session_date, "freeze_0925", session=sess)
-        universe = _drop_eligibility_excluded(universe, sess.eligibility_excluded, "freeze_0925")
+        universe = _drop_eligibility_excluded(
+            universe, sess.eligibility_excluded, "freeze_0925", sess.eligibility_dropped
+        )
 
     # Add SPY/QQQ ETF floor candidates
     await _add_etf_floor_to_universe(universe, session_date, executor, feed)
@@ -673,7 +805,10 @@ async def _apply_full_universe_selection(
             select_full_universe(
                 fu, universe, baseline, session_date, executor, feed=sess.resolved_feed,
                 sectors=sess.full_universe_sectors,
-                excluded=frozenset(sess.eligibility_excluded),
+                # dropped names stay out even if lifted since (never re-added after 09:25)
+                excluded=frozenset(sess.eligibility_excluded) | frozenset(
+                    sess.eligibility_dropped
+                ),
             ),
             timeout=settings.ALTOGUARDA_ORB_FULL_UNIVERSE_OR_TIMEOUT_SECONDS,
         )
@@ -770,7 +905,7 @@ async def _session_or_collection_branch(
     if eligibility_exclusions_enabled():
         if await _load_eligibility_exclusions(session_date, "recheck_0930", session=sess):
             universe = _drop_eligibility_excluded(
-                universe, sess.eligibility_excluded, "recheck_0930"
+                universe, sess.eligibility_excluded, "recheck_0930", sess.eligibility_dropped
             )
             symbols_with_baseline = [
                 s for s in symbols_with_baseline if s not in sess.eligibility_excluded
@@ -826,6 +961,17 @@ async def _session_or_collection_branch(
 
     # Open the entry window — BreakoutCallback becomes active from this point
     _brk_ctx.set_finalized(datetime.now(UTC))
+
+    # Post-freeze eligibility re-check (background; cancelled with background_tasks at EOD)
+    if eligibility_exclusions_enabled() and getattr(
+        sess.intel_consumer, "fetch_eligibility", None
+    ) is not None:
+        _elig_task = asyncio.create_task(
+            _eligibility_post_freeze_loop(session_date, session=sess),
+            name="orb-eligibility-recheck",
+        )
+        sess.background_tasks.add(_elig_task)
+        _elig_task.add_done_callback(sess.background_tasks.discard)
     finalized_at = _brk_ctx.finalized_at  # for return value and logging
     # (do NOT call stream.finalize_opening_range again — already done above)
 

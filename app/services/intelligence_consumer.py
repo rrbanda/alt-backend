@@ -169,10 +169,38 @@ class EligibilityFetch:
     intelligence_id: str | None = None
     record_status: str | None = None
     limitations: list[str] = field(default_factory=list)
+    # Ordering / lift inputs (only set when status == "OK"): the record's server-assigned
+    # recorded_at, the record it supersedes, and per-symbol halt_status (HALTED,
+    # RESUMED_TODAY, NOT_HALTED, UNKNOWN) — the worker lifts a HALTED exclusion only on a
+    # NEWER record that shows the symbol eligible or resumed.
+    recorded_at: str | None = None
+    supersedes_id: str | None = None
+    halt_status: dict[str, str] = field(default_factory=dict)
 
     @property
     def ok(self) -> bool:
         return self.status == "OK" and self.symbols is not None
+
+
+def parse_eligibility_halt_status(typed: object) -> dict[str, str]:
+    """{SYMBOL: halt_status} from an EligibilityAssessment typed_output. Lenient, pure.
+
+    Entries without a string halt_status are omitted (a missing status never lifts).
+    """
+    if isinstance(typed, str):
+        try:
+            typed = json.loads(typed)
+        except ValueError:
+            return {}
+    rows = typed.get("symbols") if isinstance(typed, dict) else None
+    out: dict[str, str] = {}
+    for row in rows if isinstance(rows, list) else []:
+        if not isinstance(row, dict):
+            continue
+        sym, hs = row.get("symbol"), row.get("halt_status")
+        if isinstance(sym, str) and sym.strip() and isinstance(hs, str) and hs.strip():
+            out[sym.strip().upper()] = hs.strip().upper()
+    return out
 
 
 def parse_eligibility_symbols(typed: object, session_date: str) -> dict[str, tuple[bool, list[str]]]:
@@ -598,12 +626,16 @@ class IntelligenceConsumer:
                 return EligibilityFetch(status="MALFORMED", intelligence_id=iid,
                                         limitations=[str(exc)])
             lims = item.get("limitations")
+            rec_at, sup = item.get("recorded_at"), item.get("supersedes_id")
             return EligibilityFetch(
                 status="OK",
                 symbols=symbols,
                 intelligence_id=iid,
                 record_status=item.get("status"),
                 limitations=[str(x) for x in lims] if isinstance(lims, list) else [],
+                recorded_at=rec_at if isinstance(rec_at, str) else None,
+                supersedes_id=sup if isinstance(sup, str) else None,
+                halt_status=parse_eligibility_halt_status(item.get("typed_output")),
             )
         return fallback
 
