@@ -637,6 +637,7 @@ async def _submit_bracket_with_recovery(
             order_type=order_type,
             is_retest=is_retest,
             executor=executor,
+            session=sess,
         )
     except Exception as exc:
         logger.error("order_submit_failed symbol=%s err=%s", sym, exc)

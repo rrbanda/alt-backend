@@ -644,6 +644,10 @@ async def _replace_stop_at_breakeven(
 
     if position_id in _BREAKEVEN_REJECTED:
         return
+    # Re-check after the awaits above: EOD may have taken ownership meanwhile.
+    _ap = sess.active_positions.get(position_id)
+    if _ap is not None and getattr(_ap, "eod_exit_attempted", False):
+        return
     be_price = _stop_tick(avg_entry)
     # The stored id may be stale (replace accepted but response lost) — use the live one.
     live_oid = await resolve_live_order_id(executor, stop_oid)
@@ -710,7 +714,8 @@ async def _replace_stop_at_breakeven(
             )
             return
         status = getattr(getattr(exc, "response", None), "status_code", None)
-        if isinstance(status, int) and 400 <= status < 500:
+        # 408/429 are transient (timeout / rate limit) — retry on the next poll.
+        if isinstance(status, int) and 400 <= status < 500 and status not in (408, 429):
             _BREAKEVEN_REJECTED.add(position_id)
             logger.warning(
                 "breakeven_replace_rejected symbol=%s status=%s — original stop unchanged; "
@@ -730,8 +735,13 @@ async def _check_and_move_breakeven(
     Called periodically for PROTECTED positions. Never moves stop below entry.
     Uses bid price as a conservative unrealized P&L estimate.
     Fail-safe: any error is logged and ignored — the existing stop remains unchanged.
+    Never runs once EOD owns the position: a replace racing the EOD stop cancel
+    would leave a live stop holding the shares the EOD market exit needs.
     """
     sess = session if session is not None else _sess()
+    _ap = sess.active_positions.get(position_id)
+    if _ap is not None and getattr(_ap, "eod_exit_attempted", False):
+        return
     try:
         async with _sessions() as db:
             pos = (
