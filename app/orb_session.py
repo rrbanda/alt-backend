@@ -100,19 +100,25 @@ async def _check_spy_regime(
 
     # VIX regime: stress (VIX > 30) → half position size.
     # VIX > 30 means implied 30-day vol > 30% annualized — false breakout rate is elevated
-    # and stop distances underestimate actual moves. Alpaca provides VIXY/VXX but not ^VIX
-    # directly; use the VIX index via bars if available, else skip (fail-open).
-    _VIX_STRESS_THRESHOLD = 30.0
+    # and stop distances underestimate actual moves. Alpaca doesn't serve ^VIX directly;
+    # VIXY (ProShares VIX Short-Term Futures ETF) tracks VIX futures. Its price is NOT
+    # the VIX level — it's an ETF price (~$20-80). We use VIXY's implied vol proxy:
+    # VIXY daily % move > 5% signals a VIX spike day (correlated with VIX > 30).
+    _VIXY_SPIKE_THRESHOLD_PCT = 5.0
     try:
-        vix_bars = await fetch_daily_bars(executor, ["VIX/X"], session_date, 5)
-        vix_data = vix_bars.get("VIX/X", [])
-        if vix_data:
-            vix_close = float(vix_data[-1]["c"])
-            sess.vix_stress = vix_close > _VIX_STRESS_THRESHOLD
-            logger.info(
-                "vix_context: close=%.2f stress=%s threshold=%.0f",
-                vix_close, sess.vix_stress, _VIX_STRESS_THRESHOLD,
-            )
+        vix_bars = await fetch_daily_bars(executor, ["VIXY"], session_date, 5)
+        vix_data = vix_bars.get("VIXY", [])
+        if len(vix_data) >= 2:
+            prev_close = float(vix_data[-2]["c"])
+            last_close = float(vix_data[-1]["c"])
+            if prev_close > 0:
+                vixy_move_pct = abs(last_close - prev_close) / prev_close * 100
+                sess.vix_stress = vixy_move_pct > _VIXY_SPIKE_THRESHOLD_PCT
+                logger.info(
+                    "vix_context: VIXY prev=%.2f last=%.2f move=%.2f%% stress=%s threshold=%.1f%%",
+                    prev_close, last_close, vixy_move_pct, sess.vix_stress,
+                    _VIXY_SPIKE_THRESHOLD_PCT,
+                )
     except Exception as exc:
         logger.debug("vix_context fetch failed err=%s — vix_stress stays False (fail-open)", exc)
 
