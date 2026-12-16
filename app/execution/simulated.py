@@ -49,6 +49,7 @@ class SimulatedExecutor(Executor):
         self.broker_orders: dict[str, dict[str, Any]] = {}  # broker_order_id → same dict
         self.submissions: list[dict[str, Any]] = []  # all submitted payloads
         self.deleted_order_ids: list[str] = []
+        self.replaced_order_ids: list[str] = []
         self._counter = 0
         self._fill_callbacks: list[Callable[..., Any]] = []
         self._terminal_callbacks: list[Callable[..., Any]] = []
@@ -144,6 +145,22 @@ class SimulatedExecutor(Executor):
             order["status"] = "canceled"
             return True
         return False
+
+    async def replace_stop(
+        self, broker_order_id: str, stop_price: Decimal, client_order_id: str | None = None,
+    ) -> SubmittedOrder:
+        old = self.broker_orders.get(broker_order_id)
+        if not old or old["status"] in ("filled", "canceled", "replaced"):
+            raise RuntimeError(f"cannot replace order {broker_order_id}: not open")
+        old["status"] = "replaced"
+        self.replaced_order_ids.append(broker_order_id)
+        return self._register(
+            client_order_id or f"{old['client_order_id']}-r",
+            {
+                **{k: old[k] for k in ("symbol", "qty", "side", "type")},
+                "stop_price": str(stop_price),
+            },
+        )
 
     # ── State queries ───────────────────────────────────────────────────────
 

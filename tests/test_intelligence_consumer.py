@@ -124,3 +124,37 @@ def test_shadow_baseline_equivalence():
     assert active.gate_active
     # Tier classifications are identical for shadow and active_paper
     assert tiers_shadow == tiers_active
+
+
+# ── fetch_candidate_ranking: deterministic is the decision of record ──────────
+
+def _rank_rec(rid: str, model_id: str, snap: str = "snap-1") -> dict:
+    return {
+        "intelligence_id": rid,
+        "model_id": model_id,
+        "status": "COMPLETE",
+        "context": {"source_type": "PAPER_ACTUAL"},
+        "valid_until": "2099-01-01T00:00:00+00:00",
+        "typed_output": {"candidate_snapshot_id": snap, "rankings": []},
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("items,expected", [
+    # agent record listed first must NOT win over the deterministic ranking
+    ([_rank_rec("agent", "hermes-agent"), _rank_rec("det", "deterministic")], "det"),
+    # agent-only → no ranking used for gating (advisory)
+    ([_rank_rec("agent", "hermes-agent")], None),
+    # missing model_id is not treated as deterministic
+    ([_rank_rec("anon", "")], None),
+])
+async def test_deterministic_ranking_is_decision_of_record(items, expected):
+    from unittest.mock import AsyncMock
+    from app.services import intelligence_consumer as ic
+
+    ic._cache.clear()
+    consumer = IntelligenceConsumer("http://agi", "tok", mode="active_paper")
+    consumer._get = AsyncMock(return_value={"items": items})  # type: ignore[method-assign]
+    got = await consumer.fetch_candidate_ranking("snap-1")
+    assert (got or {}).get("intelligence_id") == expected
+    ic._cache.clear()

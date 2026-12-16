@@ -575,11 +575,13 @@ async def _replace_stop_at_breakeven(
     executor: Executor,
     sess: ORBSessionState,
 ) -> None:
-    """Submit a new stop at breakeven (avg_entry) then cancel the old one.
+    """Move the existing stop to breakeven (avg_entry) with a broker-side replace.
 
-    Submit-first ordering prevents the unprotected window that occurred when
-    cancel succeeded but resubmit failed — the old stop remains active if
-    the new submission raises, so the position is never left without protection.
+    Submit-new-then-cancel cannot work on Alpaca: the existing stop already holds
+    every share, so a second full-quantity stop is rejected for insufficient
+    available qty and breakeven silently never happens. PATCH-replace is atomic —
+    if the broker rejects it, the original stop is untouched, so the position is
+    never left unprotected.
     """
     be_cmd_id = hashlib.sha256(f"be:{position_id}:{actual_qty}".encode()).hexdigest()[:32]
     # Pre-check: verify broker still holds shares before placing the new BE stop.
@@ -596,11 +598,7 @@ async def _replace_stop_at_breakeven(
         logger.debug("breakeven_holding_check_failed symbol=%s err=%s — proceeding", sym, exc)
 
     try:
-        be_result = await executor.submit_stop(
-            StopIntent(
-                symbol=sym, quantity=actual_qty, stop_price=avg_entry, client_order_id=be_cmd_id
-            )
-        )
+        be_result = await executor.replace_stop(stop_oid, avg_entry, client_order_id=be_cmd_id)
         async with _sessions.begin() as db:
             await db.execute(
                 text("""UPDATE orb_positions
@@ -635,17 +633,8 @@ async def _replace_stop_at_breakeven(
             actual_qty,
             be_result.broker_order_id[:8] if be_result.broker_order_id else "?",
         )
-        # Cancel old stop only after new one is confirmed placed
-        try:
-            await executor.cancel_order(stop_oid)
-            logger.info("breakeven_old_stop_cancelled symbol=%s broker_id=%s", sym, stop_oid[:8])
-        except Exception as cancel_exc:
-            logger.warning(
-                "breakeven_old_stop_cancel_failed symbol=%s err=%s — both stops may be live",
-                sym, cancel_exc,
-            )
     except Exception as exc:
-        logger.error("breakeven_resubmit_failed symbol=%s err=%s — original stop unchanged", sym, exc)
+        logger.error("breakeven_replace_failed symbol=%s err=%s — original stop unchanged", sym, exc)
 
 
 async def _check_and_move_breakeven(

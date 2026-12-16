@@ -369,6 +369,26 @@ class AlpacaExecutor(Executor):
         r = await self._client.delete(f"{self._base}/v2/orders/{broker_order_id}")
         return r.status_code in (200, 204)
 
+    async def replace_stop(
+        self, broker_order_id: str, stop_price: Decimal, client_order_id: str | None = None,
+    ) -> SubmittedOrder:
+        """PATCH /v2/orders/{id} — Alpaca replaces the order atomically (new order id).
+
+        Unlike submit-new-then-cancel, this never needs shares that the existing stop
+        already holds, so Alpaca does not reject it for insufficient available qty.
+        """
+        body: dict[str, Any] = {"stop_price": str(stop_price)}
+        if client_order_id:
+            body["client_order_id"] = client_order_id
+        r = await self._client.patch(f"{self._base}/v2/orders/{broker_order_id}", json=body)
+        r.raise_for_status()
+        d = r.json()
+        return SubmittedOrder(
+            broker_order_id=d.get("id", ""),
+            client_order_id=d.get("client_order_id", client_order_id or ""),
+            status=d.get("status", "new"),
+        )
+
     # ── State queries ───────────────────────────────────────────────────────
 
     async def get_order_state(self, client_order_id: str) -> OrderState | None:

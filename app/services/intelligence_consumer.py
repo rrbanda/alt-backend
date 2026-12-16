@@ -197,14 +197,9 @@ class IntelligenceConsumer:
         cache_key = f"ranking:{candidate_snapshot_id}"
         if cache_key in _cache:
             cached_at, cached_val = _cache[cache_key]
-            # If the cached record is from the deterministic pipeline, use a short TTL (90s)
-            # so Hermes can supersede it with a richer record within the first few minutes.
-            # Once a non-deterministic (Hermes) record is cached, use the full TTL —
-            # the gate decision is locked for the session.
-            # model_id is a top-level field on the intelligence record, not inside typed_output
-            cached_model = cached_val.get("model_id", "") if cached_val else ""
-            is_deterministic = cached_model == "deterministic" or not cached_model
-            effective_ttl = 90 if is_deterministic else full_ttl
+            # A cached miss is retried quickly (the ranking may not be published yet);
+            # a cached deterministic ranking is the decision of record for the session.
+            effective_ttl = 30 if cached_val is None else full_ttl
             if (_now_utc() - cached_at).total_seconds() < effective_ttl:
                 return cached_val
 
@@ -225,10 +220,10 @@ class IntelligenceConsumer:
             logger.debug("Intelligence unavailable: %s", exc)
             return None
 
-        # Collect all operational matching records; prefer non-deterministic (Hermes) over deterministic.  # noqa: E501
-        # alt-agi may have both: deterministic (fast, floor) and Hermes (slower, richer).
-        # Hermes records supersede the floor — we want the richest available record.
-        deterministic_fallback = None
+        # The deterministic ranking is the decision of record. Agent/LLM rankings are
+        # advisory: logged for attribution, never used for gating or sizing, until a
+        # validated experiment promotes them. (alt-agi reserves model_id="deterministic"
+        # for its pipeline principal, so this cannot be claimed by another writer.)
         for item in result.get("items", []):
             if not _is_operational(item):
                 continue
@@ -242,21 +237,14 @@ class IntelligenceConsumer:
                 continue
             if typed_out.get("candidate_snapshot_id") != candidate_snapshot_id:
                 continue
-            # model_id is a top-level field on the intelligence record, not inside typed_output
             model_id = item.get("model_id", "")
-            if model_id == "deterministic" or not model_id:
-                # Keep as fallback; continue scanning for a Hermes record
-                if deterministic_fallback is None:
-                    deterministic_fallback = item
-            else:
-                # Non-deterministic (Hermes or other LLM) — prefer this
+            if model_id == "deterministic":
                 _cache[cache_key] = (_now_utc(), item)
                 return item
-
-        # No Hermes record found — use deterministic floor if available
-        if deterministic_fallback is not None:
-            _cache[cache_key] = (_now_utc(), deterministic_fallback)
-            return deterministic_fallback
+            logger.info(
+                "intel_advisory_ranking_ignored snapshot=%s model_id=%s intelligence_id=%s",
+                candidate_snapshot_id, model_id or "<missing>", item.get("intelligence_id"),
+            )
 
         _cache[cache_key] = (_now_utc(), None)
         return None
