@@ -18,10 +18,12 @@ from __future__ import annotations
 
 import bisect
 import logging
-from collections.abc import Callable
+import re
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from decimal import Decimal
+from typing import Any
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -31,6 +33,41 @@ from backtest.cache import DATA_ROOT, Manifest, read_parquet, write_parquet
 from backtest.calendar import trading_days
 
 logger = logging.getLogger(__name__)
+
+# Alpaca equity symbols: upper-case letters/digits, optional "." class suffix (BRK.B).
+# The assets list also carries CUSIP-like codes ("609CVR022"), lower-case entries and
+# "_DELISTED" placeholders; one of them in a 200-symbol batch makes Alpaca reject the
+# whole request with 400, which silently dropped ~2,600 real symbols per year (XOM...).
+_SYMBOL_RE = re.compile(r"^[A-Z][A-Z0-9.]*$")
+
+
+def requestable_symbols(symbols: Iterable[str]) -> list[str]:
+    """Symbols Alpaca's bars endpoint can accept (order preserved). Pure."""
+    return [s for s in symbols if _SYMBOL_RE.match(str(s))]
+
+
+def get_bars_resilient(
+    client: AlpacaClient, batch: list[str], counter: list[int] | None = None, **kwargs: Any
+) -> dict[str, list[dict]]:  # type: ignore[type-arg]
+    """client.get_bars, splitting the batch on HTTP 400 so one bad symbol costs only
+    itself, not its 199 neighbours. Other errors propagate. ``counter[0]`` counts
+    requests made."""
+    import httpx  # noqa: PLC0415
+
+    try:
+        if counter is not None:
+            counter[0] += 1
+        return dict(client.get_bars(batch, **kwargs))
+    except httpx.HTTPStatusError as exc:
+        if exc.response is None or exc.response.status_code != 400:
+            raise
+        if len(batch) == 1:
+            logger.warning("bars: symbol %s rejected by Alpaca (400) — skipped", batch[0])
+            return {}
+        mid = len(batch) // 2
+        out = get_bars_resilient(client, batch[:mid], counter, **kwargs)
+        out.update(get_bars_resilient(client, batch[mid:], counter, **kwargs))
+        return out
 
 ET = ZoneInfo("America/New_York")
 
@@ -240,7 +277,11 @@ def download_daily(
         raise RuntimeError("Run download_assets first — assets.parquet not found")
 
     assets_df = read_parquet(ASSETS_PATH)
-    all_symbols = list(assets_df["symbol"].unique())
+    listed = list(assets_df["symbol"].unique())
+    all_symbols = requestable_symbols(listed)
+    if len(all_symbols) < len(listed):
+        logger.info("%s: skipping %d non-requestable symbols (CUSIP-like, lower-case, "
+                    "_DELISTED placeholders)", dataset, len(listed) - len(all_symbols))
 
     for year in range(start.year, end.year + 1):
         yr_str = str(year)
@@ -261,8 +302,11 @@ def download_daily(
         for i in range(0, len(all_symbols), BARS_BATCH):
             batch = all_symbols[i : i + BARS_BATCH]
             try:
-                bars = client.get_bars(
+                reqs = [0]
+                bars = get_bars_resilient(
+                    client,
                     batch,
+                    reqs,
                     start=yr_start.isoformat(),
                     end=yr_end.isoformat(),
                     timeframe="1Day",
@@ -270,7 +314,7 @@ def download_daily(
                     adjustment=adjustment,
                     limit=10000,
                 )
-                req_count += 1
+                req_count += reqs[0]
                 for sym, sym_bars in bars.items():
                     for b in sym_bars:
                         if raw:

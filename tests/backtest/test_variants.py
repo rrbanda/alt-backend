@@ -482,3 +482,43 @@ def test_prefilter_bisect_matches_bruteforce(tmp_path: Path, monkeypatch):
     assert len(expected) > 20
     assert (got.sort_values(key).to_dict("records")
             == pd.DataFrame(expected).sort_values(key).to_dict("records"))
+
+
+def test_requestable_symbols_and_split_on_400():
+    import httpx
+
+    import backtest.download as dl
+
+    assert dl.requestable_symbols(["XOM", "BRK.B", "609CVR022", "ahpaw", "CTACU_DELISTED",
+                                   "OPP-C", "42968f108"]) == ["XOM", "BRK.B"]
+
+    calls: list = []
+
+    class _Client:
+        def get_bars(self, batch, **kw):
+            calls.append(list(batch))
+            if "BAD" in batch:
+                req = httpx.Request("GET", "http://x")
+                raise httpx.HTTPStatusError("400", request=req,
+                                            response=httpx.Response(400, request=req))
+            return {s: [{"t": "2024-01-02T00:00:00Z", "c": 1}] for s in batch}
+
+    n = [0]
+    out = dl.get_bars_resilient(_Client(), ["A", "B", "BAD", "C"], n, timeframe="1Day")
+    assert set(out) == {"A", "B", "C"}        # neighbours of the bad symbol survive
+    assert n[0] == len(calls) and n[0] > 1
+
+
+def test_get_bars_resilient_propagates_non_400():
+    import httpx
+
+    import backtest.download as dl
+
+    class _Client:
+        def get_bars(self, batch, **kw):
+            req = httpx.Request("GET", "http://x")
+            raise httpx.HTTPStatusError("403", request=req,
+                                        response=httpx.Response(403, request=req))
+
+    with pytest.raises(httpx.HTTPStatusError):
+        dl.get_bars_resilient(_Client(), ["A", "B"])
