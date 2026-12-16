@@ -123,7 +123,7 @@ class ORBSessionState:
     spy_below_sma200: bool = False
     vix_stress: bool = False  # VIX > 30 at session start
     regime_multiplier: float = 1.0  # from MarketRegimeAssessment (BEARISH=0.5, NEUTRAL=0.75)
-    ranking_details: dict[str, dict] = field(default_factory=dict)
+    ranking_details: dict[str, dict[str, Any]] = field(default_factory=dict)
     intel_model_tier: str = "deterministic"  # "deterministic" or "agent"
 
     # Re-arm tracking
