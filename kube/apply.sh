@@ -133,9 +133,13 @@ ensure_token() {
     if ! podman secret inspect "$name" >/dev/null 2>&1; then
         python3 -c 'import secrets,sys; sys.stdout.write(secrets.token_urlsafe(32))' \
             | podman secret create "$name" - >/dev/null
-        info "created podman secret $name"
+        info "created podman secret $name" >&2   # stderr: stdout is the captured token
     fi
-    read_secret "$name"
+    local tok
+    tok=$(read_secret "$name")
+    # Defensive: a token must be one URL-safe word (no log text, spaces or newlines)
+    [[ "$tok" =~ ^[A-Za-z0-9_-]{32,}$ ]] || die "secret $name is not a clean token — recreate it: podman secret rm $name"
+    printf '%s' "$tok"
 }
 AGI_TOKEN_PIPELINE=$(ensure_token pipeline)     # write — alt-agi's own pipeline (reserved deterministic producer)
 AGI_TOKEN_WORKER=$(ensure_token orb-worker)     # write — reads intel, publishes TRADE_OUTCOME snapshots
@@ -219,12 +223,25 @@ step "4. alt-agi pod"
 sed "s|AGI_IMAGE_PLACEHOLDER|${AGI_IMAGE}|g" "$SCRIPT_DIR/agi.yaml" \
     > /tmp/altoguarda_agi.yaml
 podman kube play --down /tmp/altoguarda_agi.yaml 2>/dev/null || true
+# Pre-flight: the hardened pod runs as uid/gid 999 with a read-only root fs, so the
+# data volume must be writable by 999 — otherwise DuckDB cannot open and the pod crash-loops.
+if podman volume inspect alt-agi-data >/dev/null 2>&1; then
+    podman run --rm --user 999:999 --entrypoint /bin/sh -v alt-agi-data:/data "$AGI_IMAGE" \
+        -c 'test -w /data && touch /data/.uid999-write-check && rm -f /data/.uid999-write-check' \
+        || die "alt-agi-data is not writable by uid 999. Fix ownership first, e.g.: podman unshare chown -R 999:999 \"\$(podman volume inspect -f '{{.Mountpoint}}' alt-agi-data)\""
+fi
 podman kube play /tmp/altoguarda_agi.yaml \
     --configmap "$SCRIPT_DIR/agi-configmap.yaml" \
     --network intelligence-bridge
 info "alt-agi pod started"
+_agi_wait=0
 until curl -sf http://127.0.0.1:8090/health 2>/dev/null | grep -q "ok\|UP"; do
-    printf "."; sleep 3
+    printf "."; sleep 3; _agi_wait=$((_agi_wait + 3))
+    if (( _agi_wait >= 180 )); then
+        echo ""
+        podman logs --tail 40 alt-agi-alt-agi >&2 || true
+        die "alt-agi not healthy after 180s — see logs above (refused config? migration error? volume permissions?)"
+    fi
 done; echo ""
 info "✓ alt-agi healthy: $(curl -sf http://127.0.0.1:8090/health 2>/dev/null)"
 
