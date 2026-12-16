@@ -139,7 +139,9 @@ RULE_MANIFEST: dict[str, tuple] = {
         "re-check themselves only remove. A provably newer record lifts a HALTED exclusion "
         "when the symbol is eligible or resumed (entry gate only: a name already removed "
         "from the universe is not re-added; after the candidate freeze only candidates); "
-        "SPLIT_WITHIN_2_SESSIONS and ILLIQUID are sticky for the session. A missing, stale, "
+        "SPLIT_WITHIN_2_SESSIONS and ILLIQUID are sticky for the session. Coverage: alt-agi "
+        "assesses only its premarket-scan symbols; ADV-fallback and full-universe names "
+        "absent from the scan are unassessed and never excluded (fail open). A missing, stale, "
         "malformed or non-deterministic record means no exclusions (fail open). Toggle: "
         "ALTOGUARDA_ORB_ELIGIBILITY_EXCLUSIONS; codes: ALTOGUARDA_ORB_ELIGIBILITY_HARD_REASONS.",
     ),

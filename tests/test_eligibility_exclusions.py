@@ -213,6 +213,8 @@ def test_manifest_documents_eligibility_rule():
     assert "fail open" in note
     # exclusions run before the stream cap / top-20 RVOL cut, so a slot can be backfilled
     assert "never adds" not in note and "next-ranked" in note
+    # coverage: only premarket-scan symbols are assessed; the rest fail open
+    assert "premarket-scan symbols" in note and "unassessed" in note
     # halts can lift on a newer record; split / illiquid are sticky
     assert "HALTED" in note and "sticky" in note
     assert "eligibility_hard_exclusions" in alt_orb.config()["rules"]
