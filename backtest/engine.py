@@ -10,10 +10,12 @@ from __future__ import annotations
 
 import csv
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
+from typing import Any
 
 logger = logging.getLogger(__name__)
 
@@ -157,8 +159,12 @@ def _entry_cutoff_ts(d: date, entry_cutoff_min_before_close: int) -> str | None:
 def run_backtest(
     config: RunConfig,  # type: ignore[name-defined]  # noqa: F821
     output_dir: Path,
+    candidate_fn: Callable[[date, Any], list[Any]] | None = None,
 ) -> list[DayResult]:
     """Run the full backtest over config.start..config.end.
+
+    ``candidate_fn(d, params)`` overrides candidate selection (backtest variants,
+    see backtest/variants.py); default is ``universe.build_candidates``.
 
     Writes trades.csv and rejections.csv to output_dir incrementally.
     Returns list of DayResult (one per trading day).
@@ -242,7 +248,7 @@ def run_backtest(
             # cash_free: for paper mode (max_leverage > 1) we don't track cash tightly
             cash_free = equity  # simplification: full equity available as cash
 
-            candidates = build_candidates(d, params)
+            candidates = (candidate_fn or build_candidates)(d, params)
             if not candidates:
                 all_results.append(day_result)
                 continue
@@ -364,6 +370,9 @@ def run_backtest(
 
                 entry_price = ef.price
                 assert entry_price is not None
+                sps = getattr(costs, "slippage_per_share", Decimal("0")) or Decimal("0")
+                if sps:
+                    entry_price = entry_price + sps if cand.side == "long" else entry_price - sps
                 entry_ts = ef.bar_ts
                 assert entry_ts is not None
 
@@ -420,6 +429,8 @@ def run_backtest(
                 )
 
                 exit_price = xf.exit_price
+                if sps:
+                    exit_price = exit_price - sps if cand.side == "long" else exit_price + sps
 
                 # Costs
                 entry_comm = entry_commission(costs, qty)
@@ -436,6 +447,7 @@ def run_backtest(
                 # Slippage cost in dollars (entry + exit)
                 slip = slippage_dollars(costs, qty, entry_price, costs.slippage_ticks_entry)
                 slip += slippage_dollars(costs, qty, exit_price, costs.slippage_ticks_exit)
+                slip += 2 * sps * Decimal(qty)
 
                 # P&L
                 if cand.side == "long":

@@ -56,6 +56,9 @@ class CostModel:
     slippage_ticks_entry: int = 1   # added to stop-entry / market fills
     slippage_ticks_exit: int = 1    # subtracted from stop / market exit fills
     slippage_bps_extra: Decimal = Decimal("0")  # optional proportional slippage
+    # Flat $/share adverse slippage per side, applied to fill prices on top of ticks
+    # (variants CLI default 0.01). 0 keeps paper/parity runs unchanged.
+    slippage_per_share: Decimal = Decimal("0")
 
 
 @dataclass(frozen=True)

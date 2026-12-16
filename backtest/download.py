@@ -17,6 +17,7 @@ Production atr14 function is used directly (spec §4.2).
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from decimal import Decimal
@@ -542,6 +543,119 @@ def download_minute(
 
         manifest.mark_complete("minute", d_iso, requests=req_count)
         logger.info("minute %s: %d symbols, %d bars", d_iso, len(symbols), len(rows))
+
+
+# ---------------------------------------------------------------------------
+# Step 6 (variants): premarket bars + intraday bars for non-RVOL universes
+# ---------------------------------------------------------------------------
+
+PREMARKET_DIR = DATA_ROOT / "premarket"
+PREMARKET_BATCH = 100  # 5-min bars 04:00-09:20 ≤ 65 × 100 symbols < one 10k page
+
+
+def download_premarket(
+    client: AlpacaClient,
+    manifest: Manifest,
+    start: date,
+    end: date,
+    feed: str = "sip",
+    force: bool = False,
+) -> None:
+    """Point-in-time premarket summary per (day, prefilter symbol).
+
+    Fetches 5-minute bars 04:00-09:20 ET (the 09:20 bar closes at 09:25 = the worker's
+    universe freeze) and stores pm_last / pm_volume / pm_bars in premarket/{year}.parquet.
+    About ceil(N/100) requests per day (N ≈ prefilter symbols): ~20 per day for N=2,000,
+    or ~5,000 per year (~28 min at 180 req/min).
+    """
+    from backtest.features import summarize_premarket_bars  # noqa: PLC0415
+
+    for d in trading_days(start, end):
+        d_iso = d.isoformat()
+        if not force and manifest.is_complete("premarket", d_iso):
+            continue
+        pf_path = PREFILTER_DIR / f"{d.year}.parquet"
+        if not pf_path.exists():
+            continue
+        pf = read_parquet(pf_path)
+        syms = sorted(set(pf[pf["date"] == d_iso]["symbol"].astype(str)))
+        bar_start = datetime(d.year, d.month, d.day, 4, 0, tzinfo=ET).isoformat()
+        bar_end = datetime(d.year, d.month, d.day, 9, 20, tzinfo=ET).isoformat()
+        rows: list[dict] = []  # type: ignore[type-arg]
+        req = 0
+        for i in range(0, len(syms), PREMARKET_BATCH):
+            batch = syms[i : i + PREMARKET_BATCH]
+            try:
+                bars = client.get_bars(batch, start=bar_start, end=bar_end, timeframe="5Min",
+                                       feed=feed, adjustment="split", limit=10000)
+                req += 1
+            except Exception as exc:
+                logger.warning("premarket %s: batch %d failed: %s", d_iso, i, exc)
+                continue
+            for sym, sym_bars in bars.items():
+                summary = summarize_premarket_bars(sym_bars, d)
+                if summary is not None:
+                    rows.append({"date": d_iso, "symbol": sym, **summary})
+        if rows:
+            path = PREMARKET_DIR / f"{d.year}.parquet"
+            new_df = pd.DataFrame(rows)
+            if path.exists():
+                new_df = pd.concat([read_parquet(path), new_df], ignore_index=True)
+                new_df = new_df.drop_duplicates(subset=["date", "symbol"], keep="last")
+            write_parquet(new_df, path)
+        manifest.mark_complete("premarket", d_iso, requests=req)
+        logger.info("premarket %s: %d/%d symbols with bars", d_iso, len(rows), len(syms))
+
+
+def download_minute_extra(
+    client: AlpacaClient,
+    start: date,
+    end: date,
+    symbols_for_day: Callable[[date], list[str]],
+    feed: str = "sip",
+) -> int:
+    """Add 1-min bars for symbols a variant selects but the RVOL top-40 cache lacks.
+
+    ``symbols_for_day(d)`` returns the symbols needed on d (e.g. the reconstructed
+    worker premarket universe). Only missing symbols are fetched; rows are merged into
+    minute/{year}/{date}.parquet. Returns the request count.
+    """
+    total_req = 0
+    for d in trading_days(start, end):
+        d_iso = d.isoformat()
+        path = MINUTE_DIR / str(d.year) / f"{d_iso}.parquet"
+        existing = read_parquet(path) if path.exists() else None
+        have = set(existing["symbol"].astype(str)) if existing is not None else set()
+        need = sorted(set(symbols_for_day(d)) - have)
+        if not need:
+            continue
+        bar_start = datetime(d.year, d.month, d.day, 9, 30, tzinfo=ET).isoformat()
+        bar_end = datetime(d.year, d.month, d.day, 16, 0, tzinfo=ET).isoformat()
+        rows: list[dict] = []  # type: ignore[type-arg]
+        for i in range(0, len(need), BARS_BATCH):
+            try:
+                bars = client.get_bars(need[i : i + BARS_BATCH], start=bar_start, end=bar_end,
+                                       timeframe="1Min", feed=feed, adjustment="split",
+                                       limit=10000)
+                total_req += 1
+            except Exception as exc:
+                logger.warning("minute-extra %s: batch %d failed: %s", d_iso, i, exc)
+                continue
+            for sym, sym_bars in bars.items():
+                for b in sym_bars:
+                    rows.append({
+                        "symbol": sym, "ts": b["t"], "open": str(b.get("o", "")),
+                        "high": str(b.get("h", "")), "low": str(b.get("l", "")),
+                        "close": str(b.get("c", "")), "volume": int(b.get("v", 0) or 0),
+                        "trade_count": int(b.get("n", 0) or 0), "vwap": str(b.get("vw", "")),
+                    })
+        if rows:
+            df = pd.DataFrame(rows)
+            if existing is not None:
+                df = pd.concat([existing, df], ignore_index=True)
+            write_parquet(df, path)
+        logger.info("minute-extra %s: +%d symbols", d_iso, len(need))
+    return total_req
 
 
 # ---------------------------------------------------------------------------

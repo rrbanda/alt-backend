@@ -7,6 +7,9 @@ Usage:
     python -m backtest.cli data-report
     python -m backtest.cli run --preset paper --start 2016-01-04 --end 2023-02-28
     python -m backtest.cli sweep-costs --preset paper --start 2016-01-04 --end 2023-02-28
+    python -m backtest.cli download-premarket --start 2024-01-02 --end 2024-12-31
+    python -m backtest.cli variants --start 2024-01-02 --end 2024-12-31 \
+        --variants baseline,worker_current --slippage-per-share 0.01
 """
 
 from __future__ import annotations
@@ -433,6 +436,40 @@ def _build_parser() -> argparse.ArgumentParser:
     sc_p.add_argument("--start", type=_parse_date, metavar="YYYY-MM-DD")
     sc_p.add_argument("--end", type=_parse_date, metavar="YYYY-MM-DD")
 
+    # download-premarket (variants data)
+    dp = sub.add_parser("download-premarket",
+                        help="Premarket 5-min summaries + 1-min bars for worker_current universe")
+    dp.add_argument("--start", required=True, type=_parse_date, metavar="YYYY-MM-DD")
+    dp.add_argument("--end", required=True, type=_parse_date, metavar="YYYY-MM-DD")
+    dp.add_argument("--feed", choices=["sip", "iex"], default="sip")
+    dp.add_argument("--force", action="store_true")
+    dp.add_argument("--no-minute-extra", action="store_true",
+                    help="Skip fetching 1-min bars for reconstructed worker universes")
+
+    # variants
+    vp = sub.add_parser("variants", help="Run candidate-selection variants and compare")
+    vp.add_argument("--start", required=True, type=_parse_date, metavar="YYYY-MM-DD")
+    vp.add_argument("--end", required=True, type=_parse_date, metavar="YYYY-MM-DD")
+    vp.add_argument("--preset", choices=["paper", "production"], default="paper")
+    vp.add_argument("--variants", default="baseline,worker_current",
+                    help="Comma-separated; first is the comparison reference. "
+                         "Built-ins: baseline, worker_current, baseline_no_conflicting_catalyst, "
+                         "baseline_confirmed_catalyst, baseline_pm_gap_up")
+    vp.add_argument("--slippage-per-share", type=str, default="0.01",
+                    help="Adverse $/share per side on fills (default 0.01; try 0.02)")
+    vp.add_argument("--slippage-ticks", type=int, default=None,
+                    help="Override preset tick slippage per side (default: preset)")
+    vp.add_argument("--allow-short", action="store_true",
+                    help="Trade shorts too (paper). Default long-only like the worker")
+    vp.add_argument("--etf-floor", action="store_true", help="Add SPY/QQQ floor to every arm")
+    vp.add_argument("--agi-url", default=os.environ.get("ALT_AGI_API_URL", ""),
+                    help="alt-agi base URL for point-in-time intelligence (optional)")
+    vp.add_argument("--agi-from", type=_parse_date, default=None, metavar="YYYY-MM-DD",
+                    help="First date alt-agi intelligence exists; earlier days = absent")
+    vp.add_argument("--agi-cache", default=None,
+                    help="Directory caching alt-agi responses per day (default: run dir)")
+    vp.add_argument("--name", default=None, help="Run name (default: variants-<start>-<end>)")
+
     # Stage 3+ placeholders
     for cmd in ("ablation", "holdout"):
         p = sub.add_parser(cmd, help=f"[Stage 3] {cmd}")
@@ -542,6 +579,95 @@ def cmd_sweep_costs(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_download_premarket(args: argparse.Namespace) -> int:
+    """Premarket summaries (+ intraday bars for the reconstructed worker universe)."""
+    from backtest.alpaca_data import AlpacaClient  # noqa: PLC0415
+    from backtest.cache import DATA_ROOT, Manifest  # noqa: PLC0415
+    from backtest.download import download_minute_extra, download_premarket  # noqa: PLC0415
+    from backtest.features import PremarketFeatureSource  # noqa: PLC0415
+    from backtest.variants import _prefilter_symbols, reconstruct_worker_universe  # noqa: PLC0415
+
+    client = AlpacaClient()
+    try:
+        manifest = Manifest()
+        download_premarket(client, manifest, args.start, args.end, feed=args.feed,
+                           force=args.force)
+        if not args.no_minute_extra:
+            src = PremarketFeatureSource(DATA_ROOT)
+
+            def _need(d: date) -> list[str]:
+                return reconstruct_worker_universe(
+                    src.features_for(d, _prefilter_symbols(d, DATA_ROOT))
+                )
+
+            n = download_minute_extra(client, args.start, args.end, _need, feed=args.feed)
+            logger.info("minute-extra requests: %d", n)
+    finally:
+        client.close()
+    return 0
+
+
+def cmd_variants(args: argparse.Namespace) -> int:
+    """Run variants over a date range and write variants.md / variants.json."""
+    import json  # noqa: PLC0415
+    from dataclasses import asdict, replace  # noqa: PLC0415
+    from decimal import Decimal  # noqa: PLC0415
+
+    from backtest.cache import DATA_ROOT  # noqa: PLC0415
+    from backtest.config import paper, production  # noqa: PLC0415
+    from backtest.features import (  # noqa: PLC0415
+        AltAgiFeatureSource,
+        CompositeFeatureSource,
+        PremarketFeatureSource,
+    )
+    from backtest.variants import builtin_variants, render_report, run_variants  # noqa: PLC0415
+
+    registry = builtin_variants()
+    names = [n.strip() for n in args.variants.split(",") if n.strip()]
+    unknown = [n for n in names if n not in registry]
+    if unknown:
+        logger.error("unknown variants: %s (known: %s)", unknown, sorted(registry))
+        return 1
+
+    base = paper() if args.preset == "paper" else production()
+    params = replace(base.params, allow_short=bool(args.allow_short),
+                     include_etf_floor=bool(args.etf_floor or base.params.include_etf_floor))
+    costs = replace(base.costs, slippage_per_share=Decimal(args.slippage_per_share))
+    if args.slippage_ticks is not None:
+        costs = replace(costs, slippage_ticks_entry=args.slippage_ticks,
+                        slippage_ticks_exit=args.slippage_ticks)
+    run_name = args.name or f"variants-{args.start}-{args.end}"
+    cfg = replace(base, name=run_name, start=args.start, end=args.end, params=params,
+                  costs=costs)
+    out_root = RUNS_DIR / run_name
+    out_root.mkdir(parents=True, exist_ok=True)
+
+    sources: list = [PremarketFeatureSource(DATA_ROOT)]  # type: ignore[type-arg]
+    if args.agi_url:
+        sources.append(AltAgiFeatureSource(
+            args.agi_url, token=os.environ.get("ALT_AGI_API_TOKEN", ""),
+            available_from=args.agi_from,
+            cache_dir=Path(args.agi_cache) if args.agi_cache else out_root / "agi_cache",
+        ))
+    features = CompositeFeatureSource(sources)
+
+    arms = run_variants(cfg, [registry[n] for n in names], out_root, features, DATA_ROOT)
+    meta = {
+        "start": args.start, "end": args.end, "preset": args.preset,
+        "long_only": not args.allow_short, "slippage_per_share": args.slippage_per_share,
+        "slippage_ticks": costs.slippage_ticks_entry, "features": features.name,
+    }
+    (out_root / "variants.md").write_text(render_report(arms, meta), encoding="utf-8")
+    (out_root / "variants.json").write_text(json.dumps(
+        {"meta": meta, "arms": [{k: v for k, v in asdict(a).items() if k != "r_values"}
+                                for a in arms]}, default=str, indent=2), encoding="utf-8")
+    for a in arms:
+        print(f"{a.name:40s} trades={a.trades:5d} avgR={a.avg_r:+.3f} "
+              f"win={a.win_rate:.1%} sharpe={a.sharpe:.2f} maxDD={a.max_dd:.1%}")
+    print(f"Report: {out_root / 'variants.md'}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
@@ -554,6 +680,10 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_run(args)
     if args.command == "sweep-costs":
         return cmd_sweep_costs(args)
+    if args.command == "download-premarket":
+        return cmd_download_premarket(args)
+    if args.command == "variants":
+        return cmd_variants(args)
     if args.command in ("ablation", "holdout"):
         logger.error("'%s' is not yet implemented (stage 3)", args.command)
         return 1
