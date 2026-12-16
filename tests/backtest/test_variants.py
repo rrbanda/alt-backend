@@ -279,3 +279,96 @@ def test_cli_variants_writes_report(tmp_path: Path, monkeypatch):
     assert "Significance" in (out / "variants.md").read_text()
     assert cli.main(["variants", "--start", "2024-01-25", "--end", "2024-01-25",
                      "--variants", "nope"]) == 1
+
+
+# ── data-integrity fixes: pagination, unavailable days, partial downloads ──
+
+
+def test_alt_agi_source_paginates_and_tracks_unavailable_days(tmp_path: Path):
+    from backtest.features import AGI_PAGE_LIMIT
+
+    recs = [_rec("2024-01-25T13:00:00Z", [{"symbol": f"S{i}", "status": "CONFIRMED"}])
+            for i in range(AGI_PAGE_LIMIT + 5)]
+    offsets: list[int] = []
+
+    def fetch(url, params, headers):
+        off = params["offset"]
+        offsets.append(off)
+        page = recs[off: off + AGI_PAGE_LIMIT]
+        return {"items": page, "has_more": len(page) == AGI_PAGE_LIMIT}
+
+    src = AltAgiFeatureSource("http://agi", cache_dir=tmp_path, fetch=fetch)
+    feats = src.features_for(D, [f"S{i}" for i in range(AGI_PAGE_LIMIT + 5)])
+    assert offsets == [0, AGI_PAGE_LIMIT]
+    assert len(feats) == AGI_PAGE_LIMIT + 5       # records past the first page are kept
+    assert src.unavailable_days == set()
+
+    def boom(*_):
+        raise RuntimeError("down")
+
+    bad = AltAgiFeatureSource("http://agi", cache_dir=tmp_path / "y", fetch=boom)
+    assert bad.features_for(D, ["A"]) == {}
+    assert bad.unavailable_days == {D}            # outage ≠ "no catalyst"
+
+
+def test_alt_agi_source_refuses_to_truncate(tmp_path: Path, monkeypatch):
+    import backtest.features as feat_mod
+
+    monkeypatch.setattr(feat_mod, "AGI_MAX_PAGES", 2)
+    rec = _rec("2024-01-25T13:00:00Z", [{"symbol": "A", "status": "CONFIRMED"}])
+
+    def endless(url, params, headers):
+        return {"items": [rec] * feat_mod.AGI_PAGE_LIMIT, "has_more": True}
+
+    src = AltAgiFeatureSource("http://agi", cache_dir=tmp_path, fetch=endless)
+    assert src.features_for(D, ["A"]) == {}
+    assert src.unavailable_days == {D}
+    assert not (tmp_path / f"{D}.json").exists()
+
+
+def test_render_report_warns_on_unavailable_agi_days():
+    meta = {"start": D, "end": D, "preset": "paper", "long_only": True,
+            "slippage_per_share": "0", "slippage_ticks": 0, "features": "x",
+            "agi_unavailable_days": ["2024-01-25"]}
+    assert "alt-agi unavailable on 1 day(s)" in render_report([], meta)
+
+
+def test_cli_catalyst_variant_requires_agi_url(monkeypatch):
+    import backtest.cli as cli
+
+    monkeypatch.delenv("ALT_AGI_API_URL", raising=False)
+    assert cli.main(["variants", "--start", "2024-01-25", "--end", "2024-01-25",
+                     "--variants", "baseline,baseline_confirmed_catalyst"]) == 1
+
+
+def test_premarket_partial_download_not_marked_complete(tmp_path: Path, monkeypatch):
+    import backtest.download as dl
+    from backtest.cache import Manifest
+
+    monkeypatch.setattr(dl, "PREFILTER_DIR", tmp_path / "pf")
+    monkeypatch.setattr(dl, "PREMARKET_DIR", tmp_path / "pm")
+    (tmp_path / "pf").mkdir()
+    syms = [f"S{i:03d}" for i in range(dl.PREMARKET_BATCH + 1)]       # → 2 batches
+    monkeypatch.setattr(dl, "read_parquet",
+                        lambda p: pd.DataFrame({"date": [D.isoformat()] * len(syms),
+                                                "symbol": syms}))
+    (tmp_path / "pf" / f"{D.year}.parquet").touch()
+    written: list = []
+    monkeypatch.setattr(dl, "write_parquet", lambda df, p: written.append(p))
+
+    class _Client:
+        calls = 0
+
+        def get_bars(self, batch, **_):
+            _Client.calls += 1
+            if _Client.calls == 2:
+                raise RuntimeError("429")
+            return {}
+
+    m = Manifest(tmp_path / "manifest.json")
+    dl.download_premarket(_Client(), m, D, D)
+    assert _Client.calls == 2
+    assert not m.is_complete("premarket", D.isoformat())   # retried on the next run
+    dl.download_premarket(_Client(), m, D, D)               # retry: both batches succeed
+    assert _Client.calls == 4
+    assert m.is_complete("premarket", D.isoformat())

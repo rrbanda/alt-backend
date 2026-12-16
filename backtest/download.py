@@ -229,6 +229,7 @@ def download_daily(
 
         all_rows: list[dict] = []  # type: ignore[type-arg]
         req_count = 0
+        failed_batches = 0
         for i in range(0, len(all_symbols), BARS_BATCH):
             batch = all_symbols[i : i + BARS_BATCH]
             try:
@@ -256,6 +257,7 @@ def download_daily(
                             "trade_count": int(b.get("n", 0) or 0),
                         })
             except Exception as exc:
+                failed_batches += 1
                 logger.warning("daily %s: batch %d failed: %s", yr_str, i, exc)
 
         if all_rows:
@@ -264,6 +266,10 @@ def download_daily(
             write_parquet(df, path)
             logger.info("daily %s: saved %d bars", yr_str, len(df))
 
+        if failed_batches:
+            logger.error("daily %s: %d batch(es) failed — NOT marked complete; re-run to retry",
+                         yr_str, failed_batches)
+            continue
         manifest.mark_complete("daily", yr_str, requests=req_count)
 
 
@@ -508,6 +514,7 @@ def download_minute(
 
         rows: list[dict] = []  # type: ignore[type-arg]
         req_count = 0
+        failed_batches = 0
         for i in range(0, len(symbols), BARS_BATCH):
             batch = symbols[i : i + BARS_BATCH]
             try:
@@ -535,12 +542,17 @@ def download_minute(
                             "vwap": str(b.get("vw", "")),
                         })
             except Exception as exc:
+                failed_batches += 1
                 logger.warning("minute %s: batch %d failed: %s", d_iso, i, exc)
 
         if rows:
             path = MINUTE_DIR / str(d.year) / f"{d_iso}.parquet"
             write_parquet(pd.DataFrame(rows), path)
 
+        if failed_batches:
+            logger.error("minute %s: %d batch(es) failed — NOT marked complete; re-run to retry",
+                         d_iso, failed_batches)
+            continue
         manifest.mark_complete("minute", d_iso, requests=req_count)
         logger.info("minute %s: %d symbols, %d bars", d_iso, len(symbols), len(rows))
 
@@ -583,6 +595,7 @@ def download_premarket(
         bar_end = datetime(d.year, d.month, d.day, 9, 20, tzinfo=ET).isoformat()
         rows: list[dict] = []  # type: ignore[type-arg]
         req = 0
+        failed_batches = 0
         for i in range(0, len(syms), PREMARKET_BATCH):
             batch = syms[i : i + PREMARKET_BATCH]
             try:
@@ -590,6 +603,7 @@ def download_premarket(
                                        feed=feed, adjustment="split", limit=10000)
                 req += 1
             except Exception as exc:
+                failed_batches += 1
                 logger.warning("premarket %s: batch %d failed: %s", d_iso, i, exc)
                 continue
             for sym, sym_bars in bars.items():
@@ -603,6 +617,14 @@ def download_premarket(
                 new_df = pd.concat([read_parquet(path), new_df], ignore_index=True)
                 new_df = new_df.drop_duplicates(subset=["date", "symbol"], keep="last")
             write_parquet(new_df, path)
+        if failed_batches:
+            # Partial data is kept (rows above), but the day stays incomplete so the next
+            # run retries it — otherwise missing symbols silently read as "no gap".
+            logger.error(
+                "premarket %s: %d batch(es) failed — day NOT marked complete; re-run to retry",
+                d_iso, failed_batches,
+            )
+            continue
         manifest.mark_complete("premarket", d_iso, requests=req)
         logger.info("premarket %s: %d/%d symbols with bars", d_iso, len(rows), len(syms))
 
