@@ -397,6 +397,12 @@ _ELIGIBILITY_POST_FREEZE_INTERVAL_SECONDS = 300.0
 # that do not change within a session and stay sticky.
 _ELIGIBILITY_LIFTABLE_REASON = "HALTED"
 _ELIGIBILITY_RESUMED_HALT_STATUSES = frozenset({"RESUMED_TODAY", "RESUMED"})
+# A lift needs POSITIVE evidence the halt is over: a COMPLETE record whose halt_status
+# says not halted / resumed. INSUFFICIENT_DATA records (halts feed down) mark symbols
+# eligible with halt_status=UNKNOWN — that is not evidence and must never lift.
+_ELIGIBILITY_CLEAR_HALT_STATUSES = frozenset({"NOT_HALTED"}) | _ELIGIBILITY_RESUMED_HALT_STATUSES
+_ELIGIBILITY_LIFT_RECORD_STATUS = "COMPLETE"
+_ELIGIBILITY_MAX_LIMITATIONS = 50
 
 
 def _parse_ts(raw: object) -> datetime | None:
@@ -430,9 +436,17 @@ def _eligibility_record_order(res: EligibilityFetch, stats: dict[str, Any]) -> s
 
 def _eligibility_lift_reason(
     prev_reasons: list[str], entry: tuple[bool, list[str]] | None, halt_status: str | None,
-    hard: frozenset[str],
+    hard: frozenset[str], record_status: str | None = _ELIGIBILITY_LIFT_RECORD_STATUS,
 ) -> str | None:
-    """Why a HALTED-only exclusion can be lifted ("ELIGIBLE" | "HALT_RESUMED"), else None."""
+    """Why a HALTED-only exclusion can be lifted ("ELIGIBLE" | "HALT_RESUMED"), else None.
+
+    Requires a COMPLETE record and a halt_status of NOT_HALTED / RESUMED_TODAY; an
+    UNKNOWN or missing halt_status keeps the exclusion (last known status was HALTED).
+    """
+    if record_status != _ELIGIBILITY_LIFT_RECORD_STATUS:
+        return None
+    if halt_status not in _ELIGIBILITY_CLEAR_HALT_STATUSES:
+        return None
     prev_hard = set(prev_reasons) & hard
     if prev_hard != {_ELIGIBILITY_LIFTABLE_REASON}:  # split/illiquid (or unknown) → sticky
         return None
@@ -446,6 +460,19 @@ def _eligibility_lift_reason(
     if halt_status in _ELIGIBILITY_RESUMED_HALT_STATUSES:
         return "HALT_RESUMED"
     return None
+
+
+def _append_limitation(stats: dict[str, Any], text: str) -> None:
+    """Dedup + cap: the 5-minute post-freeze loop would otherwise append the same
+    fail-open line ~75 times per session."""
+    lims: list[str] = stats.setdefault("limitations", [])
+    if text in lims:
+        return
+    if len(lims) >= _ELIGIBILITY_MAX_LIMITATIONS:
+        if lims[-1] != "…truncated":
+            lims.append("…truncated")
+        return
+    lims.append(text)
 
 
 def eligibility_exclusions_enabled() -> bool:
@@ -503,7 +530,7 @@ async def _load_eligibility_exclusions(
         lim = f"ELIGIBILITY_{res.status}@{stage}: no exclusions applied (fail open)" + (
             f" — {detail}" if detail else ""
         )
-        stats["limitations"].append(lim[:300])
+        _append_limitation(stats, lim[:300])
         if stats.get("status") != "APPLIED":  # an earlier stage's exclusions stay in force
             stats["status"] = res.status
         logger.warning(
@@ -520,7 +547,8 @@ async def _load_eligibility_exclusions(
             if after_candidate_freeze and sym not in cand_syms:
                 continue
             why = _eligibility_lift_reason(
-                prev, (res.symbols or {}).get(sym), res.halt_status.get(sym), hard
+                prev, (res.symbols or {}).get(sym), res.halt_status.get(sym), hard,
+                record_status=res.record_status,
             )
             if why is None:
                 continue
@@ -561,9 +589,10 @@ async def _load_eligibility_exclusions(
     stats["assessed"] = len(res.symbols or {})
     stats["excluded"] = {s: list(r) for s, r in sorted(sess.eligibility_excluded.items())}
     if res.record_status != "COMPLETE":
-        stats["limitations"].append(
+        _append_limitation(
+            stats,
             f"ELIGIBILITY_RECORD_{res.record_status}@{stage}: halt status unknown upstream; "
-            "split/liquidity exclusions applied"
+            "split/liquidity exclusions applied (no HALTED lifts from this record)",
         )
     logger.info(
         "eligibility_applied stage=%s intelligence_id=%s status=%s assessed=%d new_excluded=%d "
@@ -655,6 +684,24 @@ async def _eligibility_post_freeze_loop(
             await _persist_eligibility_stats(session=sess)
         except Exception as exc:  # defensive: the helpers already never raise
             logger.warning("eligibility_post_freeze_recheck_failed err=%r", exc)
+
+
+def start_eligibility_recheck(
+    session_date: date, session: ORBSessionState | None = None
+) -> asyncio.Task[None] | None:
+    """Start the post-freeze re-check loop (fresh session and F9 restore path alike)."""
+    sess = session if session is not None else _sess()
+    if not eligibility_exclusions_enabled() or getattr(
+        sess.intel_consumer, "fetch_eligibility", None
+    ) is None:
+        return None
+    task = asyncio.create_task(
+        _eligibility_post_freeze_loop(session_date, session=sess),
+        name="orb-eligibility-recheck",
+    )
+    sess.background_tasks.add(task)
+    task.add_done_callback(sess.background_tasks.discard)
+    return task
 
 
 def _remember_scan_sectors(
@@ -963,15 +1010,7 @@ async def _session_or_collection_branch(
     _brk_ctx.set_finalized(datetime.now(UTC))
 
     # Post-freeze eligibility re-check (background; cancelled with background_tasks at EOD)
-    if eligibility_exclusions_enabled() and getattr(
-        sess.intel_consumer, "fetch_eligibility", None
-    ) is not None:
-        _elig_task = asyncio.create_task(
-            _eligibility_post_freeze_loop(session_date, session=sess),
-            name="orb-eligibility-recheck",
-        )
-        sess.background_tasks.add(_elig_task)
-        _elig_task.add_done_callback(sess.background_tasks.discard)
+    start_eligibility_recheck(session_date, session=sess)
     finalized_at = _brk_ctx.finalized_at  # for return value and logging
     # (do NOT call stream.finalize_opening_range again — already done above)
 

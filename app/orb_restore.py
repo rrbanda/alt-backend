@@ -411,6 +411,12 @@ async def _session_restore_branch(
     _brk_ctx.set_finalized(datetime.now(UTC))
     finalized_at = _brk_ctx.finalized_at  # for _confirm_and_enter compatibility
 
+    # Resume the post-freeze eligibility re-check (a fresh session starts it after OR
+    # collection; without this a restarted worker never picks up newer records).
+    from app.orb_session import start_eligibility_recheck  # noqa: PLC0415 (avoid cycle)
+
+    start_eligibility_recheck(session_date, session=sess)
+
     # Recreate IEX stream from persisted candidate list
     stream = None
     stream_task = None

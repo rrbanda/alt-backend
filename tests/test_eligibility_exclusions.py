@@ -546,10 +546,14 @@ T2 = "2026-12-16T14:29:00+00:00"
 
 def _elig(iid: str, recorded_at: str | None, symbols: dict[str, tuple[bool, list[str]]],
           halt: dict[str, str] | None = None, supersedes_id: str | None = None,
+          record_status: str = "COMPLETE",
           ) -> EligibilityFetch:
-    return EligibilityFetch(status="OK", intelligence_id=iid, record_status="COMPLETE",
+    # Default halt_status mirrors alt-agi COMPLETE records: every row carries one.
+    if halt is None:
+        halt = {s: ("HALTED" if "HALTED" in r else "NOT_HALTED") for s, (_e, r) in symbols.items()}
+    return EligibilityFetch(status="OK", intelligence_id=iid, record_status=record_status,
                             symbols=symbols, recorded_at=recorded_at,
-                            supersedes_id=supersedes_id, halt_status=halt or {})
+                            supersedes_id=supersedes_id, halt_status=halt)
 
 
 FIRST = {"HALT": (False, ["HALTED"]), "SPLT": (False, ["SPLIT_WITHIN_2_SESSIONS"]),
@@ -678,3 +682,77 @@ async def test_post_freeze_recheck_loop_lifts_and_persists(monkeypatch):
     assert "HALT" not in sess.eligibility_excluded
     assert sess.session_stats["eligibility"]["lifted"]["HALT"]["stage"] == "post_freeze"
     assert persist.await_count >= 1
+
+
+# ── review fixes: lifts need positive evidence; bounded limitations; typo'd codes ──
+
+
+@pytest.mark.parametrize("res", [
+    # halts feed down upstream: INSUFFICIENT_DATA record, eligible=true, halt UNKNOWN
+    _elig("e2", T2, ALL_CLEAR, {s: "UNKNOWN" for s in FIRST}, record_status="INSUFFICIENT_DATA"),
+    # COMPLETE but halt_status UNKNOWN / missing → last known status (HALTED) stands
+    _elig("e2", T2, ALL_CLEAR, {s: "UNKNOWN" for s in FIRST}),
+    _elig("e2", T2, ALL_CLEAR, {"NVDA": "NOT_HALTED"}),
+    # positive status but on an INSUFFICIENT_DATA record
+    _elig("e2", T2, ALL_CLEAR, {s: "NOT_HALTED" for s in FIRST},
+          record_status="INSUFFICIENT_DATA"),
+])
+async def test_halted_not_lifted_without_positive_evidence(res):
+    sess = ORBSessionState(session_id="sid-1", session_date=D)
+    await _first(sess)
+    sess.intel_consumer = _FakeConsumer(res)
+    await orb_session._load_eligibility_exclusions(D, "recheck_0930", session=sess)
+    assert sess.eligibility_excluded["HALT"] == ["HALTED"]
+    assert sess.eligibility_excluded["HALT2"] == ["HALTED"]
+    assert not sess.session_stats["eligibility"].get("lifted")
+
+
+def test_limitations_are_deduplicated_and_capped():
+    stats: dict = {}
+    for _ in range(5):
+        orb_session._append_limitation(stats, "same")
+    assert stats["limitations"] == ["same"]
+    for i in range(200):
+        orb_session._append_limitation(stats, f"x{i}")
+    assert len(stats["limitations"]) == orb_session._ELIGIBILITY_MAX_LIMITATIONS + 1
+    assert stats["limitations"][-1] == "…truncated"
+
+
+def test_unknown_hard_reason_codes_are_dropped_not_silently_disabling(caplog):
+    from app.services.intelligence_consumer import (
+        DEFAULT_ELIGIBILITY_HARD_REASONS,
+        parse_hard_reasons,
+    )
+
+    assert parse_hard_reasons("HALTD") == DEFAULT_ELIGIBILITY_HARD_REASONS   # typo → defaults
+    assert parse_hard_reasons("halted, ILIQUID") == frozenset({"HALTED"})   # typo dropped
+    assert "eligibility_hard_reasons_unknown" in caplog.text
+
+
+async def test_restore_branch_starts_eligibility_recheck(monkeypatch):
+    from app import orb_restore
+
+    started: list = []
+
+    class _Reached(Exception):
+        pass
+
+    def _start(d, session=None):
+        started.append((d, session))
+        raise _Reached  # stop before the stream/DB part of the restore branch
+
+    monkeypatch.setattr(orb_session, "start_eligibility_recheck", _start)
+    sess = ORBSessionState(session_id="sid-1", session_date=D)
+
+    async def _noop(*a, **k):
+        return None
+
+    monkeypatch.setattr(orb_restore, "_restore_session_state_from_db", _noop)
+    monkeypatch.setattr(orb_restore, "_restore_snap_id_and_intel", _noop)
+    import app.orb_universe as ou
+    monkeypatch.setattr(ou, "fetch_sector_sma_state", lambda *a, **k: _noop())
+    close = datetime(2026, 12, 16, 21, 0, tzinfo=UTC)
+    with pytest.raises(_Reached):
+        await orb_restore._session_restore_branch(D, object(), close, "sid-1", session=sess)
+    assert started == [(D, sess)]
+

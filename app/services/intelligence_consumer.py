@@ -143,6 +143,12 @@ DEFAULT_ELIGIBILITY_HARD_REASONS: frozenset[str] = frozenset(
 _ELIGIBILITY_ACCEPTED_STATUSES = ("COMPLETE", "INSUFFICIENT_DATA")  # latter: halts feed down
 
 
+# alt-agi pipeline/event_risk.py BLOCKING_REASONS — the only codes that can block.
+KNOWN_ELIGIBILITY_BLOCKING_REASONS: frozenset[str] = frozenset(
+    {"HALTED", "SPLIT_WITHIN_2_SESSIONS", "PRICE_BELOW_MIN", "ILLIQUID"}
+)
+
+
 def parse_hard_reasons(raw: object) -> frozenset[str]:
     """Comma-separated reason codes → frozenset (upper-cased). Blank/invalid → default."""
     if isinstance(raw, (list, tuple, set, frozenset)):
@@ -152,6 +158,14 @@ def parse_hard_reasons(raw: object) -> frozenset[str]:
     else:
         return DEFAULT_ELIGIBILITY_HARD_REASONS
     codes = frozenset(x.strip().upper() for x in items if x and x.strip())
+    unknown = codes - KNOWN_ELIGIBILITY_BLOCKING_REASONS
+    if unknown:
+        # A typo ("HALTD") must not silently disable exclusions: drop it loudly.
+        logger.warning(
+            "eligibility_hard_reasons_unknown codes=%s known=%s — ignored",
+            sorted(unknown), sorted(KNOWN_ELIGIBILITY_BLOCKING_REASONS),
+        )
+        codes = codes - unknown
     return codes or DEFAULT_ELIGIBILITY_HARD_REASONS
 
 
