@@ -339,6 +339,31 @@ async def test_apply_success_resubscribes_stream_and_persists():
     assert all(s in sess.or_data for s in swb)
 
 
+async def test_apply_stream_failure_persists_nothing():
+    """replace_symbols raising must leave the DB untouched — persisting first recorded
+    universe_source=full_universe_rvol while the session traded the premarket universe."""
+    from app import orb_session
+    from app.orb_session import _apply_full_universe_selection
+
+    sess = _sess()
+    sess.full_universe_task = await _done_task(_fu(30))
+    or_vols = {f"S{i:03d}": 400 for i in range(30)}
+    or_vols.update({"SPY": 50, "QQQ": 50})
+    ex = FakeExecutor(or_vols)
+    stream = AsyncMock()
+    stream.replace_symbols.side_effect = [RuntimeError("ws down"), None]
+    fake = _FakeBegin()
+    fallback = [_item("OLD1"), *ETF_ITEMS]
+    swb = ["OLD1", "SPY", "QQQ"]
+    base = {"OLD1": [1] * 14, "SPY": [10] * 14, "QQQ": [10] * 14}
+    with patch.object(orb_session, "_sessions", fake):
+        out = await _apply_full_universe_selection(D, ex, stream, fallback, swb, base, session=sess)
+    assert out == (fallback, swb, base, False)
+    assert fake.db.execute.await_count == 0
+    assert sess.universe_source == "premarket"
+    assert stream.replace_symbols.await_args.args[0] == swb   # restored to premarket list
+
+
 async def test_apply_select_timeout_falls_back(monkeypatch):
     from app.orb_session import _apply_full_universe_selection
 
