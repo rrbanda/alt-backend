@@ -103,8 +103,13 @@ we use exact 09:30–09:34 one-minute bars instead.
      prior or feature, and logs the overlap.
 
    `ALTOGUARDA_ORB_FULL_UNIVERSE_OR_TIMEOUT_SECONDS` (default 20 s) bounds this step.
-4. **Apply.** The selected symbols are written to `orb_universe` with
-   `source='full_universe_rvol'`, which the F9 restore needs for `prior_close`.
+4. **Apply.** The selected symbols are upserted into `orb_universe` with
+   `source='full_universe_rvol'` and the selection's own ATR, ADV, prior close and
+   rank; a name that was also in the premarket universe has its `scan` row replaced,
+   so the F9 restore (`prior_close`) and the `/universe` export use the values that
+   were traded on. `orb_sessions.session_stats.universe_source` is set to
+   `full_universe_rvol`; restore puts it back into `sess.universe_source` and the
+   export returns it as `payload.universe_source`.
    The stream is then re-pointed with `ORBStream.replace_symbols()`, which
    unsubscribes the old symbols first and stays on one connection. The REST bars
    that did the ranking become the finalized OR (`prefer_batch=True`). From here,

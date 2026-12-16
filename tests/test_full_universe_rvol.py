@@ -333,7 +333,9 @@ async def test_apply_success_resubscribes_stream_and_persists():
     assert swb[-2:] == ["SPY", "QQQ"] and "OLD1" not in swb and len(swb) == 22
     stream.replace_symbols.assert_awaited_once()
     assert stream.replace_symbols.await_args.args[0] == swb
-    assert fake.db.execute.await_count == 22  # orb_universe rows for restore (prior_close)
+    # 22 orb_universe upserts (restore needs prior_close) + 1 universe_source attribution
+    assert fake.db.execute.await_count == 23
+    assert sess.session_stats["universe_source"] == "full_universe_rvol"
     assert all(s in sess.or_data for s in swb)
 
 

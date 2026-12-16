@@ -288,6 +288,18 @@ async def current_session(db: AsyncSession = Depends(_db_session)) -> dict:
     }
 
 
+def _session_universe_source(session_stats: Any) -> str:
+    """orb_sessions.session_stats['universe_source'], default "premarket"."""
+    stats = session_stats
+    if isinstance(stats, str):
+        try:
+            stats = json.loads(stats)
+        except ValueError:
+            stats = None
+    src = stats.get("universe_source") if isinstance(stats, dict) else None
+    return src if isinstance(src, str) and src else "premarket"
+
+
 @router.get("/universe", dependencies=[Depends(_require_reader)])
 async def universe_snapshot(
     session_id: str = Query(..., description="ORB session ID"),
@@ -300,13 +312,16 @@ async def universe_snapshot(
       source=scan          — from TradingView gap scan (best quality, real catalyst)
       source=adv_fallback  — from ADV top-30 when scan unavailable
       source=etf_floor     — SPY or QQQ added as guaranteed daily floor
+      source=full_universe_rvol — selected at 09:35 by the full-universe RVOL ranking
+                           (payload.universe_source="full_universe_rvol" for the session)
 
     Use this to show the full pipeline: 200 TV candidates → 15-30 universe
     symbols → N frozen candidates → M breakout signals.
     """
     sess_q = await db.execute(
         text(
-            "SELECT id, session, strategy_version, config_digest, feed, scope, frozen_at "
+            "SELECT id, session, strategy_version, config_digest, feed, scope, frozen_at, "
+            "session_stats "
             "FROM orb_sessions WHERE id=:sid"
         ),
         {"sid": session_id},
@@ -356,10 +371,16 @@ async def universe_snapshot(
         "payload": {
             "symbols": symbols,
             "total": len(symbols),
+            # "full_universe_rvol" when the 09:35 full-universe selection replaced the
+            # premarket universe; its symbols then carry source=full_universe_rvol.
+            "universe_source": _session_universe_source(getattr(sess, "session_stats", None)),
             "by_source": {
                 "scan": sum(1 for s in symbols if s["source"] == "scan"),
                 "adv_fallback": sum(1 for s in symbols if s["source"] == "adv_fallback"),
                 "etf_floor": sum(1 for s in symbols if s["source"] == "etf_floor"),
+                "full_universe_rvol": sum(
+                    1 for s in symbols if s["source"] == "full_universe_rvol"
+                ),
             },
         },
         "limitations": [],
@@ -860,7 +881,8 @@ async def signals_snapshot(
     """
     sess_q = await db.execute(
         text(
-            "SELECT id, session, strategy_version, config_digest, feed, scope, frozen_at "
+            "SELECT id, session, strategy_version, config_digest, feed, scope, frozen_at, "
+            "session_stats "
             "FROM orb_sessions WHERE id=:sid"
         ),
         {"sid": session_id},
@@ -939,7 +961,8 @@ async def premarket_scan_snapshot(
     """
     sess_q = await db.execute(
         text(
-            "SELECT id, session, strategy_version, config_digest, feed, scope, frozen_at "
+            "SELECT id, session, strategy_version, config_digest, feed, scope, frozen_at, "
+            "session_stats "
             "FROM orb_sessions WHERE id=:sid"
         ),
         {"sid": session_id},

@@ -146,14 +146,32 @@ def _universe_source(item: dict[str, Any]) -> str:
     return "adv_fallback"
 
 
-async def _insert_universe_rows(db: AsyncSession, sid: str, universe: list[dict[str, Any]]) -> None:
+async def _insert_universe_rows(
+    db: AsyncSession, sid: str, universe: list[dict[str, Any]], upsert: bool = False
+) -> None:
+    """Write orb_universe rows.
+
+    upsert=False (premarket build): first write wins (ON CONFLICT DO NOTHING) so a
+    restart re-running the build cannot rewrite the frozen universe.
+    upsert=True (final full-universe selection): the final selection's attribution —
+    source, ATR, ADV, prior close and rank — replaces an overlapping premarket row, so
+    restore and the export see the values that were actually traded on.
+    """
+    conflict = (
+        """ON CONFLICT (session_id, symbol) DO UPDATE SET
+                    asset_id=EXCLUDED.asset_id, atr14=EXCLUDED.atr14, adv20=EXCLUDED.adv20,
+                    prior_close=EXCLUDED.prior_close, rank=EXCLUDED.rank,
+                    source=EXCLUDED.source"""
+        if upsert
+        else "ON CONFLICT (session_id, symbol) DO NOTHING"
+    )
     for item in universe:
         await db.execute(
-            text("""
+            text(f"""
                 INSERT INTO orb_universe
                     (session_id, symbol, asset_id, atr14, adv20, prior_close, rank, source)
                 VALUES (:sid, :symbol, :asset_id, :atr14, :adv20, :prior_close, :rank, :source)
-                ON CONFLICT (session_id, symbol) DO NOTHING
+                {conflict}
             """),
             dict(
                 sid=sid,
@@ -166,6 +184,23 @@ async def _insert_universe_rows(db: AsyncSession, sid: str, universe: list[dict[
                 source=_universe_source(item),
             ),
         )
+
+
+async def _persist_universe_source(db: AsyncSession, sid: str, source: str) -> None:
+    """Record the session's universe source in orb_sessions.session_stats (JSONB).
+
+    Merged into the existing object so it survives alongside the counters; the
+    in-memory sess.session_stats carries the same key so heartbeat/EOD rewrites keep it.
+    """
+    await db.execute(
+        text("""
+            UPDATE orb_sessions
+            SET session_stats = COALESCE(session_stats, '{}'::jsonb)
+                                || jsonb_build_object('universe_source', CAST(:src AS text))
+            WHERE id = :sid
+        """),
+        {"sid": sid, "src": source},
+    )
 
 
 async def persist_session(
@@ -496,7 +531,8 @@ async def _apply_full_universe_selection(
     try:
         if sess.session_id:
             async with _sessions.begin() as db:
-                await _insert_universe_rows(db, sess.session_id, sel.universe)
+                await _insert_universe_rows(db, sess.session_id, sel.universe, upsert=True)
+                await _persist_universe_source(db, sess.session_id, "full_universe_rvol")
         if stream is not None:
             await stream.replace_symbols(new_syms[:STREAM_SYMBOL_CAP], symbol_cap=STREAM_SYMBOL_CAP)
     except Exception as exc:
@@ -513,6 +549,7 @@ async def _apply_full_universe_selection(
     for sym, snap in sel.or_data.items():
         sess.or_data[sym] = snap
     sess.universe_source = "full_universe_rvol"
+    sess.session_stats["universe_source"] = "full_universe_rvol"
     logger.info(
         "universe_source=full_universe_rvol symbols=%d stream=%d elapsed=%.2fs",
         len(sel.universe), len(new_syms), asyncio.get_running_loop().time() - _t0,
