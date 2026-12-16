@@ -159,6 +159,15 @@ class Settings(BaseSettings):
     ALTOGUARDA_ORB_FULL_UNIVERSE_PREP_TIMEOUT_SECONDS: float = 900.0  # premarket prep budget
     ALTOGUARDA_ORB_FULL_UNIVERSE_MIN_COVERAGE: float = 0.5  # min share of eligible with OR bars
     ALTOGUARDA_ORB_FULL_UNIVERSE_MIN_IEX_OR_BASELINE: int = 200  # IEX shares, noise floor
+    # Eligibility hard exclusions (alt-agi EligibilityAssessment, RULE_MANIFEST
+    # eligibility_hard_exclusions): at the 09:25 universe freeze (and the 09:35 full-universe
+    # selection) drop symbols alt-agi marked eligible=false for one of these reason codes.
+    # Missing/stale/malformed/non-deterministic record → no exclusions. A newer record can
+    # lift a HALTED exclusion (entry gate only; dropped names are not re-added).
+    ALTOGUARDA_ORB_ELIGIBILITY_EXCLUSIONS: bool = True
+    # Comma-separated alt-agi reason codes (alt_agi/pipeline/event_risk.py BLOCKING_REASONS ⊇
+    # these). PRICE_BELOW_MIN is omitted: the worker's own $5 price floor already applies.
+    ALTOGUARDA_ORB_ELIGIBILITY_HARD_REASONS: str = "HALTED,SPLIT_WITHIN_2_SESSIONS,ILLIQUID"
     ALTOGUARDA_PDT_MIN_EQUITY_USD: str = "25000"
     ALTOGUARDA_PAPER_MARKET_DATA_FEED: Literal["auto", "iex", "sip"] = "auto"
     ALTOGUARDA_PAPER_SMOKE_TEST_ENABLED: bool = False  # operational smoke test; default false

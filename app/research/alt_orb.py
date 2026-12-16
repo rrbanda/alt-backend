@@ -124,6 +124,27 @@ RULE_MANIFEST: dict[str, tuple] = {
         "RVOL is an IEX ratio. The 09:25 premarket universe remains the fallback on any "
         "failure. ETF exclusion is an asset-name heuristic (paper: CRSP share codes 10/11).",
     ),
+    "eligibility_hard_exclusions": (
+        "HALTED,SPLIT_WITHIN_2_SESSIONS,ILLIQUID",
+        ALT_ADAPTATION,
+        "At the 09:25 universe freeze and the 09:35 full-universe selection, drop symbols "
+        "that alt-agi's deterministic EligibilityAssessment (PUBLIC_OBSERVATION, published "
+        "09:15-09:28 ET) marks eligible=false for one of these reason codes; a record that "
+        "arrives after the freeze blocks entries in those symbols. Rationale: halted names "
+        "cannot be traded; a split within +/-2 sessions corrupts the ATR14 and 14-session RVOL "
+        "baselines; illiquid names (< $20M average dollar volume) break the paper's liquidity "
+        "assumptions. Exclusions are applied before the stream cap and, on the full-universe "
+        "path, before the top-20 RVOL cut, so an excluded name's slot can go to the "
+        "next-ranked symbol that passes all normal filters; the 09:25 freeze and 09:30 "
+        "re-check themselves only remove. A provably newer record lifts a HALTED exclusion "
+        "when the symbol is eligible or resumed (entry gate only: a name already removed "
+        "from the universe is not re-added; after the candidate freeze only candidates); "
+        "SPLIT_WITHIN_2_SESSIONS and ILLIQUID are sticky for the session. Coverage: alt-agi "
+        "assesses only its premarket-scan symbols; ADV-fallback and full-universe names "
+        "absent from the scan are unassessed and never excluded (fail open). A missing, stale, "
+        "malformed or non-deterministic record means no exclusions (fail open). Toggle: "
+        "ALTOGUARDA_ORB_ELIGIBILITY_EXCLUSIONS; codes: ALTOGUARDA_ORB_ELIGIBILITY_HARD_REASONS.",
+    ),
     "max_names_per_sector": (
         6,
         ALT_ADAPTATION,

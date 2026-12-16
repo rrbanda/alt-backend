@@ -9,6 +9,18 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+**Universe — alt-agi eligibility as hard exclusions (`RULE_MANIFEST["eligibility_hard_exclusions"]`)**
+
+- At the 09:25 freeze the worker reads alt-agi's deterministic `EligibilityAssessment` (PUBLIC_OBSERVATION, `__market__`, published 09:15–09:28 ET) via `GET /v1/intelligence` and drops symbols with `eligible=false` for a reason in `ALTOGUARDA_ORB_ELIGIBILITY_HARD_REASONS` (default `HALTED,SPLIT_WITHIN_2_SESSIONS,ILLIQUID`). Re-checked at 09:30 (after the publication deadline): late exclusions are removed before candidates freeze. The full-universe RVOL selection never ranks an excluded symbol, and `orb_risk.check_entry_allowed` refuses entries with `ELIGIBILITY_EXCLUDED`. After the 09:35:30 candidate freeze a background re-check (every 300 s while entries are open) can add entry blocks.
+- Selection effect: exclusions are applied *before* the stream cap and, on the full-universe path, before the top-20 RVOL cut, so an excluded name's slot can go to the next-ranked symbol that passes all normal filters (this is not "never adds"). The 09:25 freeze and the 09:30 re-check themselves only remove symbols.
+- Lifting: a provably newer record (supersedes the applied one, or a later `recorded_at`) lifts a `HALTED`-only exclusion when the symbol is now eligible or its `halt_status` is `RESUMED_TODAY`. Lifting clears the entry-gate block only — a name already removed from the universe list is not re-added (nor ranked at 09:35:30), and after the candidate freeze only candidates are lifted. `SPLIT_WITHIN_2_SESSIONS` and `ILLIQUID` are sticky for the session. Log `eligibility_lifted symbol=.. reason=ELIGIBLE|HALT_RESUMED`.
+- Coverage: alt-agi's `EligibilityAssessment` covers only its premarket-scan symbols. Names from the ADV top-30 fallback and full-universe RVOL names absent from the scan are unassessed and never excluded (fail open); only the entry-time halt checks (`SYMBOL_HALTED`, broker rejections) apply to them.
+- Only `model_id="deterministic"`, unexpired, same-session records (`COMPLETE` or `INSUFFICIENT_DATA`) are accepted; anything else — missing, stale, malformed, non-deterministic, fetch error/timeout — fails open (no exclusions, warning, `ELIGIBILITY_<STATUS>` limitation).
+- Attribution: `orb_sessions.session_stats.eligibility` (`status`, `intelligence_id`, `recorded_at`, `excluded` {symbol: reasons}, `lifted` {symbol: reason/stage/intelligence_id/previous_reasons}, `limitations`), restored on F9 restart; log `eligibility_excluded symbol=.. reasons=..`. The stats write is bounded to 3 s (`eligibility_stats_persist_timeout`) so it cannot stall the 09:30 OR window.
+- `ALTOGUARDA_ORB_ELIGIBILITY_EXCLUSIONS` (default `true`) disables it. The manifest digest changes (new `config_digest`); `VERSION` unchanged. Deploy between sessions only.
+
 ### Changed
 
 **Universe — frozen at 09:25 ET from the latest scan; sector cap; published floors**
