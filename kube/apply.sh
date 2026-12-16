@@ -85,7 +85,14 @@ info "AGI image:    $AGI_IMAGE"
 
 podman pull "$PAPER_IMAGE" || die "Failed to pull paper image — check PAPER_IMAGE and GHCR access"
 podman pull "$READER_IMAGE" || die "Failed to pull reader image"
-podman pull "$AGI_IMAGE"    || die "Failed to pull alt-agi image"
+if [[ "$AGI_IMAGE" == localhost/* ]]; then
+    # Locally built image (e.g. an alt-agi hardening build): there is no registry to
+    # pull from — require it to exist instead.
+    podman image exists "$AGI_IMAGE" || die "Local alt-agi image $AGI_IMAGE not found (podman images)"
+    info "AGI image is local — not pulling"
+else
+    podman pull "$AGI_IMAGE" || die "Failed to pull alt-agi image"
+fi
 info "All images pulled"
 
 # ── 2. Networks ────────────────────────────────────────────────────────────────
