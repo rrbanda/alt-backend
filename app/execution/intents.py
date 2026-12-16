@@ -170,6 +170,8 @@ class ORBSessionState:
     # resolving to a FullUniverse (eligible symbols + 14-session IEX OR baselines) or None.
     full_universe_task: asyncio.Task | None = None  # type: ignore[type-arg]
     universe_source: str = "premarket"  # "premarket" | "full_universe_rvol"
+    # symbol → sector from the premarket scan, for the full-universe sector cap
+    full_universe_sectors: dict[str, str] = field(default_factory=dict)
 
     def reset(self) -> None:
         """Clear all mutable state for a new session. Call at session start."""
@@ -202,6 +204,7 @@ class ORBSessionState:
             self.full_universe_task.cancel()
         self.full_universe_task = None
         self.universe_source = "premarket"
+        self.full_universe_sectors.clear()
         self.attribution_tasks.clear()
         self.processed_fill_ids.clear()
         self.short_cover_attempted.clear()

@@ -28,7 +28,9 @@ from app.execution.base import Executor
 from app.execution.intents import BreakoutCallback, ORBSessionState
 from app.metrics import orb_candidates
 from app.orb_full_universe import (
+    PREP_LATEST_START_ET,
     full_universe_enabled,
+    prep_start_too_late,
     prepare_full_universe,
     select_full_universe,
 )
@@ -339,6 +341,19 @@ async def _refreeze_universe_from_latest_scan(
     return rebuilt, latest_scan
 
 
+def _remember_scan_sectors(
+    sess: ORBSessionState, scan_candidates: list[dict[str, Any]], universe: list[dict[str, Any]]
+) -> None:
+    """Keep symbol → sector from the premarket scan for the full-universe sector cap."""
+    if not full_universe_enabled():
+        return
+    for row in [*(scan_candidates or []), *(universe or [])]:
+        sym = row.get("symbol") if isinstance(row, dict) else None
+        sector = str(row.get("sector") or "").strip() if isinstance(row, dict) else ""
+        if sym and sector:
+            sess.full_universe_sectors[sym] = sector
+
+
 async def _build_fresh_universe(
     session_date: date,
     executor: Executor,
@@ -354,7 +369,15 @@ async def _build_fresh_universe(
 
     # Full-universe RVOL (opt-in): eligible universe + 14-session OR baselines are built in
     # the background so the premarket build below is not delayed; consumed at 09:35:30.
-    if full_universe_enabled():
+    # A late start (worker started/restarted at or after 09:00 ET) skips the prep: it would
+    # contend on the shared data rate limiter with the 09:25 freeze rebuild and the OR
+    # baseline fetch below. The premarket universe is used for the session.
+    if full_universe_enabled() and prep_start_too_late(session_date):
+        logger.warning(
+            "full_universe_prep_skipped reason=LATE_START cutoff=%s ET — using the premarket "
+            "universe for this session", PREP_LATEST_START_ET.strftime("%H:%M"),
+        )
+    elif full_universe_enabled():
         sess.full_universe_task = asyncio.create_task(
             asyncio.wait_for(
                 prepare_full_universe(session_date, executor, feed=feed),
@@ -378,11 +401,15 @@ async def _build_fresh_universe(
         logger.info("universe_strategy: no premarket scan available — using ADV top-30")
         universe = await build_universe(session_date, executor, feed=feed)
 
+    _remember_scan_sectors(sess, scan_candidates, universe)
+
     # UNIVERSE FREEZE (09:25 ET): rebuild from the latest non-superseded alt-agi scan
     # (alt-agi re-scans 09:15-09:25). Keeps the provisional universe on any failure.
     universe, scan_candidates = await _refreeze_universe_from_latest_scan(
         session_date, executor, feed, universe, scan_candidates
     )
+
+    _remember_scan_sectors(sess, scan_candidates, universe)
 
     # Add SPY/QQQ ETF floor candidates
     await _add_etf_floor_to_universe(universe, session_date, executor, feed)
@@ -451,7 +478,8 @@ async def _apply_full_universe_selection(
     try:
         sel = await asyncio.wait_for(
             select_full_universe(
-                fu, universe, baseline, session_date, executor, feed=sess.resolved_feed
+                fu, universe, baseline, session_date, executor, feed=sess.resolved_feed,
+                sectors=sess.full_universe_sectors,
             ),
             timeout=settings.ALTOGUARDA_ORB_FULL_UNIVERSE_OR_TIMEOUT_SECONDS,
         )

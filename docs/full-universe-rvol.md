@@ -85,11 +85,19 @@ we use exact 09:30–09:34 one-minute bars instead.
 
    It then adds the IEX volume share and the cached 14-session IEX baselines.
    `ALTOGUARDA_ORB_FULL_UNIVERSE_PREP_TIMEOUT_SECONDS` bounds this step.
+   If the worker starts at or after **09:00 ET** (late start or restart) this step is
+   skipped (`full_universe_prep_skipped reason=LATE_START`): its hundreds of data
+   requests would share the rate limiter with the 09:25 freeze rebuild and the OR
+   baseline fetch. The session runs on the premarket universe.
 2. **Fallback build.** The premarket scan and alt-agi universe are built exactly as
    before. The stream subscribes to them, so the fallback is always armed.
 3. **09:35:30.** `select_full_universe()` does the following:
    * runs one batched 1-minute bars pass for every rankable symbol plus the ETF floor;
-   * computes RVOL and takes the top 20 with RVOL >= 1;
+   * computes RVOL and takes the top 20 with RVOL >= 1, at most 6 per sector
+     (`max_names_per_sector`, as for the scan universe). Sector comes from the
+     eligibility row, else the premarket universe item, else the premarket scan; a
+     name with no known sector is uncapped and counted in
+     `full_universe_sector_unknown`;
    * appends the ETF floor (SPY/QQQ, exempt from the threshold as before);
    * carries premarket-scan fields (sector, tv_rvol, ...) onto overlapping names as a
      prior or feature, and logs the overlap.

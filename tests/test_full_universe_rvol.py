@@ -386,3 +386,85 @@ def test_manifest_documents_full_universe_rule():
     assert rule[1] == alt_orb.PUBLISHED_RULE
     assert settings.ALTOGUARDA_ORB_FULL_UNIVERSE_RVOL is False  # default OFF
     assert fu_mod.full_universe_enabled() is False
+
+
+# ── review: sector cap and late-start prep skip ─────────────────────────────
+
+
+def test_take_top_with_sector_cap_pure():
+    ranked = [(f"T{i}", Decimal(10 - i * 0.1)) for i in range(10)] + [("U0", Decimal("1.5"))]
+    sector_of = {f"T{i}": "Technology" for i in range(10)}
+    top, skipped, unknown = fu_mod.take_top_with_sector_cap(ranked, 8, 6, sector_of)
+    assert [s for s, _ in top] == ["T0", "T1", "T2", "T3", "T4", "T5", "U0"]
+    assert skipped == ["T6", "T7", "T8", "T9"]
+    assert unknown == ["U0"]
+
+
+async def test_select_applies_six_per_sector_cap_from_all_sector_sources():
+    fu = _fu(30)
+    # Highest RVOL first: S029 ... S000 (all ≥ 1)
+    or_vols = {f"S{i:03d}": 400 + i * 10 for i in range(30)}
+    # Sector from eligibility row for S029..S025, from the premarket universe for S024,
+    # from the premarket scan map for S023..S020 → 10 Technology names at the top
+    for i in range(25, 30):
+        fu.eligible[f"S{i:03d}"]["sector"] = "Technology"
+    fallback = [{**_item("S024"), "sector": "Technology", "from_scan": True}, *ETF_ITEMS]
+    scan_sectors = {f"S{i:03d}": "Technology" for i in range(20, 24)}
+    ex = FakeExecutor(or_vols)
+    sel = await select_full_universe(fu, fallback, {}, D, ex, sectors=scan_sectors)
+    assert sel is not None
+    stocks = [u for u in sel.universe if not u.get("is_etf_floor")]
+    tech = [u["symbol"] for u in stocks if u.get("sector") == "Technology"]
+    assert tech == ["S029", "S028", "S027", "S026", "S025", "S024"]  # capped at 6
+    assert len(stocks) == 20
+    # The 4 capped names are replaced by the next-best unknown-sector names (uncapped)
+    assert [u["symbol"] for u in stocks[6:]] == [f"S{i:03d}" for i in range(19, 5, -1)]
+    assert sel.counts["sector_cap_skipped"] == 4 and sel.counts["unknown_sector"] == 14
+    assert [u["rank"] for u in stocks] == list(range(1, 21))
+
+
+async def test_select_unknown_sectors_uncapped():
+    fu = _fu(25)
+    ex = FakeExecutor({f"S{i:03d}": 400 for i in range(25)})
+    sel = await select_full_universe(fu, [], {}, D, ex)
+    assert sel is not None and len(sel.universe) == 20
+    assert sel.counts["sector_cap_skipped"] == 0 and sel.counts["unknown_sector"] == 20
+
+
+@pytest.mark.parametrize("hh,mm,late", [(8, 0, False), (8, 59, False), (9, 0, True),
+                                        (9, 20, True)])
+def test_prep_start_cutoff_0900_et(hh, mm, late):
+    now = datetime.combine(D, time(hh, mm), tzinfo=ET)
+    assert fu_mod.prep_start_too_late(D, now) is late
+
+
+async def test_late_start_skips_full_universe_prep(monkeypatch):
+    from app import orb_session
+
+    sess = _sess()
+    monkeypatch.setattr(settings, "ALTOGUARDA_ORB_FULL_UNIVERSE_RVOL", True)
+    monkeypatch.setattr(orb_session, "prep_start_too_late", lambda _d: True)
+    prep = AsyncMock()
+    monkeypatch.setattr(orb_session, "prepare_full_universe", prep)
+    # Stop right after the prep decision: the premarket build is not under test here.
+    monkeypatch.setattr(orb_session, "_fetch_premarket_scan_symbols",
+                        AsyncMock(side_effect=RuntimeError("stop")))
+    with pytest.raises(RuntimeError, match="stop"):
+        await orb_session._build_fresh_universe(D, object(), session=sess)
+    assert sess.full_universe_task is None
+    prep.assert_not_called()
+
+
+async def test_early_start_schedules_full_universe_prep(monkeypatch):
+    from app import orb_session
+
+    sess = _sess()
+    monkeypatch.setattr(settings, "ALTOGUARDA_ORB_FULL_UNIVERSE_RVOL", True)
+    monkeypatch.setattr(orb_session, "prep_start_too_late", lambda _d: False)
+    monkeypatch.setattr(orb_session, "prepare_full_universe", AsyncMock(return_value=None))
+    monkeypatch.setattr(orb_session, "_fetch_premarket_scan_symbols",
+                        AsyncMock(side_effect=RuntimeError("stop")))
+    with pytest.raises(RuntimeError, match="stop"):
+        await orb_session._build_fresh_universe(D, object(), session=sess)
+    assert sess.full_universe_task is not None
+    await sess.full_universe_task

@@ -30,7 +30,7 @@ import asyncio
 import math
 import re
 from dataclasses import dataclass, field
-from datetime import date, time
+from datetime import UTC, date, datetime, time
 from decimal import Decimal
 from typing import Any
 
@@ -53,6 +53,18 @@ from app.research import alt_orb
 logger = structlog.get_logger(__name__)
 
 SOURCE = "full_universe_rvol"
+
+# Premarket preparation is skipped when the worker starts at/after this ET time (late
+# start / restart). Prep issues hundreds of data requests on the executor's shared rate
+# limiter; started this late it would compete with the 09:25 freeze rebuild and the OR
+# baseline fetch the premarket universe depends on. The current universe is kept.
+PREP_LATEST_START_ET = time(9, 0)
+
+
+def prep_start_too_late(session_date: date, now: datetime | None = None) -> bool:
+    """True when premarket preparation must be skipped (start at/after 09:00 ET)."""
+    now = now if now is not None else datetime.now(UTC)
+    return now >= _et(session_date, PREP_LATEST_START_ET)
 
 # Exchange-traded products are not common stock (paper: CRSP share codes 10/11). Alpaca's
 # us_equity class has no ETF flag, so exclude by issuer/product words in the asset name.
@@ -241,6 +253,43 @@ async def fetch_or_bars_batched(
     return out, stats
 
 
+def _norm_sector(raw: Any) -> str | None:
+    if raw is None:
+        return None
+    val = str(raw).strip()
+    return val or None
+
+
+def take_top_with_sector_cap(
+    ranked: list[tuple[str, Decimal]],
+    n: int,
+    cap: int,
+    sector_of: dict[str, str | None],
+) -> tuple[list[tuple[str, Decimal]], list[str], list[str]]:
+    """Top ``n`` of ``ranked`` with at most ``cap`` names per sector. Pure.
+
+    Symbols with an unknown sector are never capped (same rule as the scan universe,
+    RULE_MANIFEST max_names_per_sector). Returns (top, cap_skipped, unknown_sector_taken).
+    """
+    counts: dict[str, int] = {}
+    top: list[tuple[str, Decimal]] = []
+    skipped: list[str] = []
+    unknown: list[str] = []
+    for sym, rv in ranked:
+        if len(top) >= n:
+            break
+        sector = sector_of.get(sym)
+        if sector:
+            if counts.get(sector, 0) >= cap:
+                skipped.append(sym)
+                continue
+            counts[sector] = counts.get(sector, 0) + 1
+        else:
+            unknown.append(sym)
+        top.append((sym, rv))
+    return top, skipped, unknown
+
+
 def rank_by_rvol(
     or_snaps: dict[str, dict[str, Any]],
     baseline: dict[str, list[int]],
@@ -266,8 +315,14 @@ async def select_full_universe(
     session_date: date,
     executor: Any,
     feed: str = "iex",
+    sectors: dict[str, str] | None = None,
 ) -> Selection | None:
     """Batched OR fetch for every rankable symbol, top-20 RVOL, merged with the ETF floor.
+
+    The RULE_MANIFEST max_names_per_sector cap (6) applies to the selection exactly as it
+    does to the scan universe. Sector comes from the eligibility row, else the premarket
+    universe item, else ``sectors`` (symbol → sector from the premarket scan). Symbols
+    with no known sector are uncapped; how many were selected that way is logged.
 
     Returns None (→ keep the premarket universe) when coverage is below
     ALTOGUARDA_ORB_FULL_UNIVERSE_MIN_COVERAGE or nothing reaches RVOL >= 1.
@@ -296,7 +351,26 @@ async def select_full_universe(
 
     ranked = rank_by_rvol(or_snaps, fu.baseline, exclude=etf_syms)
     n = int(alt_orb.RULE_MANIFEST["candidate_count"][0])
-    top = ranked[:n]
+    cap = int(alt_orb.RULE_MANIFEST["max_names_per_sector"][0])
+    prior = {u["symbol"]: u for u in fallback_universe}
+    scan_sectors = sectors or {}
+    sector_of: dict[str, str | None] = {
+        sym: _norm_sector(fu.eligible.get(sym, {}).get("sector"))
+        or _norm_sector((prior.get(sym) or {}).get("sector"))
+        or _norm_sector(scan_sectors.get(sym))
+        for sym, _ in ranked
+    }
+    top, cap_skipped, unknown_sector = take_top_with_sector_cap(ranked, n, cap, sector_of)
+    if cap_skipped:
+        logger.info(
+            "full_universe_sector_cap_skip cap=%d skipped=%s",
+            cap, [f"{s}:{sector_of.get(s)}" for s in cap_skipped],
+        )
+    if unknown_sector:
+        logger.warning(
+            "full_universe_sector_unknown count=%d/%d symbols=%s — uncapped (no sector in "
+            "eligibility data or premarket scan)", len(unknown_sector), len(top), unknown_sector,
+        )
     if not top:
         logger.warning(
             "full_universe_select_rejected reason=NO_SYMBOL_RVOL_GE_THRESHOLD coverage=%.2f "
@@ -304,7 +378,6 @@ async def select_full_universe(
         )
         return None
 
-    prior = {u["symbol"]: u for u in fallback_universe}
     universe: list[dict[str, Any]] = []
     baseline: dict[str, list[int]] = {}
     or_data: dict[str, dict[str, Any]] = {}
@@ -314,6 +387,8 @@ async def select_full_universe(
         # on overlap, but the full-universe statistics (ATR, prior close) win.
         for k, v in (prior.get(sym) or {}).items():
             item.setdefault(k, v)
+        if not _norm_sector(item.get("sector")) and sector_of.get(sym):
+            item["sector"] = sector_of[sym]
         item.update(
             rank=rank, from_full_universe=True, full_universe_rvol=rv,
             in_premarket_universe=sym in prior,
@@ -344,7 +419,8 @@ async def select_full_universe(
         ranked=ranked,
         timings={"fetch_s": fetch_s, "total_s": total_s},
         counts={**stats, "rankable": len(rankable), "with_or": len(or_snaps),
-                "rvol_ge_threshold": len(ranked), "overlap": overlap},
+                "rvol_ge_threshold": len(ranked), "overlap": overlap,
+                "sector_cap_skipped": len(cap_skipped), "unknown_sector": len(unknown_sector)},
     )
 
 
