@@ -9,6 +9,15 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+**Universe — alt-agi eligibility as hard exclusions (`RULE_MANIFEST["eligibility_hard_exclusions"]`)**
+
+- At the 09:25 freeze the worker reads alt-agi's deterministic `EligibilityAssessment` (PUBLIC_OBSERVATION, `__market__`, published 09:15–09:28 ET) via `GET /v1/intelligence` and drops symbols with `eligible=false` for a reason in `ALTOGUARDA_ORB_ELIGIBILITY_HARD_REASONS` (default `HALTED,SPLIT_WITHIN_2_SESSIONS,ILLIQUID`). Re-checked at 09:30 (after the publication deadline): late exclusions are removed before candidates freeze. The full-universe RVOL selection never ranks an excluded symbol, and `orb_risk.check_entry_allowed` refuses entries with `ELIGIBILITY_EXCLUDED`.
+- Only `model_id="deterministic"`, unexpired, same-session records (`COMPLETE` or `INSUFFICIENT_DATA`) are accepted; anything else — missing, stale, malformed, non-deterministic, fetch error/timeout — fails open (no exclusions, warning, `ELIGIBILITY_<STATUS>` limitation). Exclusions only accumulate within a session; never adds symbols.
+- Attribution: `orb_sessions.session_stats.eligibility` (`status`, `intelligence_id`, `excluded` {symbol: reasons}, `limitations`), restored on F9 restart; log `eligibility_excluded symbol=.. reasons=..`.
+- `ALTOGUARDA_ORB_ELIGIBILITY_EXCLUSIONS` (default `true`) disables it. The manifest digest changes (new `config_digest`); `VERSION` unchanged. Deploy between sessions only.
+
 ### Changed
 
 **Universe — frozen at 09:25 ET from the latest scan; sector cap; published floors**

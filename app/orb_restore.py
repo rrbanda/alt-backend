@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Any
@@ -316,6 +317,26 @@ async def _restore_session_state_from_db(
             sess.universe_source = _src
             if _src != "premarket":
                 sess.session_stats["universe_source"] = _src
+
+        # Eligibility exclusions: keep them in force (entry gate) and in session_stats
+        # (heartbeat/EOD rewrite the whole object) after a restart.
+        try:
+            _elig_raw = await db.scalar(
+                text("SELECT session_stats->'eligibility' FROM orb_sessions WHERE id=:sid"),
+                {"sid": existing_sid},
+            )
+            _elig = json.loads(_elig_raw) if isinstance(_elig_raw, str) else _elig_raw
+        except Exception as exc:
+            logger.debug("restore_eligibility_failed err=%s", exc)
+            _elig = None
+        if isinstance(_elig, dict):
+            sess.session_stats["eligibility"] = _elig
+            _excl = _elig.get("excluded")
+            if isinstance(_excl, dict) and settings.ALTOGUARDA_ORB_ELIGIBILITY_EXCLUSIONS:
+                sess.eligibility_excluded.update(
+                    {str(k): [str(r) for r in v] if isinstance(v, list) else []
+                     for k, v in _excl.items()}
+                )
 
 
 async def _restore_snap_id_and_intel(

@@ -165,6 +165,10 @@ async def check_entry_allowed(
         return "KILL_SWITCH"
     if is_halted(sess, sym):
         return "SYMBOL_HALTED"
+    _elig = getattr(sess, "eligibility_excluded", None)
+    if isinstance(_elig, dict) and sym in _elig:
+        logger.info("entry_refused_eligibility sym=%s reasons=%s", sym, ",".join(_elig[sym]))
+        return "ELIGIBILITY_EXCLUDED"
     if account.trading_blocked or account.account_blocked:
         return "ACCOUNT_BLOCKED"
     if _pdt_blocked(account):

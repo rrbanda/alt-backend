@@ -83,8 +83,8 @@ async def test_restore_reads_universe_source(stored, expected, in_stats):
         await _restore_session_state_from_db("sid", session=sess)
     assert sess.universe_source == expected
     assert ("universe_source" in sess.session_stats) is in_stats
-    sql = str(db.scalar.await_args.args[0])
-    assert "session_stats->>'universe_source'" in sql
+    sqls = [str(c.args[0]) for c in db.scalar.await_args_list]
+    assert any("session_stats->>'universe_source'" in sql for sql in sqls)
 
 
 def test_export_universe_source_from_session_stats():

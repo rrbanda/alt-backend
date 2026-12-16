@@ -316,6 +316,7 @@ async def select_full_universe(
     executor: Any,
     feed: str = "iex",
     sectors: dict[str, str] | None = None,
+    excluded: set[str] | frozenset[str] = frozenset(),
 ) -> Selection | None:
     """Batched OR fetch for every rankable symbol, top-20 RVOL, merged with the ETF floor.
 
@@ -323,6 +324,9 @@ async def select_full_universe(
     does to the scan universe. Sector comes from the eligibility row, else the premarket
     universe item, else ``sectors`` (symbol → sector from the premarket scan). Symbols
     with no known sector are uncapped; how many were selected that way is logged.
+
+    ``excluded`` (alt-agi eligibility hard exclusions) are removed from the ranking, exactly
+    like the paper's eligibility floors: an excluded symbol can never be selected.
 
     Returns None (→ keep the premarket universe) when coverage is below
     ALTOGUARDA_ORB_FULL_UNIVERSE_MIN_COVERAGE or nothing reaches RVOL >= 1.
@@ -349,7 +353,12 @@ async def select_full_universe(
         )
         return None
 
-    ranked = rank_by_rvol(or_snaps, fu.baseline, exclude=etf_syms)
+    ranked = rank_by_rvol(or_snaps, fu.baseline, exclude=etf_syms | set(excluded))
+    elig_skipped = sorted(
+        s for s in excluded if s in or_snaps and s in fu.baseline and s not in etf_syms
+    )
+    if elig_skipped:
+        logger.info("full_universe_eligibility_excluded symbols=%s", elig_skipped)
     n = int(alt_orb.RULE_MANIFEST["candidate_count"][0])
     cap = int(alt_orb.RULE_MANIFEST["max_names_per_sector"][0])
     prior = {u["symbol"]: u for u in fallback_universe}
@@ -420,7 +429,8 @@ async def select_full_universe(
         timings={"fetch_s": fetch_s, "total_s": total_s},
         counts={**stats, "rankable": len(rankable), "with_or": len(or_snaps),
                 "rvol_ge_threshold": len(ranked), "overlap": overlap,
-                "sector_cap_skipped": len(cap_skipped), "unknown_sector": len(unknown_sector)},
+                "sector_cap_skipped": len(cap_skipped), "unknown_sector": len(unknown_sector),
+                "eligibility_excluded": len(elig_skipped)},
     )
 
 

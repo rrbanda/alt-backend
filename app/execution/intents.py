@@ -172,6 +172,9 @@ class ORBSessionState:
     universe_source: str = "premarket"  # "premarket" | "full_universe_rvol"
     # symbol → sector from the premarket scan, for the full-universe sector cap
     full_universe_sectors: dict[str, str] = field(default_factory=dict)
+    # alt-agi EligibilityAssessment hard exclusions (ALTOGUARDA_ORB_ELIGIBILITY_EXCLUSIONS):
+    # symbol → alt-agi reason codes. Removed from the universe at freeze; entries refused.
+    eligibility_excluded: dict[str, list[str]] = field(default_factory=dict)
 
     def reset(self) -> None:
         """Clear all mutable state for a new session. Call at session start."""
@@ -205,6 +208,7 @@ class ORBSessionState:
         self.full_universe_task = None
         self.universe_source = "premarket"
         self.full_universe_sectors.clear()
+        self.eligibility_excluded.clear()
         self.attribution_tasks.clear()
         self.processed_fill_ids.clear()
         self.short_cover_attempted.clear()

@@ -53,6 +53,11 @@ from app.orb_universe import (
 )
 from app.orb_utilities import _et, _wait_until
 from app.research import alt_orb
+from app.services.intelligence_consumer import (
+    EligibilityFetch,
+    eligibility_exclusions,
+    parse_hard_reasons,
+)
 from app.services.orb_snapshot import candidate_content_digest, candidate_snap_id
 
 logger = logging.getLogger(__name__)
@@ -376,6 +381,135 @@ async def _refreeze_universe_from_latest_scan(
     return rebuilt, latest_scan
 
 
+# ---------------------------------------------------------------------------
+# Eligibility hard exclusions (alt-agi EligibilityAssessment)
+# ---------------------------------------------------------------------------
+
+# alt-agi publishes eligibility 09:15-09:28 ET; one bounded fetch at the freeze and one at
+# 09:30 (after the publication deadline). Neither may delay the OR window.
+_ELIGIBILITY_FETCH_TIMEOUT_SECONDS = 8.0
+
+
+def eligibility_exclusions_enabled() -> bool:
+    return bool(getattr(settings, "ALTOGUARDA_ORB_ELIGIBILITY_EXCLUSIONS", True))
+
+
+def eligibility_hard_reasons() -> frozenset[str]:
+    return parse_hard_reasons(getattr(settings, "ALTOGUARDA_ORB_ELIGIBILITY_HARD_REASONS", None))
+
+
+async def _load_eligibility_exclusions(
+    session_date: date, stage: str, session: ORBSessionState | None = None
+) -> dict[str, list[str]]:
+    """Fetch alt-agi eligibility and merge hard exclusions into sess.eligibility_excluded.
+
+    Returns the newly excluded {symbol: reasons}. Exclusions only accumulate within a
+    session (a later record can add exclusions, never lift one). FAIL OPEN: flag off,
+    no consumer, fetch error/timeout, or a missing/stale/malformed/non-deterministic
+    record → no new exclusions, a warning, and an ELIGIBILITY_<STATUS> limitation in
+    session_stats["eligibility"]. Never raises.
+    """
+    sess = session if session is not None else _sess()
+    if not eligibility_exclusions_enabled():
+        return {}
+    fetch = getattr(sess.intel_consumer, "fetch_eligibility", None)
+    res: EligibilityFetch
+    if fetch is None:
+        res = EligibilityFetch(status="NOT_CONFIGURED")
+    else:
+        try:
+            res = await asyncio.wait_for(
+                fetch(session_date.isoformat()), timeout=_ELIGIBILITY_FETCH_TIMEOUT_SECONDS
+            )
+            if not isinstance(res, EligibilityFetch):
+                res = EligibilityFetch(status="MALFORMED", limitations=["unexpected result type"])
+        except Exception as exc:  # includes TimeoutError
+            res = EligibilityFetch(status="UNAVAILABLE", limitations=[f"fetch failed: {exc!r}"])
+
+    stats = sess.session_stats.setdefault("eligibility", {})
+    stats.setdefault("excluded", {})
+    stats.setdefault("limitations", [])
+    stats["hard_reasons"] = sorted(eligibility_hard_reasons())
+    hard = eligibility_hard_reasons()
+
+    if not res.ok:
+        detail = "; ".join(res.limitations) if res.limitations else ""
+        lim = f"ELIGIBILITY_{res.status}@{stage}: no exclusions applied (fail open)" + (
+            f" — {detail}" if detail else ""
+        )
+        stats["limitations"].append(lim[:300])
+        if stats.get("status") != "APPLIED":  # an earlier stage's exclusions stay in force
+            stats["status"] = res.status
+        logger.warning(
+            "eligibility_fail_open stage=%s status=%s intelligence_id=%s — no exclusions%s",
+            stage, res.status, res.intelligence_id, f" ({detail})" if detail else "",
+        )
+        return {}
+
+    excluded = eligibility_exclusions(res.symbols, hard)
+    new = {s: r for s, r in excluded.items() if s not in sess.eligibility_excluded}
+    sess.eligibility_excluded.update(new)
+    for sym, reasons in sorted(new.items()):
+        logger.warning(
+            "eligibility_excluded symbol=%s reasons=%s stage=%s intelligence_id=%s",
+            sym, ",".join(reasons), stage, res.intelligence_id,
+        )
+    stats["status"] = "APPLIED"
+    stats["applied_stage"] = stats.get("applied_stage") or stage
+    stats["intelligence_id"] = res.intelligence_id
+    stats["record_status"] = res.record_status
+    stats["assessed"] = len(res.symbols or {})
+    stats["excluded"] = {s: list(r) for s, r in sorted(sess.eligibility_excluded.items())}
+    if res.record_status != "COMPLETE":
+        stats["limitations"].append(
+            f"ELIGIBILITY_RECORD_{res.record_status}@{stage}: halt status unknown upstream; "
+            "split/liquidity exclusions applied"
+        )
+    logger.info(
+        "eligibility_applied stage=%s intelligence_id=%s status=%s assessed=%d new_excluded=%d "
+        "total_excluded=%d hard_reasons=%s",
+        stage, res.intelligence_id, res.record_status, len(res.symbols or {}), len(new),
+        len(sess.eligibility_excluded), ",".join(sorted(hard)),
+    )
+    return new
+
+
+def _drop_eligibility_excluded(
+    universe: list[dict[str, Any]], excluded: dict[str, list[str]] | set[str], stage: str
+) -> list[dict[str, Any]]:
+    """Remove excluded symbols from a universe list. Pure apart from logging; never adds."""
+    if not excluded:
+        return universe
+    kept = [u for u in universe if u.get("symbol") not in excluded]
+    dropped = [u.get("symbol") for u in universe if u.get("symbol") in excluded]
+    if dropped:
+        logger.info(
+            "eligibility_universe_dropped stage=%s dropped=%s kept=%d", stage, dropped, len(kept)
+        )
+    return kept
+
+
+async def _persist_eligibility_stats(session: ORBSessionState | None = None) -> None:
+    """Merge session_stats["eligibility"] into orb_sessions.session_stats. Non-fatal."""
+    sess = session if session is not None else _sess()
+    elig = sess.session_stats.get("eligibility")
+    if not sess.session_id or not elig:
+        return
+    try:
+        async with _sessions.begin() as db:
+            await db.execute(
+                text("""
+                    UPDATE orb_sessions
+                    SET session_stats = COALESCE(session_stats, '{}'::jsonb)
+                                        || jsonb_build_object('eligibility', CAST(:e AS jsonb))
+                    WHERE id = :sid
+                """),
+                {"sid": sess.session_id, "e": json.dumps(elig, default=str)},
+            )
+    except Exception as exc:
+        logger.warning("eligibility_stats_persist_failed err=%r", exc)
+
+
 def _remember_scan_sectors(
     sess: ORBSessionState, scan_candidates: list[dict[str, Any]], universe: list[dict[str, Any]]
 ) -> None:
@@ -446,6 +580,12 @@ async def _build_fresh_universe(
 
     _remember_scan_sectors(sess, scan_candidates, universe)
 
+    # ELIGIBILITY (alt-agi, 09:15-09:28 ET): drop halted / split-distorted / illiquid names.
+    # Only removes; fails open (no exclusions) when the record is unavailable.
+    if eligibility_exclusions_enabled():
+        await _load_eligibility_exclusions(session_date, "freeze_0925", session=sess)
+        universe = _drop_eligibility_excluded(universe, sess.eligibility_excluded, "freeze_0925")
+
     # Add SPY/QQQ ETF floor candidates
     await _add_etf_floor_to_universe(universe, session_date, executor, feed)
     universe = _fit_stream_cap(universe)
@@ -472,6 +612,7 @@ async def _build_fresh_universe(
 
     # Persist session + pre-market scan to DB
     await _persist_session_and_scan(session_date, universe, scan_candidates, session=sess)
+    await _persist_eligibility_stats(session=sess)
 
     return universe, symbols_with_baseline, baseline
 
@@ -515,6 +656,7 @@ async def _apply_full_universe_selection(
             select_full_universe(
                 fu, universe, baseline, session_date, executor, feed=sess.resolved_feed,
                 sectors=sess.full_universe_sectors,
+                excluded=frozenset(sess.eligibility_excluded),
             ),
             timeout=settings.ALTOGUARDA_ORB_FULL_UNIVERSE_OR_TIMEOUT_SECONDS,
         )
@@ -601,6 +743,19 @@ async def _session_or_collection_branch(
     # Wait for OR window to open (09:30 ET)
     await _wait_until(or_start)
     logger.info("or_window_open")
+
+    # Eligibility re-check after alt-agi's 09:28 publication deadline: a record that missed
+    # the 09:25 freeze (or a re-publication) can still remove symbols before candidates are
+    # frozen; entries in excluded symbols are refused by orb_risk.check_entry_allowed.
+    if eligibility_exclusions_enabled():
+        if await _load_eligibility_exclusions(session_date, "recheck_0930", session=sess):
+            universe = _drop_eligibility_excluded(
+                universe, sess.eligibility_excluded, "recheck_0930"
+            )
+            symbols_with_baseline = [
+                s for s in symbols_with_baseline if s not in sess.eligibility_excluded
+            ]
+        await _persist_eligibility_stats(session=sess)
 
     # Wait until finalize target (09:35:30 ET)
     await _wait_until(finalize_target)
