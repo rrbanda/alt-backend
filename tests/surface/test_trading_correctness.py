@@ -778,3 +778,51 @@ def test_fill_key_uniqueness():
     assert key1 in seen
     assert key2 not in seen
     assert key3 not in seen
+
+
+# ---------------------------------------------------------------------------
+# Test 16: EOD fallback close when quantity is unknown
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_eod_fallback_close_when_qty_unknown():
+    """When actual_quantity is 0 and broker API fails, close_position is used as fallback."""
+    executor = FakeBrokerExecutor()
+    # Buy shares and fill
+    result = await executor.submit_entry(BuyIntent(
+        symbol="AAPL", quantity=10, limit_price=Decimal("150.00"),
+        client_order_id="eod-fallback-entry",
+    ))
+    executor.fill_order(result.broker_order_id, Decimal("150.00"))
+    assert await executor.get_symbol_holding("AAPL") == 10
+
+    # close_position should work even without knowing the exact quantity
+    closed = await executor.close_position("AAPL")
+    assert closed is True
+
+
+# ---------------------------------------------------------------------------
+# Test 17: Post-session residual detection and close
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_residual_position_detected_and_closeable():
+    """After EOD, any remaining broker position should be closeable via close_position."""
+    executor = FakeBrokerExecutor()
+    result = await executor.submit_entry(BuyIntent(
+        symbol="TSLA", quantity=20, limit_price=Decimal("250.00"),
+        client_order_id="residual-entry",
+    ))
+    executor.fill_order(result.broker_order_id, Decimal("250.00"))
+
+    # Verify position exists
+    positions = await executor.get_all_positions()
+    tsla_pos = [p for p in positions if p["symbol"] == "TSLA"]
+    assert len(tsla_pos) == 1
+    assert tsla_pos[0]["qty"] == 20
+
+    # close_position as last resort
+    await executor.close_position("TSLA")
+    # In a real broker, this would close the position

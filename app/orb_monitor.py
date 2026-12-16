@@ -744,7 +744,19 @@ async def _eod_exit_one_position(
 
     qty = await _resolve_exit_quantity(sym, broker_order_id, db_actual_qty, executor)
     if not qty:
-        logger.warning("eod_skip symbol=%s reason=UNKNOWN_ACTUAL_QUANTITY state=%s", sym, state)
+        # Last resort: use Alpaca's position-close API which resolves quantity atomically.
+        # This handles the edge case where DB has no actual_quantity and the order state
+        # API is unreachable, but the broker still holds shares.
+        logger.warning(
+            "eod_fallback_close symbol=%s reason=UNKNOWN_ACTUAL_QUANTITY state=%s"
+            " — using broker position-close API",
+            sym, state,
+        )
+        try:
+            await executor.close_position(sym)
+            logger.info("eod_fallback_close_submitted symbol=%s", sym)
+        except Exception as exc:
+            logger.error("eod_fallback_close_failed symbol=%s err=%s", sym, exc)
         return
 
     # Mark EOD ownership FIRST — blocks reconcile_position from re-placing the stop

@@ -193,7 +193,7 @@ async def _session_eod_phase(
     # Wait for session close + 5 min reconciliation
     await _wait_until(session_close + timedelta(minutes=5))
 
-    # Final reconcile
+    # Final reconcile: detect AND close any residual broker positions
     try:
         strategy_syms = {
             pos.symbol for pos in sess.active_positions.values() if not pos.is_terminal()
@@ -201,12 +201,20 @@ async def _session_eod_phase(
         if strategy_syms:
             all_positions = await executor.get_all_positions()
             for p in all_positions:
-                if p.get("symbol") in strategy_syms:
+                sym = p.get("symbol")
+                qty = p.get("qty")
+                if sym in strategy_syms and qty and int(float(qty)) > 0:
                     logger.error(
-                        "RESIDUAL_POSITION_AFTER_CLOSE symbol=%s qty=%s",
-                        p["symbol"],
-                        p.get("qty"),
+                        "RESIDUAL_POSITION_AFTER_CLOSE symbol=%s qty=%s — closing now",
+                        sym, qty,
                     )
+                    try:
+                        await executor.close_position(sym)
+                        logger.info("residual_force_closed symbol=%s", sym)
+                    except Exception as close_exc:
+                        logger.error(
+                            "residual_force_close_failed symbol=%s err=%s", sym, close_exc
+                        )
     except Exception as exc:
         logger.warning("post_session_reconcile_error err=%s", exc)
 
