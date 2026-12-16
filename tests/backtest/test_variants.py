@@ -440,3 +440,45 @@ def test_download_daily_raw_writes_close_only(tmp_path: Path, monkeypatch):
     assert path == tmp_path / "daily_raw" / "2024.parquet"
     assert list(df.columns) == ["symbol", "date", "close"]
     assert m.is_complete("daily_raw", "2024") and not m.is_complete("daily", "2024")
+
+
+@needs_pyarrow
+def test_prefilter_bisect_matches_bruteforce(tmp_path: Path, monkeypatch):
+    """The O(log n) 'bars before d' lookup must produce exactly the rows of the old
+    full-history scan (which took ~10 h on 2016-2023)."""
+    import backtest.download as dl
+    from backtest.cache import Manifest
+    from backtest.calendar import trading_days
+
+    monkeypatch.setattr(dl, "DAILY_DIR", tmp_path / "daily")
+    monkeypatch.setattr(dl, "DAILY_RAW_DIR", tmp_path / "daily_raw")
+    monkeypatch.setattr(dl, "PREFILTER_DIR", tmp_path / "pf")
+    hist = trading_days(date(2023, 10, 2), date(2024, 1, 31))
+    rows = []
+    for k, sym in enumerate(["AAA", "BBB", "CCC"]):
+        for j, d in enumerate(hist):
+            c = Decimal(10 + k * 7) + Decimal(j % 9) / 4
+            rows.append({"symbol": sym, "date": d.isoformat(), "open": str(c),
+                         "high": str(c + 1 + k), "low": str(c - 1), "close": str(c),
+                         "volume": 1_500_000 + 1000 * j, "vwap": str(c), "trade_count": 1})
+    df = pd.DataFrame(rows)
+    (tmp_path / "daily").mkdir()
+    for yr in (2023, 2024):
+        df[df["date"].str.startswith(str(yr))].to_parquet(tmp_path / "daily" / f"{yr}.parquet")
+    dl.download_prefilter(Manifest(tmp_path / "m.json"), date(2024, 1, 2), date(2024, 1, 31))
+    got = pd.concat([pd.read_parquet(p) for p in sorted((tmp_path / "pf").glob("*.parquet"))])
+
+    by_sym: dict = {}
+    for r in rows:
+        by_sym.setdefault(r["symbol"], []).append(r)
+    expected = []
+    for d in trading_days(date(2024, 1, 2), date(2024, 1, 31)):
+        for sym, bars in by_sym.items():
+            row = dl._compute_prefilter_row(
+                sym, d, [b for b in bars if b["date"] < d.isoformat()])
+            if row:
+                expected.append(row)
+    key = ["date", "symbol"]
+    assert len(expected) > 20
+    assert (got.sort_values(key).to_dict("records")
+            == pd.DataFrame(expected).sort_values(key).to_dict("records"))

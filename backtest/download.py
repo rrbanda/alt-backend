@@ -16,6 +16,7 @@ Production atr14 function is used directly (spec §4.2).
 
 from __future__ import annotations
 
+import bisect
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -352,6 +353,10 @@ def download_prefilter(
                        "(look-ahead from future splits); run the download to fetch raw closes")
 
     rows_by_year: dict[int, list[dict]] = {}  # type: ignore[type-arg]
+    # Sorted date keys per symbol: bisect finds "bars strictly before d" in O(log n)
+    # instead of rescanning the whole history for every (day, symbol) — the old scan
+    # was O(days × symbols × bars) (~10 h for 2016-2023).
+    dates_by_sym = {sym: [str(b.get("date", "")) for b in bars] for sym, bars in all_daily.items()}
 
     for d in days:
         if not force and manifest.is_complete("prefilter", d.isoformat()):
@@ -359,8 +364,12 @@ def download_prefilter(
 
         d_iso = d.isoformat()
         for sym, bars in all_daily.items():
-            # Only bars strictly before d
-            bars_before = [b for b in bars if str(b.get("date", "")) < d_iso]
+            # Only bars strictly before d. _compute_prefilter_row reads at most the last
+            # ATR_BARS of them (len check needs >= MIN_ATR_BARS), so pass just that tail.
+            i = bisect.bisect_left(dates_by_sym[sym], d_iso)
+            if i < MIN_ATR_BARS:
+                continue
+            bars_before = bars[i - ATR_BARS if i > ATR_BARS else 0 : i]
             row = _compute_prefilter_row(sym, d, bars_before, raw_closes.get(sym))
             if row is not None:
                 rows_by_year.setdefault(d.year, []).append(row)
