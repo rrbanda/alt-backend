@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 from datetime import date, datetime
+from decimal import Decimal
 from typing import Any
 
 from app.execution.intents import (
@@ -58,6 +59,16 @@ class Executor:
 
     async def cancel_order(self, broker_order_id: str) -> bool:
         """Request cancellation. Returns True if request was accepted (not confirmed)."""
+        raise NotImplementedError
+
+    async def replace_stop(
+        self, broker_order_id: str, stop_price: Decimal, client_order_id: str | None = None,
+    ) -> SubmittedOrder:
+        """Atomically move an open stop order's stop_price (broker-side replace).
+
+        The position stays protected throughout: the old order is only replaced
+        if the broker accepts the new price. Returns the replacement order.
+        """
         raise NotImplementedError
 
     # ── State queries ───────────────────────────────────────────────────────

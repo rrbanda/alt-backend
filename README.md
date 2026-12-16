@@ -32,8 +32,8 @@ graph LR
 2. **Observe the opening range** — For the first 5 minutes of trading (9:30–9:35), the system records the high and low price for each stock. This range becomes the "breakout level."
 
 3. **Trade breakouts** — When a stock's price breaks above its opening range high with elevated volume, the system enters a position with:
-   - A **stop-loss** at the opening range low (limits downside)
-   - A **profit target** at 2× the risk (captures upside)
+   - A **stop-loss** at the opening range low (limits downside), attached to the entry as an OTO leg
+   - **No profit target** — winners are held to the EOD flatten (Zarattini et al.: low win rate, edge from large winners)
    - A **60-second confirmation** window to filter false breakouts
 
 4. **Manage risk** — The system monitors all positions continuously, moves stops to breakeven after reaching 1× profit, and enforces a daily loss limit.
@@ -51,7 +51,7 @@ graph LR
 | **Holding period** | Minutes to hours (always flat by close) |
 | **Risk per trade** | 0.25% of account equity |
 | **Daily loss limit** | $500 — flattens all positions if breached |
-| **Profit target** | 2× the risk (2R) |
+| **Exit** | Stop or EOD flatten only — no profit target (`exit_rule = stop_or_eod`, ADR-008) |
 | **Universe** | Up to 30 US equities, ranked by relative volume |
 | **Data feed** | IEX (paper) / SIP (production) via Alpaca |
 
@@ -220,8 +220,8 @@ sequenceDiagram
 | Signal | Effect on Trading |
 |--------|------------------|
 | **Pre-market scan** | Builds catalyst-rich universe (vs. ADV fallback) |
-| **MarketRegimeAssessment** | BEARISH → 50% size, NEUTRAL → 75%, tail risk → additional 50% |
-| **CandidateRanking tiers** | `doubtful` → 50% size, `approved` → scaled by predicted return |
+| **MarketRegimeAssessment** | Folded into the single regime haircut (BEARISH 0.5, NEUTRAL 0.75, tail risk 0.5; min with local checks, floor 0.5) — `active_paper` only |
+| **CandidateRanking tiers** | `doubtful` → counterfactual 50% qty recorded (applied only if `ALT_AGI_DOUBTFUL_SIZING_ENABLED=true`); `predicted_return_pct` is log-only |
 | **TRADE_OUTCOME publish** | Closes the feedback loop — alt-agi learns from results |
 
 All signals fail open — if alt-agi is unavailable, the system trades normally with local regime detection.
@@ -230,19 +230,22 @@ All signals fail open — if alt-agi is unavailable, the system trades normally 
 
 ## Position Sizing Stack
 
-Every position goes through up to six size modifiers. Each fails open (1.0×) when unavailable:
+Modifiers after allocation may only **reduce** size (`orb_entry.compute_entry_size`).
+Each fails open (1.0×) when unavailable:
 
 ```
-Base quantity (from 6 capital constraints)
-  × Intel tier        (doubtful → 0.5×)
-  × Bear regime       (SPY < SMA200 → 0.5×)
-  × VIX stress        (VIXY spike > 5% → 0.5×)
-  × Regime multiplier (alt-agi: BEARISH → 0.5×, NEUTRAL → 0.75×)
-  × Predicted return   (±20% scale within approved tier)
-  × Model confidence  (deterministic-only + heavy deployment → 0.85×)
+Base quantity (from 6 capital constraints — includes the 0.25% per-trade risk budget)
+  × Intel tier        (doubtful → 0.5×, ONLY if ALT_AGI_DOUBTFUL_SIZING_ENABLED; else log-only)
+  × Regime haircut    max(0.5, min(SPY<SMA200 0.5, VIXY spike 0.5,
+                                   alt-agi BEARISH 0.5 / NEUTRAL 0.75, alt-agi tail 0.5))
+  × Model confidence  (active_paper, deterministic-only + heavy deployment → 0.85×)
+  (predicted_return_pct: log-only counterfactual, never applied)
   ─────────────────────────────────────────────
-  → Final quantity    (must be ≥ 5 shares, else rejected)
+  → Final quantity    (invariant: ≤ base qty and planned risk ≤ risk budget; ≥ 5 shares)
 ```
+
+alt-agi factors apply only in `active_paper`. The regime is re-fetched with every
+tier fetch (09:35:30, 09:39:30, 10:30) because alt-agi publishes it at ~09:35 ET.
 
 ---
 

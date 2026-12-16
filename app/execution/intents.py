@@ -122,7 +122,17 @@ class ORBSessionState:
     spy_prior_close: Decimal | None = None
     spy_below_sma200: bool = False
     vix_stress: bool = False  # VIX > 30 at session start
-    regime_multiplier: float = 1.0  # from MarketRegimeAssessment (BEARISH=0.5, NEUTRAL=0.75)
+    # alt-agi MarketRegimeAssessment, split into signal families so each underlying
+    # signal is applied once (see orb_entry.compute_entry_size):
+    #   agi_direction_multiplier — trend family (BEARISH=0.5, NEUTRAL=0.75), min'd with
+    #                              local spy_below_sma200
+    #   agi_tail_multiplier      — vol-stress family (elevated_tail_risk=0.5), min'd with
+    #                              local vix_stress
+    # regime_multiplier = product of the two, kept for logs/dashboard only.
+    regime_multiplier: float = 1.0
+    agi_direction_multiplier: float = 1.0
+    agi_tail_multiplier: float = 1.0
+    regime_fetched_at: datetime | None = None
     ranking_details: dict[str, dict[str, Any]] = field(default_factory=dict)
     intel_model_tier: str = "deterministic"  # "deterministic" or "agent"
 
@@ -156,6 +166,13 @@ class ORBSessionState:
     stop_forbidden_count: dict[str, int] = field(default_factory=dict)  # position_id → 403s
     background_tasks: set[asyncio.Task[None]] = field(default_factory=set)
 
+    # Full-universe RVOL selection (ALTOGUARDA_ORB_FULL_UNIVERSE_RVOL): premarket prep task
+    # resolving to a FullUniverse (eligible symbols + 14-session IEX OR baselines) or None.
+    full_universe_task: asyncio.Task | None = None  # type: ignore[type-arg]
+    universe_source: str = "premarket"  # "premarket" | "full_universe_rvol"
+    # symbol → sector from the premarket scan, for the full-universe sector cap
+    full_universe_sectors: dict[str, str] = field(default_factory=dict)
+
     def reset(self) -> None:
         """Clear all mutable state for a new session. Call at session start."""
         self.active_positions.clear()
@@ -173,6 +190,9 @@ class ORBSessionState:
         self.spy_below_sma200 = False
         self.vix_stress = False
         self.regime_multiplier = 1.0
+        self.agi_direction_multiplier = 1.0
+        self.agi_tail_multiplier = 1.0
+        self.regime_fetched_at = None
         self.ranking_details.clear()
         self.intel_model_tier = "deterministic"
         self.intel_consumer = None
@@ -180,6 +200,11 @@ class ORBSessionState:
         self.cand_snap_id = None
         self.cand_digest = None
         self.intel_refresh_task = None
+        if self.full_universe_task is not None and not self.full_universe_task.done():
+            self.full_universe_task.cancel()
+        self.full_universe_task = None
+        self.universe_source = "premarket"
+        self.full_universe_sectors.clear()
         self.attribution_tasks.clear()
         self.processed_fill_ids.clear()
         self.short_cover_attempted.clear()
@@ -202,9 +227,10 @@ class BuyIntent:
     limit_price: Decimal  # used for limit orders; ignored for market orders
     client_order_id: str  # deterministic SHA256 ID, persisted before submit
     order_type: str = "limit"  # "limit" or "market"
-    # Bracket order legs — when both are set, submitted as bracket (entry+stop+target in one)
+    # Protective stop attached to the entry as an OTO stop_loss leg. There is no
+    # take-profit field: ALT-ORB-01 exits only via stop or EOD flatten
+    # (RULE_MANIFEST["exit_rule"]).
     stop_price: Decimal | None = None
-    take_profit_price: Decimal | None = None
 
 
 @dataclass(frozen=True)

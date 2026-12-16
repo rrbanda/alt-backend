@@ -1,0 +1,19 @@
+---
+# Pre-teardown checks — run BEFORE ansible/teardown.yml so a deploy that would fail
+# (missing scoped alt-agi tokens in the vault) never takes the running stack down.
+#
+# Usage:
+#   ansible-playbook -i ansible/inventory.ini ansible/preflight.yml \
+#     --vault-password-file ~/.altoguarda-vault-pass
+
+- name: Pre-deploy checks (no changes)
+  hosts: mac
+  gather_facts: false
+
+  vars_files:
+    - vault/secrets.yml   # AES256 encrypted
+    - vars/agi_tokens.yml
+
+  tasks:
+    - name: Assert scoped alt-agi tokens are defined in the vault
+      ansible.builtin.include_tasks: tasks/assert_agi_tokens.yml

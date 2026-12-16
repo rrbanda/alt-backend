@@ -8,6 +8,12 @@
 #     -e paper_image="ghcr.io/rrbanda/alt-backend-paper@sha256:..." \
 #     -e repo_dir="/path/to/alt-backend"
 #
+# alt-agi image: env ALT_AGI_IMAGE (or -e agi_image=...) pins a verified digest, e.g.
+#   ALT_AGI_IMAGE=ghcr.io/rrbanda/alt-agi@sha256:<digest>; default ghcr.io/rrbanda/alt-agi:latest.
+#
+# alt-agi principals: the vault must define vault_alt_agi_token_{pipeline,orb_worker,api,
+# reader,alt_ui,hermes,operator} (see ansible/vault/README.md). The play fails fast if not.
+#
 # kube/apply.sh is NOT called — all functionality replaced by proper modules:
 #   Secret YAML   → Jinja2 template + podman_play: kube_file_content
 #   Image subs    → ansible.builtin.copy with replace() filter
@@ -22,13 +28,14 @@
     repo_dir: "{{ lookup('env', 'GITHUB_WORKSPACE') | default(playbook_dir + '/..', true) }}"
     paper_image: "{{ lookup('env', 'PAPER_IMAGE') }}"
     reader_image: "ghcr.io/rrbanda/alt-backend-reader:latest"
-    agi_image:    "ghcr.io/rrbanda/alt-agi:latest"
+    agi_image:    "{{ lookup('env', 'ALT_AGI_IMAGE') | default('ghcr.io/rrbanda/alt-agi:latest', true) }}"
     data_volumes:
       - altoguarda-paper-data
       - alt-agi-data
 
   vars_files:
     - vault/secrets.yml   # AES256 encrypted
+    - vars/agi_tokens.yml # scoped alt-agi principal → vault variable map
 
   pre_tasks:
     - name: Ensure Podman machine is running
@@ -39,6 +46,11 @@
       ansible.builtin.fail:
         msg: "paper_image must be set via env PAPER_IMAGE or -e paper_image=..."
       when: not paper_image
+
+    # Also run by ansible/preflight.yml BEFORE teardown in CI, so a missing token cannot
+    # leave the stack torn down; repeated here for manual deploy.yml runs.
+    - name: Assert scoped alt-agi tokens are defined in the vault
+      ansible.builtin.include_tasks: tasks/assert_agi_tokens.yml
 
   tasks:
 
@@ -68,6 +80,19 @@
         - { name: alpharadar-paper-conformance-alpaca-secret-key,              value: "{{ vault_alpaca_secret_key }}" }
         - { name: alpharadar-paper-conformance-alpaca-expected-account-number, value: "{{ vault_alpaca_account_number }}" }
         - { name: alpharadar-strategy-shadow-hermes-api-key,                   value: "{{ vault_agent_api_key }}" }
+      no_log: true
+
+    # Scoped alt-agi tokens as podman secrets alt-agi-token-<name> — the same names
+    # kube/apply.sh uses, so both deploy paths agree and operators can read the alt-ui
+    # and operator tokens with: podman secret inspect --showsecret alt-agi-token-<name>.
+    # force: the vault is the source of truth, so a rotated vault value replaces the secret.
+    - name: Register scoped alt-agi token secrets from vault
+      containers.podman.podman_secret:
+        name: "alt-agi-token-{{ item.key }}"
+        data: "{{ lookup('vars', item.value) }}"
+        state: present
+        force: true
+      loop: "{{ agi_token_vars | dict2items }}"
       no_log: true
 
     # ── 2. Pull fresh images ───────────────────────────────────────────────────
@@ -124,6 +149,32 @@
     # podman_play module uses yaml.safe_load() which cannot handle multi-document
     # YAML (PVC + Pod in one file). Using command module for all kube play calls
     # so podman handles the multi-doc parsing natively.
+    # Pre-flight (parity with kube/apply.sh): the hardened pod runs as uid/gid 999 with a
+    # read-only root fs, so alt-agi-data must be writable by 999 or DuckDB cannot open.
+    - name: Check alt-agi-data volume exists
+      ansible.builtin.command:
+        cmd: podman volume inspect alt-agi-data
+      register: agi_volume
+      changed_when: false
+      failed_when: false
+
+    - name: Pre-flight alt-agi-data is writable by uid 999
+      ansible.builtin.command:
+        cmd: >
+          podman run --rm --user 999:999 --entrypoint /bin/sh -v alt-agi-data:/data {{ agi_image }}
+          -c 'test -w /data && touch /data/.uid999-write-check && rm -f /data/.uid999-write-check'
+      register: agi_volume_check
+      changed_when: false
+      failed_when: false
+      when: agi_volume.rc == 0
+
+    - name: Fail when alt-agi-data is not writable by uid 999
+      ansible.builtin.fail:
+        msg: >-
+          alt-agi-data is not writable by uid 999. Fix ownership first, e.g.:
+          podman unshare chown -R 999:999 "$(podman volume inspect -f '{% raw %}{{.Mountpoint}}{% endraw %}' alt-agi-data)"
+      when: agi_volume.rc == 0 and agi_volume_check.rc != 0
+
     - name: Deploy alt-agi pod
       ansible.builtin.command:
         cmd: >
@@ -140,8 +191,8 @@
         timeout: 10
         status_code: 200
       register: agi_ready
-      until: "'ok' in agi_ready.content"
-      retries: 20
+      until: "'ok' in (agi_ready.content | default(''))"
+      retries: 60   # 180 s, same bound as kube/apply.sh
       delay: 3
 
     # ── 5. Deploy PostgreSQL pod ──────────────────────────────────────────────

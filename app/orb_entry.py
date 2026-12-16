@@ -8,8 +8,9 @@ orb_signal and orb_persist_entry respectively.
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 from datetime import UTC, datetime
-from decimal import Decimal, localcontext
+from decimal import ROUND_DOWN, Decimal, localcontext
 from typing import Any
 
 import httpx
@@ -36,7 +37,7 @@ from app.orb_persist_entry import (
 )
 from app.orb_risk import check_entry_allowed, is_halted, mark_suspected_halt, session_pnl
 from app.orb_signal import (
-    _calculate_bracket_pricing,
+    _calculate_entry_limit,
     _check_daily_loss_limit,
     _check_entry_preconditions,
     _check_symbol_exclusion,
@@ -57,6 +58,181 @@ logger = __import__("structlog").get_logger(__name__)
 _logger = logger
 
 _MIN_QUANTITY = 5  # Minimum economically meaningful position size (shares)
+
+
+# ── Position-size modifiers ────────────────────────────────────────────────────
+#
+# Principle: every modifier applied after orb_portfolio.allocate() may only REDUCE
+# size. alloc.quantity is already the binding minimum of the per-trade risk budget,
+# portfolio risk, cash, symbol notional, gross notional and liquidity constraints,
+# and the buying-power check ran against it. Anything that upsizes it silently
+# breaches all of those. Intelligence-derived modifiers apply only when the gate is
+# active (active_paper); shadow/disabled modes must not change execution.
+
+_DOUBTFUL_FACTOR = Decimal("0.5")
+_SPY_BELOW_SMA200_FACTOR = Decimal("0.5")
+_VIX_STRESS_FACTOR = Decimal("0.5")
+_REGIME_HAIRCUT_FLOOR = Decimal("0.5")
+_DETERMINISTIC_HAIRCUT_FACTOR = Decimal("0.85")
+# predicted_return_pct counterfactual only (log, never applied) — see compute_entry_size.
+_PRED_RETURN_PIVOT = Decimal("1.5")
+_PRED_RETURN_MIN_SCALE = Decimal("0.8")
+_PRED_RETURN_MAX_SCALE = Decimal("1.2")
+
+
+@dataclass(frozen=True)
+class EntrySizing:
+    """Result of compute_entry_size(). rejection_reason is set iff the entry is rejected."""
+
+    quantity: int
+    planned_risk: Decimal
+    rejection_reason: str | None = None
+    regime_factor: Decimal = Decimal("1")
+    predicted_return_counterfactual_qty: int | None = None
+    doubtful_counterfactual_qty: int | None = None
+
+
+def _floor_scaled(qty: int, factor: Decimal) -> int:
+    with localcontext() as ctx:
+        ctx.prec = 60
+        return max(0, int((Decimal(qty) * factor).to_integral_value(rounding=ROUND_DOWN)))
+
+
+def _as_factor(value: Any) -> Decimal:
+    """Clamp an external multiplier into [0, 1] — intelligence can never upsize."""
+    try:
+        f = Decimal(str(value))
+    except Exception:
+        return Decimal("1")
+    if not f.is_finite():
+        return Decimal("1")
+    return min(Decimal("1"), max(Decimal("0"), f))
+
+
+def compute_entry_size(
+    *,
+    base_qty: int,
+    base_planned_risk: Decimal,
+    risk_budget: Decimal | None,
+    gate_active: bool,
+    intel_tier: str,
+    spy_below_sma200: bool,
+    vix_stress: bool,
+    agi_direction_multiplier: float,
+    agi_tail_multiplier: float,
+    predicted_return_pct: float | None,
+    intel_model_tier: str,
+    open_positions: int,
+    max_open_positions: int,
+    doubtful_sizing_enabled: bool = False,
+    min_quantity: int = _MIN_QUANTITY,
+) -> EntrySizing:
+    """Apply all post-allocation size modifiers. Pure function — no I/O.
+
+    Order and semantics:
+      1. Intelligence tier (active_paper only): doubtful → 50%, but ONLY when
+         doubtful_sizing_enabled; otherwise the 50% quantity is recorded as a
+         counterfactual and the baseline is traded.
+      2. One regime haircut = max(0.5, min(SPY<SMA200 0.5, VIX stress 0.5,
+         alt-agi direction factor, alt-agi tail factor)). alt-agi factors apply
+         only in active_paper.
+      3. predicted_return_pct: LOG-ONLY counterfactual. Never applied.
+      4. Deterministic-model haircut (active_paper only): 85% when the session
+         already holds >= 60% of max open positions.
+      5. Invariant: quantity <= base_qty and planned_risk <= base_planned_risk
+         and planned_risk <= risk_budget. Clamped (and logged) if ever violated.
+
+    planned_risk is recomputed as (base_planned_risk / base_qty) * quantity, i.e.
+    exact per-share risk × final shares.
+    """
+    if base_qty <= 0:
+        return EntrySizing(0, Decimal("0"), f"BELOW_MIN_QUANTITY_FINAL:{max(base_qty, 0)}")
+
+    qty = base_qty
+
+    # 1. Intelligence tier. The doubtful 50% reduction is LOG-ONLY unless
+    #    doubtful_sizing_enabled (ALT_AGI_DOUBTFUL_SIZING_ENABLED, default False).
+    doubtful_cf: int | None = None
+    if gate_active and intel_tier == "doubtful":
+        doubtful_cf = _floor_scaled(qty, _DOUBTFUL_FACTOR)
+        if doubtful_sizing_enabled:
+            qty = doubtful_cf
+            if qty < min_quantity:
+                return EntrySizing(
+                    qty, Decimal("0"), f"BELOW_MIN_QUANTITY_AFTER_INTEL:{qty}",
+                    doubtful_counterfactual_qty=doubtful_cf,
+                )
+
+    # 2. ONE regime haircut. SPY<SMA200, alt-agi direction (largely SPY vs
+    #    SMA50/SMA200 — the same trend signal), VIX stress and alt-agi
+    #    elevated_tail_risk (same implied-vol family) are correlated views of one
+    #    market state. They are combined with min(), never multiplied, and the
+    #    result is floored at 0.5 so stacking can never reach 1/16.
+    spy_f = _SPY_BELOW_SMA200_FACTOR if spy_below_sma200 else Decimal("1")
+    vix_f = _VIX_STRESS_FACTOR if vix_stress else Decimal("1")
+    agi_dir_f = _as_factor(agi_direction_multiplier) if gate_active else Decimal("1")
+    agi_tail_f = _as_factor(agi_tail_multiplier) if gate_active else Decimal("1")
+    raw_regime_f = min(spy_f, vix_f, agi_dir_f, agi_tail_f)
+    regime_f = max(_REGIME_HAIRCUT_FLOOR, raw_regime_f)
+    if regime_f < 1:
+        qty = _floor_scaled(qty, regime_f)
+        if qty < min_quantity:
+            if spy_below_sma200 and spy_f == raw_regime_f:
+                reason = "BEAR_REGIME"
+            elif vix_stress and vix_f == raw_regime_f:
+                reason = "VIX_STRESS"
+            else:
+                reason = "REGIME"
+            return EntrySizing(
+                qty, Decimal("0"), f"BELOW_MIN_QUANTITY_{reason}:{qty}",
+                regime_factor=regime_f, doubtful_counterfactual_qty=doubtful_cf,
+            )
+
+    # 3. predicted_return_pct — counterfactual only. alt-agi's value is
+    #    ATR/or_open x regime x catalyst multipliers: a volatility measure, not a
+    #    validated return forecast, and it already embeds the regime applied above.
+    cf_qty: int | None = None
+    if gate_active and intel_tier == "approved" and predicted_return_pct is not None:
+        try:
+            pred = Decimal(str(predicted_return_pct))
+            if pred.is_finite():
+                scale = min(_PRED_RETURN_MAX_SCALE, max(_PRED_RETURN_MIN_SCALE, pred / _PRED_RETURN_PIVOT))
+                cf_qty = _floor_scaled(qty, scale)
+        except Exception:
+            cf_qty = None
+
+    # 4. Deterministic-model haircut when heavily deployed
+    if (
+        gate_active
+        and intel_model_tier == "deterministic"
+        and open_positions >= max_open_positions * 0.6
+    ):
+        qty = _floor_scaled(qty, _DETERMINISTIC_HAIRCUT_FACTOR)
+
+    # 5. Final invariant: never above the risk-budget allocation
+    with localcontext() as ctx:
+        ctx.prec = 60
+        per_share = Decimal(base_planned_risk) / Decimal(base_qty)
+        cap = base_qty
+        if risk_budget is not None and per_share > 0:
+            cap = min(
+                cap, int((Decimal(risk_budget) / per_share).to_integral_value(rounding=ROUND_DOWN))
+            )
+        if qty > cap:
+            logger.critical(
+                "SIZING_INVARIANT_CLAMPED qty=%d base_qty=%d cap=%d risk_budget=%s",
+                qty, base_qty, cap, risk_budget,
+            )
+            qty = max(0, cap)
+        planned_risk = per_share * qty
+
+    reason_final = f"BELOW_MIN_QUANTITY_FINAL:{qty}" if qty < min_quantity else None
+    return EntrySizing(
+        qty, planned_risk, reason_final,
+        regime_factor=regime_f,
+        predicted_return_counterfactual_qty=cf_qty,
+        doubtful_counterfactual_qty=doubtful_cf,
+    )
 
 
 def _sess() -> ORBSessionState:
@@ -412,13 +588,14 @@ async def _submit_bracket_with_recovery(
     submitted_limit: Decimal,
     order_type: str,
     stop_ref: Decimal,
-    target_price: Decimal | None,
     entry_limit: Decimal,
     is_retest: bool,
     executor: Executor,
     sess: ORBSessionState,
 ) -> None:
-    """Submit the bracket entry order and record its broker leg IDs.
+    """Submit the entry order with its OTO stop leg and record the leg ID.
+
+    No take-profit leg (RULE_MANIFEST["exit_rule"] = stop_or_eod).
 
     On submission failure: marks the position RECOVERING and schedules
     reconcile_position to recover via the deterministic client_order_id.
@@ -434,20 +611,17 @@ async def _submit_bracket_with_recovery(
                 client_order_id=position_id,
                 order_type=order_type,
                 stop_price=stop_ref if stop_ref and stop_ref > 0 else None,
-                take_profit_price=target_price,
             )
         )
         _stop_bid = getattr(result, "stop_broker_id", "")
-        _target_bid = getattr(result, "target_broker_id", "")
-        # When a bracket order fills immediately (retest limit above ask), Alpaca's POST
-        # response omits the legs array. Fetch the full order to recover the child IDs so
-        # the STOP/TARGET commands are inserted and reconcile skips re-placement.
-        if target_price and stop_ref and not (_stop_bid and _target_bid):
+        # When an OTO order fills immediately (retest limit above ask), Alpaca's POST
+        # response may omit the legs array. Fetch the full order to recover the stop leg
+        # ID so the STOP command is inserted and reconcile skips re-placement.
+        if stop_ref and stop_ref > 0 and not _stop_bid:
             try:
                 _full = await executor.get_order_state_by_broker_id(result.broker_order_id)
                 if _full:
                     _stop_bid = _full.stop_leg_id or _stop_bid
-                    _target_bid = _full.target_leg_id or _target_bid
             except Exception as _leg_exc:
                 logger.warning(
                     "bracket_leg_fetch_fallback sym=%s err=%s — will reconcile", sym, _leg_exc
@@ -457,9 +631,7 @@ async def _submit_bracket_with_recovery(
             sym=sym,
             broker_order_id=result.broker_order_id,
             stop_broker_id=_stop_bid,
-            target_broker_id=_target_bid,
             stop_ref=stop_ref,
-            target_price=target_price,
             qty=actual_qty,
             entry_limit=entry_limit,
             order_type=order_type,
@@ -622,143 +794,59 @@ async def process_breakout_signal(
             return
         alloc, planned_risk = _alloc_result
 
-        # Apply intelligence tier as a position size modifier.
-        # doubtful → 50% of allocated size; approved/unranked → full size.
-        # The hard entry block was removed: a confirmed price breakout with high RVOL
-        # is the market's vote — intel tier informs sizing, not whether to trade at all.
+        # Post-allocation size modifiers (reduce-only; see compute_entry_size).
         _intel_tier_for_sym = sess.intel_tier.get(sym, "unranked")
-        _gate_active = (
+        _gate_active = bool(
             sess.intel_consumer is not None
             and getattr(sess.intel_consumer, "gate_active", False)
         )
         _baseline_qty = int(alloc.quantity)
-        if _gate_active and _intel_tier_for_sym == "doubtful":
-            _actual_qty = max(0, _baseline_qty // 2)
-            planned_risk = planned_risk / 2
-            logger.info(
-                "intel_tier sym=%s tier=doubtful mode=%s — size_reduced baseline=%d actual=%d",
-                sym,
-                getattr(settings, "ALT_AGI_CONSUMER_MODE", "disabled"),
-                _baseline_qty,
-                _actual_qty,
+        try:
+            _risk_budget: Decimal | None = orb_portfolio.RISK_PER_TRADE * Decimal(
+                str(alloc.effective_equity)
             )
-            if _actual_qty < _MIN_QUANTITY:
-                logger.info(
-                    "signal_rejected symbol=%s reason=BELOW_MIN_QUANTITY_AFTER_INTEL "
-                    "qty=%d tier=doubtful",
-                    sym, _actual_qty,
-                )
-                await _persist_signal_rejection(
-                    session_id, candidate, trigger_price, trigger_time,
-                    f"BELOW_MIN_QUANTITY_AFTER_INTEL:{_actual_qty}",
-                )
-                return
-        else:
-            _actual_qty = _baseline_qty
-            if sess.intel_consumer and getattr(sess.intel_consumer, "enabled", False):
-                logger.info(
-                    "intel_tier sym=%s tier=%s mode=%s — baseline_qty=%d",
-                    sym,
-                    _intel_tier_for_sym,
-                    getattr(settings, "ALT_AGI_CONSUMER_MODE", "disabled"),
-                    _actual_qty,
-                )
-
-        # Bear-regime size reduction: SPY below 200-day SMA halves position size.
-        # ORB breakout reliability drops in bear regimes — fewer buyers to sustain moves.
-        if sess.spy_below_sma200:
-            _pre_regime_qty = _actual_qty
-            _actual_qty = max(0, _actual_qty // 2)
-            planned_risk = planned_risk * _actual_qty / _pre_regime_qty if _pre_regime_qty else planned_risk
-            logger.info(
-                "bear_regime_size_reduced sym=%s pre=%d post=%d spy_below_sma200=True",
-                sym, _pre_regime_qty, _actual_qty,
-            )
-            if _actual_qty < _MIN_QUANTITY:
-                logger.info(
-                    "signal_rejected symbol=%s reason=BELOW_MIN_QUANTITY_BEAR_REGIME qty=%d",
-                    sym, _actual_qty,
-                )
-                await _persist_signal_rejection(
-                    session_id, candidate, trigger_price, trigger_time,
-                    f"BELOW_MIN_QUANTITY_BEAR_REGIME:{_actual_qty}",
-                )
-                return
-
-        # VIX stress size reduction: VIX > 30 halves position size.
-        # Elevated implied vol means wider intraday swings — stops get hit more often
-        # and breakout follow-through is unreliable.
-        if sess.vix_stress and _actual_qty > 0:
-            _pre_vix_qty = _actual_qty
-            _actual_qty = max(0, _actual_qty // 2)
-            planned_risk = planned_risk * _actual_qty / _pre_vix_qty if _pre_vix_qty else planned_risk
-            logger.info(
-                "vix_stress_size_reduced sym=%s pre=%d post=%d",
-                sym, _pre_vix_qty, _actual_qty,
-            )
-            if _actual_qty < _MIN_QUANTITY:
-                logger.info(
-                    "signal_rejected symbol=%s reason=BELOW_MIN_QUANTITY_VIX_STRESS qty=%d",
-                    sym, _actual_qty,
-                )
-                await _persist_signal_rejection(
-                    session_id, candidate, trigger_price, trigger_time,
-                    f"BELOW_MIN_QUANTITY_VIX_STRESS:{_actual_qty}",
-                )
-                return
-
-        # MarketRegimeAssessment multiplier (from alt-agi, fetched at 8:55 AM).
-        # Applies AFTER local regime checks (SPY SMA200, VIX) so they stack.
-        if sess.regime_multiplier < 1.0 and _actual_qty > 0:
-            _pre_regime_qty = _actual_qty
-            _actual_qty = max(0, int(_actual_qty * sess.regime_multiplier))
-            planned_risk = planned_risk * _actual_qty / _pre_regime_qty if _pre_regime_qty else planned_risk
-            logger.info(
-                "regime_multiplier_applied sym=%s pre=%d post=%d multiplier=%.2f",
-                sym, _pre_regime_qty, _actual_qty, sess.regime_multiplier,
-            )
-            if _actual_qty < _MIN_QUANTITY:
-                await _persist_signal_rejection(
-                    session_id, candidate, trigger_price, trigger_time,
-                    f"BELOW_MIN_QUANTITY_REGIME:{_actual_qty}",
-                )
-                return
-
-        # predicted_return_pct: continuous scale within approved tier (±20%).
-        _rd = sess.ranking_details.get(sym, {})
-        _pred_ret = _rd.get("predicted_return_pct")
-        if _pred_ret is not None and _intel_tier_for_sym == "approved" and _actual_qty > 0:
-            _scale = min(1.2, max(0.8, _pred_ret / 1.5))
-            _pre_pred_qty = _actual_qty
-            _actual_qty = max(0, int(_actual_qty * _scale))
-            planned_risk = planned_risk * _actual_qty / _pre_pred_qty if _pre_pred_qty else planned_risk
-            if _actual_qty != _pre_pred_qty:
-                logger.info(
-                    "predicted_return_scaled sym=%s pred=%.2f scale=%.2f pre=%d post=%d",
-                    sym, _pred_ret, _scale, _pre_pred_qty, _actual_qty,
-                )
-
-        # model_id: when only deterministic (no Hermes), apply 15% haircut if heavily deployed.
-        if (
-            sess.intel_model_tier == "deterministic"
-            and _actual_qty > 0
-            and len(sess.active_positions) >= settings.ALTOGUARDA_ORB_MAX_OPEN_POSITIONS * 0.6
-        ):
-            _pre_model_qty = _actual_qty
-            _actual_qty = max(0, int(_actual_qty * 0.85))
-            planned_risk = planned_risk * _actual_qty / _pre_model_qty if _pre_model_qty else planned_risk
-            logger.info(
-                "deterministic_haircut sym=%s pre=%d post=%d tier=%s open_positions=%d",
-                sym, _pre_model_qty, _actual_qty, sess.intel_model_tier,
-                len(sess.active_positions),
-            )
-
-        if _actual_qty < _MIN_QUANTITY:
+        except Exception:
+            _risk_budget = None
+        _pred_ret = sess.ranking_details.get(sym, {}).get("predicted_return_pct")
+        _sizing = compute_entry_size(
+            base_qty=_baseline_qty,
+            base_planned_risk=planned_risk,
+            risk_budget=_risk_budget,
+            gate_active=_gate_active,
+            intel_tier=_intel_tier_for_sym,
+            spy_below_sma200=sess.spy_below_sma200,
+            vix_stress=sess.vix_stress,
+            agi_direction_multiplier=sess.agi_direction_multiplier,
+            agi_tail_multiplier=sess.agi_tail_multiplier,
+            predicted_return_pct=_pred_ret,
+            intel_model_tier=sess.intel_model_tier,
+            open_positions=len(sess.active_positions),
+            max_open_positions=settings.ALTOGUARDA_ORB_MAX_OPEN_POSITIONS,
+            doubtful_sizing_enabled=bool(
+                getattr(settings, "ALT_AGI_DOUBTFUL_SIZING_ENABLED", False)
+            ),
+        )
+        logger.info(
+            "entry_sizing sym=%s baseline=%d final=%d tier=%s gate_active=%s "
+            "regime_factor=%s spy_below_sma200=%s vix_stress=%s "
+            "agi_direction=%.2f agi_tail=%.2f model_tier=%s pred_ret=%s "
+            "pred_ret_counterfactual_qty=%s doubtful_counterfactual_qty=%s "
+            "planned_risk=%s rejection=%s",
+            sym, _baseline_qty, _sizing.quantity, _intel_tier_for_sym, _gate_active,
+            _sizing.regime_factor, sess.spy_below_sma200, sess.vix_stress,
+            sess.agi_direction_multiplier, sess.agi_tail_multiplier, sess.intel_model_tier,
+            _pred_ret, _sizing.predicted_return_counterfactual_qty,
+            _sizing.doubtful_counterfactual_qty, _sizing.planned_risk,
+            _sizing.rejection_reason,
+        )
+        if _sizing.rejection_reason is not None:
             await _persist_signal_rejection(
-                session_id, candidate, trigger_price, trigger_time,
-                f"BELOW_MIN_QUANTITY_FINAL:{_actual_qty}",
+                session_id, candidate, trigger_price, trigger_time, _sizing.rejection_reason,
             )
             return
+        _actual_qty = _sizing.quantity
+        planned_risk = _sizing.planned_risk
+        _shadow_qty = _sizing.doubtful_counterfactual_qty
 
         # F3: insert signal → position → reservation → command in FK dependency order
         await _insert_entry_to_db(
@@ -803,6 +891,7 @@ async def process_breakout_signal(
             actual_quantity=_actual_qty,
             candidate_snapshot_id=sess.cand_snap_id,
             candidate_content_digest=sess.cand_digest,
+            shadow_quantity=_shadow_qty,
         ),
         name=f"orb-attribution-{sig_id[:8]}",
     )
@@ -820,10 +909,9 @@ async def process_breakout_signal(
         is_etf_floor=_is_etf_floor,
     )
 
-    # Refine submitted price and compute bracket targets.
-    _submitted_limit, _target_price = _calculate_bracket_pricing(
+    # Refine submitted price (no profit target — exit_rule is stop_or_eod).
+    _submitted_limit = _calculate_entry_limit(
         entry_limit=entry_limit,
-        stop_ref=stop_ref,
         or_high=candidate["or_high"],
         is_etf_floor=_is_etf_floor,
         is_retest_entry=_is_retest_entry,
@@ -832,14 +920,17 @@ async def process_breakout_signal(
     )
 
     # M5: For retest entries the ENTRY command was persisted with entry_limit (ask unknown at
-    # DB-write time). Patch the payload now that _calculate_bracket_pricing resolved the actual
+    # DB-write time). Patch the payload now that _calculate_entry_limit resolved the actual
     # ask-adjusted limit — audit trail only, failure does not affect trading.
+    # NOTE: never write ``:param::type`` in text() — SQLAlchemy's bind regex skips a name
+    # followed by ':' so the literal ``:lp::text`` reached asyncpg (syntax error at ":").
+    # Use CAST(:param AS type). Guarded by tests/test_sql_bind_casts.py.
     if _submitted_limit != entry_limit:
         try:
             async with _sessions.begin() as _upd_db:
                 await _upd_db.execute(
                     text("""UPDATE orb_commands
-                            SET payload = payload || jsonb_build_object('limit_price', :lp::text)
+                            SET payload = payload || jsonb_build_object('limit_price', CAST(:lp AS text))
                             WHERE id = :pid AND command_type = 'ENTRY'"""),
                     {"lp": str(_submitted_limit), "pid": position_id},
                 )
@@ -857,7 +948,6 @@ async def process_breakout_signal(
         submitted_limit=_submitted_limit,
         order_type=_order_type,
         stop_ref=stop_ref,
-        target_price=_target_price,
         entry_limit=entry_limit,
         is_retest=_is_retest_entry,
         executor=executor,

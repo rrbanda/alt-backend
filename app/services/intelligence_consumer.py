@@ -6,8 +6,10 @@ Modes:
                  comes from for research. Actual execution is unchanged — all candidates
                  that pass the ORB mechanical filter proceed regardless of tier.
   active_paper:  Intelligence gate is active. Candidates classified as 'doubtful' are
-                 excluded from breakout watching before the entry window opens.
-                 'approved' and 'unranked' candidates proceed normally.
+                 sized at 50% of baseline (they are still watched and may trade).
+                 'approved' and 'unranked' candidates get the full baseline size.
+                 Intelligence may only REDUCE size relative to the baseline risk
+                 budget — see orb_entry.compute_entry_size().
                  Active Paper is Paper brokerage only. Live execution is never authorized.
 
 Architecture:
@@ -37,6 +39,26 @@ CONSUMER_VERSION = "candidate-gate-v1"
 POLICY_ID = "candidate-gate-research-v1"
 POLICY_VERSION = "1.0.0"
 
+DEFAULT_GATE_THRESHOLD = 0.5
+
+
+def resolve_gate_threshold(raw: object) -> float:
+    """Parse ALT_AGI_GATE_THRESHOLD without swallowing a legitimate 0.0.
+
+    ``float(x or 0.5)`` turned an explicit 0.0 ("gate disabled") into 0.5.
+    Only a missing/blank/unparseable value falls back to the default.
+    """
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return DEFAULT_GATE_THRESHOLD
+    try:
+        value = float(raw)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        logger.warning("Invalid ALT_AGI_GATE_THRESHOLD=%r — using %.2f", raw, DEFAULT_GATE_THRESHOLD)
+        return DEFAULT_GATE_THRESHOLD
+    if value != value:  # NaN
+        return DEFAULT_GATE_THRESHOLD
+    return value
+
 _cache: dict[str, tuple[datetime, Any]] = {}
 _CACHE_TTL_SECONDS = 300
 
@@ -63,6 +85,42 @@ def _is_operational(record: dict) -> bool:
     except (ValueError, TypeError):
         return False
     return True
+
+
+def regime_size_factors(regime: dict[str, Any] | None) -> tuple[float, float] | None:
+    """Map a MarketRegimeAssessment typed_output to (direction_factor, tail_factor).
+
+    direction_factor: BEARISH → 0.5, NEUTRAL → 0.75, anything else → 1.0.
+        alt-agi's direction is largely SPY vs SMA50/SMA200, i.e. the same trend
+        signal as the worker's local spy_below_sma200 check.
+    tail_factor: 0.5 when an ``elevated_tail_risk`` scenario has prob_estimate
+        > 0.07 (alt-agi emits this only for VIX > ~32), else 1.0. This is the
+        same implied-volatility stress family as the worker's local vix_stress.
+
+    Both factors are always in (0, 1]; intelligence can never upsize.
+    Returns None when ``regime`` is not a dict (caller keeps prior factors).
+    """
+    if not isinstance(regime, dict):
+        return None
+    direction = regime.get("direction", "UNKNOWN")
+    if direction == "BEARISH":
+        direction_factor = 0.5
+    elif direction == "NEUTRAL":
+        direction_factor = 0.75
+    else:
+        direction_factor = 1.0
+    tail_factor = 1.0
+    for scen in regime.get("tail_scenarios") or []:
+        if not isinstance(scen, dict):
+            continue
+        try:
+            prob = float(scen.get("prob_estimate") or 0)
+        except (TypeError, ValueError):
+            continue
+        if prob > 0.07 and "elevated_tail_risk" in str(scen.get("scenario", "")):
+            tail_factor = 0.5
+            break
+    return direction_factor, tail_factor
 
 
 class IntelligenceConsumer:
@@ -139,14 +197,9 @@ class IntelligenceConsumer:
         cache_key = f"ranking:{candidate_snapshot_id}"
         if cache_key in _cache:
             cached_at, cached_val = _cache[cache_key]
-            # If the cached record is from the deterministic pipeline, use a short TTL (90s)
-            # so Hermes can supersede it with a richer record within the first few minutes.
-            # Once a non-deterministic (Hermes) record is cached, use the full TTL —
-            # the gate decision is locked for the session.
-            # model_id is a top-level field on the intelligence record, not inside typed_output
-            cached_model = cached_val.get("model_id", "") if cached_val else ""
-            is_deterministic = cached_model == "deterministic" or not cached_model
-            effective_ttl = 90 if is_deterministic else full_ttl
+            # A cached miss is retried quickly (the ranking may not be published yet);
+            # a cached deterministic ranking is the decision of record for the session.
+            effective_ttl = 30 if cached_val is None else full_ttl
             if (_now_utc() - cached_at).total_seconds() < effective_ttl:
                 return cached_val
 
@@ -167,10 +220,10 @@ class IntelligenceConsumer:
             logger.debug("Intelligence unavailable: %s", exc)
             return None
 
-        # Collect all operational matching records; prefer non-deterministic (Hermes) over deterministic.  # noqa: E501
-        # alt-agi may have both: deterministic (fast, floor) and Hermes (slower, richer).
-        # Hermes records supersede the floor — we want the richest available record.
-        deterministic_fallback = None
+        # The deterministic ranking is the decision of record. Agent/LLM rankings are
+        # advisory: logged for attribution, never used for gating or sizing, until a
+        # validated experiment promotes them. (alt-agi reserves model_id="deterministic"
+        # for its pipeline principal, so this cannot be claimed by another writer.)
         for item in result.get("items", []):
             if not _is_operational(item):
                 continue
@@ -184,21 +237,14 @@ class IntelligenceConsumer:
                 continue
             if typed_out.get("candidate_snapshot_id") != candidate_snapshot_id:
                 continue
-            # model_id is a top-level field on the intelligence record, not inside typed_output
             model_id = item.get("model_id", "")
-            if model_id == "deterministic" or not model_id:
-                # Keep as fallback; continue scanning for a Hermes record
-                if deterministic_fallback is None:
-                    deterministic_fallback = item
-            else:
-                # Non-deterministic (Hermes or other LLM) — prefer this
+            if model_id == "deterministic":
                 _cache[cache_key] = (_now_utc(), item)
                 return item
-
-        # No Hermes record found — use deterministic floor if available
-        if deterministic_fallback is not None:
-            _cache[cache_key] = (_now_utc(), deterministic_fallback)
-            return deterministic_fallback
+            logger.info(
+                "intel_advisory_ranking_ignored snapshot=%s model_id=%s intelligence_id=%s",
+                candidate_snapshot_id, model_id or "<missing>", item.get("intelligence_id"),
+            )
 
         _cache[cache_key] = (_now_utc(), None)
         return None
@@ -207,25 +253,33 @@ class IntelligenceConsumer:
         self,
         candidates: list[dict],
         ranking_record: dict | None,
-        threshold: float = 0.5,
+        threshold: float = DEFAULT_GATE_THRESHOLD,
     ) -> dict[str, str]:
         """Classify each candidate as 'approved', 'doubtful', or 'unranked'.
 
-        'approved'  — intelligence places this symbol in the top (threshold) fraction
-                      by contextual_rank. Full ALT-ORB-01 mechanics apply.
-        'doubtful'  — intelligence places this symbol in the bottom fraction.
-                      In active_paper mode, excluded from breakout watching.
-                      In shadow mode, watched but tier is recorded for research.
-        'unranked'  — intelligence has no opinion on this symbol (not in its ranking).
-                      Treated as approved — no signal is blocked.
+        'approved'  — contextual_rank / n <= threshold. Full baseline size.
+        'doubtful'  — contextual_rank / n >  threshold. In active_paper mode the
+                      position is sized at 50% of baseline (never skipped).
+                      In shadow mode the tier is recorded for research only.
+        'unranked'  — not in the ranking, or rank missing/invalid. Full baseline size.
 
-        If ranking_record is None or not operational, all candidates return 'unranked'
-        and all proceed normally (fail-open).
+        Rule (identical to alt-agi's ``tier`` field in deterministic.py, which
+        uses ``contextual_rank / n_ranked <= 0.50``):
 
-        threshold: fraction of ranked candidates to classify as 'approved'.
-                   0.5 = top half approved, bottom half doubtful.
-                   0.0 = all pass (effectively disabled even in active_paper mode).
-                   1.0 = all pass (all approved).
+          approved  iff  0 < threshold < 1  and  contextual_rank / n <= threshold
+          threshold <= 0  → gate disabled: every ranked symbol is 'approved'
+          threshold >= 1  → every ranked symbol is 'approved'
+
+        n is the number of entries in the ranking. Consequences at threshold=0.5:
+          n=1  → rank 1 is doubtful (1/1 > 0.5). A lone candidate is sized at 50%
+                 in active_paper; the ranking carries no relative information,
+                 so this errs on the side of less risk and matches alt-agi.
+          n=2  → rank 1 approved, rank 2 doubtful.
+          n=3  → only rank 1 approved (2/3 > 0.5).
+          ties → symbols sharing a contextual_rank always receive the same tier.
+
+        If ranking_record is None or not operational, all candidates return
+        'unranked' and all proceed normally (fail-open).
         """
         tiers = {c["symbol"]: "unranked" for c in candidates}
 
@@ -246,13 +300,23 @@ class IntelligenceConsumer:
             return tiers
 
         n = len(rankings)
-        cutoff = max(1, int(n * threshold))  # at least 1 symbol approved
+        gate_disabled = threshold <= 0.0 or threshold >= 1.0
 
         for rec in rankings:
             sym = rec.get("symbol")
             rank = rec.get("contextual_rank")
-            if sym and isinstance(rank, int) and sym in tiers:
-                tiers[sym] = "approved" if rank <= cutoff else "doubtful"
+            if (
+                not sym
+                or sym not in tiers
+                or isinstance(rank, bool)
+                or not isinstance(rank, int)
+                or rank < 1
+            ):
+                continue
+            if gate_disabled or rank / n <= threshold:
+                tiers[sym] = "approved"
+            else:
+                tiers[sym] = "doubtful"
 
         return tiers
 
@@ -298,10 +362,18 @@ class IntelligenceConsumer:
         self,
         strategy_id: str | None = None,
     ) -> dict | None:
-        """Fetch MarketRegimeAssessment from alt-agi.
+        """Fetch the deterministic MarketRegimeAssessment from alt-agi.
 
         Returns the typed_output dict with direction, tail_scenarios, etc.
         or None if unavailable. Fail-open.
+
+        Only records with model_id == "deterministic" are accepted (alt-agi reserves
+        that model_id for its pipeline principal), exactly like fetch_candidate_ranking:
+        the regime scales position size in active_paper, so an agent/LLM record must
+        never become the decision of record. Superseded records are requested too
+        (exclude_superseded=false) because an agent record may supersede the
+        deterministic one; a deterministic record superseded by a newer
+        deterministic record (premarket → opening regime) is skipped.
         """
         if not self.enabled:
             return None
@@ -314,22 +386,30 @@ class IntelligenceConsumer:
                     "environment": str(getattr(settings, "ENVIRONMENT", "paper")),
                     "exclude_expired": "true",
                     "exclude_fixtures": "true",
-                    "limit": 1,
+                    "exclude_superseded": "false",
+                    "limit": 20,
                 },
             )
-            items = result.get("items", [])
-            if not items:
-                return None
-            item = items[0]
-            if not _is_operational(item):
-                return None
-            typed = item.get("typed_output", {})
-            if isinstance(typed, str):
-                try:
-                    typed = json.loads(typed)
-                except Exception:
-                    return None
-            return typed if isinstance(typed, dict) else None
+            items = [i for i in result.get("items", []) if isinstance(i, dict)]
+            deterministic = [i for i in items if i.get("model_id") == "deterministic"]
+            superseded = {i.get("supersedes_id") for i in deterministic if i.get("supersedes_id")}
+            for item in items:  # alt-agi orders by recorded_at DESC
+                if item.get("model_id") != "deterministic":
+                    logger.info(
+                        "intel_advisory_regime_ignored model_id=%s intelligence_id=%s",
+                        item.get("model_id") or "<missing>", item.get("intelligence_id"),
+                    )
+                    continue
+                if item.get("intelligence_id") in superseded or not _is_operational(item):
+                    continue
+                typed = item.get("typed_output", {})
+                if isinstance(typed, str):
+                    try:
+                        typed = json.loads(typed)
+                    except Exception:
+                        return None
+                return typed if isinstance(typed, dict) else None
+            return None
         except Exception as exc:
             logger.debug("market_regime fetch failed: %s", exc)
             return None
@@ -428,7 +508,7 @@ def build_consumer_from_settings() -> IntelligenceConsumer:
             installation_id=installation_id,
         )
 
-    threshold = float(getattr(settings, "ALT_AGI_GATE_THRESHOLD", 0.5) or 0.5)
+    threshold = resolve_gate_threshold(getattr(settings, "ALT_AGI_GATE_THRESHOLD", None))
     logger.info(
         "Intelligence consumer: mode=%s url=%s gate_threshold=%.2f policy=%s/%s",
         mode,

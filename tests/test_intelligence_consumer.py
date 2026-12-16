@@ -124,3 +124,80 @@ def test_shadow_baseline_equivalence():
     assert active.gate_active
     # Tier classifications are identical for shadow and active_paper
     assert tiers_shadow == tiers_active
+
+
+# ── fetch_candidate_ranking: deterministic is the decision of record ──────────
+
+def _rank_rec(rid: str, model_id: str, snap: str = "snap-1") -> dict:
+    return {
+        "intelligence_id": rid,
+        "model_id": model_id,
+        "status": "COMPLETE",
+        "context": {"source_type": "PAPER_ACTUAL"},
+        "valid_until": "2099-01-01T00:00:00+00:00",
+        "typed_output": {"candidate_snapshot_id": snap, "rankings": []},
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("items,expected", [
+    # agent record listed first must NOT win over the deterministic ranking
+    ([_rank_rec("agent", "hermes-agent"), _rank_rec("det", "deterministic")], "det"),
+    # agent-only → no ranking used for gating (advisory)
+    ([_rank_rec("agent", "hermes-agent")], None),
+    # missing model_id is not treated as deterministic
+    ([_rank_rec("anon", "")], None),
+])
+async def test_deterministic_ranking_is_decision_of_record(items, expected):
+    from unittest.mock import AsyncMock
+    from app.services import intelligence_consumer as ic
+
+    ic._cache.clear()
+    consumer = IntelligenceConsumer("http://agi", "tok", mode="active_paper")
+    consumer._get = AsyncMock(return_value={"items": items})  # type: ignore[method-assign]
+    got = await consumer.fetch_candidate_ranking("snap-1")
+    assert (got or {}).get("intelligence_id") == expected
+    ic._cache.clear()
+
+
+# ── fetch_market_regime: only the deterministic regime sizes positions ────────
+
+def _regime_rec(rid: str, model_id: str, direction: str, supersedes: str | None = None) -> dict:
+    return {
+        "intelligence_id": rid,
+        "model_id": model_id,
+        "supersedes_id": supersedes,
+        "status": "COMPLETE",
+        "context": {"source_type": "PUBLIC_OBSERVATION"},
+        "valid_until": "2099-01-01T00:00:00+00:00",
+        "typed_output": {"direction": direction},
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("items,expected", [
+    # newest record is an agent regime that superseded the deterministic one → ignored
+    ([_regime_rec("agent", "hermes-agent", "BEARISH", supersedes="det"),
+      _regime_rec("det", "deterministic", "BULLISH")], "BULLISH"),
+    # agent-only → no regime (fail-open to unscaled size)
+    ([_regime_rec("agent", "hermes-agent", "BEARISH")], None),
+    # missing model_id is not deterministic
+    ([_regime_rec("anon", "", "BEARISH")], None),
+    # deterministic opening regime supersedes the deterministic premarket regime
+    ([_regime_rec("open", "deterministic", "NEUTRAL", supersedes="pre"),
+      _regime_rec("pre", "deterministic", "BULLISH")], "NEUTRAL"),
+    # a deterministic record superseded by a newer deterministic one is never used,
+    # even when it is listed first
+    ([_regime_rec("pre", "deterministic", "BULLISH"),
+      _regime_rec("open", "deterministic", "BEARISH", supersedes="pre")], "BEARISH"),
+])
+async def test_market_regime_requires_deterministic_model_id(items, expected):
+    from unittest.mock import AsyncMock
+
+    consumer = IntelligenceConsumer("http://agi", "tok", mode="active_paper")
+    consumer._get = AsyncMock(return_value={"items": items})  # type: ignore[method-assign]
+    got = await consumer.fetch_market_regime()
+    assert (got or {}).get("direction") == expected
+    params = consumer._get.await_args.args[1]
+    assert params["typed_output_type"] == "MarketRegimeAssessment"
+    assert params["exclude_superseded"] == "false" and params["limit"] == 20

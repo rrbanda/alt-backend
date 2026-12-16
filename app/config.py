@@ -148,6 +148,17 @@ class Settings(BaseSettings):
     # ends >15 min ago; "iex" is the fallback. Intraday OR/RVOL data stays on the live feed.
     ALTOGUARDA_ORB_DAILY_BARS_FEED: Literal["sip", "iex"] = "sip"
     ALTOGUARDA_ALPACA_DATA_RPM: int = 180  # free plan limit is 200/min per API key
+    # Full-universe RVOL selection (Zarattini/Barbon/Aziz 2024): rank every eligible stock by
+    # 09:30-09:35 relative volume at 09:35 and trade the top 20 (RVOL >= 1) instead of the
+    # 09:25 premarket-narrowed universe. Default OFF; the premarket universe stays the fallback.
+    # See app/orb_full_universe.py and docs/full-universe-rvol.md.
+    ALTOGUARDA_ORB_FULL_UNIVERSE_RVOL: bool = False
+    ALTOGUARDA_ORB_FULL_UNIVERSE_SYMBOLS_PER_REQUEST: int = 100  # bars request symbol chunk
+    ALTOGUARDA_ORB_FULL_UNIVERSE_CONCURRENCY: int = 4  # parallel bars requests at 09:35
+    ALTOGUARDA_ORB_FULL_UNIVERSE_OR_TIMEOUT_SECONDS: float = 20.0  # 09:35 fetch+rank budget
+    ALTOGUARDA_ORB_FULL_UNIVERSE_PREP_TIMEOUT_SECONDS: float = 900.0  # premarket prep budget
+    ALTOGUARDA_ORB_FULL_UNIVERSE_MIN_COVERAGE: float = 0.5  # min share of eligible with OR bars
+    ALTOGUARDA_ORB_FULL_UNIVERSE_MIN_IEX_OR_BASELINE: int = 200  # IEX shares, noise floor
     ALTOGUARDA_PDT_MIN_EQUITY_USD: str = "25000"
     ALTOGUARDA_PAPER_MARKET_DATA_FEED: Literal["auto", "iex", "sip"] = "auto"
     ALTOGUARDA_PAPER_SMOKE_TEST_ENABLED: bool = False  # operational smoke test; default false
@@ -163,8 +174,12 @@ class Settings(BaseSettings):
     ALT_AGI_REQUEST_TIMEOUT_SECONDS: float = 5.0
     ALT_AGI_CACHE_MAX_SECONDS: int = 300
     ALT_AGI_GATE_THRESHOLD: float = (
-        0.5  # top fraction approved; 0.0 = all pass (effectively disabled)
+        0.5  # approved iff contextual_rank/n <= threshold; <=0 or >=1 = all approved
     )
+    # When False (default) the 'doubtful' tier is LOG-ONLY: the baseline quantity is
+    # traded and the 50% quantity is recorded as a counterfactual. Set True only once
+    # out-of-sample attribution shows doubtful-tier trades underperform.
+    ALT_AGI_DOUBTFUL_SIZING_ENABLED: bool = False
 
     # --- CONFIG.md parameters (exact fractions, do not alter units) ---
     AUTOPILOT_DRIFT_THRESHOLD_PCT: Decimal = Decimal("5.0")  # percentage points, not fraction

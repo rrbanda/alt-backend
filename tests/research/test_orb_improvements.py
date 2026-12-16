@@ -30,8 +30,12 @@ def test_candle_confirm_seconds_is_60():
     assert RULE_MANIFEST["candle_confirm_seconds"][0] == 60
 
 
-def test_profit_target_r_is_2():
-    assert RULE_MANIFEST["profit_target_r"][0] == D("2.0")
+def test_exit_rule_is_stop_or_eod_no_profit_target():
+    # Zarattini/Barbon/Aziz (SSRN 4729284): hold to close; 2R target removed.
+    assert "profit_target_r" not in RULE_MANIFEST
+    assert RULE_MANIFEST["exit_rule"][0] == "stop_or_eod"
+    assert RULE_MANIFEST["exit_rule"][1] == "PUBLISHED_RULE"
+    assert RULE_MANIFEST["eod_liquidation_min_before_close"][0] == 15
 
 
 def test_premarket_gap_min_pct_is_2_percent():
@@ -168,34 +172,6 @@ def test_is_range_valid_negative_low():
     ok, reason = is_range_valid(D("1.00"), D("-1"))
     assert ok is False
     assert reason == "INVALID_OR_BOUNDARIES"
-
-
-# ── 2R target price math ─────────────────────────────────────────────────────
-
-def test_2r_target_price():
-    avg_entry = D("50.25")
-    stop      = D("49.50")
-    risk      = avg_entry - stop             # 0.75
-    target_r  = RULE_MANIFEST["profit_target_r"][0]  # 2.0
-    target    = avg_entry + target_r * risk  # 50.25 + 2*0.75 = 51.75
-    assert target == D("51.75")
-
-
-def test_2r_target_always_above_entry():
-    for entry_s, stop_s in [("100.00", "99.00"), ("50.25", "49.75"), ("20.05", "20.00")]:
-        e, s = D(entry_s), D(stop_s)
-        t = e + D("2.0") * (e - s)
-        assert t > e, f"target {t} not above entry {e}"
-
-
-def test_2r_target_tick_rounded():
-    # entry=50.00, stop=49.50 → risk=0.50 → raw target=51.00 → tick=51.00
-    entry = D("50.00")
-    stop  = D("49.50")
-    risk  = entry - stop
-    raw   = entry + D("2.0") * risk
-    result = tick_round_down(raw)
-    assert result == D("51.00")
 
 
 # ── MAX_SYMBOL_NOTIONAL is 10% ────────────────────────────────────────────────

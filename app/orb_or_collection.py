@@ -22,6 +22,7 @@ from app.execution.base import Executor
 from app.execution.intents import ORBSessionState
 from app.orb_utilities import _et
 from app.research import alt_orb
+from app.services.intelligence_consumer import regime_size_factors, resolve_gate_threshold
 
 logger = __import__("structlog").get_logger(__name__)
 
@@ -193,6 +194,47 @@ async def finalize_candidates(
     return top20
 
 
+async def _refresh_market_regime(session: ORBSessionState | None = None) -> bool:
+    """Fetch alt-agi MarketRegimeAssessment and update the session's regime factors.
+
+    Timing: alt-agi publishes a premarket market-regime between 08:00 and 09:28 ET
+    and supersedes it at the open (~09:35) with the opening gap. The worker's first
+    call (pre-market) picks up the premarket record. This function is also called from _fetch_intel_tiers_at_freeze (09:35:30, 09:39:30 refresh,
+    10:30 rescan, F9 restore), so entries are sized with the current regime.
+
+    Fail-safe: when the fetch fails or returns nothing, the previously applied
+    factors are KEPT (never reset upward). Returns True if factors were updated.
+    """
+    sess = session if session is not None else _sess()
+    consumer = sess.intel_consumer
+    if not consumer or not getattr(consumer, "enabled", False):
+        return False
+    fetch = getattr(consumer, "fetch_market_regime", None)
+    if fetch is None:
+        return False
+    try:
+        regime = await fetch()
+    except Exception as exc:
+        logger.debug("market_regime fetch failed err=%s — keeping prior factors", exc)
+        return False
+    factors = regime_size_factors(regime)
+    if factors is None:
+        logger.debug(
+            "market_regime unavailable — keeping direction=%.2f tail=%.2f",
+            sess.agi_direction_multiplier, sess.agi_tail_multiplier,
+        )
+        return False
+    sess.agi_direction_multiplier, sess.agi_tail_multiplier = factors
+    sess.regime_multiplier = sess.agi_direction_multiplier * sess.agi_tail_multiplier
+    sess.regime_fetched_at = datetime.now(UTC)
+    logger.info(
+        "market_regime: direction=%s direction_factor=%.2f tail_factor=%.2f multiplier=%.2f",
+        regime.get("direction", "UNKNOWN") if isinstance(regime, dict) else "UNKNOWN",
+        sess.agi_direction_multiplier, sess.agi_tail_multiplier, sess.regime_multiplier,
+    )
+    return True
+
+
 async def _fetch_intel_tiers_at_freeze(
     candidates: list[dict[str, Any]], cand_snap_id: str, session: ORBSessionState | None = None
 ) -> dict[str, Any]:
@@ -210,6 +252,11 @@ async def _fetch_intel_tiers_at_freeze(
     if not sess.intel_consumer or not getattr(sess.intel_consumer, "enabled", False):
         return {}
 
+    # Refresh the market regime alongside every tier fetch: the pre-market (~08:55)
+    # fetch precedes alt-agi's ~09:35 publication. Never raises; keeps prior factors
+    # on failure.
+    await _refresh_market_regime(session=sess)
+
     if not cand_snap_id:
         logger.debug("intel_tier_fetch: no snap_id — skipping (all candidates unranked)")
         return {}
@@ -222,7 +269,7 @@ async def _fetch_intel_tiers_at_freeze(
             candidate_snapshot_id=cand_snap_id,
             strategy_id=alt_orb.ID,
         )
-        threshold = float(getattr(settings, "ALT_AGI_GATE_THRESHOLD", 0.5) or 0.5)
+        threshold = resolve_gate_threshold(getattr(settings, "ALT_AGI_GATE_THRESHOLD", None))
         _tier_fn = getattr(sess.intel_consumer, "get_candidate_tiers", None)
         if _tier_fn is None:
             return {}
@@ -250,11 +297,11 @@ async def _fetch_intel_tiers_at_freeze(
             getattr(settings, "ALT_AGI_CONSUMER_MODE", "disabled"),
             threshold,
         )
-        return dict(tiers) if tiers else {}
     except Exception as exc:
         logger.warning("intel_tier_fetch_failed err=%s — all candidates proceed (fail-open)", exc)
         sess.intel_tier = {}
         return {}
+    return dict(tiers) if tiers else {}
 
 
 async def _collect_or_rest_batch(
@@ -284,7 +331,9 @@ async def _collect_or_rest_batch(
                     or_end_str,
                     timeframe="1Min",
                     feed=sess.resolved_feed,
-                    limit=10,
+                    # Page size covers all bars in the batch (6 × 100 symbols): one request.
+                    # limit=10 paged ~60 requests per 100 symbols through the shared limiter.
+                    limit=10000,
                 )
                 for sym, raw_bars in bars.items():
                     sym_bars = or_window_bars(raw_bars, session_date)
@@ -320,8 +369,12 @@ async def _finalize_or_from_stream(
     symbols_with_baseline: list[Any],
     session_date: date,
     session: ORBSessionState | None = None,
+    prefer_batch: bool = False,
 ) -> None:
     """Finalize opening range data from the IEX WebSocket stream or REST fallback (F1).
+
+    prefer_batch=True (full-universe RVOL selection): the REST bars that ranked the
+    symbols are authoritative, so RVOL at finalize equals RVOL at selection.
 
     Two-step process to ensure correct finalization:
     1. Call stream.finalize_opening_range() to move accumulator → finalized state.
@@ -355,7 +408,7 @@ async def _finalize_or_from_stream(
     if stream:
         for sym in symbols_with_baseline:
             rest_snap = None
-            if sym not in stream._accum:
+            if prefer_batch or sym not in stream._accum:
                 rest_snap = _from_batch(sym)  # already fetched by _collect_or_rest_batch
             if sym not in stream._accum and rest_snap is None:
                 try:

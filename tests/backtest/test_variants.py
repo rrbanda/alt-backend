@@ -1,0 +1,281 @@
+"""Backtest ↔ intelligence bridge: point-in-time features, variants, CLI (tiny fixtures)."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+from datetime import date, datetime
+from decimal import Decimal
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import pandas as pd
+import pytest
+
+from backtest.config import CostModel, RunConfig, StrategyParams
+from backtest.features import (
+    AltAgiFeatureSource,
+    CompositeFeatureSource,
+    PremarketFeatureSource,
+    StaticFeatureSource,
+    catalyst_features,
+    point_in_time_records,
+    summarize_premarket_bars,
+)
+from backtest.variants import (
+    Variant,
+    builtin_variants,
+    exclude_catalyst_status,
+    reconstruct_worker_universe,
+    render_report,
+    run_variants,
+    trades_per_arm_needed,
+    welch_vs,
+)
+
+ET = ZoneInfo("America/New_York")
+needs_pyarrow = pytest.mark.skipif(
+    importlib.util.find_spec("pyarrow") is None, reason="pyarrow not installed"
+)
+
+D = date(2024, 1, 25)  # Thursday
+
+
+def _et(h: int, m: int, d: date = D) -> str:
+    return datetime(d.year, d.month, d.day, h, m, tzinfo=ET).isoformat()
+
+
+# ── point-in-time feature primitives ───────────────────────────────────────
+
+
+def test_premarket_summary_excludes_bars_closing_after_freeze():
+    bars = [
+        {"t": _et(4, 0), "c": "10.0", "v": 100},
+        {"t": _et(9, 20), "c": "10.5", "v": 200},  # closes 09:25 → known at freeze
+        {"t": _et(9, 25), "c": "99.0", "v": 9999},  # closes 09:30 → look-ahead
+        {"t": _et(3, 55), "c": "1.0", "v": 1},  # before 04:00
+    ]
+    s = summarize_premarket_bars(bars, D)
+    assert s == {"pm_last": "10.5", "pm_volume": 300, "pm_bars": 2}
+    assert summarize_premarket_bars([], D) is None
+
+
+def _rec(rec_at: str, cats: list[dict], as_of: str | None = None,
+         valid_until: str = "2099-01-01T00:00:00+00:00") -> dict:
+    return {"recorded_at": rec_at, "as_of": as_of or rec_at, "valid_until": valid_until,
+            "typed_output": {"catalysts": cats}}
+
+
+def test_point_in_time_records_and_latest_catalyst_wins():
+    known = datetime(2024, 1, 25, 14, 35, tzinfo=ZoneInfo("UTC"))
+    early = _rec("2024-01-25T13:00:00Z", [{"symbol": "A", "status": "UNVERIFIED"}])
+    later = _rec("2024-01-25T14:00:00Z", [{"symbol": "A", "status": "CONFIRMED",
+                                           "category": "EARNINGS"}])
+    future = _rec("2024-01-25T15:00:00Z", [{"symbol": "A", "status": "CONFLICTING"}])
+    expired = _rec("2024-01-24T13:00:00Z", [{"symbol": "B", "status": "CONFIRMED"}],
+                   valid_until="2024-01-24T20:00:00Z")
+    no_rec_at = {"as_of": "2024-01-25T13:00:00Z", "typed_output": {"catalysts": []}}
+    kept = point_in_time_records([early, later, future, expired, no_rec_at], known)
+    assert kept == [early, later]
+    assert catalyst_features(kept) == {
+        "A": {"catalyst_status": "CONFIRMED", "catalyst_category": "EARNINGS"}
+    }
+
+
+def test_alt_agi_source_known_at_param_absent_history_cache_and_errors(tmp_path: Path):
+    calls: list[dict] = []
+    leak = _rec("2024-01-25T18:00:00Z", [{"symbol": "A", "status": "CONFLICTING"}])
+    ok = _rec("2024-01-25T13:00:00Z", [{"symbol": "A", "status": "CONFIRMED"}])
+
+    def fetch(url, params, headers):
+        calls.append(params)
+        return {"items": [ok, leak]}  # a server ignoring known_at returns the future record
+
+    src = AltAgiFeatureSource("http://agi", available_from=date(2024, 1, 2),
+                              cache_dir=tmp_path, fetch=fetch)
+    assert src.features_for(D, ["A", "B"]) == {"A": {"catalyst_status": "CONFIRMED",
+                                                      "catalyst_category": None}}
+    assert calls[0]["known_at"] == _et(9, 35)
+    assert calls[0]["exclude_superseded"] == "false"
+    assert (tmp_path / f"{D}.json").exists()
+    # before the service existed → absent, no request
+    assert src.features_for(date(2023, 12, 1), ["A"]) == {}
+    assert len(calls) == 1
+    # cache hit on a fresh instance → no request
+    src2 = AltAgiFeatureSource("http://agi", cache_dir=tmp_path, fetch=fetch)
+    src2.features_for(D, ["A"])
+    assert len(calls) == 1
+
+    def boom(*_):
+        raise RuntimeError("down")
+
+    src3 = AltAgiFeatureSource("http://agi", cache_dir=tmp_path / "x", fetch=boom)
+    assert src3.features_for(D, ["A"]) == {}
+    assert not (tmp_path / "x" / f"{D}.json").exists()  # transient error not frozen
+
+
+def test_composite_does_not_overwrite():
+    a = StaticFeatureSource({D: {"A": {"x": 1}}}, name="a")
+    b = StaticFeatureSource({D: {"A": {"x": 2, "y": 3}}}, name="b")
+    c = CompositeFeatureSource([a, b])
+    assert c.features_for(D, ["A"]) == {"A": {"x": 1, "y": 3}}
+    assert c.name == "a+b"
+
+
+def test_reconstruct_worker_universe_gappers_then_dollar_adv():
+    feats = {
+        "GAP1": {"prior_close": 20, "adv14": 1e6, "premarket_change_pct": Decimal("0.08")},
+        "GAP2": {"prior_close": 20, "adv14": 1e6, "premarket_change_pct": Decimal("0.03")},
+        "SMALLGAP": {"prior_close": 20, "adv14": 1e6, "premarket_change_pct": Decimal("0.01")},
+        "BIG": {"prior_close": 500, "adv14": 5e7},
+        "MID": {"prior_close": 100, "adv14": 1e7},
+        "PENNY": {"prior_close": 4, "adv14": 9e9, "premarket_change_pct": Decimal("0.5")},
+        "SPY": {"prior_close": 500, "adv14": 9e9},
+    }
+    assert reconstruct_worker_universe(feats, stock_slots=3) == ["GAP1", "GAP2", "BIG",
+                                                                  "SPY", "QQQ"]
+    assert reconstruct_worker_universe(feats, stock_slots=28)[:5] == [
+        "GAP1", "GAP2", "BIG", "MID", "SMALLGAP"]
+
+
+def test_significance_math():
+    assert trades_per_arm_needed(0.5) == 1570  # the ≈1,600 rule of thumb
+    assert trades_per_arm_needed(1.5) == 14128
+    w = welch_vs([0.0, 1.0] * 50, [0.5, 1.5] * 50)
+    assert w["diff_r"] == pytest.approx(0.5) and w["p"] < 0.001
+    assert set(builtin_variants()) >= {"baseline", "worker_current"}
+
+
+# ── end-to-end over a tiny cached dataset ──────────────────────────────────
+
+
+def _write(df: pd.DataFrame, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    df.to_parquet(path, index=False, engine="pyarrow")
+
+
+def _fixture(root: Path) -> None:
+    from backtest.calendar import trading_days
+
+    syms = {"AAA": 3, "BBB": 2, "CCC": 1.5}  # today's RVOL multiple
+    pf = [{"date": D.isoformat(), "symbol": s, "atr14": "2.00", "adv14": "5000000",
+           "prior_close": "100.00"} for s in syms]
+    _write(pd.DataFrame(pf), root / "prefilter" / "2024.parquet")
+    prior = trading_days(date.fromordinal(D.toordinal() - 30),
+                         date.fromordinal(D.toordinal() - 1))[-14:]
+    op5 = []
+    for s, mult in syms.items():
+        op5.append({"date": D.isoformat(), "symbol": s, "open": "100.00", "high": "101.00",
+                    "low": "99.00", "close": "100.90", "volume": int(10000 * mult)})
+        op5 += [{"date": p.isoformat(), "symbol": s, "open": "100", "high": "101",
+                 "low": "99", "close": "100.5", "volume": 10000} for p in prior]
+    df = pd.DataFrame(op5)
+    for yr in ("2023", "2024"):
+        part = df[df["date"].str.startswith(yr)]
+        if not part.empty:
+            _write(part, root / "opening5" / f"{yr}.parquet")
+    # Only CCC gapped premarket → the narrowed worker universe (1 stock slot) is CCC
+    _write(pd.DataFrame([
+        {"date": D.isoformat(), "symbol": "CCC", "pm_last": "104.00", "pm_volume": 50000,
+         "pm_bars": 30},
+        {"date": D.isoformat(), "symbol": "AAA", "pm_last": "100.50", "pm_volume": 1000,
+         "pm_bars": 5},
+    ]), root / "premarket" / "2024.parquet")
+    # Minute bars: every symbol breaks out at 09:35 and closes higher at 15:59
+    mins = []
+    for s in syms:
+        for ts, o, h, lo, c in [
+            ("2024-01-25T14:35:00+00:00", "101.00", "101.10", "100.90", "101.05"),
+            ("2024-01-25T20:59:00+00:00", "103.00", "103.10", "102.90", "103.00"),
+        ]:
+            mins.append({"ts": ts, "symbol": s, "open": o, "high": h, "low": lo, "close": c,
+                         "volume": 10000, "trade_count": 10, "vwap": o})
+    _write(pd.DataFrame(mins), root / "minute" / "2024" / f"{D.isoformat()}.parquet")
+
+
+def _cfg(sps: str = "0") -> RunConfig:
+    zero = CostModel(commission_per_share=Decimal("0"), commission_min_per_order=Decimal("0"),
+                     sec_fee_rate=Decimal("0"), taf_per_share_sold=Decimal("0"),
+                     taf_max_per_trade=Decimal("0"), slippage_ticks_entry=0,
+                     slippage_ticks_exit=0, slippage_per_share=Decimal(sps))
+    return RunConfig(name="t", start=D, end=D, params=StrategyParams(allow_short=False),
+                     costs=zero)
+
+
+@needs_pyarrow
+def test_variants_end_to_end_selects_expected_symbols(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("BACKTEST_DATA_DIR", str(tmp_path))
+    import importlib
+
+    import backtest.cache
+    importlib.reload(backtest.cache)
+    _fixture(tmp_path)
+
+    feats = CompositeFeatureSource([
+        PremarketFeatureSource(tmp_path),
+        StaticFeatureSource({D: {"BBB": {"catalyst_status": "CONFLICTING"}}}, name="agi"),
+    ])
+    variants = [
+        Variant("baseline"),
+        Variant("worker_current", "worker_current", worker_stock_slots=1),
+        Variant("no_conflict", "paper", [exclude_catalyst_status("CONFLICTING")]),
+    ]
+    arms = run_variants(_cfg(), variants, tmp_path / "runs", feats, tmp_path)
+    by = {a.name: a for a in arms}
+
+    def traded(name: str) -> list[str]:
+        df = pd.read_csv(tmp_path / "runs" / name / "trades.csv")
+        return sorted(df["symbol"].tolist())
+
+    assert traded("baseline") == ["AAA", "BBB", "CCC"]
+    assert traded("worker_current") == ["CCC"]  # premarket-narrowed misses AAA/BBB
+    assert traded("no_conflict") == ["AAA", "CCC"]
+    assert by["no_conflict"].selection["vetoed"] == 1
+    assert by["worker_current"].selection["avg_universe"] == 3  # CCC + SPY + QQQ
+    assert by["baseline"].trades == 3 and by["baseline"].avg_r > 0
+
+    report = render_report(arms, {"start": D, "end": D, "preset": "paper", "long_only": True,
+                                  "slippage_per_share": "0", "slippage_ticks": 0,
+                                  "features": feats.name})
+    assert "≈1,570" in report and "| worker_current | 1 |" in report
+
+
+@needs_pyarrow
+def test_slippage_per_share_reduces_pnl(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("BACKTEST_DATA_DIR", str(tmp_path))
+    import importlib
+
+    import backtest.cache
+    importlib.reload(backtest.cache)
+    _fixture(tmp_path)
+    from backtest.engine import run_backtest
+
+    r0 = run_backtest(_cfg("0"), tmp_path / "r0")
+    r2 = run_backtest(_cfg("0.02"), tmp_path / "r2")
+    t0, t2 = r0[0].trades[0], r2[0].trades[0]
+    assert Decimal(t2.entry_price) - Decimal(t0.entry_price) == Decimal("0.02")
+    assert Decimal(t0.exit_price) - Decimal(t2.exit_price) == Decimal("0.02")
+    assert Decimal(t0.net_pnl) - Decimal(t2.net_pnl) == Decimal("0.04") * t0.qty
+
+
+@needs_pyarrow
+def test_cli_variants_writes_report(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("BACKTEST_DATA_DIR", str(tmp_path))
+    import importlib
+
+    import backtest.cache
+    importlib.reload(backtest.cache)
+    _fixture(tmp_path)
+    import backtest.cli as cli
+    monkeypatch.setattr(cli, "RUNS_DIR", tmp_path / "runs")
+    rc = cli.main(["variants", "--start", D.isoformat(), "--end", D.isoformat(),
+                   "--variants", "baseline,worker_current", "--slippage-per-share", "0.02",
+                   "--name", "v"])
+    assert rc == 0
+    out = tmp_path / "runs" / "v"
+    data = json.loads((out / "variants.json").read_text())
+    assert [a["name"] for a in data["arms"]] == ["baseline", "worker_current"]
+    assert data["meta"]["slippage_per_share"] == "0.02"
+    assert "Significance" in (out / "variants.md").read_text()
+    assert cli.main(["variants", "--start", "2024-01-25", "--end", "2024-01-25",
+                     "--variants", "nope"]) == 1

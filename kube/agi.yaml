@@ -34,7 +34,7 @@ spec:
     - configMapRef:
         name: altoguarda-agi-config
     - secretRef:
-        name: altoguarda-agi-runtime-env   # injects ALT_AGI_API_TOKEN, MARKETAUX_API_TOKEN
+        name: altoguarda-agi-runtime-env   # scoped ALT_AGI_API_TOKENS (digests), pipeline token, provider keys
     env:
     - name: ALT_AGI_DB_PATH
       value: /data/intelligence.duckdb
@@ -51,6 +51,7 @@ spec:
         port: 8090
       initialDelaySeconds: 15
       periodSeconds: 30
+      timeoutSeconds: 5          # /health caps its own DB probe at 2 s
       failureThreshold: 5
 
     volumeMounts:
@@ -61,6 +62,10 @@ spec:
 
     securityContext:
       allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true   # verified: DB + backups on /data, caches/HOME on /tmp
+      runAsNonRoot: true
+      runAsUser: 999                 # matches the image user; keeps alt-agi-data writable
+      runAsGroup: 999
       capabilities:
         drop: [ALL]
 

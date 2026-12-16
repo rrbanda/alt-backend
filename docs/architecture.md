@@ -17,20 +17,24 @@ guarantee.
 ```
 Time (ET)       Event                           Code entry point
 ─────────────────────────────────────────────────────────────────────────────────
-~08:30          Worker wakes (1h before open)   orb_worker.main()
-08:30–09:00     Pre-market scan fetch           orb_scan.build_universe_from_premarket_scan()
-09:00–09:30     Universe finalized, DB written  orb_session._build_fresh_universe()
-                                                orb_session.persist_session()
+~08:00          Worker wakes (open − 90 min)    orb_worker.main()
+~08:00          Provisional universe (scan/ADV) orb_session._build_fresh_universe()
+                + MarketRegime fetch (usually   orb_or_collection._refresh_market_regime()
+                  nothing valid yet)
+09:25           Universe frozen from LATEST     orb_session._refreeze_universe_from_latest_scan()
+                alt-agi scan (provisional kept  (RULE_MANIFEST universe_freeze_et; sector cap 6,
+                on failure/timeout), DB written  ADV ≥ 1M, ATR > $0.50)
 09:30           OR window opens                 orb_session._session_or_collection_branch()
 09:30–09:35     Opening range observed          orb_or_collection._collect_or_rest_batch()
                                                 + IEX WebSocket stream
 09:35:30        Candidates frozen               orb_or_collection.finalize_candidates()
-09:35:30        Intel tiers fetched             orb_or_collection._fetch_intel_tiers_at_freeze()
-09:39:30        Intel tier refresh (+4 min)     orb_session._delayed_tier_refresh()
+09:35:30        Intel tiers + regime fetched    orb_or_collection._fetch_intel_tiers_at_freeze()
+09:39:30        Intel tier + regime refresh     orb_session._delayed_tier_refresh()
 09:35–close-30m Breakout detection loop        orb_entry.on_breakout_handler() (IEX stream)
                 60s confirmation window         orb_entry._confirm_and_enter()
                 Signal processing               orb_entry.process_breakout_signal()
-                Stop placement after fill       orb_stops._place_or_restore_stop()
+                Stop = OTO leg on entry; restore orb_stops._place_or_restore_stop()
+                (no profit target — exit_rule stop_or_eod, ADR-008)
 close-30m       Entry cutoff                    orb_eod._session_eod_phase()
 close-15m       EOD liquidation begins          orb_eod.eod_liquidation()
 close            Market close
@@ -289,14 +293,15 @@ allocation at a time.
 CANCELED — entry never filled, TTL expired or EOD cleanup
 ```
 
-### Bracket orders
+### Entry orders (OTO — stop leg only)
 
-The entry order is submitted as a **bracket** (OCA group):
-- **Entry leg** — limit buy at `OR_high + 0.025 × ATR14`
-- **Stop leg** — stop-market sell at `entry − 0.10 × ATR14`
-- **Target leg** — limit sell at `entry + 2 × (entry − stop)` (2R target)
+The entry order is submitted as an Alpaca **OTO** order (`order_class=oto`):
+- **Entry leg** — limit buy at `OR_high + 0.025 × ATR14` (market for the ETF floor)
+- **Stop leg** — stop-market sell at the stop reference (OR low)
+- **No target leg** — `RULE_MANIFEST["exit_rule"] = "stop_or_eod"`: hold to the EOD
+  flatten (ADR-008). The 2R take-profit was removed.
 
-Alpaca activates the stop and target legs after the entry fills. The critical detail:
+Alpaca activates the stop leg after the entry fills. The critical detail:
 bracket stop legs have status **`"held"`** until the entry fills, then transition to
 `"new"`. Code that checks for an active stop must include `"held"` in the recognized
 active statuses — missing this caused the 403 storm observed in production (see
@@ -363,13 +368,17 @@ read-only FastAPI image that alt-agi polls to import backend ORB session data.
           → sess.intel_tier updated with real tiers (approved/doubtful/unranked)
           → This is when the intelligence gate becomes effective
 
-Entry     process_breakout_signal() applies sizing:
-          if tier == "doubtful" and gate_active:
-              _actual_qty = baseline_qty // 2   ← 50% size reduction
-          Additional modifiers:
-              regime_multiplier (from MarketRegimeAssessment)
-              predicted_return_pct (continuous ±20% scale)
-              model_id haircut (deterministic-only → 85%)
+          Every tier fetch also refreshes MarketRegimeAssessment (alt-agi
+          publishes it ~09:35 ET; the pre-market fetch finds nothing valid).
+
+Entry     process_breakout_signal() → compute_entry_size() (reduce-only):
+          doubtful (gate_active): 50% ONLY if ALT_AGI_DOUBTFUL_SIZING_ENABLED,
+              otherwise baseline traded, 50% qty stored as shadow_quantity
+          one regime haircut = max(0.5, min(SPY<SMA200, VIX stress,
+              alt-agi direction, alt-agi tail))   ← never multiplied
+          predicted_return_pct: log-only counterfactual
+          model_id haircut (active_paper, deterministic-only → 85%)
+          invariant: final_qty ≤ alloc.quantity, planned_risk ≤ risk budget
 ```
 
 ### Fail-open design
@@ -384,7 +393,7 @@ Gate modes (`ALT_AGI_CONSUMER_MODE`):
 |------|----------|
 | `disabled` | No intelligence — all signals at full size |
 | `shadow` | Tiers fetched and recorded but sizing unaffected |
-| `active_paper` | Gate enforced — `"doubtful"` signals discarded |
+| `active_paper` | Tiers + alt-agi regime applied to sizing; `"doubtful"` 50% only with `ALT_AGI_DOUBTFUL_SIZING_ENABLED=true` |
 
 ### Attribution
 
@@ -487,7 +496,8 @@ remaining 28, so every frozen candidate is streamed.
 ```bash
 ALT_AGI_API_URL=http://alt-agi:8090
 ALT_AGI_CONSUMER_MODE=active_paper   # disabled | shadow | active_paper
-ALT_AGI_GATE_THRESHOLD=0.50
+ALT_AGI_GATE_THRESHOLD=0.50           # approved iff rank/n <= t; <=0 or >=1 → all approved
+ALT_AGI_DOUBTFUL_SIZING_ENABLED=false # doubtful 50% reduction log-only until enabled
 ALT_AGI_PREMARKET_SCAN_ENABLED=true
 ```
 

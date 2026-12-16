@@ -116,14 +116,14 @@ so the session resumes as if it never stopped.
 | `_check_symbol_exclusion` | `orb_signal` | Broker holding check |
 | `_query_live_exposure` | `orb_signal` | Live DB exposure query |
 | `_fetch_and_classify_quote` | `orb_signal` | Quote + retest classification |
-| `_calculate_bracket_pricing` | `orb_signal` | Pure: limit/stop/target prices |
+| `_calculate_entry_limit` | `orb_signal` | Pure: submitted entry limit (no target — ADR-008) |
 | `process_breakout_signal` | `orb_entry` | Full signal → order pipeline |
 | `_compute_entry_allocation` | `orb_entry` | Allocation inside advisory lock |
 | `_submit_bracket_with_recovery` | `orb_entry` | Submit + lost-ack recovery |
 | `_persist_signal_rejection` | `orb_persist_entry` | Rejected signal audit trail |
 | `_persist_attribution_safe` | `orb_persist_entry` | Intel attribution (fire-forget) |
 | `_insert_entry_to_db` | `orb_persist_entry` | FK-ordered position inserts |
-| `_record_bracket_submission` | `orb_persist_entry` | Store bracket leg IDs |
+| `_record_bracket_submission` | `orb_persist_entry` | Store OTO stop leg ID |
 | `_cancel_if_unfilled` | `orb_entry` | TTL cancel task |
 | `_poll_cancel_until_terminal` | `orb_entry` | Poll until cancel confirmed |
 

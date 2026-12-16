@@ -9,7 +9,9 @@
 # PAPER_IMAGE can be overridden if you need a specific digest:
 #   PAPER_IMAGE="ghcr.io/rrbanda/alt-backend-paper@sha256:<digest>" bash kube/apply.sh
 #
-# Reader + alt-agi always use :latest (CI-updated on every push to main).
+# ALT_AGI_IMAGE pins alt-agi to a verified digest (default ghcr.io/rrbanda/alt-agi:latest):
+#   ALT_AGI_IMAGE="ghcr.io/rrbanda/alt-agi@sha256:<digest>" bash kube/apply.sh
+# Reader always uses :latest (CI-updated on every push to main).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -70,9 +72,10 @@ if [[ -z "$PAPER_IMAGE" ]]; then
     info "Auto-detected: $PAPER_IMAGE"
 fi
 
-# Fixed GHCR images for reader and alt-agi (always :latest, CI-updated on every push)
+# Reader image is fixed (:latest, CI-updated on every push). The alt-agi image can be
+# pinned to a verified digest: ALT_AGI_IMAGE=ghcr.io/rrbanda/alt-agi@sha256:<digest>
 READER_IMAGE="ghcr.io/rrbanda/alt-backend-reader:latest"
-AGI_IMAGE="ghcr.io/rrbanda/alt-agi:latest"
+AGI_IMAGE="${ALT_AGI_IMAGE:-ghcr.io/rrbanda/alt-agi:latest}"
 
 # ── 1. Pull all images from GHCR ──────────────────────────────────────────────
 step "1. Pull images from GHCR"
@@ -120,9 +123,34 @@ for cand in "alpharadar-strategy-shadow-hermes-api-key" "alt-agi-api-token" "age
     if [[ -n "$val" ]]; then AGENT_API_KEY="$val"; info "agent_api_key from: $cand"; break; fi
 done
 if [[ -z "$AGENT_API_KEY" ]]; then
-    AGENT_API_KEY="${AGENT_API_KEY_VALUE:-placeholder-set-agent-api-key}"
-    warn "AGENT_API_KEY not found in podman secrets — using placeholder."
+    [[ -n "${AGENT_API_KEY_VALUE:-}" ]] || die "AGENT_API_KEY not found in podman secrets and AGENT_API_KEY_VALUE unset — refusing to deploy with a placeholder credential"
+    AGENT_API_KEY="$AGENT_API_KEY_VALUE"
 fi
+
+# ── Scoped alt-agi tokens (one principal per consumer) ────────────────────────
+# Each token is generated once and kept as its own podman secret, so it is stable
+# across deploys and can be rotated independently (podman secret rm + re-run).
+# Values are never printed. alt-agi receives only their SHA-256 digests.
+ensure_token() {
+    local name="alt-agi-token-$1"
+    if ! podman secret inspect "$name" >/dev/null 2>&1; then
+        python3 -c 'import secrets,sys; sys.stdout.write(secrets.token_urlsafe(32))' \
+            | podman secret create "$name" - >/dev/null
+        info "created podman secret $name" >&2   # stderr: stdout is the captured token
+    fi
+    local tok
+    tok=$(read_secret "$name")
+    # Defensive: a token must be one URL-safe word (no log text, spaces or newlines)
+    [[ "$tok" =~ ^[A-Za-z0-9_-]{32,}$ ]] || die "secret $name is not a clean token — recreate it: podman secret rm $name"
+    printf '%s' "$tok"
+}
+AGI_TOKEN_PIPELINE=$(ensure_token pipeline)     # write — alt-agi's own pipeline (reserved deterministic producer)
+AGI_TOKEN_WORKER=$(ensure_token orb-worker)     # write — reads intel, publishes TRADE_OUTCOME snapshots
+AGI_TOKEN_API=$(ensure_token api)               # read
+AGI_TOKEN_READER=$(ensure_token reader)         # read
+AGI_TOKEN_UI=$(ensure_token alt-ui)             # read — browser-exposed, so read-only
+AGI_TOKEN_HERMES=$(ensure_token hermes)         # write — agent via the alt-agi MCP server
+AGI_TOKEN_OPERATOR=$(ensure_token operator)     # admin — humans only; not injected into any pod
 
 # Remove old kube-managed secrets before recreating
 for s in altoguarda-db-env altoguarda-api-env altoguarda-worker-env altoguarda-reader-env altoguarda-pgpassword-env altoguarda-agi-runtime-env; do
@@ -130,9 +158,28 @@ for s in altoguarda-db-env altoguarda-api-env altoguarda-worker-env altoguarda-r
 done
 
 export DB_ADMIN EXECUTOR_DB READER_DB BROKER_KEY BROKER_SECRET_VAL BROKER_NUMBER AGENT_API_KEY SCRIPT_DIR
+export AGI_TOKEN_PIPELINE AGI_TOKEN_WORKER AGI_TOKEN_API AGI_TOKEN_READER AGI_TOKEN_UI AGI_TOKEN_HERMES AGI_TOKEN_OPERATOR
 python3 - <<'PYEOF'
-import yaml, os
+import hashlib, json, yaml, os
 D = os.environ
+
+def _entry(name, env, scopes, environments=None):
+    e = {"name": name, "token_sha256": hashlib.sha256(D[env].encode()).hexdigest(), "scopes": scopes}
+    if environments:
+        e["environments"] = environments   # least privilege: account environments this token may read/write
+    return e
+
+# Paper consumers are limited to the paper environment (a live worker needs its own
+# entry with ["live"]); pipeline and operator are unrestricted (pipeline polls both).
+AGI_API_TOKENS = json.dumps([
+    _entry("pipeline",   "AGI_TOKEN_PIPELINE", ["write"]),
+    _entry("orb-worker", "AGI_TOKEN_WORKER",   ["write"], ["paper"]),
+    _entry("api",        "AGI_TOKEN_API",      ["read"], ["paper"]),
+    _entry("reader",     "AGI_TOKEN_READER",   ["read"], ["paper"]),
+    _entry("alt-ui",     "AGI_TOKEN_UI",       ["read"], ["paper"]),
+    _entry("hermes",     "AGI_TOKEN_HERMES",   ["write"], ["paper"]),
+    _entry("operator",   "AGI_TOKEN_OPERATOR", ["admin"]),
+])
 docs = [
     {'apiVersion':'v1','kind':'Secret','metadata':{'name':'altoguarda-db-env'},
      'stringData':{
@@ -142,7 +189,7 @@ docs = [
          'ALT_PAPER_READER_DB':D['READER_DB'],
      }},
     {'apiVersion':'v1','kind':'Secret','metadata':{'name':'altoguarda-api-env'},
-     'stringData':{'POSTGRES_PASSWORD':D['READER_DB'],'AGENT_API_KEY':D['AGENT_API_KEY'],'ALT_AGI_API_TOKEN':D['AGENT_API_KEY'],
+     'stringData':{'POSTGRES_PASSWORD':D['READER_DB'],'AGENT_API_KEY':D['AGENT_API_KEY'],'ALT_AGI_API_TOKEN':D['AGI_TOKEN_API'],
                    'ALPACA_KEY_ID':D['BROKER_KEY'],'ALPACA_SECRET_KEY':D['BROKER_SECRET_VAL'],
                    'ALPACA_BASE_URL':D.get('ALPACA_BASE_URL','https://paper-api.alpaca.markets'),
                    'ALTOGUARDA_PAPER_ACCOUNT_ID':D['BROKER_NUMBER']}},
@@ -153,14 +200,18 @@ docs = [
          'ALPACA_SECRET_KEY':D['BROKER_SECRET_VAL'],
          'ALPACA_EXPECTED_ACCOUNT_NUMBER':D['BROKER_NUMBER'],
          'ALTOGUARDA_PAPER_ACCOUNT_ID':D['BROKER_NUMBER'],
-         'ALT_AGI_API_TOKEN':D['AGENT_API_KEY'],
+         'ALT_AGI_API_TOKEN':D['AGI_TOKEN_WORKER'],
      }},
     {'apiVersion':'v1','kind':'Secret','metadata':{'name':'altoguarda-reader-env'},
-     'stringData':{'POSTGRES_PASSWORD':D['READER_DB'],'AGENT_API_KEY':D['AGENT_API_KEY'],'ALT_AGI_API_TOKEN':D['AGENT_API_KEY'],'ALTOGUARDA_PAPER_ACCOUNT_ID':D['BROKER_NUMBER']}},
+     'stringData':{'POSTGRES_PASSWORD':D['READER_DB'],'AGENT_API_KEY':D['AGENT_API_KEY'],'ALT_AGI_API_TOKEN':D['AGI_TOKEN_READER'],'ALTOGUARDA_PAPER_ACCOUNT_ID':D['BROKER_NUMBER']}},
     {'apiVersion':'v1','kind':'Secret','metadata':{'name':'altoguarda-pgpassword-env'},
      'stringData':{'PGPASSWORD':D['DB_ADMIN']}},
     {'apiVersion':'v1','kind':'Secret','metadata':{'name':'altoguarda-agi-runtime-env'},
-     'stringData':{'ALT_AGI_API_TOKEN':D['AGENT_API_KEY'],
+     'stringData':{# Scoped principals (digests only); the shared legacy ALT_AGI_API_TOKEN is retired.
+                   'ALT_AGI_API_TOKENS':AGI_API_TOKENS,
+                   'ALT_AGI_PIPELINE_API_TOKEN':D['AGI_TOKEN_PIPELINE'],
+                   'ALT_AGI_DETERMINISTIC_PRODUCERS':'pipeline',
+                   # alt-agi → reader auth (the reader's own inbound key, not an alt-agi principal)
                    'ALT_AGI_BACKEND_READ_TOKEN':D['AGENT_API_KEY'],
                    # alt-agi uses env_prefix="ALT_AGI_" — key must include prefix
                    'ALT_AGI_MARKETAUX_API_TOKEN':os.environ.get('MARKETAUX_TOKEN',''),
@@ -180,12 +231,25 @@ step "4. alt-agi pod"
 sed "s|AGI_IMAGE_PLACEHOLDER|${AGI_IMAGE}|g" "$SCRIPT_DIR/agi.yaml" \
     > /tmp/altoguarda_agi.yaml
 podman kube play --down /tmp/altoguarda_agi.yaml 2>/dev/null || true
+# Pre-flight: the hardened pod runs as uid/gid 999 with a read-only root fs, so the
+# data volume must be writable by 999 — otherwise DuckDB cannot open and the pod crash-loops.
+if podman volume inspect alt-agi-data >/dev/null 2>&1; then
+    podman run --rm --user 999:999 --entrypoint /bin/sh -v alt-agi-data:/data "$AGI_IMAGE" \
+        -c 'test -w /data && touch /data/.uid999-write-check && rm -f /data/.uid999-write-check' \
+        || die "alt-agi-data is not writable by uid 999. Fix ownership first, e.g.: podman unshare chown -R 999:999 \"\$(podman volume inspect -f '{{.Mountpoint}}' alt-agi-data)\""
+fi
 podman kube play /tmp/altoguarda_agi.yaml \
     --configmap "$SCRIPT_DIR/agi-configmap.yaml" \
     --network intelligence-bridge
 info "alt-agi pod started"
+_agi_wait=0
 until curl -sf http://127.0.0.1:8090/health 2>/dev/null | grep -q "ok\|UP"; do
-    printf "."; sleep 3
+    printf "."; sleep 3; _agi_wait=$((_agi_wait + 3))
+    if (( _agi_wait >= 180 )); then
+        echo ""
+        podman logs --tail 40 alt-agi-alt-agi >&2 || true
+        die "alt-agi not healthy after 180s — see logs above (refused config? migration error? volume permissions?)"
+    fi
 done; echo ""
 info "✓ alt-agi healthy: $(curl -sf http://127.0.0.1:8090/health 2>/dev/null)"
 

@@ -45,6 +45,7 @@ from app.orb_monitor import (
     _poll_orders_fallback,
     handle_fill,
 )
+from app.orb_or_collection import _refresh_market_regime
 from app.orb_restore import _session_restore_branch
 from app.orb_risk import risk_monitor_loop
 from app.orb_session import (
@@ -187,34 +188,12 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
             # Fetch SPY prior close for relative-strength check + log SMA200 context.
             # Does NOT block entries — RVOL and catalyst filters handle directionless days.
             await _check_spy_regime(executor, session_date, session=sess)
-            # Fetch MarketRegimeAssessment from alt-agi (8:55 AM).
-            # Replaces our local SPY SMA200 + VIXY checks with alt-agi's regime model
-            # when available. Falls back to local regime detection if unavailable.
-            if sess.intel_consumer and sess.intel_consumer.enabled:
-                try:
-                    regime = await sess.intel_consumer.fetch_market_regime()
-                    if regime:
-                        direction = regime.get("direction", "UNKNOWN")
-                        if direction == "BEARISH":
-                            sess.regime_multiplier = 0.5
-                        elif direction == "NEUTRAL":
-                            sess.regime_multiplier = 0.75
-                        else:
-                            sess.regime_multiplier = 1.0
-                        tails = regime.get("tail_scenarios", [])
-                        high_risk = [
-                            s for s in tails
-                            if s.get("prob_estimate", 0) > 0.07
-                            and "elevated_tail_risk" in s.get("scenario", "")
-                        ]
-                        if high_risk:
-                            sess.regime_multiplier *= 0.5
-                        logger.info(
-                            "market_regime: direction=%s multiplier=%.2f tail_risk=%d",
-                            direction, sess.regime_multiplier, len(high_risk),
-                        )
-                except Exception as exc:
-                    logger.debug("market_regime fetch failed err=%s — using local regime", exc)
+            # Fetch MarketRegimeAssessment from alt-agi (pre-market). alt-agi publishes a
+            # premarket regime between 08:00 and 09:28 ET and supersedes it at the open
+            # with the opening gap; _fetch_intel_tiers_at_freeze refreshes it at 09:35:30,
+            # 09:39:30 and 10:30 before/while entries are sized. Applied only in
+            # active_paper (see orb_entry.compute_entry_size).
+            await _refresh_market_regime(session=sess)
 
             from app.orb_utilities import is_macro_blackout_day
             sess.session_stats = {

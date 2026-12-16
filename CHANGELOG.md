@@ -9,7 +9,34 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+**Universe — frozen at 09:25 ET from the latest scan; sector cap; published floors**
+
+- The universe is now rebuilt at `RULE_MANIFEST["universe_freeze_et"]` = 09:25 ET from the latest non-superseded alt-agi `/v1/premarket-scan` (alt-agi re-scans 09:15–09:25). The ~08:00 build (scan or ADV) is kept only as the fallback when the 09:25 rebuild is unavailable, empty, raises, or exceeds 120 s. Session/scan rows are persisted after the freeze.
+- New `RULE_MANIFEST["max_names_per_sector"]` = 6: at most 6 scan-universe stock slots per TradingView `sector` (shared across gap and ADV slots); rows without `sector` are uncapped.
+- Pass-1 scan floors now read the PUBLISHED_RULE manifest values: ADV ≥ `universe_adv_min_shares` (1,000,000; was 300k) and ATR > `universe_atr_min` ($0.50; was $0.10), matching `_filter_assets_by_bars`. Pass 2 also enforces the ADV floor on Alpaca-refined ADV.
+- `spy_sma_period` manifest note corrected: SPY<SMA200 feeds the single regime haircut (it is not "logged for context only").
+
+**Exit rule — hold to EOD, 2R profit target removed (ADR-008)**
+
+- `RULE_MANIFEST["profit_target_r"]` (2.0, ALT_ADAPTATION) replaced by `RULE_MANIFEST["exit_rule"] = "stop_or_eod"` (PUBLISHED_RULE). Zarattini, Barbon & Aziz (2024, SSRN 4729284) hold to the close; the strategy has a low win rate and its edge comes from a few large winners that a fixed 2R target truncates. Exits are the protective stop or the 15-minute EOD flatten.
+- Entries are now Alpaca **OTO** orders (`order_class=oto`, `stop_loss` only) — the stop stays atomic on fill. `BuyIntent.take_profit_price` removed; `_submit_profit_target` deleted; `_calculate_bracket_pricing` → `_calculate_entry_limit`; `_record_bracket_submission` records only the STOP command. Legacy TARGET cancel/adopt paths kept for pre-change positions.
+- Backtest `production()` preset: `profit_target_r=None`.
+- The manifest digest changes (new `config_digest` / `candidate_snap_id`); `VERSION` unchanged. Deploy between sessions only.
+
 ### Fixed
+
+**Intelligence sizing safety — post-allocation modifiers may only reduce risk**
+
+- **`predicted_return_pct` upsized volatile names by up to +20% risk** (`orb_entry.py`): the approved-tier `clip(pred/1.5, 0.8, 1.2)` scale ran after `orb_portfolio.allocate()`, so a 1.2× scale breached the per-trade risk budget and every other allocation constraint (cash, symbol notional, liquidity, buying power) with no re-cap. alt-agi's value is ATR/or_open × regime × catalyst multipliers — a volatility measure, not a validated return forecast — so it is now a **log-only counterfactual** (`pred_ret_counterfactual_qty`) in both directions.
+- **Final per-trade invariant** (`orb_entry.compute_entry_size`): all modifiers now run in one pure function that enforces `final_qty <= alloc.quantity` and `planned_risk <= RISK_PER_TRADE × effective_equity`, clamping and logging `SIZING_INVARIANT_CLAMPED` if ever violated. `planned_risk` is recomputed as exact per-share risk × final shares.
+- **Stacked regime haircuts could compound to 1/16** (`orb_entry.py`): SPY<SMA200, VIX stress, alt-agi direction (largely SPY vs SMA50/SMA200 — the same signal) and alt-agi tail risk are now one regime haircut `max(0.5, min(...))` instead of a product.
+- **`doubtful` tier 50% reduction is log-only by default**: new `ALT_AGI_DOUBTFUL_SIZING_ENABLED` (default `false`). The counterfactual quantity is persisted to `orb_decision_attribution.shadow_quantity`. Tier computation and attribution are unchanged.
+- **Intelligence-derived modifiers leaked into shadow/disabled modes**: alt-agi regime and the deterministic-model 0.85× haircut now apply only when the gate is active (`active_paper`).
+- **`ALT_AGI_GATE_THRESHOLD=0.0` was silently coerced to 0.5** (`float(x or 0.5)` in `orb_or_collection.py` and `intelligence_consumer.py`): new `resolve_gate_threshold()` only defaults on missing/blank/invalid values.
+- **Tier rule inconsistent with alt-agi**: worker used `rank <= max(1, int(n×t))`; alt-agi publishes `rank/n <= t`. Worker now uses `rank/n <= t` exactly (n=1 → doubtful at t=0.5; ties share a tier); `t <= 0` or `t >= 1` → all approved.
+- **Market regime read before it is published**: the worker fetched `MarketRegimeAssessment` pre-market (~08:00–08:55 ET) but alt-agi publishes it at ~09:35 ET (valid 4h), so the multiplier was effectively always 1.0. The regime is now refreshed on every tier fetch (09:35:30, 09:39:30, 10:30, F9 restore); a failed refresh keeps the last applied factors.
 
 **Trading correctness — critical**
 

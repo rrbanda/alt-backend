@@ -98,7 +98,50 @@ gh api users/rrbanda/packages/container/alt-backend-paper/versions --jq '.[0].na
 | `alpharadar-paper-conformance-alpaca-key-id` | `ALPACA_KEY_ID` (orb-worker only) |
 | `alpharadar-paper-conformance-alpaca-secret-key` | `ALPACA_SECRET_KEY` (orb-worker only) |
 | `alpharadar-paper-conformance-alpaca-expected-account-number` | `ALPACA_EXPECTED_ACCOUNT_NUMBER`, `ALTOGUARDA_PAPER_ACCOUNT_ID` |
-| `alpharadar-strategy-shadow-hermes-api-key` | `AGENT_API_KEY`, `ALT_AGI_API_TOKEN` |
+| `alpharadar-strategy-shadow-hermes-api-key` | `AGENT_API_KEY` (api/reader inbound key), `ALT_AGI_BACKEND_READ_TOKEN` (alt-agi → reader). Not an alt-agi credential. |
+
+### Scoped alt-agi tokens
+
+alt-agi authenticates every consumer with its **own** token and scope; one token shared
+by every pod (and alt-agi's own legacy `ALT_AGI_API_TOKEN`) is retired. Consumers still
+read their token from `ALT_AGI_API_TOKEN`, but each gets a different value. `apply.sh` creates one podman secret per principal on
+first run (`alt-agi-token-<name>`, 43-char URL-safe random value), reuses it on every
+later deploy, and never prints it. alt-agi receives only SHA-256 digests
+(`ALT_AGI_API_TOKENS`) plus `ALT_AGI_PIPELINE_API_TOKEN` and
+`ALT_AGI_DETERMINISTIC_PRODUCERS=pipeline`. The CI path (`ansible/deploy.yml`) registers
+the same secret names from vault variables `vault_alt_agi_token_<name>` (see
+`ansible/vault/README.md`).
+
+| Podman secret | Principal / scope | Delivered to |
+|---|---|---|
+| `alt-agi-token-pipeline` | `pipeline` / write | alt-agi `ALT_AGI_PIPELINE_API_TOKEN` (reserved deterministic producer) |
+| `alt-agi-token-orb-worker` | `orb-worker` / write | orb-worker `ALT_AGI_API_TOKEN` |
+| `alt-agi-token-api` | `api` / read | api `ALT_AGI_API_TOKEN` |
+| `alt-agi-token-reader` | `reader` / read | alt-backend-reader `ALT_AGI_API_TOKEN` |
+| `alt-agi-token-alt-ui` | `alt-ui` / read | alt-ui — configure by hand (browser-exposed, so read-only) |
+| `alt-agi-token-hermes` | `hermes` / write | Hermes / alt-agi MCP server — configure by hand |
+| `alt-agi-token-operator` | `operator` / admin | humans only (purge, quarantine, checkpoint); never injected into a pod |
+
+**Retrieve a token** for alt-ui, Hermes or operator use (on the Mac, into your own
+config or clipboard; do not paste it into tickets or chat):
+
+```bash
+podman secret inspect --showsecret --format '{{.SecretData}}' alt-agi-token-alt-ui
+podman secret inspect --showsecret --format '{{.SecretData}}' alt-agi-token-operator
+```
+
+**Rotate a token:** remove the secret and redeploy; `apply.sh` generates a new value
+and re-renders the digests, which invalidates the old token immediately. Then give the
+new value to that consumer (alt-ui, Hermes, operator).
+
+```bash
+podman secret rm alt-agi-token-alt-ui
+bash kube/apply.sh --down && bash kube/apply.sh
+```
+
+When the CI path deploys, the vault is the source of truth: rotate with
+`ansible-vault edit` instead (a manual `podman secret rm` would be overwritten by the
+vault value on the next CI deploy).
 
 ## Security
 
@@ -116,5 +159,16 @@ export PAPER_IMAGE="ghcr.io/rrbanda/alt-backend-paper@sha256:<new-digest>"
 bash kube/apply.sh --down
 PAPER_IMAGE="$PAPER_IMAGE" bash kube/apply.sh
 
-# Reader and alt-agi auto-update on next --down / apply cycle (always :latest)
+# Reader auto-updates on the next --down / apply cycle (always :latest).
+# alt-agi defaults to :latest; pin a verified digest with ALT_AGI_IMAGE:
+ALT_AGI_IMAGE="ghcr.io/rrbanda/alt-agi@sha256:<digest>" PAPER_IMAGE="$PAPER_IMAGE" bash kube/apply.sh
 ```
+
+
+### Token environment restrictions
+
+alt-agi token entries may carry an `environments` list. Paper consumers
+(`orb-worker`, `api`, `reader`, `alt-ui`, `hermes`) are limited to `["paper"]`; reads of
+any other account environment return 403 and LIVE_ACTUAL records are never returned to
+them. `pipeline` and `operator` are unrestricted. When a live worker is introduced, give it
+its own principal with `["live"]` rather than widening the paper tokens.

@@ -1,9 +1,10 @@
-"""Tests for bracket order submission and leg tracking in alpaca.py and intents.py.
+"""Tests for OTO entry submission (entry + stop_loss leg) in alpaca.py and intents.py.
 
+ALT-ORB-01 has no profit target (RULE_MANIFEST["exit_rule"] == "stop_or_eod").
 Verifies that:
-1. BuyIntent correctly carries stop_price and take_profit_price
-2. submit_entry extracts stop/target leg IDs from Alpaca bracket response
-3. SubmittedOrder carries stop_broker_id and target_broker_id
+1. BuyIntent carries stop_price and has NO take-profit field
+2. submit_entry sends order_class=oto with stop_loss only — never take_profit
+3. SubmittedOrder carries stop_broker_id (target_broker_id stays for legacy legs)
 4. StopIntent and TargetIntent carry oca_group
 """
 from __future__ import annotations
@@ -30,10 +31,19 @@ def test_buy_intent_defaults():
     )
     assert intent.order_type == "limit"
     assert intent.stop_price is None
-    assert intent.take_profit_price is None
+    assert not hasattr(intent, "take_profit_price")
 
 
-def test_buy_intent_bracket():
+def test_buy_intent_rejects_take_profit():
+    with pytest.raises(TypeError):
+        BuyIntent(  # type: ignore[call-arg]
+            symbol="SPY", quantity=10, limit_price=Decimal("738.00"),
+            client_order_id="abc123", stop_price=Decimal("733.00"),
+            take_profit_price=Decimal("748.00"),
+        )
+
+
+def test_buy_intent_with_stop():
     intent = BuyIntent(
         symbol="SPY",
         quantity=10,
@@ -41,10 +51,8 @@ def test_buy_intent_bracket():
         client_order_id="abc123",
         order_type="limit",
         stop_price=Decimal("733.00"),
-        take_profit_price=Decimal("748.00"),
     )
     assert intent.stop_price == Decimal("733.00")
-    assert intent.take_profit_price == Decimal("748.00")
 
 
 def test_buy_intent_market_order():
@@ -55,7 +63,6 @@ def test_buy_intent_market_order():
         client_order_id="abc123",
         order_type="market",
         stop_price=Decimal("733.00"),
-        take_profit_price=Decimal("748.00"),
     )
     assert intent.order_type == "market"
 
@@ -108,14 +115,13 @@ def test_target_intent_oca_group():
 # AlpacaExecutor.submit_entry bracket path
 # ---------------------------------------------------------------------------
 
-_BRACKET_RESPONSE = {
+_OTO_RESPONSE = {
     "id": "parent-order-id",
     "client_order_id": "client-123",
     "status": "accepted",
-    "order_class": "bracket",
+    "order_class": "oto",
     "legs": [
         {"id": "stop-leg-id", "type": "stop", "side": "sell"},
-        {"id": "target-leg-id", "type": "limit", "side": "sell"},
     ],
 }
 
@@ -149,22 +155,21 @@ def _mock_executor_with_response(response_body: dict) -> tuple:
 
 
 @pytest.mark.asyncio
-async def test_submit_entry_bracket_extracts_leg_ids():
-    """submit_entry for a bracket order returns stop_broker_id and target_broker_id."""
+async def test_submit_entry_oto_extracts_stop_leg_id():
+    """submit_entry for an OTO order returns stop_broker_id; no target leg exists."""
     intent = BuyIntent(
         symbol="SPY",
         quantity=13,
         limit_price=Decimal("738.00"),
         client_order_id="client-123",
         stop_price=Decimal("733.00"),
-        take_profit_price=Decimal("748.00"),
     )
-    executor, _ = _mock_executor_with_response(_BRACKET_RESPONSE)
+    executor, _ = _mock_executor_with_response(_OTO_RESPONSE)
     result = await executor.submit_entry(intent)
 
     assert result.broker_order_id == "parent-order-id"
     assert result.stop_broker_id == "stop-leg-id"
-    assert result.target_broker_id == "target-leg-id"
+    assert result.target_broker_id == ""
     assert result.status == "accepted"
 
 
@@ -186,40 +191,37 @@ async def test_submit_entry_limit_no_legs():
 
 
 @pytest.mark.asyncio
-async def test_submit_entry_bracket_body_includes_order_class():
-    """submit_entry sends order_class=bracket, stop_loss, take_profit for bracket intents."""
+async def test_submit_entry_oto_body_has_stop_loss_and_no_take_profit():
+    """submit_entry sends order_class=oto with stop_loss only — never take_profit."""
     intent = BuyIntent(
         symbol="QQQ",
         quantity=14,
         limit_price=Decimal("672.96"),
         client_order_id="client-789",
         stop_price=Decimal("663.45"),
-        take_profit_price=Decimal("693.00"),
     )
     response = {
         "id": "b1", "client_order_id": "client-789", "status": "accepted",
-        "legs": [
-            {"id": "s1", "type": "stop", "side": "sell"},
-            {"id": "t1", "type": "limit", "side": "sell"},
-        ],
+        "legs": [{"id": "s1", "type": "stop", "side": "sell"}],
     }
     executor, mock_client = _mock_executor_with_response(response)
     await executor.submit_entry(intent)
 
     call_kwargs = mock_client.post.call_args
     body = call_kwargs.kwargs.get("json", {}) or call_kwargs[1].get("json", {})
-    assert body.get("order_class") == "bracket"
-    assert "stop_loss" in body
-    assert "take_profit" in body
-    assert body["stop_loss"]["stop_price"] == "663.45"
-    assert body["take_profit"]["limit_price"] == "693.00"
+    assert body == {
+        "symbol": "QQQ", "qty": "14", "side": "buy", "type": "limit",
+        "time_in_force": "day", "client_order_id": "client-789",
+        "limit_price": "672.96", "order_class": "oto",
+        "stop_loss": {"stop_price": "663.45"},
+    }
 
 
 @pytest.mark.asyncio
 async def test_submit_bracket_fetches_legs_when_missing_from_response():
-    """When a bracket order fills immediately the POST response may omit the legs array.
-    _submit_bracket_with_recovery must call get_order_state_by_broker_id to recover them
-    so that the STOP/TARGET commands are inserted and reconcile skips re-placement."""
+    """When an OTO order fills immediately the POST response may omit the legs array.
+    _submit_bracket_with_recovery must call get_order_state_by_broker_id to recover the
+    stop leg so that the STOP command is inserted and reconcile skips re-placement."""
     from datetime import date
     from unittest.mock import patch
 
@@ -239,7 +241,6 @@ async def test_submit_bracket_fetches_legs_when_missing_from_response():
         "status": "filled",
         "legs": [
             {"id": "stop-leg-xyz", "type": "stop", "side": "sell"},
-            {"id": "target-leg-xyz", "type": "limit", "side": "sell"},
         ],
     }
 
@@ -265,10 +266,9 @@ async def test_submit_bracket_fetches_legs_when_missing_from_response():
 
     recorded: dict = {}
 
-    async def _fake_record(position_id, sym, broker_order_id, stop_broker_id,
-                           target_broker_id, **_kw):
+    async def _fake_record(position_id, sym, broker_order_id, stop_broker_id, **kw):
         recorded["stop"] = stop_broker_id
-        recorded["target"] = target_broker_id
+        recorded["kwargs"] = kw
 
     from app.orb_entry import _submit_bracket_with_recovery
     with patch("app.orb_entry._record_bracket_submission", new=AsyncMock(side_effect=_fake_record)):
@@ -279,7 +279,6 @@ async def test_submit_bracket_fetches_legs_when_missing_from_response():
             submitted_limit=Decimal("652.25"),
             order_type="limit",
             stop_ref=Decimal("646.54"),
-            target_price=Decimal("664.42"),
             entry_limit=Decimal("651.12"),
             is_retest=True,
             executor=executor,
@@ -287,12 +286,15 @@ async def test_submit_bracket_fetches_legs_when_missing_from_response():
         )
 
     assert recorded["stop"] == "stop-leg-xyz", f"expected stop-leg-xyz, got {recorded.get('stop')}"
-    assert recorded["target"] == "target-leg-xyz", f"expected target-leg-xyz, got {recorded.get('target')}"
+    assert "target_broker_id" not in recorded["kwargs"]
+    assert "target_price" not in recorded["kwargs"]
+    body = mock_client.post.call_args.kwargs["json"]
+    assert body["order_class"] == "oto" and "take_profit" not in body
 
 
 @pytest.mark.asyncio
 async def test_submit_entry_market_order():
-    """Market order for ETF floor submits type=market and extracts bracket legs."""
+    """Market order for ETF floor submits type=market with an OTO stop leg."""
     intent = BuyIntent(
         symbol="SPY",
         quantity=13,
@@ -300,21 +302,18 @@ async def test_submit_entry_market_order():
         client_order_id="client-mkt",
         order_type="market",
         stop_price=Decimal("733.00"),
-        take_profit_price=Decimal("748.00"),
     )
     response = {
         "id": "mkt-1", "client_order_id": "client-mkt", "status": "accepted",
-        "legs": [
-            {"id": "ms1", "type": "stop", "side": "sell"},
-            {"id": "mt1", "type": "limit", "side": "sell"},
-        ],
+        "legs": [{"id": "ms1", "type": "stop", "side": "sell"}],
     }
     executor, mock_client = _mock_executor_with_response(response)
     result = await executor.submit_entry(intent)
 
     assert result.stop_broker_id == "ms1"
-    assert result.target_broker_id == "mt1"
+    assert result.target_broker_id == ""
     # Verify market type sent
     body = mock_client.post.call_args.kwargs.get("json", {})
     assert body.get("type") == "market"
     assert "limit_price" not in body
+    assert body["order_class"] == "oto" and "take_profit" not in body

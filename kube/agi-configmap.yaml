@@ -5,15 +5,17 @@ metadata:
 data:
   ALT_AGI_ENVIRONMENT: "production"
   ALT_AGI_LOG_LEVEL: "INFO"
-  ALT_AGI_CORS_ORIGINS: "*"
+  # Explicit browser origins only — alt-agi refuses to start in production with "*".
+  # alt-ui (Next.js dashboard) calls alt-agi from the browser on localhost:3000.
+  ALT_AGI_CORS_ORIGINS: "http://localhost:3000,http://127.0.0.1:3000"
 
   # Pipeline — enabled so the PremarketScanner and CandidateRanking pipeline run automatically
   ALT_AGI_PIPELINE_ENABLED: "true"
   ALT_AGI_PIPELINE_POLL_INTERVAL_SECONDS: "30"
   ALT_AGI_PIPELINE_MAX_RUNTIME_SECONDS: "90"
   ALT_AGI_PIPELINE_INSTALLATION_ID: "pipeline-runner-01"
-  ALT_AGI_PIPELINE_HERMES_URL: ""
-  ALT_AGI_PIPELINE_HERMES_API_KEY: ""
+  # Daily EXPORT DATABASE backups (16:30 ET on trading days) on the data volume.
+  ALT_AGI_BACKUP_DIR: "/data/backups"
 
   # Backend reader — alt-agi imports CANDIDATES snapshots from reader on intelligence-bridge
   # alt-backend-reader pod is reachable at this address on the shared network

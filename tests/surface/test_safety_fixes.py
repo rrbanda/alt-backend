@@ -138,7 +138,6 @@ async def test_submit_entry_422_duplicate_returns_bracket_legs():
                 "status": "new",
                 "legs": [
                     {"id": "s1", "type": "stop", "side": "sell"},
-                    {"id": "t1", "type": "limit", "side": "sell"},
                 ],
             },
         )
@@ -147,10 +146,10 @@ async def test_submit_entry_422_duplicate_returns_bracket_legs():
     res = await ex.submit_entry(  # type: ignore[attr-defined]
         BuyIntent(
             symbol="AAPL", quantity=10, limit_price=Decimal("100"), client_order_id="pid",
-            stop_price=Decimal("98"), take_profit_price=Decimal("104"),
+            stop_price=Decimal("98"),
         )
     )
-    assert (res.stop_broker_id, res.target_broker_id) == ("s1", "t1")
+    assert (res.stop_broker_id, res.target_broker_id) == ("s1", "")
 
 
 # ── Lost-ack bracket recovery ──────────────────────────────────────────────────

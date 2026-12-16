@@ -301,6 +301,22 @@ async def _restore_session_state_from_db(
         _gross_cents = sess.session_stats.get("gross_pnl", 0)
         sess.realized_pnl = Decimal(str(_gross_cents)) / Decimal("100")
 
+        # Universe attribution: a session whose universe was replaced by the full-universe
+        # RVOL selection stays attributed to it after a restart (heartbeat/EOD rewrites of
+        # session_stats keep the key because it is restored into sess.session_stats too).
+        try:
+            _src = await db.scalar(
+                text("SELECT session_stats->>'universe_source' FROM orb_sessions WHERE id=:sid"),
+                {"sid": existing_sid},
+            )
+        except Exception as exc:
+            logger.debug("restore_universe_source_failed err=%s", exc)
+            _src = None
+        if isinstance(_src, str) and _src in ("premarket", "full_universe_rvol"):
+            sess.universe_source = _src
+            if _src != "premarket":
+                sess.session_stats["universe_source"] = _src
+
 
 async def _restore_snap_id_and_intel(
     existing_sid: str, session: ORBSessionState | None = None

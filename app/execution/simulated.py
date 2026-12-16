@@ -49,6 +49,7 @@ class SimulatedExecutor(Executor):
         self.broker_orders: dict[str, dict[str, Any]] = {}  # broker_order_id → same dict
         self.submissions: list[dict[str, Any]] = []  # all submitted payloads
         self.deleted_order_ids: list[str] = []
+        self.replaced_order_ids: list[str] = []
         self._counter = 0
         self._fill_callbacks: list[Callable[..., Any]] = []
         self._terminal_callbacks: list[Callable[..., Any]] = []
@@ -145,6 +146,24 @@ class SimulatedExecutor(Executor):
             return True
         return False
 
+    async def replace_stop(
+        self, broker_order_id: str, stop_price: Decimal, client_order_id: str | None = None,
+    ) -> SubmittedOrder:
+        old = self.broker_orders.get(broker_order_id)
+        if not old or old["status"] in ("filled", "canceled", "replaced"):
+            raise RuntimeError(f"cannot replace order {broker_order_id}: not open")
+        new = self._register(
+            client_order_id or f"{old['client_order_id']}-r",
+            {
+                **{k: old[k] for k in ("symbol", "qty", "side", "type")},
+                "stop_price": str(stop_price),
+            },
+        )
+        old["status"] = "replaced"
+        old["replaced_by"] = new.broker_order_id      # as Alpaca reports it
+        self.replaced_order_ids.append(broker_order_id)
+        return new
+
     # ── State queries ───────────────────────────────────────────────────────
 
     async def get_order_state(self, client_order_id: str) -> OrderState | None:
@@ -170,6 +189,7 @@ class SimulatedExecutor(Executor):
             filled_qty=int(order.get("filled_qty", 0) or 0),
             avg_price=Decimal(str(avg)) if avg else None,
             planned_qty=int(float(raw_qty)) if raw_qty else 0,
+            replaced_by=order.get("replaced_by") or "",
         )
 
     async def get_symbol_holding(self, symbol: str) -> int | None:

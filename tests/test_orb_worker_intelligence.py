@@ -62,9 +62,9 @@ def test_actual_order_never_changes():
     original_qty = baseline.quantity
     # Intelligence gate: approved/unranked symbols get full baseline quantity
     consumer = IntelligenceConsumer("http://localhost","",mode="active_paper")
-    ranking = {"intelligence_id":"test-001","status":"COMPLETE","context":{"source_type":"PAPER_ACTUAL"},"valid_until":"2099-01-01T00:00:00+00:00","typed_output":{"rankings":[{"symbol":"AAPL","contextual_rank":1}],"completeness":"COMPLETE"}}
-    tiers = consumer.get_candidate_tiers([{"symbol":"AAPL"}], ranking, threshold=0.5)
-    # AAPL is rank 1 out of 1 → approved → actual_qty == baseline_qty (unchanged)
+    ranking = {"intelligence_id":"test-001","status":"COMPLETE","context":{"source_type":"PAPER_ACTUAL"},"valid_until":"2099-01-01T00:00:00+00:00","typed_output":{"rankings":[{"symbol":"AAPL","contextual_rank":1},{"symbol":"MSFT","contextual_rank":2}],"completeness":"COMPLETE"}}
+    tiers = consumer.get_candidate_tiers([{"symbol":"AAPL"},{"symbol":"MSFT"}], ranking, threshold=0.5)
+    # AAPL is rank 1 of 2 → 1/2 <= 0.5 → approved → actual_qty == baseline_qty (unchanged)
     assert tiers["AAPL"] == "approved"
     assert baseline.quantity == original_qty  # baseline never modified by intelligence
 

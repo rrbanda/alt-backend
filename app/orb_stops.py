@@ -23,7 +23,6 @@ from app.execution.intents import (
     ORBPositionState,
     ORBSessionState,
     StopIntent,
-    TargetIntent,
 )
 from app.orb_risk import is_halted, mark_suspected_halt
 from app.orb_utilities import (
@@ -32,7 +31,6 @@ from app.orb_utilities import (
     REJECT_INSUFFICIENT_QTY,
     classify_broker_rejection,
 )
-from app.research import alt_orb
 
 logger = structlog.get_logger(__name__)
 
@@ -139,6 +137,7 @@ async def _emergency_close(
                 )
             ).mappings().all()
         if _stop_oid:
+            _stop_oid = await resolve_live_order_id(executor, _stop_oid)
             try:
                 await executor.cancel_order(_stop_oid)
                 logger.info("emergency_bracket_stop_cancelled sym=%s broker=%s", sym, _stop_oid[:8])
@@ -303,59 +302,6 @@ async def _submit_stop_and_persist(
     return broker_stop_id
 
 
-async def _submit_profit_target(
-    position_id: str,
-    sym: str,
-    remaining_shares: int,
-    avg_entry: Decimal,
-    actual_stop_price: Decimal,
-    oca_group_id: str,
-    executor: Executor,
-) -> None:
-    """Submit 2R profit-target limit sell alongside the protective stop. Non-fatal on failure."""
-    target_r = alt_orb.RULE_MANIFEST["profit_target_r"][0]
-    if not (actual_stop_price and avg_entry > actual_stop_price):
-        return
-    risk_per_share_val = avg_entry - actual_stop_price
-    target_price = alt_orb.tick_round_down(avg_entry + target_r * risk_per_share_val)
-    target_cmd_id = hashlib.sha256(f"target:{position_id}:{remaining_shares}".encode()).hexdigest()[:32]
-    try:
-        async with _sessions.begin() as db:
-            await db.execute(
-                text("""INSERT INTO orb_commands (id, position_id, command_type, payload, submitted_at)
-                        VALUES (:id, :pid, 'TARGET', :payload, now()) ON CONFLICT (id) DO NOTHING"""),
-                dict(id=target_cmd_id, pid=position_id,
-                     payload=json.dumps({"symbol": sym, "qty": remaining_shares,
-                                         "limit_price": str(target_price), "client_order_id": target_cmd_id})),
-            )
-        target_result = await executor.submit_target(
-            TargetIntent(symbol=sym, quantity=remaining_shares, limit_price=target_price,
-                         client_order_id=target_cmd_id, oca_group=oca_group_id)
-        )
-        target_bid = target_result.broker_order_id
-        logger.info("target_placed symbol=%s qty=%d target=%s broker_id=%s",
-                    sym, remaining_shares, target_price,
-                    target_bid[:8] if target_bid else "?")
-        # Write broker_order_id back so _cancel_residual_target can find and cancel it.
-        # Without this, the cancel path falls through all four fallbacks and silently skips.
-        if target_bid:
-            async with _sessions.begin() as db:
-                await db.execute(
-                    text("""UPDATE orb_commands
-                            SET payload = payload || jsonb_build_object('broker_order_id', :bid)
-                            WHERE id = :id"""),
-                    {"bid": target_bid, "id": target_cmd_id},
-                )
-    except httpx.HTTPStatusError as target_exc:
-        body = target_exc.response.text[:200] if hasattr(target_exc.response, "text") else ""
-        logger.warning(
-            "target_submit_failed symbol=%s status=%d body=%s — stop remains",
-            sym, target_exc.response.status_code, body,
-        )
-    except Exception as target_exc:
-        logger.warning("target_submit_failed symbol=%s err=%s — stop remains", sym, target_exc)
-
-
 async def _place_or_restore_stop(
     position_id: str,
     sym: str,
@@ -370,7 +316,7 @@ async def _place_or_restore_stop(
     """Place or restore a protective stop when no active stop exists.
 
     Guards against EOD-exit race. Delegates stop submission to
-    _submit_stop_and_persist and target submission to _submit_profit_target.
+    _submit_stop_and_persist. No profit target is placed (exit_rule = stop_or_eod).
     """
     sess = session if session is not None else _sess()
     if active_positions.get(position_id) and active_positions[position_id].eod_exit_attempted:
@@ -435,11 +381,6 @@ async def _place_or_restore_stop(
         if not broker_stop_id:
             asyncio.create_task(_emergency_close(position_id, sym, remaining_shares, executor, session=sess))
             return
-        await _submit_profit_target(
-            position_id=position_id, sym=sym, remaining_shares=remaining_shares,
-            avg_entry=avg_entry, actual_stop_price=actual_stop_price,
-            oca_group_id=oca_group_id, executor=executor,
-        )
     except httpx.HTTPStatusError as exc:
         if exc.response.status_code == 403:
             reason = classify_broker_rejection(exc)
@@ -626,6 +567,50 @@ async def _update_active_position_quantity(
     )
 
 
+# Positions whose breakeven replace was rejected by the broker (4xx). Retrying every
+# reconcile cycle cannot succeed and only floods the log; the original stop is intact.
+_BREAKEVEN_REJECTED: set[str] = set()
+
+
+async def resolve_live_order_id(executor: Executor, broker_order_id: str, max_hops: int = 3) -> str:
+    """Follow broker replace chains (status "replaced" → replaced_by) to the live order id.
+
+    A stored stop id can be stale if a replace was accepted but its response was lost.
+    Returns the input id when the order is not replaced or cannot be looked up.
+    """
+    oid = broker_order_id
+    for _ in range(max_hops):
+        try:
+            st = await executor.get_order_state_by_broker_id(oid)
+        except Exception:
+            return oid
+        if st is None or st.status != "replaced" or not st.replaced_by:
+            return oid
+        oid = st.replaced_by
+    return oid
+
+
+def _stop_tick(price: Decimal) -> Decimal:
+    """Round a breakeven stop UP to the broker tick (sub-penny stops >= $1 are rejected).
+    Rounding up keeps the stop at or above entry, i.e. still breakeven-or-better."""
+    from decimal import ROUND_UP  # noqa: PLC0415
+
+    tick = Decimal("0.01") if price >= 1 else Decimal("0.0001")
+    return price.quantize(tick, rounding=ROUND_UP)
+
+
+async def _persist_stop_id(position_id: str, stop_price: Decimal, new_oid: str, sess: Any) -> None:
+    async with _sessions.begin() as db:
+        await db.execute(
+            text("""UPDATE orb_positions
+                    SET actual_stop_price=:stop, stop_order_id=:soid
+                    WHERE id=:pid"""),
+            dict(stop=str(stop_price), soid=new_oid, pid=position_id),
+        )
+    if position_id in sess.active_positions:
+        sess.active_positions[position_id].stop_order_id = new_oid
+
+
 async def _replace_stop_at_breakeven(
     position_id: str,
     sym: str,
@@ -635,11 +620,13 @@ async def _replace_stop_at_breakeven(
     executor: Executor,
     sess: ORBSessionState,
 ) -> None:
-    """Submit a new stop at breakeven (avg_entry) then cancel the old one.
+    """Move the existing stop to breakeven (avg_entry) with a broker-side replace.
 
-    Submit-first ordering prevents the unprotected window that occurred when
-    cancel succeeded but resubmit failed — the old stop remains active if
-    the new submission raises, so the position is never left without protection.
+    Submit-new-then-cancel cannot work on Alpaca: the existing stop already holds
+    every share, so a second full-quantity stop is rejected for insufficient
+    available qty and breakeven silently never happens. PATCH-replace is atomic —
+    if the broker rejects it, the original stop is untouched, so the position is
+    never left unprotected.
     """
     be_cmd_id = hashlib.sha256(f"be:{position_id}:{actual_qty}".encode()).hexdigest()[:32]
     # Pre-check: verify broker still holds shares before placing the new BE stop.
@@ -655,18 +642,33 @@ async def _replace_stop_at_breakeven(
     except Exception as exc:
         logger.debug("breakeven_holding_check_failed symbol=%s err=%s — proceeding", sym, exc)
 
-    try:
-        be_result = await executor.submit_stop(
-            StopIntent(
-                symbol=sym, quantity=actual_qty, stop_price=avg_entry, client_order_id=be_cmd_id
-            )
+    if position_id in _BREAKEVEN_REJECTED:
+        return
+    be_price = _stop_tick(avg_entry)
+    # The stored id may be stale (replace accepted but response lost) — use the live one.
+    live_oid = await resolve_live_order_id(executor, stop_oid)
+    if live_oid != stop_oid:
+        logger.warning(
+            "breakeven_stale_stop_id symbol=%s stored=%s live=%s — repairing",
+            sym, stop_oid[:8], live_oid[:8],
         )
+        try:
+            live_state = await executor.get_order_state_by_broker_id(live_oid)
+        except Exception:
+            live_state = None
+        await _persist_stop_id(position_id, be_price, live_oid, sess)
+        if live_state is not None:
+            return  # already replaced at breakeven by an earlier (ambiguous) attempt
+        stop_oid = live_oid
+
+    try:
+        be_result = await executor.replace_stop(stop_oid, be_price, client_order_id=be_cmd_id)
         async with _sessions.begin() as db:
             await db.execute(
                 text("""UPDATE orb_positions
                         SET actual_stop_price=:stop, stop_order_id=:soid
                         WHERE id=:pid"""),
-                dict(stop=str(avg_entry), soid=be_result.broker_order_id, pid=position_id),
+                dict(stop=str(be_price), soid=be_result.broker_order_id, pid=position_id),
             )
             await db.execute(
                 text("""INSERT INTO orb_commands
@@ -680,7 +682,9 @@ async def _replace_stop_at_breakeven(
                         {
                             "symbol": sym,
                             "qty": actual_qty,
-                            "stop_price": str(avg_entry),
+                            "stop_price": str(be_price),
+                            "broker_order_id": be_result.broker_order_id,
+                            "replaces_broker_order_id": stop_oid,
                             "breakeven": True,
                         }
                     ),
@@ -691,21 +695,29 @@ async def _replace_stop_at_breakeven(
         logger.info(
             "breakeven_set symbol=%s stop=%.4f qty=%d broker_id=%s",
             sym,
-            float(avg_entry),
+            float(be_price),
             actual_qty,
             be_result.broker_order_id[:8] if be_result.broker_order_id else "?",
         )
-        # Cancel old stop only after new one is confirmed placed
-        try:
-            await executor.cancel_order(stop_oid)
-            logger.info("breakeven_old_stop_cancelled symbol=%s broker_id=%s", sym, stop_oid[:8])
-        except Exception as cancel_exc:
-            logger.warning(
-                "breakeven_old_stop_cancel_failed symbol=%s err=%s — both stops may be live",
-                sym, cancel_exc,
-            )
     except Exception as exc:
-        logger.error("breakeven_resubmit_failed symbol=%s err=%s — original stop unchanged", sym, exc)
+        # Ambiguous outcome (timeout / DB error after an accepted PATCH): ask the broker.
+        repaired = await resolve_live_order_id(executor, stop_oid)
+        if repaired != stop_oid:
+            await _persist_stop_id(position_id, be_price, repaired, sess)
+            logger.warning(
+                "breakeven_replace_ambiguous_repaired symbol=%s old=%s new=%s err=%s",
+                sym, stop_oid[:8], repaired[:8], exc,
+            )
+            return
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        if isinstance(status, int) and 400 <= status < 500:
+            _BREAKEVEN_REJECTED.add(position_id)
+            logger.warning(
+                "breakeven_replace_rejected symbol=%s status=%s — original stop unchanged; "
+                "not retrying for this position", sym, status,
+            )
+        else:
+            logger.error("breakeven_replace_failed symbol=%s err=%s — original stop unchanged", sym, exc)
 
 
 async def _check_and_move_breakeven(

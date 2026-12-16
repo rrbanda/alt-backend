@@ -27,6 +27,13 @@ from app.database import async_session_factory as _sessions
 from app.execution.base import Executor
 from app.execution.intents import BreakoutCallback, ORBSessionState
 from app.metrics import orb_candidates
+from app.orb_full_universe import (
+    PREP_LATEST_START_ET,
+    full_universe_enabled,
+    prep_start_too_late,
+    prepare_full_universe,
+    select_full_universe,
+)
 from app.orb_or_collection import (
     _collect_or_rest_batch,
     _fetch_intel_tiers_at_freeze,
@@ -128,6 +135,74 @@ def _session_id_from(session_date: date, scope: str, version: str, config_digest
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
+def _universe_source(item: dict[str, Any]) -> str:
+    """etf_floor > full_universe_rvol > scan > adv_fallback."""
+    if item.get("is_etf_floor"):
+        return "etf_floor"
+    if item.get("from_full_universe"):
+        return "full_universe_rvol"
+    if item.get("from_scan"):
+        return "scan"
+    return "adv_fallback"
+
+
+async def _insert_universe_rows(
+    db: AsyncSession, sid: str, universe: list[dict[str, Any]], upsert: bool = False
+) -> None:
+    """Write orb_universe rows.
+
+    upsert=False (premarket build): first write wins (ON CONFLICT DO NOTHING) so a
+    restart re-running the build cannot rewrite the frozen universe.
+    upsert=True (final full-universe selection): the final selection's attribution —
+    source, ATR, ADV, prior close and rank — replaces an overlapping premarket row, so
+    restore and the export see the values that were actually traded on.
+    """
+    conflict = (
+        """ON CONFLICT (session_id, symbol) DO UPDATE SET
+                    asset_id=EXCLUDED.asset_id, atr14=EXCLUDED.atr14, adv20=EXCLUDED.adv20,
+                    prior_close=EXCLUDED.prior_close, rank=EXCLUDED.rank,
+                    source=EXCLUDED.source"""
+        if upsert
+        else "ON CONFLICT (session_id, symbol) DO NOTHING"
+    )
+    for item in universe:
+        await db.execute(
+            text(f"""
+                INSERT INTO orb_universe
+                    (session_id, symbol, asset_id, atr14, adv20, prior_close, rank, source)
+                VALUES (:sid, :symbol, :asset_id, :atr14, :adv20, :prior_close, :rank, :source)
+                {conflict}
+            """),
+            dict(
+                sid=sid,
+                symbol=item["symbol"],
+                asset_id=item["asset_id"],
+                atr14=str(item["atr14"]),
+                adv20=str(item["adv20"]),
+                prior_close=str(item["prior_close"]),
+                rank=item.get("rank", 0),  # ETF floor items have no rank key
+                source=_universe_source(item),
+            ),
+        )
+
+
+async def _persist_universe_source(db: AsyncSession, sid: str, source: str) -> None:
+    """Record the session's universe source in orb_sessions.session_stats (JSONB).
+
+    Merged into the existing object so it survives alongside the counters; the
+    in-memory sess.session_stats carries the same key so heartbeat/EOD rewrites keep it.
+    """
+    await db.execute(
+        text("""
+            UPDATE orb_sessions
+            SET session_stats = COALESCE(session_stats, '{}'::jsonb)
+                                || jsonb_build_object('universe_source', CAST(:src AS text))
+            WHERE id = :sid
+        """),
+        {"sid": sid, "src": source},
+    )
+
+
 async def persist_session(
     db: AsyncSession,
     session_date: date,
@@ -160,32 +235,7 @@ async def persist_session(
             ucount=len(universe),
         ),
     )
-    for item in universe:
-        # Derive source: etf_floor > scan > adv_fallback
-        if item.get("is_etf_floor"):
-            src = "etf_floor"
-        elif item.get("from_scan"):
-            src = "scan"
-        else:
-            src = "adv_fallback"
-        await db.execute(
-            text("""
-                INSERT INTO orb_universe
-                    (session_id, symbol, asset_id, atr14, adv20, prior_close, rank, source)
-                VALUES (:sid, :symbol, :asset_id, :atr14, :adv20, :prior_close, :rank, :source)
-                ON CONFLICT (session_id, symbol) DO NOTHING
-            """),
-            dict(
-                sid=sid,
-                symbol=item["symbol"],
-                asset_id=item["asset_id"],
-                atr14=str(item["atr14"]),
-                adv20=str(item["adv20"]),
-                prior_close=str(item["prior_close"]),
-                rank=item.get("rank", 0),  # ETF floor items have no rank key
-                source=src,
-            ),
-        )
+    await _insert_universe_rows(db, sid, universe)
     # F2: no db.commit() — caller's begin() will commit on successful exit
     logger.info("session_persisted id=%s session=%s", sid[:16], session_date)
     try:
@@ -262,6 +312,83 @@ def _fit_stream_cap(universe: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return kept
 
 
+# Bounded so stream setup, OR baseline and persistence still finish before 09:30.
+_UNIVERSE_REBUILD_TIMEOUT_SECONDS = 60.0
+
+
+def _universe_freeze_time() -> time:
+    hh, mm = str(alt_orb.RULE_MANIFEST["universe_freeze_et"][0]).split(":")
+    return time(int(hh), int(mm))
+
+
+async def _refreeze_universe_from_latest_scan(
+    session_date: date,
+    executor: Executor,
+    feed: str,
+    provisional: list[dict[str, Any]],
+    provisional_scan: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """At RULE_MANIFEST["universe_freeze_et"] (09:25 ET), rebuild from the latest scan.
+
+    - Before 09:25: waits until 09:25, then re-fetches /v1/premarket-scan (alt-agi
+      returns its latest non-superseded record) and rebuilds the scan universe.
+    - At/after 09:25 (e.g. worker started late): the provisional build already used
+      the latest scan — returned unchanged, no second fetch.
+    - Fallback: scan unavailable, empty rebuild, error, or > 60 s → provisional
+      universe (scan or ADV) is kept, so the session never starts without one.
+    Returns (universe, scan_candidates) — scan_candidates is what gets persisted.
+    """
+    freeze_at = _et(session_date, _universe_freeze_time())
+    if datetime.now(UTC) >= freeze_at:
+        return provisional, provisional_scan
+    await _wait_until(freeze_at)
+
+    async def _rebuild() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        latest = await _fetch_premarket_scan_symbols(session_date.isoformat())
+        if not latest:
+            return [], []
+        return (
+            await build_universe_from_premarket_scan(latest, session_date, executor, feed=feed),
+            latest,
+        )
+
+    _t0 = asyncio.get_running_loop().time()
+    try:
+        rebuilt, latest_scan = await asyncio.wait_for(
+            _rebuild(), timeout=_UNIVERSE_REBUILD_TIMEOUT_SECONDS
+        )
+    except Exception as exc:  # includes TimeoutError
+        logger.warning(
+            "universe_freeze_rebuild_failed err=%r elapsed=%.1fs — keeping provisional universe (%d)",
+            exc, asyncio.get_running_loop().time() - _t0, len(provisional),
+        )
+        return provisional, provisional_scan
+    _elapsed = asyncio.get_running_loop().time() - _t0
+    if not rebuilt:
+        logger.warning(
+            "universe_freeze_rebuild_empty — keeping provisional universe (%d)", len(provisional)
+        )
+        return provisional, provisional_scan
+    logger.info(
+        "universe_frozen_at_0925 symbols=%d scan_candidates=%d (provisional was %d) elapsed=%.1fs",
+        len(rebuilt), len(latest_scan), len(provisional), _elapsed,
+    )
+    return rebuilt, latest_scan
+
+
+def _remember_scan_sectors(
+    sess: ORBSessionState, scan_candidates: list[dict[str, Any]], universe: list[dict[str, Any]]
+) -> None:
+    """Keep symbol → sector from the premarket scan for the full-universe sector cap."""
+    if not full_universe_enabled():
+        return
+    for row in [*(scan_candidates or []), *(universe or [])]:
+        sym = row.get("symbol") if isinstance(row, dict) else None
+        sector = str(row.get("sector") or "").strip() if isinstance(row, dict) else ""
+        if sym and sector:
+            sess.full_universe_sectors[sym] = sector
+
+
 async def _build_fresh_universe(
     session_date: date,
     executor: Executor,
@@ -275,7 +402,27 @@ async def _build_fresh_universe(
     sess = session if session is not None else _sess()
     feed = sess.resolved_feed
 
-    # PRE-MARKET: try catalyst-first universe from alt-agi; fall back to ADV.
+    # Full-universe RVOL (opt-in): eligible universe + 14-session OR baselines are built in
+    # the background so the premarket build below is not delayed; consumed at 09:35:30.
+    # A late start (worker started/restarted at or after 09:00 ET) skips the prep: it would
+    # contend on the shared data rate limiter with the 09:25 freeze rebuild and the OR
+    # baseline fetch below. The premarket universe is used for the session.
+    if full_universe_enabled() and prep_start_too_late(session_date):
+        logger.warning(
+            "full_universe_prep_skipped reason=LATE_START cutoff=%s ET — using the premarket "
+            "universe for this session", PREP_LATEST_START_ET.strftime("%H:%M"),
+        )
+    elif full_universe_enabled():
+        sess.full_universe_task = asyncio.create_task(
+            asyncio.wait_for(
+                prepare_full_universe(session_date, executor, feed=feed),
+                timeout=settings.ALTOGUARDA_ORB_FULL_UNIVERSE_PREP_TIMEOUT_SECONDS,
+            ),
+            name="orb-full-universe-prep",
+        )
+
+    # PRE-MARKET (~08:00): provisional universe — catalyst-first from alt-agi, else ADV.
+    # Kept only as the fallback for the 09:25 freeze below.
     scan_candidates = await _fetch_premarket_scan_symbols(session_date.isoformat())
     if scan_candidates:
         logger.info("universe_strategy: using premarket scan (%d candidates)", len(scan_candidates))
@@ -288,6 +435,16 @@ async def _build_fresh_universe(
     else:
         logger.info("universe_strategy: no premarket scan available — using ADV top-30")
         universe = await build_universe(session_date, executor, feed=feed)
+
+    _remember_scan_sectors(sess, scan_candidates, universe)
+
+    # UNIVERSE FREEZE (09:25 ET): rebuild from the latest non-superseded alt-agi scan
+    # (alt-agi re-scans 09:15-09:25). Keeps the provisional universe on any failure.
+    universe, scan_candidates = await _refreeze_universe_from_latest_scan(
+        session_date, executor, feed, universe, scan_candidates
+    )
+
+    _remember_scan_sectors(sess, scan_candidates, universe)
 
     # Add SPY/QQQ ETF floor candidates
     await _add_etf_floor_to_universe(universe, session_date, executor, feed)
@@ -317,6 +474,87 @@ async def _build_fresh_universe(
     await _persist_session_and_scan(session_date, universe, scan_candidates, session=sess)
 
     return universe, symbols_with_baseline, baseline
+
+
+async def _apply_full_universe_selection(
+    session_date: date,
+    executor: Executor,
+    stream: Any,
+    universe: list[dict[str, Any]],
+    symbols_with_baseline: list[Any],
+    baseline: dict[str, Any],
+    session: ORBSessionState | None = None,
+) -> tuple[list[dict[str, Any]], list[Any], dict[str, Any], bool]:
+    """At 09:35:30, swap the premarket universe for the paper's top-20 RVOL selection.
+
+    Returns (universe, symbols_with_baseline, baseline, applied). On ANY failure — prep
+    not finished, prep failed, fetch timeout, low coverage, nothing with RVOL >= 1,
+    persistence error — returns the premarket inputs unchanged with applied=False.
+    """
+    sess = session if session is not None else _sess()
+    task = sess.full_universe_task
+    unchanged = (universe, symbols_with_baseline, baseline, False)
+    if task is None:
+        return unchanged
+    if not task.done():
+        task.cancel()
+        logger.warning("full_universe_fallback reason=PREP_NOT_READY_AT_0935")
+        return unchanged
+    try:
+        fu = task.result()
+    except BaseException as exc:  # CancelledError / TimeoutError / anything from prep
+        logger.warning("full_universe_fallback reason=PREP_FAILED err=%r", exc)
+        return unchanged
+    if fu is None:
+        logger.warning("full_universe_fallback reason=PREP_EMPTY")
+        return unchanged
+
+    _t0 = asyncio.get_running_loop().time()
+    try:
+        sel = await asyncio.wait_for(
+            select_full_universe(
+                fu, universe, baseline, session_date, executor, feed=sess.resolved_feed,
+                sectors=sess.full_universe_sectors,
+            ),
+            timeout=settings.ALTOGUARDA_ORB_FULL_UNIVERSE_OR_TIMEOUT_SECONDS,
+        )
+    except Exception as exc:  # includes TimeoutError
+        logger.warning(
+            "full_universe_fallback reason=SELECT_FAILED err=%r elapsed=%.1fs",
+            exc, asyncio.get_running_loop().time() - _t0,
+        )
+        return unchanged
+    if sel is None:
+        return unchanged
+
+    new_syms = [u["symbol"] for u in sel.universe if u["symbol"] in sel.baseline]
+    try:
+        if sess.session_id:
+            async with _sessions.begin() as db:
+                await _insert_universe_rows(db, sess.session_id, sel.universe, upsert=True)
+                await _persist_universe_source(db, sess.session_id, "full_universe_rvol")
+        if stream is not None:
+            await stream.replace_symbols(new_syms[:STREAM_SYMBOL_CAP], symbol_cap=STREAM_SYMBOL_CAP)
+    except Exception as exc:
+        logger.warning("full_universe_fallback reason=APPLY_FAILED err=%r", exc)
+        if stream is not None:
+            try:
+                await stream.replace_symbols(
+                    list(symbols_with_baseline[:STREAM_SYMBOL_CAP]), symbol_cap=STREAM_SYMBOL_CAP
+                )
+            except Exception as exc2:
+                logger.error("full_universe_stream_restore_failed err=%r", exc2)
+        return unchanged
+
+    for sym, snap in sel.or_data.items():
+        sess.or_data[sym] = snap
+    sess.universe_source = "full_universe_rvol"
+    sess.session_stats["universe_source"] = "full_universe_rvol"
+    logger.info(
+        "universe_source=full_universe_rvol symbols=%d stream=%d elapsed=%.2fs",
+        len(sel.universe), len(new_syms), asyncio.get_running_loop().time() - _t0,
+    )
+    return sel.universe, new_syms, sel.baseline, True
 
 
 async def _session_or_collection_branch(
@@ -368,9 +606,18 @@ async def _session_or_collection_branch(
     await _wait_until(finalize_target)
     logger.info("or_window_closed — finalizing")
 
+    # Full-universe RVOL selection (opt-in): replaces universe/baseline/stream symbols with
+    # the paper's top-20 RVOL names; keeps the premarket universe on any failure.
+    universe, symbols_with_baseline, baseline, _full = await _apply_full_universe_selection(
+        session_date, executor, stream, universe, symbols_with_baseline, baseline, session=sess
+    )
+
     # Collect OR data via REST batch + finalize from stream (or REST fallback)
-    await _collect_or_rest_batch(session_date, universe, executor, session=sess)
-    await _finalize_or_from_stream(stream, symbols_with_baseline, session_date, session=sess)
+    if not _full:
+        await _collect_or_rest_batch(session_date, universe, executor, session=sess)
+    await _finalize_or_from_stream(
+        stream, symbols_with_baseline, session_date, session=sess, prefer_batch=_full
+    )
 
     # Step 3: compute and persist candidates  (F2: no db.commit inside)
     async with _sessions.begin() as db:

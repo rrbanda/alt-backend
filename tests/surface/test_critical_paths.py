@@ -3,7 +3,7 @@
 These tests verify the invariants that protect money:
 1. reconcile_position skips terminal positions (no double-closes)
 2. reconcile_position respects the EOD exit guard (no stop re-placement during EOD)
-3. _calculate_bracket_pricing returns correct submitted_limit and 2R target
+3. _calculate_entry_limit returns correct submitted_limit (no profit target)
 4. ORBPositionState DB-string interop for session restore path
 """
 from __future__ import annotations
@@ -18,7 +18,7 @@ from app.execution.intents import (
     ORBPosition,
     ORBPositionState,
 )
-from app.orb_entry import _calculate_bracket_pricing
+from app.orb_entry import _calculate_entry_limit
 
 
 @pytest.fixture(autouse=True)
@@ -31,89 +31,44 @@ def reset_orb_session():
 
 
 # ---------------------------------------------------------------------------
-# _calculate_bracket_pricing — pure function, no mocks needed
+# _calculate_entry_limit — pure function, no mocks needed
 # ---------------------------------------------------------------------------
 
 
-def test_bracket_pricing_normal_entry():
-    """Standard entry: submitted_limit = entry_limit, target = entry + 2R."""
-    entry = Decimal("100.00")
-    stop = Decimal("98.00")   # risk = $2/share
-    result_limit, result_target = _calculate_bracket_pricing(
-        entry_limit=entry,
-        stop_ref=stop,
+def test_entry_limit_normal_entry():
+    """Standard entry: submitted_limit = entry_limit (no target — exit_rule stop_or_eod)."""
+    result_limit = _calculate_entry_limit(
+        entry_limit=Decimal("100.00"),
         or_high=Decimal("99.50"),
         is_etf_floor=False,
         is_retest_entry=False,
         ask=Decimal("100.05"),
     )
-    assert result_limit == entry, "Normal entry should use entry_limit unchanged"
-    assert result_target is not None, "Should compute a 2R target"
-    # 2R target = entry + 2 * (risk + COST_RESERVE) = 100 + 2*(2+0.01) = 104.02
-    assert result_target > entry, "Target must be above entry"
-    from app.research.orb_portfolio import COST_RESERVE_PER_SHARE
-    from app.research.alt_orb import tick_round_down as _trd
-    expected = _trd(entry + 2 * (entry - stop + COST_RESERVE_PER_SHARE))
-    assert result_target == expected
+    assert result_limit == Decimal("100.00")
 
 
-def test_bracket_pricing_retest_entry():
+def test_entry_limit_retest_entry():
     """Retest entry: ask > entry_limit → submitted_limit shifts up to ask + atr_buffer."""
-    entry = Decimal("100.00")
-    or_high = Decimal("99.75")
-    atr_buffer = entry - or_high  # = 0.25
-    ask = Decimal("100.50")
-
-    result_limit, _ = _calculate_bracket_pricing(
-        entry_limit=entry,
-        stop_ref=Decimal("98.00"),
-        or_high=or_high,
+    result_limit = _calculate_entry_limit(
+        entry_limit=Decimal("100.00"),
+        or_high=Decimal("99.75"),
         is_etf_floor=False,
         is_retest_entry=True,
-        ask=ask,
+        ask=Decimal("100.50"),
     )
-    expected = ask + atr_buffer  # 100.50 + 0.25 = 100.75
-    assert result_limit == expected, f"Retest limit should be ask + atr_buffer, got {result_limit}"
+    assert result_limit == Decimal("100.75")
 
 
-def test_bracket_pricing_etf_floor_no_retest_shift():
+def test_entry_limit_etf_floor_no_retest_shift():
     """ETF floor entries use market order — retest shift must NOT apply even if ask > limit."""
-    entry = Decimal("738.00")
-    result_limit, _ = _calculate_bracket_pricing(
-        entry_limit=entry,
-        stop_ref=Decimal("733.00"),
+    result_limit = _calculate_entry_limit(
+        entry_limit=Decimal("738.00"),
         or_high=Decimal("737.50"),
         is_etf_floor=True,
-        is_retest_entry=True,  # would shift if not ETF floor
+        is_retest_entry=True,
         ask=Decimal("740.00"),
     )
-    assert result_limit == entry, "ETF floor must not shift submitted_limit on retest"
-
-
-def test_bracket_pricing_no_target_when_stop_at_zero():
-    """When stop_ref is zero/None, target_price must be None."""
-    _, target = _calculate_bracket_pricing(
-        entry_limit=Decimal("100.00"),
-        stop_ref=Decimal("0"),
-        or_high=Decimal("99.50"),
-        is_etf_floor=False,
-        is_retest_entry=False,
-        ask=Decimal("100.05"),
-    )
-    assert target is None, "No target when stop_ref = 0 (risk = 0)"
-
-
-def test_bracket_pricing_no_target_when_stop_above_entry():
-    """When stop >= entry (inverted), target_price must be None (negative risk)."""
-    _, target = _calculate_bracket_pricing(
-        entry_limit=Decimal("100.00"),
-        stop_ref=Decimal("101.00"),  # stop above entry — invalid but guard must hold
-        or_high=Decimal("99.50"),
-        is_etf_floor=False,
-        is_retest_entry=False,
-        ask=Decimal("100.05"),
-    )
-    assert target is None, "No target when stop >= entry (risk <= 0)"
+    assert result_limit == Decimal("738.00")
 
 
 # ---------------------------------------------------------------------------

@@ -43,7 +43,7 @@ The two strategies share infrastructure (database, FastAPI app, config) but have
 | `orb_or_collection.py` | OR data collection, candidate freeze, intel tiers | 9:30–9:35 |
 | `orb_universe.py` | ADV-based universe, sector SMA filter, OR baseline | Pre-market |
 | `orb_entry.py` | Breakout handler, `process_breakout_signal`, `_cancel_if_unfilled` | Entry window |
-| `orb_signal.py` | Signal validation, bracket pricing, preconditions, RS check | Entry window |
+| `orb_signal.py` | Signal validation, entry-limit pricing, preconditions, RS check | Entry window |
 | `orb_persist_entry.py` | Entry DB writes, attribution, bracket submission records | Entry window |
 | `orb_stops.py` | Stop/target submission, emergency close, breakeven management | Post-fill |
 | `orb_fills.py` | Fill event handling, position close, residual cancellation | Real-time |

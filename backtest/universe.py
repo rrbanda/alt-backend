@@ -39,6 +39,7 @@ class Candidate:
 def build_candidates(
     d: date,
     params: StrategyParams,  # type: ignore[name-defined]  # noqa: F821
+    restrict_to: set[str] | frozenset[str] | None = None,
 ) -> list[Candidate]:
     """Return ranked candidates for trading day d using cached data.
 
@@ -50,6 +51,9 @@ def build_candidates(
     5. Determine direction: or_close > or_open -> long; < -> short; == -> doji, skip.
     6. Drop per allow_long / allow_short.
     7. Sort by rvol desc, then symbol asc (deterministic tie-break), take top_n.
+
+    ``restrict_to`` (variants): rank only inside this symbol set, e.g. the worker's
+    09:25 premarket-narrowed universe. None = the paper's full eligible universe.
     """
     from backtest.cache import DATA_ROOT, read_parquet  # noqa: PLC0415
     from backtest.calendar import trading_days  # noqa: PLC0415
@@ -74,6 +78,8 @@ def build_candidates(
     pf_lookup: dict[str, dict] = {}  # type: ignore[type-arg]
     for _, row in day_pf.iterrows():
         sym = str(row["symbol"])
+        if restrict_to is not None and sym not in restrict_to:
+            continue
         pf_lookup[sym] = {
             "atr14": Decimal(str(row["atr14"])),
             "adv14": Decimal(str(row["adv14"])),

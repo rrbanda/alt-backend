@@ -134,20 +134,14 @@ class FakeBrokerExecutor(Executor):
         parent_id = self._new_broker_id()
         stop_leg_id = ""
         target_leg_id = ""
-        if intent.stop_price and intent.take_profit_price:
+        if intent.stop_price:
+            # OTO: entry + one stop_loss leg (no take-profit — exit_rule stop_or_eod)
             stop_leg_id = self._new_broker_id()
-            target_leg_id = self._new_broker_id()
             self._record_order(
-                stop_leg_id, f"bracket-stop-{parent_id}", intent.symbol, "sell",
+                stop_leg_id, f"oto-stop-{parent_id}", intent.symbol, "sell",
                 intent.quantity, "held", "stop", stop_price=intent.stop_price,
                 parent_id=parent_id,
             )
-            self._record_order(
-                target_leg_id, f"bracket-target-{parent_id}", intent.symbol, "sell",
-                intent.quantity, "held", "limit", limit_price=intent.take_profit_price,
-                parent_id=parent_id,
-            )
-            # Bracket legs share the allocation — only count once
             self._committed_sells[intent.symbol] = (
                 self._committed_sells.get(intent.symbol, 0) + intent.quantity
             )
@@ -464,12 +458,11 @@ async def test_bracket_entry_records_leg_ids():
     intent = BuyIntent(
         symbol="AAPL", quantity=10, limit_price=Decimal("150.00"),
         client_order_id="test-entry-001",
-        stop_price=Decimal("148.00"), take_profit_price=Decimal("154.00"),
+        stop_price=Decimal("148.00"),
     )
     result = await executor.submit_entry(intent)
-    assert result.stop_broker_id, "Bracket stop leg ID must be non-empty"
-    assert result.target_broker_id, "Bracket target leg ID must be non-empty"
-    assert result.stop_broker_id != result.target_broker_id
+    assert result.stop_broker_id, "OTO stop leg ID must be non-empty"
+    assert result.target_broker_id == "", "No take-profit leg (exit_rule stop_or_eod)"
 
 
 # ---------------------------------------------------------------------------
@@ -484,13 +477,12 @@ async def test_bracket_legs_activate_on_fill():
     result = await executor.submit_entry(BuyIntent(
         symbol="AAPL", quantity=10, limit_price=Decimal("150.00"),
         client_order_id="test-entry-002",
-        stop_price=Decimal("148.00"), take_profit_price=Decimal("154.00"),
+        stop_price=Decimal("148.00"),
     ))
     # Before fill: children are "held"
     stop_state = await executor.get_order_state_by_broker_id(result.stop_broker_id)
     assert stop_state.status == "held"
-    target_state = await executor.get_order_state_by_broker_id(result.target_broker_id)
-    assert target_state.status == "held"
+    assert result.target_broker_id == ""
 
     # Fill the entry
     executor.fill_order(result.broker_order_id, Decimal("150.00"))
@@ -498,8 +490,6 @@ async def test_bracket_legs_activate_on_fill():
     # After fill: children activate
     stop_state = await executor.get_order_state_by_broker_id(result.stop_broker_id)
     assert stop_state.status == "new", f"Expected 'new', got '{stop_state.status}'"
-    target_state = await executor.get_order_state_by_broker_id(result.target_broker_id)
-    assert target_state.status == "new", f"Expected 'new', got '{target_state.status}'"
 
 
 # ---------------------------------------------------------------------------
@@ -517,13 +507,12 @@ async def test_duplicate_stop_causes_target_403():
     result = await executor.submit_entry(BuyIntent(
         symbol="QQQ", quantity=20, limit_price=Decimal("400.00"),
         client_order_id="test-entry-dup",
-        stop_price=Decimal("395.00"), take_profit_price=Decimal("410.00"),
+        stop_price=Decimal("395.00"),
     ))
     executor.fill_order(result.broker_order_id, Decimal("400.00"))
 
     # Cancel both bracket legs (simulating what reconcile does when it thinks they're stale)
     await executor.cancel_order(result.stop_broker_id)
-    await executor.cancel_order(result.target_broker_id)
 
     # Now place a standalone stop — this commits all 20 shares
     await executor.submit_stop(StopIntent(
@@ -552,7 +541,7 @@ async def test_bracket_stop_recheck_prevents_duplicate():
     result = await executor.submit_entry(BuyIntent(
         symbol="SPY", quantity=15, limit_price=Decimal("700.00"),
         client_order_id="test-entry-recheck",
-        stop_price=Decimal("695.00"), take_profit_price=Decimal("710.00"),
+        stop_price=Decimal("695.00"),
     ))
     executor.fill_order(result.broker_order_id, Decimal("700.00"))
 
@@ -579,14 +568,14 @@ async def test_bracket_entry_without_legs_in_response():
     result = await executor.submit_entry(BuyIntent(
         symbol="META", quantity=12, limit_price=Decimal("550.00"),
         client_order_id="test-entry-nolegs",
-        stop_price=Decimal("545.00"), take_profit_price=Decimal("560.00"),
+        stop_price=Decimal("545.00"),
     ))
     # In real Alpaca, POST might omit legs on immediate fill.
     # Our code then calls get_order_state_by_broker_id to recover them.
     parent_state = await executor.get_order_state_by_broker_id(result.broker_order_id)
     assert parent_state is not None
     assert parent_state.stop_leg_id == result.stop_broker_id
-    assert parent_state.target_leg_id == result.target_broker_id
+    assert not parent_state.target_leg_id
 
 
 # ---------------------------------------------------------------------------
@@ -601,13 +590,12 @@ async def test_eod_exit_works_without_target():
     result = await executor.submit_entry(BuyIntent(
         symbol="NVDA", quantity=8, limit_price=Decimal("130.00"),
         client_order_id="test-entry-notarget",
-        stop_price=Decimal("127.00"), take_profit_price=Decimal("136.00"),
+        stop_price=Decimal("127.00"),
     ))
     executor.fill_order(result.broker_order_id, Decimal("130.00"))
 
     # Cancel bracket legs (simulating target failure + stop cancel for EOD)
     await executor.cancel_order(result.stop_broker_id)
-    await executor.cancel_order(result.target_broker_id)
 
     # EOD exit should work — no shares committed anymore
     exit_result = await executor.submit_exit(ExitIntent(
