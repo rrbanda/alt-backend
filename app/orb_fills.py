@@ -291,6 +291,15 @@ async def handle_fill(
     if not broker_order_id:
         return
 
+    # Deduplicate fill events: WebSocket reconnects can replay fills already processed.
+    # Without this, a replayed fill triggers reconcile_position again, which may
+    # double-count P&L or place duplicate stop/target orders.
+    _fill_key = f"{broker_order_id}:{fill_event.get('qty', '')}:{fill_event.get('price', '')}"
+    if _fill_key in sess.processed_fill_ids:
+        logger.debug("fill_deduplicated broker_id=%s — already processed", broker_order_id[:8])
+        return
+    sess.processed_fill_ids.add(_fill_key)
+
     # Identify position by entry order id OR stop order id
     position_id: str | None = None
     for pid, pos in sess.active_positions.items():

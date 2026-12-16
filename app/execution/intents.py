@@ -121,6 +121,7 @@ class ORBSessionState:
     realized_pnl: Decimal = Decimal("0")
     spy_prior_close: Decimal | None = None
     spy_below_sma200: bool = False
+    vix_stress: bool = False  # VIX > 30 at session start
 
     # Re-arm tracking
     session_rearm_count: dict[str, int] = field(default_factory=dict)
@@ -138,6 +139,9 @@ class ORBSessionState:
     # Symbols where a buy-to-cover was already sent for an accidental short — one attempt only,
     # a second position-close could flip the account long.
     short_cover_attempted: set[str] = field(default_factory=set)
+
+    # Fill deduplication — WebSocket reconnects can replay fill events
+    processed_fill_ids: set[str] = field(default_factory=set)
 
     # Risk controls
     halted_symbols: set[str] = field(default_factory=set)  # trading halt / LULD pause active
@@ -164,12 +168,14 @@ class ORBSessionState:
         self.realized_pnl = Decimal("0")
         self.spy_prior_close = None
         self.spy_below_sma200 = False
+        self.vix_stress = False
         self.intel_consumer = None
         self.intel_fetch_time = None
         self.cand_snap_id = None
         self.cand_digest = None
         self.intel_refresh_task = None
         self.attribution_tasks.clear()
+        self.processed_fill_ids.clear()
         self.short_cover_attempted.clear()
         self.halted_symbols.clear()
         self.suspected_halts.clear()

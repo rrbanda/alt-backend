@@ -48,9 +48,59 @@ FOMC_ANNOUNCEMENT_DATES: frozenset[date] = frozenset({
 })
 
 
+
+# CPI release dates (8:30 AM ET — pre-market; ORB entry window opens into the volatility).
+# Source: https://www.bls.gov/schedule/news_release/cpi.htm
+CPI_RELEASE_DATES: frozenset[date] = frozenset({
+    # 2026
+    date(2026, 1, 14), date(2026, 2, 12), date(2026, 3, 11), date(2026, 4, 10),
+    date(2026, 5, 13), date(2026, 6, 10), date(2026, 7, 15), date(2026, 8, 12),
+    date(2026, 9, 16), date(2026, 10, 14), date(2026, 11, 12), date(2026, 12, 10),
+    # 2027
+    date(2027, 1, 13), date(2027, 2, 10), date(2027, 3, 10), date(2027, 4, 14),
+    date(2027, 5, 12), date(2027, 6, 10), date(2027, 7, 14), date(2027, 8, 11),
+    date(2027, 9, 15), date(2027, 10, 13), date(2027, 11, 10), date(2027, 12, 10),
+})
+
+# Non-Farm Payrolls release dates (8:30 AM ET, usually first Friday of the month).
+# Source: https://www.bls.gov/schedule/news_release/empsit.htm
+NFP_RELEASE_DATES: frozenset[date] = frozenset({
+    # 2026
+    date(2026, 1, 9), date(2026, 2, 6), date(2026, 3, 6), date(2026, 4, 3),
+    date(2026, 5, 8), date(2026, 6, 5), date(2026, 7, 2), date(2026, 8, 7),
+    date(2026, 9, 4), date(2026, 10, 2), date(2026, 11, 6), date(2026, 12, 4),
+    # 2027
+    date(2027, 1, 8), date(2027, 2, 5), date(2027, 3, 5), date(2027, 4, 2),
+    date(2027, 5, 7), date(2027, 6, 4), date(2027, 7, 2), date(2027, 8, 6),
+    date(2027, 9, 3), date(2027, 10, 1), date(2027, 11, 5), date(2027, 12, 3),
+})
+
+# All high-impact macro release dates combined.
+MACRO_BLACKOUT_DATES: frozenset[date] = (
+    FOMC_ANNOUNCEMENT_DATES | CPI_RELEASE_DATES | NFP_RELEASE_DATES
+)
+
+
 def is_fomc_announcement_day(session_date: date) -> bool:
     """True if session_date is an FOMC rate-decision day — no new ORB entries."""
     return session_date in FOMC_ANNOUNCEMENT_DATES
+
+
+def is_macro_blackout_day(session_date: date) -> str | None:
+    """Return the event name if session_date is a high-impact macro release day, else None.
+
+    FOMC, CPI, and NFP release days degrade ORB breakout reliability:
+    - FOMC (2 PM ET): pre-announcement chop in the morning, 2 PM spike
+    - CPI (8:30 AM ET): gap + reversal pattern at open, false breakouts
+    - NFP (8:30 AM ET): same as CPI — market digests during OR window
+    """
+    if session_date in FOMC_ANNOUNCEMENT_DATES:
+        return "FOMC_ANNOUNCEMENT_DAY"
+    if session_date in CPI_RELEASE_DATES:
+        return "CPI_RELEASE_DAY"
+    if session_date in NFP_RELEASE_DATES:
+        return "NFP_RELEASE_DAY"
+    return None
 
 
 # Alpaca order statuses. "replaced" ends this order but its replacement (replaced_by) may

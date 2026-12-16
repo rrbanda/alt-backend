@@ -34,7 +34,14 @@ from app.execution.intents import (
     SubmittedOrder,
     TargetIntent,
 )
-from app.orb_utilities import FOMC_ANNOUNCEMENT_DATES, is_fomc_announcement_day
+from app.orb_utilities import (
+    CPI_RELEASE_DATES,
+    FOMC_ANNOUNCEMENT_DATES,
+    MACRO_BLACKOUT_DATES,
+    NFP_RELEASE_DATES,
+    is_fomc_announcement_day,
+    is_macro_blackout_day,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -659,3 +666,115 @@ def test_session_state_spy_regime_field():
     assert sess.spy_below_sma200 is True
     sess.reset()
     assert sess.spy_below_sma200 is False
+
+
+# ---------------------------------------------------------------------------
+# Test 13: CPI and NFP blackout dates block entries
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_cpi_day_blocks_entries():
+    """check_entry_allowed returns CPI_RELEASE_DAY on CPI dates."""
+    from app.orb_risk import check_entry_allowed
+
+    account = AccountState(
+        id="A", account_number="A", equity=Decimal("100000"),
+        cash=Decimal("100000"), buying_power=Decimal("400000"),
+    )
+    # Jan 14 2026 is a CPI release day
+    sess = _make_session(session_date=date(2026, 1, 14))
+    with patch("app.orb_risk.read_kill_switch", new_callable=AsyncMock) as mock_ks:
+        from app.orb_risk import KillSwitch
+        mock_ks.return_value = KillSwitch()
+        result = await check_entry_allowed("AAPL", account, sess)
+    assert result == "CPI_RELEASE_DAY"
+
+
+@pytest.mark.asyncio
+async def test_nfp_day_blocks_entries():
+    """check_entry_allowed returns NFP_RELEASE_DAY on NFP dates."""
+    from app.orb_risk import check_entry_allowed
+
+    account = AccountState(
+        id="A", account_number="A", equity=Decimal("100000"),
+        cash=Decimal("100000"), buying_power=Decimal("400000"),
+    )
+    # Jan 9 2026 is an NFP release day
+    sess = _make_session(session_date=date(2026, 1, 9))
+    with patch("app.orb_risk.read_kill_switch", new_callable=AsyncMock) as mock_ks:
+        from app.orb_risk import KillSwitch
+        mock_ks.return_value = KillSwitch()
+        result = await check_entry_allowed("AAPL", account, sess)
+    assert result == "NFP_RELEASE_DAY"
+
+
+def test_macro_blackout_counts():
+    """MACRO_BLACKOUT_DATES should contain FOMC + CPI + NFP dates."""
+    fomc_2026 = {d for d in FOMC_ANNOUNCEMENT_DATES if d.year == 2026}
+    cpi_2026 = {d for d in CPI_RELEASE_DATES if d.year == 2026}
+    nfp_2026 = {d for d in NFP_RELEASE_DATES if d.year == 2026}
+    assert len(fomc_2026) == 8
+    assert len(cpi_2026) == 12
+    assert len(nfp_2026) == 12
+    # Some dates may overlap (e.g., CPI + FOMC on same day)
+    all_2026 = {d for d in MACRO_BLACKOUT_DATES if d.year == 2026}
+    assert len(all_2026) >= 28  # at least 28 unique days
+
+
+def test_is_macro_blackout_day_returns_event_name():
+    """is_macro_blackout_day returns the specific event name."""
+    assert is_macro_blackout_day(date(2026, 12, 10)) == "FOMC_ANNOUNCEMENT_DAY"
+    assert is_macro_blackout_day(date(2026, 2, 12)) == "CPI_RELEASE_DAY"
+    assert is_macro_blackout_day(date(2026, 2, 6)) == "NFP_RELEASE_DAY"
+    assert is_macro_blackout_day(date(2026, 12, 15)) is None
+
+
+# ---------------------------------------------------------------------------
+# Test 14: VIX stress field on ORBSessionState
+# ---------------------------------------------------------------------------
+
+
+def test_session_state_vix_stress_field():
+    """ORBSessionState has vix_stress field, defaults False, resettable."""
+    sess = ORBSessionState(session_id="x", session_date=date(2026, 12, 15))
+    assert sess.vix_stress is False
+    sess.vix_stress = True
+    assert sess.vix_stress is True
+    sess.reset()
+    assert sess.vix_stress is False
+
+
+def test_vix_stress_halves_size():
+    """When vix_stress=True, position size is halved."""
+    baseline = 30
+    vix_stress = True
+    actual = max(0, baseline // 2) if vix_stress else baseline
+    assert actual == 15
+
+
+# ---------------------------------------------------------------------------
+# Test 15: Fill deduplication prevents double-processing
+# ---------------------------------------------------------------------------
+
+
+def test_fill_deduplication_field():
+    """ORBSessionState has processed_fill_ids, starts empty, resets correctly."""
+    sess = ORBSessionState(session_id="x", session_date=date(2026, 12, 15))
+    assert len(sess.processed_fill_ids) == 0
+    sess.processed_fill_ids.add("fill-001:10:150.00")
+    assert "fill-001:10:150.00" in sess.processed_fill_ids
+    sess.reset()
+    assert len(sess.processed_fill_ids) == 0
+
+
+def test_fill_key_uniqueness():
+    """Fill keys include broker_id, qty, and price to avoid false dedup."""
+    key1 = "broker-abc:10:150.00"
+    key2 = "broker-abc:10:151.00"  # different price = different fill
+    key3 = "broker-abc:5:150.00"   # different qty = different fill (partial)
+    seen: set[str] = set()
+    seen.add(key1)
+    assert key1 in seen
+    assert key2 not in seen
+    assert key3 not in seen

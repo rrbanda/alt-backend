@@ -685,6 +685,28 @@ async def process_breakout_signal(
                 )
                 return
 
+        # VIX stress size reduction: VIX > 30 halves position size.
+        # Elevated implied vol means wider intraday swings — stops get hit more often
+        # and breakout follow-through is unreliable.
+        if sess.vix_stress and _actual_qty > 0:
+            _pre_vix_qty = _actual_qty
+            _actual_qty = max(0, _actual_qty // 2)
+            planned_risk = planned_risk * _actual_qty / _pre_vix_qty if _pre_vix_qty else planned_risk
+            logger.info(
+                "vix_stress_size_reduced sym=%s pre=%d post=%d",
+                sym, _pre_vix_qty, _actual_qty,
+            )
+            if _actual_qty < _MIN_QUANTITY:
+                logger.info(
+                    "signal_rejected symbol=%s reason=BELOW_MIN_QUANTITY_VIX_STRESS qty=%d",
+                    sym, _actual_qty,
+                )
+                await _persist_signal_rejection(
+                    session_id, candidate, trigger_price, trigger_time,
+                    f"BELOW_MIN_QUANTITY_VIX_STRESS:{_actual_qty}",
+                )
+                return
+
         # F3: insert signal → position → reservation → command in FK dependency order
         await _insert_entry_to_db(
             db=db,

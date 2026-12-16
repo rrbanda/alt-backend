@@ -98,6 +98,24 @@ async def _check_spy_regime(
     except Exception as exc:
         logger.debug("spy_context fetch failed err=%s — spy_prior_close not set", exc)
 
+    # VIX regime: stress (VIX > 30) → half position size.
+    # VIX > 30 means implied 30-day vol > 30% annualized — false breakout rate is elevated
+    # and stop distances underestimate actual moves. Alpaca provides VIXY/VXX but not ^VIX
+    # directly; use the VIX index via bars if available, else skip (fail-open).
+    _VIX_STRESS_THRESHOLD = 30.0
+    try:
+        vix_bars = await fetch_daily_bars(executor, ["VIX/X"], session_date, 5)
+        vix_data = vix_bars.get("VIX/X", [])
+        if vix_data:
+            vix_close = float(vix_data[-1]["c"])
+            sess.vix_stress = vix_close > _VIX_STRESS_THRESHOLD
+            logger.info(
+                "vix_context: close=%.2f stress=%s threshold=%.0f",
+                vix_close, sess.vix_stress, _VIX_STRESS_THRESHOLD,
+            )
+    except Exception as exc:
+        logger.debug("vix_context fetch failed err=%s — vix_stress stays False (fail-open)", exc)
+
 
 def _session_id_from(session_date: date, scope: str, version: str, config_digest: str) -> str:
     raw = json.dumps([str(session_date), scope, version, config_digest], sort_keys=True)
