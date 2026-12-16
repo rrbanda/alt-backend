@@ -102,7 +102,22 @@ RULE_MANIFEST: dict[str, tuple] = {
     "spy_sma_period": (
         200,
         ALT_ADAPTATION,
-        "SPY SMA200 logged for context only — not used as an entry gate (day traders trade catalysts regardless of SMA200)",  # noqa: E501
+        "SPY below SMA200 is not an entry gate; it feeds the single regime size haircut "
+        "= max(0.5, min(SPY<SMA200 0.5, VIX stress 0.5, alt-agi direction, alt-agi tail)) "
+        "— correlated regime signals are min'd, never multiplied (orb_entry.compute_entry_size)",
+    ),
+    "universe_freeze_et": (
+        "09:25",
+        ALT_ADAPTATION,
+        "Build/freeze the stock universe at 09:25 ET from the latest alt-agi premarket scan "
+        "(alt-agi re-scans 09:15-09:25 and supersedes its early record). The pre-market "
+        "(~08:00) build is kept only as the fallback if the 09:25 rebuild fails or is empty.",
+    ),
+    "max_names_per_sector": (
+        6,
+        ALT_ADAPTATION,
+        "At most 6 scan-universe stock slots per TradingView sector (concentration cap). "
+        "Rows without a sector are uncapped. ETF floor slots are exempt.",
     ),
     "candle_confirm_seconds": (
         60,

@@ -11,6 +11,13 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+**Universe — frozen at 09:25 ET from the latest scan; sector cap; published floors**
+
+- The universe is now rebuilt at `RULE_MANIFEST["universe_freeze_et"]` = 09:25 ET from the latest non-superseded alt-agi `/v1/premarket-scan` (alt-agi re-scans 09:15–09:25). The ~08:00 build (scan or ADV) is kept only as the fallback when the 09:25 rebuild is unavailable, empty, raises, or exceeds 120 s. Session/scan rows are persisted after the freeze.
+- New `RULE_MANIFEST["max_names_per_sector"]` = 6: at most 6 scan-universe stock slots per TradingView `sector` (shared across gap and ADV slots); rows without `sector` are uncapped.
+- Pass-1 scan floors now read the PUBLISHED_RULE manifest values: ADV ≥ `universe_adv_min_shares` (1,000,000; was 300k) and ATR > `universe_atr_min` ($0.50; was $0.10), matching `_filter_assets_by_bars`. Pass 2 also enforces the ADV floor on Alpaca-refined ADV.
+- `spy_sma_period` manifest note corrected: SPY<SMA200 feeds the single regime haircut (it is not "logged for context only").
+
 **Exit rule — hold to EOD, 2R profit target removed (ADR-008)**
 
 - `RULE_MANIFEST["profit_target_r"]` (2.0, ALT_ADAPTATION) replaced by `RULE_MANIFEST["exit_rule"] = "stop_or_eod"` (PUBLISHED_RULE). Zarattini, Barbon & Aziz (2024, SSRN 4729284) hold to the close; the strategy has a low win rate and its edge comes from a few large winners that a fixed 2R target truncates. Exits are the protective stop or the 15-minute EOD flatten.

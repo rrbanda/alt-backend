@@ -17,20 +17,24 @@ guarantee.
 ```
 Time (ET)       Event                           Code entry point
 ─────────────────────────────────────────────────────────────────────────────────
-~08:30          Worker wakes (1h before open)   orb_worker.main()
-08:30–09:00     Pre-market scan fetch           orb_scan.build_universe_from_premarket_scan()
-09:00–09:30     Universe finalized, DB written  orb_session._build_fresh_universe()
-                                                orb_session.persist_session()
+~08:00          Worker wakes (open − 90 min)    orb_worker.main()
+~08:00          Provisional universe (scan/ADV) orb_session._build_fresh_universe()
+                + MarketRegime fetch (usually   orb_or_collection._refresh_market_regime()
+                  nothing valid yet)
+09:25           Universe frozen from LATEST     orb_session._refreeze_universe_from_latest_scan()
+                alt-agi scan (provisional kept  (RULE_MANIFEST universe_freeze_et; sector cap 6,
+                on failure/timeout), DB written  ADV ≥ 1M, ATR > $0.50)
 09:30           OR window opens                 orb_session._session_or_collection_branch()
 09:30–09:35     Opening range observed          orb_or_collection._collect_or_rest_batch()
                                                 + IEX WebSocket stream
 09:35:30        Candidates frozen               orb_or_collection.finalize_candidates()
-09:35:30        Intel tiers fetched             orb_or_collection._fetch_intel_tiers_at_freeze()
-09:39:30        Intel tier refresh (+4 min)     orb_session._delayed_tier_refresh()
+09:35:30        Intel tiers + regime fetched    orb_or_collection._fetch_intel_tiers_at_freeze()
+09:39:30        Intel tier + regime refresh     orb_session._delayed_tier_refresh()
 09:35–close-30m Breakout detection loop        orb_entry.on_breakout_handler() (IEX stream)
                 60s confirmation window         orb_entry._confirm_and_enter()
                 Signal processing               orb_entry.process_breakout_signal()
-                Stop placement after fill       orb_stops._place_or_restore_stop()
+                Stop = OTO leg on entry; restore orb_stops._place_or_restore_stop()
+                (no profit target — exit_rule stop_or_eod, ADR-008)
 close-30m       Entry cutoff                    orb_eod._session_eod_phase()
 close-15m       EOD liquidation begins          orb_eod.eod_liquidation()
 close            Market close

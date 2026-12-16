@@ -35,15 +35,21 @@ def _filter_scan_candidates_by_tv_data(
 ) -> list[dict[str, Any]]:
     """Pass 1: filter TradingView scan candidates using their own reported metrics.
 
-    TV already enforces price/volume at scan time (full-tape data). We apply
-    quality floors (price > $5, ADV > 300k shares, ATR > $0.10) and convert
-    units. This avoids fetching Alpaca bars for all 200 candidates — only
-    survivors proceed to the targeted Alpaca bar fetch in Pass 2.
+    TV already enforces price/volume at scan time (full-tape data). We apply the
+    RULE_MANIFEST universe floors (price > $5, ADV >= universe_adv_min_shares =
+    1,000,000 shares, ATR > universe_atr_min = $0.50 — the same floors as
+    orb_universe._filter_assets_by_bars) and convert units. relative_volume=None
+    (premarket: prior-session RVOL is stale) skips the RVOL floor; gap_pct arrives
+    in percent and is converted to a fraction. This avoids fetching Alpaca bars for
+    all 200 candidates — only survivors proceed to the targeted bar fetch in Pass 2.
 
     Pure function — no I/O, no side effects, testable in isolation.
     """
     tv_filtered: list[dict[str, Any]] = []
     _reject: dict[str, int] = {"no_data": 0, "price": 0, "adv": 0, "atr": 0, "rvol": 0}
+    min_price = Decimal(str(alt_orb.RULE_MANIFEST["universe_price_min"][0]))
+    min_adv = Decimal(str(alt_orb.RULE_MANIFEST["universe_adv_min_shares"][0]))
+    min_atr = Decimal(str(alt_orb.RULE_MANIFEST["universe_atr_min"][0]))
     for c in scan_candidates:
         sym = c.get("symbol")
         if not sym:
@@ -63,13 +69,13 @@ def _filter_scan_candidates_by_tv_data(
             adv_dollar = adv_shares * prior_close
             tv_rvol = Decimal(str(tv_rvol_raw)) if tv_rvol_raw is not None else None
             min_rvol = alt_orb.RULE_MANIFEST["rvol_threshold"][0]
-            if prior_close <= Decimal("5"):
+            if prior_close <= min_price:
                 _reject["price"] += 1
                 continue
-            if adv_shares < Decimal("300000"):
+            if adv_shares < min_adv:
                 _reject["adv"] += 1
                 continue
-            if atr_val <= Decimal("0.10"):
+            if atr_val <= min_atr:
                 _reject["atr"] += 1
                 continue
             if tv_rvol is not None and tv_rvol < min_rvol:
@@ -84,6 +90,7 @@ def _filter_scan_candidates_by_tv_data(
                     "adv20": adv_dollar,
                     "gap_pct": Decimal(str(gap_raw or 0)) / Decimal("100"),
                     "tv_rvol": tv_rvol,
+                    "sector": _sector_of(c),
                 }
             )
         except Exception as exc:
@@ -96,6 +103,43 @@ def _filter_scan_candidates_by_tv_data(
             _reject["adv"], _reject["atr"], _reject["rvol"],
         )
     return tv_filtered
+
+
+def _sector_of(row: dict[str, Any]) -> str | None:
+    """Normalised TradingView sector, or None when absent/blank."""
+    raw = row.get("sector")
+    if raw is None:
+        return None
+    s = str(raw).strip()
+    return s or None
+
+
+def _take_with_sector_cap(
+    ordered: list[dict[str, Any]],
+    limit: int,
+    counts: dict[str, int],
+    cap: int,
+) -> list[dict[str, Any]]:
+    """Take up to ``limit`` items in order, at most ``cap`` per sector.
+
+    ``counts`` is shared across calls so the cap spans all stock slots. Items with
+    no sector are never capped (graceful when the scan has no ``sector`` field).
+    """
+    taken: list[dict[str, Any]] = []
+    for item in ordered:
+        if len(taken) >= limit:
+            break
+        sector = item.get("sector")
+        if sector:
+            if counts.get(sector, 0) >= cap:
+                logger.info(
+                    "universe_from_scan: sector_cap_skip sym=%s sector=%s cap=%d",
+                    item.get("symbol"), sector, cap,
+                )
+                continue
+            counts[sector] = counts.get(sector, 0) + 1
+        taken.append(item)
+    return taken
 
 
 def _rank_scan_universe_by_catalyst(
@@ -123,21 +167,34 @@ def _rank_scan_universe_by_catalyst(
                 "prior_close": r.get("prior_close", entry["prior_close"]),
                 "gap_pct": entry["gap_pct"],
                 "tv_rvol": entry["tv_rvol"],
+                "sector": entry.get("sector"),
                 "from_scan": True,
             }
         )
     gap_min = alt_orb.RULE_MANIFEST["premarket_gap_min_pct"][0]
-    gap_stocks = sorted(
-        [u for u in universe if u["gap_pct"] >= gap_min],
-        key=lambda x: x["gap_pct"],
-        reverse=True,
-    )[:20]
+    sector_cap = int(alt_orb.RULE_MANIFEST["max_names_per_sector"][0])
+    sector_counts: dict[str, int] = {}
+    gap_stocks = _take_with_sector_cap(
+        sorted(
+            [u for u in universe if u["gap_pct"] >= gap_min],
+            key=lambda x: x["gap_pct"],
+            reverse=True,
+        ),
+        20,
+        sector_counts,
+        sector_cap,
+    )
     gap_syms = {u["symbol"] for u in gap_stocks}
-    adv_stocks = sorted(
-        [u for u in universe if u["symbol"] not in gap_syms],
-        key=lambda x: x["adv20"],
-        reverse=True,
-    )[: STOCK_SLOTS - len(gap_stocks)]
+    adv_stocks = _take_with_sector_cap(
+        sorted(
+            [u for u in universe if u["symbol"] not in gap_syms],
+            key=lambda x: x["adv20"],
+            reverse=True,
+        ),
+        STOCK_SLOTS - len(gap_stocks),
+        sector_counts,
+        sector_cap,
+    )
     universe = gap_stocks + adv_stocks
     for i, item in enumerate(universe):
         item["rank"] = i + 1
@@ -214,18 +271,20 @@ async def build_universe_from_premarket_scan(
                 refined[sym] = {k: stats[k] for k in keys}
 
     # Apply production floors using final (Alpaca-refined or TV fallback) values.
-    _ATR_FLOOR = Decimal("0.50")
-    _PRICE_FLOOR = Decimal("5.00")
+    _ATR_FLOOR = Decimal(str(alt_orb.RULE_MANIFEST["universe_atr_min"][0]))
+    _PRICE_FLOOR = Decimal(str(alt_orb.RULE_MANIFEST["universe_price_min"][0]))
+    _ADV_FLOOR = Decimal(str(alt_orb.RULE_MANIFEST["universe_adv_min_shares"][0]))
     passing: list[dict[str, Any]] = []
     for entry in tv_filtered:
         sym = entry["symbol"]
         r = refined.get(sym)
         final_atr = r["atr14"] if r else entry["atr14"]
         final_close = r["prior_close"] if r else entry["prior_close"]
-        if final_atr <= _ATR_FLOOR or final_close <= _PRICE_FLOOR:
+        final_adv = Decimal(str(r["adv_shares"])) if r else entry["adv_shares"]
+        if final_atr <= _ATR_FLOOR or final_close <= _PRICE_FLOOR or final_adv < _ADV_FLOOR:
             logger.debug(
-                "universe_from_scan: quality_floor_filtered sym=%s atr=%s close=%s",
-                sym, final_atr, final_close,
+                "universe_from_scan: quality_floor_filtered sym=%s atr=%s close=%s adv=%s",
+                sym, final_atr, final_close, final_adv,
             )
             continue
         passing.append(entry)

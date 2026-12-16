@@ -262,6 +262,67 @@ def _fit_stream_cap(universe: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return kept
 
 
+_UNIVERSE_REBUILD_TIMEOUT_SECONDS = 120.0
+
+
+def _universe_freeze_time() -> time:
+    hh, mm = str(alt_orb.RULE_MANIFEST["universe_freeze_et"][0]).split(":")
+    return time(int(hh), int(mm))
+
+
+async def _refreeze_universe_from_latest_scan(
+    session_date: date,
+    executor: Executor,
+    feed: str,
+    provisional: list[dict[str, Any]],
+    provisional_scan: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """At RULE_MANIFEST["universe_freeze_et"] (09:25 ET), rebuild from the latest scan.
+
+    - Before 09:25: waits until 09:25, then re-fetches /v1/premarket-scan (alt-agi
+      returns its latest non-superseded record) and rebuilds the scan universe.
+    - At/after 09:25 (e.g. worker started late): the provisional build already used
+      the latest scan — returned unchanged, no second fetch.
+    - Fallback: scan unavailable, empty rebuild, error, or > 120 s → provisional
+      universe (scan or ADV) is kept, so the session never starts without one.
+    Returns (universe, scan_candidates) — scan_candidates is what gets persisted.
+    """
+    freeze_at = _et(session_date, _universe_freeze_time())
+    if datetime.now(UTC) >= freeze_at:
+        return provisional, provisional_scan
+    await _wait_until(freeze_at)
+
+    async def _rebuild() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        latest = await _fetch_premarket_scan_symbols(session_date.isoformat())
+        if not latest:
+            return [], []
+        return (
+            await build_universe_from_premarket_scan(latest, session_date, executor, feed=feed),
+            latest,
+        )
+
+    try:
+        rebuilt, latest_scan = await asyncio.wait_for(
+            _rebuild(), timeout=_UNIVERSE_REBUILD_TIMEOUT_SECONDS
+        )
+    except Exception as exc:  # includes TimeoutError
+        logger.warning(
+            "universe_freeze_rebuild_failed err=%r — keeping provisional universe (%d)",
+            exc, len(provisional),
+        )
+        return provisional, provisional_scan
+    if not rebuilt:
+        logger.warning(
+            "universe_freeze_rebuild_empty — keeping provisional universe (%d)", len(provisional)
+        )
+        return provisional, provisional_scan
+    logger.info(
+        "universe_frozen_at_0925 symbols=%d scan_candidates=%d (provisional was %d)",
+        len(rebuilt), len(latest_scan), len(provisional),
+    )
+    return rebuilt, latest_scan
+
+
 async def _build_fresh_universe(
     session_date: date,
     executor: Executor,
@@ -275,7 +336,8 @@ async def _build_fresh_universe(
     sess = session if session is not None else _sess()
     feed = sess.resolved_feed
 
-    # PRE-MARKET: try catalyst-first universe from alt-agi; fall back to ADV.
+    # PRE-MARKET (~08:00): provisional universe — catalyst-first from alt-agi, else ADV.
+    # Kept only as the fallback for the 09:25 freeze below.
     scan_candidates = await _fetch_premarket_scan_symbols(session_date.isoformat())
     if scan_candidates:
         logger.info("universe_strategy: using premarket scan (%d candidates)", len(scan_candidates))
@@ -288,6 +350,12 @@ async def _build_fresh_universe(
     else:
         logger.info("universe_strategy: no premarket scan available — using ADV top-30")
         universe = await build_universe(session_date, executor, feed=feed)
+
+    # UNIVERSE FREEZE (09:25 ET): rebuild from the latest non-superseded alt-agi scan
+    # (alt-agi re-scans 09:15-09:25). Keeps the provisional universe on any failure.
+    universe, scan_candidates = await _refreeze_universe_from_latest_scan(
+        session_date, executor, feed, universe, scan_candidates
+    )
 
     # Add SPY/QQQ ETF floor candidates
     await _add_etf_floor_to_universe(universe, session_date, executor, feed)
