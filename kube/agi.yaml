@@ -46,9 +46,11 @@ spec:
       protocol: TCP
 
     livenessProbe:
-      httpGet:
-        path: /health
-        port: 8090
+      # exec, not httpGet: podman kube play turns httpGet probes into `curl` run inside
+      # the container, and the hardened image intentionally ships no curl — the probe
+      # then always fails and podman restarts alt-agi every ~2.5 min.
+      exec:
+        command: ["python", "-c", "import sys,urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8090/health', timeout=4).status == 200 else 1)"]
       initialDelaySeconds: 15
       periodSeconds: 30
       timeoutSeconds: 5          # /health caps its own DB probe at 2 s
