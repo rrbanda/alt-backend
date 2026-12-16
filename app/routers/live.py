@@ -845,6 +845,12 @@ async def get_worker_status() -> dict[str, Any]:
             "stopped": int(raw_stats.get("stopped", 0) or 0),
             "target_hit": int(raw_stats.get("target_hit", 0) or 0),
             "eod": int(raw_stats.get("eod", 0) or 0),
+            "rejected": int(raw_stats.get("rejected", 0) or 0),
+        },
+        "regime": {
+            "spy_below_sma200": bool(raw_stats.get("spy_below_sma200")),
+            "vix_stress": bool(raw_stats.get("vix_stress")),
+            "macro_blackout": raw_stats.get("macro_blackout"),
         },
         "as_of": _now_utc(),
     }

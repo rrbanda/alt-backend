@@ -187,6 +187,7 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
             # Fetch SPY prior close for relative-strength check + log SMA200 context.
             # Does NOT block entries — RVOL and catalyst filters handle directionless days.
             await _check_spy_regime(executor, session_date, session=sess)
+            from app.orb_utilities import is_macro_blackout_day
             sess.session_stats = {
                 "attempted": 0,
                 "filled": 0,
@@ -194,6 +195,9 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
                 "target_hit": 0,
                 "eod": 0,
                 "gross_pnl": 0,  # stored as int (cents * 100) to avoid Decimal in dict[str, int]
+                "spy_below_sma200": sess.spy_below_sma200,
+                "vix_stress": sess.vix_stress,
+                "macro_blackout": is_macro_blackout_day(session_date),
             }
 
             # F9: Restart recovery — check for existing frozen session in DB
