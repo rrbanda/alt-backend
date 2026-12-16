@@ -664,6 +664,27 @@ async def process_breakout_signal(
                     _actual_qty,
                 )
 
+        # Bear-regime size reduction: SPY below 200-day SMA halves position size.
+        # ORB breakout reliability drops in bear regimes — fewer buyers to sustain moves.
+        if sess.spy_below_sma200:
+            _pre_regime_qty = _actual_qty
+            _actual_qty = max(0, _actual_qty // 2)
+            planned_risk = planned_risk * _actual_qty / _pre_regime_qty if _pre_regime_qty else planned_risk
+            logger.info(
+                "bear_regime_size_reduced sym=%s pre=%d post=%d spy_below_sma200=True",
+                sym, _pre_regime_qty, _actual_qty,
+            )
+            if _actual_qty < _MIN_QUANTITY:
+                logger.info(
+                    "signal_rejected symbol=%s reason=BELOW_MIN_QUANTITY_BEAR_REGIME qty=%d",
+                    sym, _actual_qty,
+                )
+                await _persist_signal_rejection(
+                    session_id, candidate, trigger_price, trigger_time,
+                    f"BELOW_MIN_QUANTITY_BEAR_REGIME:{_actual_qty}",
+                )
+                return
+
         # F3: insert signal → position → reservation → command in FK dependency order
         await _insert_entry_to_db(
             db=db,

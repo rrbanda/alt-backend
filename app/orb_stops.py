@@ -26,7 +26,12 @@ from app.execution.intents import (
     TargetIntent,
 )
 from app.orb_risk import is_halted, mark_suspected_halt
-from app.orb_utilities import REJECT_HALTED, REJECT_INSUFFICIENT_QTY, classify_broker_rejection
+from app.orb_utilities import (
+    ORDER_WORKING_STATUSES,
+    REJECT_HALTED,
+    REJECT_INSUFFICIENT_QTY,
+    classify_broker_rejection,
+)
 from app.research import alt_orb
 
 logger = structlog.get_logger(__name__)
@@ -341,6 +346,12 @@ async def _submit_profit_target(
                             WHERE id = :id"""),
                     {"bid": target_bid, "id": target_cmd_id},
                 )
+    except httpx.HTTPStatusError as target_exc:
+        body = target_exc.response.text[:200] if hasattr(target_exc.response, "text") else ""
+        logger.warning(
+            "target_submit_failed symbol=%s status=%d body=%s — stop remains",
+            sym, target_exc.response.status_code, body,
+        )
     except Exception as target_exc:
         logger.warning("target_submit_failed symbol=%s err=%s — stop remains", sym, target_exc)
 
@@ -374,6 +385,26 @@ async def _place_or_restore_stop(
         actual_stop_price = Decimal(str(pos_row["actual_stop_price"]))
     elif pos_row.get("planned_stop_price"):
         actual_stop_price = Decimal(str(pos_row["planned_stop_price"]))
+
+    # Check if the bracket's stop leg is still active at the broker before placing a
+    # standalone duplicate. _accumulate_fill_data may have returned has_active_stop=False
+    # due to a stale query or bracket leg transitioning — a direct recheck here prevents
+    # placing a second stop that over-commits shares and blocks the target order (403).
+    _existing_stop_oid = pos_row.get("stop_order_id")
+    if _existing_stop_oid:
+        try:
+            _existing_os = await executor.get_order_state_by_broker_id(_existing_stop_oid)
+            if _existing_os and _existing_os.status in ORDER_WORKING_STATUSES:
+                logger.info(
+                    "reconcile_bracket_stop_active pos=%s sym=%s broker_id=%s status=%s"
+                    " — skipping duplicate stop+target",
+                    position_id[:8], sym, _existing_stop_oid[:8], _existing_os.status,
+                )
+                return
+        except Exception as exc:
+            logger.debug(
+                "bracket_stop_recheck_failed pos=%s err=%s — proceeding", position_id[:8], exc
+            )
 
     # Verify broker actually holds shares before placing a stop — prevents 403 storm
     # when the bracket stop has already closed the position but the DB hasn't caught up yet.

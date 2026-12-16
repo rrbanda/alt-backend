@@ -84,10 +84,11 @@ async def _check_spy_regime(
         sess.spy_prior_close = Decimal(str(last_close))
         if len(closes) >= 200:
             sma200 = sum(closes[-200:]) / 200
-            context = "below_sma200" if last_close < sma200 else "above_sma200"
+            sess.spy_below_sma200 = last_close < sma200
+            context = "below_sma200" if sess.spy_below_sma200 else "above_sma200"
             logger.info(
-                "spy_context: prior_close=%.2f sma200=%.2f position=%s "
-                "(informational only — does not block entries)",
+                "spy_context: prior_close=%.2f sma200=%.2f position=%s"
+                " — bear regime reduces position size by 50%%",
                 last_close,
                 sma200,
                 context,

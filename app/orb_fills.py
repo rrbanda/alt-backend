@@ -87,6 +87,13 @@ async def _accumulate_fill_data(
             if os is None:
                 if cmd["command_type"] == "ENTRY":
                     all_entries_terminal = False
+                elif cmd["command_type"] in ("STOP", "EXIT"):
+                    _diag_bid = payload.get("broker_order_id", "?")
+                    logger.info(
+                        "reconcile_stop_not_found cmd=%s broker_oid=%s — stop may have been"
+                        " replaced or canceled by bracket activation",
+                        client_oid[:8], _diag_bid[:8] if _diag_bid else "?",
+                    )
                 continue
         except Exception as exc:
             logger.debug("reconcile_fetch_failed cmd=%s err=%s", client_oid[:8], exc)
