@@ -655,6 +655,11 @@ async def _eod_cancel_stop_and_wait(
     Returns False if the stop was cancelled successfully or could not be confirmed.
     """
     try:
+        # Follow replace chains: after a breakeven replace the stored id may be stale,
+        # and cancelling a "replaced" order leaves the live stop holding the shares.
+        from app.orb_stops import resolve_live_order_id  # noqa: PLC0415
+
+        stop_order_id = await resolve_live_order_id(executor, stop_order_id)
         await executor.cancel_order(stop_order_id)
         for _ in range(15):
             await asyncio.sleep(2)

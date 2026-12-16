@@ -188,9 +188,9 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
             # Fetch SPY prior close for relative-strength check + log SMA200 context.
             # Does NOT block entries — RVOL and catalyst filters handle directionless days.
             await _check_spy_regime(executor, session_date, session=sess)
-            # Fetch MarketRegimeAssessment from alt-agi (pre-market). alt-agi publishes
-            # the day's regime at ~09:35 ET, so this usually finds nothing valid and the
-            # factors stay 1.0; _fetch_intel_tiers_at_freeze refreshes it at 09:35:30,
+            # Fetch MarketRegimeAssessment from alt-agi (pre-market). alt-agi publishes a
+            # premarket regime between 08:00 and 09:28 ET and supersedes it at the open
+            # with the opening gap; _fetch_intel_tiers_at_freeze refreshes it at 09:35:30,
             # 09:39:30 and 10:30 before/while entries are sized. Applied only in
             # active_paper (see orb_entry.compute_entry_size).
             await _refresh_market_regime(session=sess)

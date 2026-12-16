@@ -137,6 +137,7 @@ async def _emergency_close(
                 )
             ).mappings().all()
         if _stop_oid:
+            _stop_oid = await resolve_live_order_id(executor, _stop_oid)
             try:
                 await executor.cancel_order(_stop_oid)
                 logger.info("emergency_bracket_stop_cancelled sym=%s broker=%s", sym, _stop_oid[:8])
@@ -566,6 +567,50 @@ async def _update_active_position_quantity(
     )
 
 
+# Positions whose breakeven replace was rejected by the broker (4xx). Retrying every
+# reconcile cycle cannot succeed and only floods the log; the original stop is intact.
+_BREAKEVEN_REJECTED: set[str] = set()
+
+
+async def resolve_live_order_id(executor: Executor, broker_order_id: str, max_hops: int = 3) -> str:
+    """Follow broker replace chains (status "replaced" → replaced_by) to the live order id.
+
+    A stored stop id can be stale if a replace was accepted but its response was lost.
+    Returns the input id when the order is not replaced or cannot be looked up.
+    """
+    oid = broker_order_id
+    for _ in range(max_hops):
+        try:
+            st = await executor.get_order_state_by_broker_id(oid)
+        except Exception:
+            return oid
+        if st is None or st.status != "replaced" or not st.replaced_by:
+            return oid
+        oid = st.replaced_by
+    return oid
+
+
+def _stop_tick(price: Decimal) -> Decimal:
+    """Round a breakeven stop UP to the broker tick (sub-penny stops >= $1 are rejected).
+    Rounding up keeps the stop at or above entry, i.e. still breakeven-or-better."""
+    from decimal import ROUND_UP  # noqa: PLC0415
+
+    tick = Decimal("0.01") if price >= 1 else Decimal("0.0001")
+    return price.quantize(tick, rounding=ROUND_UP)
+
+
+async def _persist_stop_id(position_id: str, stop_price: Decimal, new_oid: str, sess: Any) -> None:
+    async with _sessions.begin() as db:
+        await db.execute(
+            text("""UPDATE orb_positions
+                    SET actual_stop_price=:stop, stop_order_id=:soid
+                    WHERE id=:pid"""),
+            dict(stop=str(stop_price), soid=new_oid, pid=position_id),
+        )
+    if position_id in sess.active_positions:
+        sess.active_positions[position_id].stop_order_id = new_oid
+
+
 async def _replace_stop_at_breakeven(
     position_id: str,
     sym: str,
@@ -597,14 +642,33 @@ async def _replace_stop_at_breakeven(
     except Exception as exc:
         logger.debug("breakeven_holding_check_failed symbol=%s err=%s — proceeding", sym, exc)
 
+    if position_id in _BREAKEVEN_REJECTED:
+        return
+    be_price = _stop_tick(avg_entry)
+    # The stored id may be stale (replace accepted but response lost) — use the live one.
+    live_oid = await resolve_live_order_id(executor, stop_oid)
+    if live_oid != stop_oid:
+        logger.warning(
+            "breakeven_stale_stop_id symbol=%s stored=%s live=%s — repairing",
+            sym, stop_oid[:8], live_oid[:8],
+        )
+        try:
+            live_state = await executor.get_order_state_by_broker_id(live_oid)
+        except Exception:
+            live_state = None
+        await _persist_stop_id(position_id, be_price, live_oid, sess)
+        if live_state is not None:
+            return  # already replaced at breakeven by an earlier (ambiguous) attempt
+        stop_oid = live_oid
+
     try:
-        be_result = await executor.replace_stop(stop_oid, avg_entry, client_order_id=be_cmd_id)
+        be_result = await executor.replace_stop(stop_oid, be_price, client_order_id=be_cmd_id)
         async with _sessions.begin() as db:
             await db.execute(
                 text("""UPDATE orb_positions
                         SET actual_stop_price=:stop, stop_order_id=:soid
                         WHERE id=:pid"""),
-                dict(stop=str(avg_entry), soid=be_result.broker_order_id, pid=position_id),
+                dict(stop=str(be_price), soid=be_result.broker_order_id, pid=position_id),
             )
             await db.execute(
                 text("""INSERT INTO orb_commands
@@ -618,7 +682,9 @@ async def _replace_stop_at_breakeven(
                         {
                             "symbol": sym,
                             "qty": actual_qty,
-                            "stop_price": str(avg_entry),
+                            "stop_price": str(be_price),
+                            "broker_order_id": be_result.broker_order_id,
+                            "replaces_broker_order_id": stop_oid,
                             "breakeven": True,
                         }
                     ),
@@ -629,12 +695,29 @@ async def _replace_stop_at_breakeven(
         logger.info(
             "breakeven_set symbol=%s stop=%.4f qty=%d broker_id=%s",
             sym,
-            float(avg_entry),
+            float(be_price),
             actual_qty,
             be_result.broker_order_id[:8] if be_result.broker_order_id else "?",
         )
     except Exception as exc:
-        logger.error("breakeven_replace_failed symbol=%s err=%s — original stop unchanged", sym, exc)
+        # Ambiguous outcome (timeout / DB error after an accepted PATCH): ask the broker.
+        repaired = await resolve_live_order_id(executor, stop_oid)
+        if repaired != stop_oid:
+            await _persist_stop_id(position_id, be_price, repaired, sess)
+            logger.warning(
+                "breakeven_replace_ambiguous_repaired symbol=%s old=%s new=%s err=%s",
+                sym, stop_oid[:8], repaired[:8], exc,
+            )
+            return
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        if isinstance(status, int) and 400 <= status < 500:
+            _BREAKEVEN_REJECTED.add(position_id)
+            logger.warning(
+                "breakeven_replace_rejected symbol=%s status=%s — original stop unchanged; "
+                "not retrying for this position", sym, status,
+            )
+        else:
+            logger.error("breakeven_replace_failed symbol=%s err=%s — original stop unchanged", sym, exc)
 
 
 async def _check_and_move_breakeven(

@@ -262,7 +262,8 @@ def _fit_stream_cap(universe: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return kept
 
 
-_UNIVERSE_REBUILD_TIMEOUT_SECONDS = 120.0
+# Bounded so stream setup, OR baseline and persistence still finish before 09:30.
+_UNIVERSE_REBUILD_TIMEOUT_SECONDS = 60.0
 
 
 def _universe_freeze_time() -> time:
@@ -283,7 +284,7 @@ async def _refreeze_universe_from_latest_scan(
       returns its latest non-superseded record) and rebuilds the scan universe.
     - At/after 09:25 (e.g. worker started late): the provisional build already used
       the latest scan — returned unchanged, no second fetch.
-    - Fallback: scan unavailable, empty rebuild, error, or > 120 s → provisional
+    - Fallback: scan unavailable, empty rebuild, error, or > 60 s → provisional
       universe (scan or ADV) is kept, so the session never starts without one.
     Returns (universe, scan_candidates) — scan_candidates is what gets persisted.
     """
@@ -301,24 +302,26 @@ async def _refreeze_universe_from_latest_scan(
             latest,
         )
 
+    _t0 = asyncio.get_running_loop().time()
     try:
         rebuilt, latest_scan = await asyncio.wait_for(
             _rebuild(), timeout=_UNIVERSE_REBUILD_TIMEOUT_SECONDS
         )
     except Exception as exc:  # includes TimeoutError
         logger.warning(
-            "universe_freeze_rebuild_failed err=%r — keeping provisional universe (%d)",
-            exc, len(provisional),
+            "universe_freeze_rebuild_failed err=%r elapsed=%.1fs — keeping provisional universe (%d)",
+            exc, asyncio.get_running_loop().time() - _t0, len(provisional),
         )
         return provisional, provisional_scan
+    _elapsed = asyncio.get_running_loop().time() - _t0
     if not rebuilt:
         logger.warning(
             "universe_freeze_rebuild_empty — keeping provisional universe (%d)", len(provisional)
         )
         return provisional, provisional_scan
     logger.info(
-        "universe_frozen_at_0925 symbols=%d scan_candidates=%d (provisional was %d)",
-        len(rebuilt), len(latest_scan), len(provisional),
+        "universe_frozen_at_0925 symbols=%d scan_candidates=%d (provisional was %d) elapsed=%.1fs",
+        len(rebuilt), len(latest_scan), len(provisional), _elapsed,
     )
     return rebuilt, latest_scan
 

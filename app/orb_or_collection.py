@@ -197,10 +197,9 @@ async def finalize_candidates(
 async def _refresh_market_regime(session: ORBSessionState | None = None) -> bool:
     """Fetch alt-agi MarketRegimeAssessment and update the session's regime factors.
 
-    Timing: alt-agi publishes market-regime at ~09:35 ET (valid_until +4h). The
-    worker's first call (~08:00-08:55, pre-market) therefore usually finds only
-    yesterday's expired record and leaves the factors at 1.0. This function is
-    also called from _fetch_intel_tiers_at_freeze (09:35:30, 09:39:30 refresh,
+    Timing: alt-agi publishes a premarket market-regime between 08:00 and 09:28 ET
+    and supersedes it at the open (~09:35) with the opening gap. The worker's first
+    call (pre-market) picks up the premarket record. This function is also called from _fetch_intel_tiers_at_freeze (09:35:30, 09:39:30 refresh,
     10:30 rescan, F9 restore), so entries are sized with the current regime.
 
     Fail-safe: when the fetch fails or returns nothing, the previously applied

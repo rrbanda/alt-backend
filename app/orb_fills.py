@@ -62,6 +62,10 @@ async def _accumulate_fill_data(
     all_entries_terminal = True
     has_active_stop = False
     active_stop_broker_id: str | None = None
+    # Several command rows can resolve to the same broker order (e.g. the original OTO
+    # stop row follows replaced_by to the breakeven replacement, which also has its own
+    # row). Fills must be counted once per broker order or sold qty is double-counted.
+    counted_broker_ids: set[str] = set()
 
     for cmd in cmd_rows:
         payload = (
@@ -116,16 +120,24 @@ async def _accumulate_fill_data(
             avg_p = os.avg_price or Decimal("0")
             is_terminal = status in ORDER_TERMINAL_STATUSES
 
+            # Key by side + broker id: buys and sells are separate orders, so only
+            # duplicate rows on the same side are collapsed.
+            dedup_key = f"{'buy' if ctype == 'ENTRY' else 'sell'}:{os.broker_order_id}"
+            first_visit = not os.broker_order_id or dedup_key not in counted_broker_ids
+            if os.broker_order_id:
+                counted_broker_ids.add(dedup_key)
             if ctype == "ENTRY":
-                cum_buy_qty += filled
-                if avg_p > 0:
-                    cum_buy_cost += avg_p * filled
+                if first_visit:
+                    cum_buy_qty += filled
+                    if avg_p > 0:
+                        cum_buy_cost += avg_p * filled
                 if not is_terminal:
                     all_entries_terminal = False
             elif ctype in ("STOP", "EXIT", "EMERGENCY_EXIT", "TARGET"):
-                cum_sell_qty += filled
-                if avg_p > 0:
-                    cum_sell_proceeds += avg_p * filled
+                if first_visit:
+                    cum_sell_qty += filled
+                    if avg_p > 0:
+                        cum_sell_proceeds += avg_p * filled
                 if ctype != "TARGET" and status in ORDER_WORKING_STATUSES:
                     # "held" is the status Alpaca assigns to bracket stop/target legs
                     # before the bracket entry order fills. Recognising it as active
