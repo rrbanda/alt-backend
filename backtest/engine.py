@@ -195,8 +195,45 @@ def run_backtest(
         equity = config.initial_equity
         all_results: list[DayResult] = []
 
+        # SPY SMA200 state for bear-regime detection
+        _spy_sma_cache: dict[date, bool] = {}
+
+        def _is_bear_regime(d: date) -> bool:
+            if not params.bear_regime_reduction:
+                return False
+            if d in _spy_sma_cache:
+                return _spy_sma_cache[d]
+            from backtest.cache import DATA_ROOT, read_parquet  # noqa: PLC0415
+            try:
+                for yr in range(d.year - 1, d.year + 1):
+                    p = DATA_ROOT / "prefilter" / f"{yr}.parquet"
+                    if p.exists():
+                        df = read_parquet(p)
+                        spy = df[(df["symbol"] == "SPY") & (df["date"] == d.isoformat())]
+                        if not spy.empty:
+                            pc = float(spy.iloc[0].get("prior_close", 0) or 0)
+                            sma = float(spy.iloc[0].get("sma200", 0) or 0)
+                            if sma > 0:
+                                _spy_sma_cache[d] = pc < sma
+                                return _spy_sma_cache[d]
+            except Exception:
+                pass
+            _spy_sma_cache[d] = False
+            return False
+
         for d in days:
             day_result = DayResult(date=d.isoformat(), equity_start=equity, equity_end=equity)
+
+            # Macro blackout: skip FOMC/CPI/NFP release days entirely
+            if params.macro_blackout:
+                from app.orb_utilities import is_macro_blackout_day  # noqa: PLC0415
+                _event = is_macro_blackout_day(d)
+                if _event:
+                    logger.debug("backtest skip %s: %s", d, _event)
+                    all_results.append(day_result)
+                    continue
+
+            bear_regime = _is_bear_regime(d)
 
             # Portfolio state for this day
             open_risk_usd = Decimal("0")
@@ -286,6 +323,15 @@ def run_backtest(
                     continue
 
                 qty = sizing.quantity
+
+                # Bear-regime size reduction: SPY < SMA200 → half position size
+                if bear_regime:
+                    qty = max(0, qty // 2)
+
+                # Minimum quantity gate
+                if qty < params.min_quantity:
+                    _reject(sym, or_fin_ts, f"BELOW_MIN_QTY:{qty}")
+                    continue
 
                 # Paper mode: stop entry
                 if params.entry_mode == "stop_at_or":

@@ -132,6 +132,20 @@ def test_paper_and_production_have_different_hashes() -> None:
     assert config_hash(paper()) != config_hash(production())
 
 
+def test_paper_defaults_no_regime_filters() -> None:
+    p = StrategyParams()
+    assert p.macro_blackout is False
+    assert p.bear_regime_reduction is False
+    assert p.min_quantity == 1
+
+
+def test_production_enables_regime_filters() -> None:
+    prod = production()
+    assert prod.params.macro_blackout is True
+    assert prod.params.bear_regime_reduction is True
+    assert prod.params.min_quantity == 5
+
+
 def test_decimal_fields_round_trip_through_json() -> None:
     """config_hash must not raise for Decimal fields."""
     cfg = RunConfig(

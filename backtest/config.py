@@ -100,6 +100,11 @@ class StrategyParams:
     liquidity_cap_pct: Decimal | None = None       # production: 0.01 of OR volume
     cost_reserve_per_share: Decimal = Decimal("0") # production: 0.01
     daily_loss_limit_usd: Decimal | None = None
+    min_quantity: int = 1                  # production: 5
+
+    # ── regime filters ──────────────────────────────────────────────────────
+    macro_blackout: bool = False           # skip FOMC/CPI/NFP release days
+    bear_regime_reduction: bool = False    # SPY < SMA200 → half position size
 
     # ── data ─────────────────────────────────────────────────────────────────
     feed: str = "sip"
@@ -195,6 +200,9 @@ def production(
         max_symbol_notional_pct=orb_portfolio.MAX_SYMBOL_NOTIONAL,
         liquidity_cap_pct=orb_portfolio.LIQUIDITY_CAP_PCT,
         cost_reserve_per_share=orb_portfolio.COST_RESERVE_PER_SHARE,
+        min_quantity=5,
+        macro_blackout=True,
+        bear_regime_reduction=True,
         feed="sip",
     )
     return RunConfig(

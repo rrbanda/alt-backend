@@ -54,6 +54,9 @@ def _params(**kwargs: object) -> StrategyParams:
         exclude_etfs=False,
         universe_mode="full",
         daily_loss_limit_usd=None,
+        min_quantity=1,
+        macro_blackout=False,
+        bear_regime_reduction=False,
     )
     defaults.update(kwargs)
     return StrategyParams(**defaults)  # type: ignore[arg-type]
