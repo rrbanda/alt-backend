@@ -135,15 +135,17 @@ jobs:
           VAULT_PASS: ${{ secrets.ANSIBLE_VAULT_PASSWORD }}
 
       # ── 0. Preflight (before anything is torn down) ──────────────────────────
-      - name: "Ansible: Preflight (scoped alt-agi tokens present in vault)"
+      - name: "Ansible: Preflight (vault tokens present, images resolvable)"
         if: steps.window.outputs.proceed == 'true'
-        timeout-minutes: 3
+        timeout-minutes: 5
         run: |
           ansible-playbook \
             -i ansible/inventory.ini \
             ansible/preflight.yml \
-            --vault-password-file /tmp/.vault-pass
+            --vault-password-file /tmp/.vault-pass \
+            -e "paper_image=$PAPER_IMAGE"
         env:
+          PAPER_IMAGE: ${{ steps.image.outputs.paper_image }}
           ANSIBLE_HOST_KEY_CHECKING: "false"
           ANSIBLE_STDOUT_CALLBACK: "default"
           ANSIBLE_CALLBACK_RESULT_FORMAT: "yaml"

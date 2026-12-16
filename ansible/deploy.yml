@@ -117,26 +117,29 @@
     # ── 3. Apply kube-managed secrets via podman_play ─────────────────────────
     # Template generates 6 Kubernetes Secret objects from vault vars.
     # Written to temp file (mode 0600) and played — never logged.
-    - name: Generate kube secrets from vault template
-      ansible.builtin.template:
-        src: templates/kube-secrets.yml.j2
-        dest: /tmp/altoguarda-kube-secrets.yml
-        mode: '0600'
-      no_log: true
+    # block/always: the plaintext file is removed even when `kube play` fails.
+    - name: Apply kube secrets (temp file always removed)
+      block:
+        - name: Generate kube secrets from vault template
+          ansible.builtin.template:
+            src: templates/kube-secrets.yml.j2
+            dest: /tmp/altoguarda-kube-secrets.yml
+            mode: '0600'
+          no_log: true
 
-    # podman_play module uses yaml.safe_load() which cannot handle multi-document
-    # YAML (multiple Secret objects separated by ---). Using command module to
-    # call podman kube play directly — podman handles multi-doc YAML natively.
-    - name: Apply kube secrets
-      ansible.builtin.command:
-        cmd: podman kube play /tmp/altoguarda-kube-secrets.yml
-      no_log: true
-      changed_when: true
-
-    - name: Remove secrets temp file
-      ansible.builtin.file:
-        path: /tmp/altoguarda-kube-secrets.yml
-        state: absent
+        # podman_play module uses yaml.safe_load() which cannot handle multi-document
+        # YAML (multiple Secret objects separated by ---). Using command module to
+        # call podman kube play directly — podman handles multi-doc YAML natively.
+        - name: Apply kube secrets
+          ansible.builtin.command:
+            cmd: podman kube play /tmp/altoguarda-kube-secrets.yml
+          no_log: true
+          changed_when: true
+      always:
+        - name: Remove secrets temp file
+          ansible.builtin.file:
+            path: /tmp/altoguarda-kube-secrets.yml
+            state: absent
 
     # ── 4. Deploy alt-agi pod ─────────────────────────────────────────────────
     # Use sed for image substitution — preserves exact file format that podman

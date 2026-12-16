@@ -167,8 +167,11 @@ ALT_AGI_IMAGE="ghcr.io/rrbanda/alt-agi@sha256:<digest>" PAPER_IMAGE="$PAPER_IMAG
 
 ### Token environment restrictions
 
-alt-agi token entries may carry an `environments` list. Paper consumers
-(`orb-worker`, `api`, `reader`, `alt-ui`, `hermes`) are limited to `["paper"]`; reads of
-any other account environment return 403 and LIVE_ACTUAL records are never returned to
-them. `pipeline` and `operator` are unrestricted. When a live worker is introduced, give it
+alt-agi token entries may carry an `environments` list. Every machine principal
+(`pipeline`, `orb-worker`, `api`, `reader`, `alt-ui`, `hermes`) is limited to `["paper"]`;
+reads of any other account environment return 403 and LIVE_ACTUAL records are never
+returned to them. The pipeline's `public` / PUBLIC_OBSERVATION records are exempt from
+environment checks, so the restriction only blocks live-scoped writes — a compromised
+alt-agi pod cannot forge live "decision of record" intelligence. `operator` (humans only,
+never injected into a pod) is unrestricted. When a live worker is introduced, give it
 its own principal with `["live"]` rather than widening the paper tokens.
