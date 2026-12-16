@@ -388,6 +388,8 @@ async def _refreeze_universe_from_latest_scan(
 # alt-agi publishes eligibility 09:15-09:28 ET; one bounded fetch at the freeze and one at
 # 09:30 (after the publication deadline). Neither may delay the OR window.
 _ELIGIBILITY_FETCH_TIMEOUT_SECONDS = 8.0
+# The orb_sessions stats merge also runs at 09:30; it must not hold up OR collection.
+_ELIGIBILITY_PERSIST_TIMEOUT_SECONDS = 3.0
 
 
 def eligibility_exclusions_enabled() -> bool:
@@ -490,12 +492,19 @@ def _drop_eligibility_excluded(
 
 
 async def _persist_eligibility_stats(session: ORBSessionState | None = None) -> None:
-    """Merge session_stats["eligibility"] into orb_sessions.session_stats. Non-fatal."""
+    """Merge session_stats["eligibility"] into orb_sessions.session_stats. Non-fatal.
+
+    Bounded by _ELIGIBILITY_PERSIST_TIMEOUT_SECONDS: it runs on the 09:30 critical path,
+    so a slow/locked DB is logged and skipped (the in-memory exclusions stay in force and
+    the heartbeat/EOD session_stats write carries them later).
+    """
     sess = session if session is not None else _sess()
     elig = sess.session_stats.get("eligibility")
     if not sess.session_id or not elig:
         return
-    try:
+    payload = json.dumps(elig, default=str)
+
+    async def _write() -> None:
         async with _sessions.begin() as db:
             await db.execute(
                 text("""
@@ -504,8 +513,16 @@ async def _persist_eligibility_stats(session: ORBSessionState | None = None) -> 
                                         || jsonb_build_object('eligibility', CAST(:e AS jsonb))
                     WHERE id = :sid
                 """),
-                {"sid": sess.session_id, "e": json.dumps(elig, default=str)},
+                {"sid": sess.session_id, "e": payload},
             )
+
+    try:
+        await asyncio.wait_for(_write(), timeout=_ELIGIBILITY_PERSIST_TIMEOUT_SECONDS)
+    except TimeoutError:
+        logger.warning(
+            "eligibility_stats_persist_timeout timeout=%s — continuing without persisting",
+            _ELIGIBILITY_PERSIST_TIMEOUT_SECONDS,
+        )
     except Exception as exc:
         logger.warning("eligibility_stats_persist_failed err=%r", exc)
 

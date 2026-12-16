@@ -507,3 +507,25 @@ async def test_restore_keeps_eligibility_exclusions(monkeypatch, flag):
         await _restore_session_state_from_db("sid", session=sess)
     assert sess.session_stats["eligibility"] == elig
     assert sess.eligibility_excluded == ({"HALT": ["HALTED"]} if flag else {})
+
+
+async def test_persist_eligibility_stats_times_out_and_continues(monkeypatch, session_log):
+    """A hung orb_sessions UPDATE must not stall the 09:30 critical path."""
+    sess = ORBSessionState(session_id="sid-9", session_date=D)
+    sess.session_stats["eligibility"] = {"status": "APPLIED", "excluded": {"HALT": ["HALTED"]}}
+    monkeypatch.setattr(orb_session, "_ELIGIBILITY_PERSIST_TIMEOUT_SECONDS", 0.05)
+
+    class _Hang:
+        async def __aenter__(self):
+            await asyncio.sleep(30)
+
+        async def __aexit__(self, *a):
+            return False
+
+    loop = asyncio.get_running_loop()
+    t0 = loop.time()
+    with patch.object(orb_session._sessions, "begin", return_value=_Hang()):
+        await orb_session._persist_eligibility_stats(session=sess)
+    assert loop.time() - t0 < 2.0
+    assert any("eligibility_stats_persist_timeout" in m and "timeout=0.05" in m
+               for m in session_log)
