@@ -363,25 +363,27 @@ read-only FastAPI image that alt-agi polls to import backend ORB session data.
           → sess.intel_tier updated with real tiers (approved/doubtful/unranked)
           → This is when the intelligence gate becomes effective
 
-Entry     on_breakout_handler() checks:
-          if sess.intel_tier.get(sym, "unranked") == "doubtful":
-              log "intel_gate_blocked"
-              return   ← signal discarded
+Entry     process_breakout_signal() applies sizing:
+          if tier == "doubtful" and gate_active:
+              _actual_qty = baseline_qty // 2   ← 50% size reduction
+          Additional modifiers:
+              regime_multiplier (from MarketRegimeAssessment)
+              predicted_return_pct (continuous ±20% scale)
+              model_id haircut (deterministic-only → 85%)
 ```
 
 ### Fail-open design
 
-Unranked symbols (`"unranked"`) are **always allowed** through the gate. This ensures
+Unranked symbols (`"unranked"`) receive **full position size**. This ensures
 that if alt-agi is unavailable, delayed, or hasn't ranked the symbol, the strategy
-still trades — it just trades without intelligence filtering. The gate is additive
-quality improvement, not a hard dependency.
+still trades at full size. Intelligence is a **sizing modifier**, not an entry gate.
 
 Gate modes (`ALT_AGI_CONSUMER_MODE`):
 
 | Mode | Behavior |
 |------|----------|
-| `disabled` | No gate — all signals pass |
-| `shadow` | Gate logged but not enforced — tiers recorded in attribution |
+| `disabled` | No intelligence — all signals at full size |
+| `shadow` | Tiers fetched and recorded but sizing unaffected |
 | `active_paper` | Gate enforced — `"doubtful"` signals discarded |
 
 ### Attribution
