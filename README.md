@@ -151,7 +151,49 @@ stateDiagram-v2
 
 ---
 
-## alt-agi Integration
+## What Makes This Agentic
+
+Traditional algorithmic trading is purely rule-based: fixed rules, fixed stocks, fixed parameters. Altoguarda adds an **AI agent layer** (alt-agi) that makes the system adaptive:
+
+```mermaid
+graph LR
+    subgraph "Traditional Algo"
+        R["Fixed Rules"] --> T1["Same trades<br/>every day"]
+    end
+
+    subgraph "Altoguarda (Agentic)"
+        AI["AI Agent<br/>(alt-agi)"] --> SCAN["Finds today's<br/>best stocks"]
+        AI --> RANK["Scores each<br/>stock's quality"]
+        AI --> REGIME["Reads the<br/>market mood"]
+        SCAN --> ENGINE["Trading<br/>Engine"]
+        RANK --> ENGINE
+        REGIME --> ENGINE
+        ENGINE --> OUTCOME["Trade<br/>Results"]
+        OUTCOME -->|"Feedback loop"| AI
+    end
+
+    style AI fill:#e8eaf6
+    style ENGINE fill:#e8f5e9
+    style OUTCOME fill:#fff3e0
+```
+
+**The AI agent contributes three things a rule-based system cannot:**
+
+| Capability | What the agent does | What happens without it |
+|-----------|--------------------|-----------------------|
+| **Stock discovery** | Scans 200+ stocks pre-market, identifies catalyst-driven movers (FDA approvals, earnings gaps, sector momentum) | Falls back to the 30 most liquid stocks — misses the high-conviction setups |
+| **Candidate scoring** | Ranks frozen candidates as `approved` or `doubtful` using market context, catalysts, and sentiment | All candidates trade at equal size — no differentiation |
+| **Market regime** | Assesses whether today is bullish, neutral, or bearish with tail-risk detection | Uses only SPY SMA200 — a single lagging indicator |
+
+**The feedback loop is what makes it truly agentic:**
+
+After every trading session, the system publishes trade outcomes back to alt-agi. The AI agent uses these results to evaluate which of its predictions were correct, learns from mistakes, and adjusts its next-day rankings. Over time, the `approved` tier should concentrate on stocks that actually follow through on breakouts, and `doubtful` should catch false setups earlier.
+
+This is not "set it and forget it" automation — it's a system that gets better at picking stocks through experience.
+
+---
+
+## alt-agi Integration Details
 
 The system consumes three intelligence signals from alt-agi:
 
