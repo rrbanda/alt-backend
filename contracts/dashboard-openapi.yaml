@@ -198,6 +198,24 @@ paths:
                   next_event:            { type: string }
                   next_event_in_seconds: { type: integer }
                   next_event_at:         { type: string, format: date-time }
+                  worker_alive:          { type: boolean }
+                  last_active_at:        { type: string, format: date-time, nullable: true }
+                  session_pnl_usd:       { type: number }
+                  session_stats:
+                    type: object
+                    properties:
+                      attempted:   { type: integer }
+                      filled:      { type: integer }
+                      stopped:     { type: integer }
+                      target_hit:  { type: integer }
+                      eod:         { type: integer }
+                      rejected:    { type: integer }
+                  regime:
+                    type: object
+                    properties:
+                      spy_below_sma200: { type: boolean }
+                      vix_stress:       { type: boolean }
+                      macro_blackout:   { type: string, nullable: true }
                   as_of:                 { type: string, format: date-time }
 
   /api/v1/live/market/snapshots:
