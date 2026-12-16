@@ -362,10 +362,18 @@ class IntelligenceConsumer:
         self,
         strategy_id: str | None = None,
     ) -> dict | None:
-        """Fetch MarketRegimeAssessment from alt-agi.
+        """Fetch the deterministic MarketRegimeAssessment from alt-agi.
 
         Returns the typed_output dict with direction, tail_scenarios, etc.
         or None if unavailable. Fail-open.
+
+        Only records with model_id == "deterministic" are accepted (alt-agi reserves
+        that model_id for its pipeline principal), exactly like fetch_candidate_ranking:
+        the regime scales position size in active_paper, so an agent/LLM record must
+        never become the decision of record. Superseded records are requested too
+        (exclude_superseded=false) because an agent record may supersede the
+        deterministic one; a deterministic record superseded by a newer
+        deterministic record (premarket → opening regime) is skipped.
         """
         if not self.enabled:
             return None
@@ -378,22 +386,30 @@ class IntelligenceConsumer:
                     "environment": str(getattr(settings, "ENVIRONMENT", "paper")),
                     "exclude_expired": "true",
                     "exclude_fixtures": "true",
-                    "limit": 1,
+                    "exclude_superseded": "false",
+                    "limit": 20,
                 },
             )
-            items = result.get("items", [])
-            if not items:
-                return None
-            item = items[0]
-            if not _is_operational(item):
-                return None
-            typed = item.get("typed_output", {})
-            if isinstance(typed, str):
-                try:
-                    typed = json.loads(typed)
-                except Exception:
-                    return None
-            return typed if isinstance(typed, dict) else None
+            items = [i for i in result.get("items", []) if isinstance(i, dict)]
+            deterministic = [i for i in items if i.get("model_id") == "deterministic"]
+            superseded = {i.get("supersedes_id") for i in deterministic if i.get("supersedes_id")}
+            for item in items:  # alt-agi orders by recorded_at DESC
+                if item.get("model_id") != "deterministic":
+                    logger.info(
+                        "intel_advisory_regime_ignored model_id=%s intelligence_id=%s",
+                        item.get("model_id") or "<missing>", item.get("intelligence_id"),
+                    )
+                    continue
+                if item.get("intelligence_id") in superseded or not _is_operational(item):
+                    continue
+                typed = item.get("typed_output", {})
+                if isinstance(typed, str):
+                    try:
+                        typed = json.loads(typed)
+                    except Exception:
+                        return None
+                return typed if isinstance(typed, dict) else None
+            return None
         except Exception as exc:
             logger.debug("market_regime fetch failed: %s", exc)
             return None
