@@ -269,11 +269,11 @@ async def _fetch_premarket_scan_symbols(session_date: str) -> list[dict[str, Any
             resp = await client.get(
                 url,
                 params={
-                    "min_gap_pct": 2.0,
-                    "min_rvol": 2.0,
-                    "min_price": 10.0,
-                    "min_volume": 500000,
-                    "limit": 50,
+                    "min_gap_pct": float(alt_orb.RULE_MANIFEST["premarket_gap_min_pct"][0] * 100),
+                    "min_rvol": float(alt_orb.RULE_MANIFEST["rvol_threshold"][0]),
+                    "min_price": float(alt_orb.RULE_MANIFEST["universe_price_min"][0]),
+                    "min_volume": 300000,
+                    "limit": 200,
                 },
                 headers=headers,
             )
