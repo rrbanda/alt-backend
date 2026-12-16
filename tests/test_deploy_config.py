@@ -249,3 +249,15 @@ def test_guard_writes_output(tmp_path, monkeypatch):
     assert g.main() == 0
     assert out.read_text() == "proceed=false\n"
     assert "Deploy skipped" in summ.read_text()
+
+
+def test_alt_agi_liveness_probe_does_not_need_curl():
+    """podman kube play runs httpGet probes as `curl` inside the container; the hardened
+    alt-agi image ships no curl, so the probe must be an exec using the image's Python."""
+    doc = next(d for d in yaml.safe_load_all((ROOT / "kube" / "agi.yaml").read_text())
+               if d and d.get("kind") == "Pod")
+    probe = doc["spec"]["containers"][0]["livenessProbe"]
+    assert "httpGet" not in probe
+    cmd = probe["exec"]["command"]
+    assert cmd[0] == "python" and "urllib.request" in cmd[-1] and "/health" in cmd[-1]
+    assert probe["timeoutSeconds"] >= 5
