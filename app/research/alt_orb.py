@@ -109,10 +109,16 @@ RULE_MANIFEST: dict[str, tuple] = {
         ALT_ADAPTATION,
         "require price above OR high for 60s before submitting entry",
     ),
-    "profit_target_r": (
-        Decimal("2.0"),
-        ALT_ADAPTATION,
-        "2R limit sell target placed immediately after entry fill",
+    # profit_target_r (2R limit sell) REMOVED — superseded by exit_rule below.
+    "exit_rule": (
+        "stop_or_eod",
+        PUBLISHED_RULE,
+        "No profit target. Exit only via the protective stop or the EOD flatten "
+        "(eod_liquidation_min_before_close). Zarattini, Barbon & Aziz (2024, SSRN 4729284) "
+        "hold ORB trades to the close: the strategy has a low win rate and its edge comes "
+        "from a small number of large winners, which a fixed 2R target truncates. The stop "
+        "is attached to the entry as an Alpaca OTO (one-triggers-other) stop_loss leg; no "
+        "take-profit leg is ever submitted.",
     ),
     "no_leverage": (True, ALT_ADAPTATION),
     "no_shorts": (True, ALT_ADAPTATION),

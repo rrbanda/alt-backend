@@ -66,7 +66,7 @@ restart_stream_recreated symbols=6
 
 **If reconciliation placed a stop:**
 ```bash
-podman logs orb-worker-orb-worker 2>&1 | grep "stop_placed\|protection\|bracket_legs"
+podman logs orb-worker-orb-worker 2>&1 | grep "stop_placed\|protection\|oto_stop_leg"
 ```
 
 ---
@@ -327,8 +327,8 @@ For the first paper mornings after the data pass, also work through
 | `confirmation_passed symbol=XYZ` | Entry window | Price still above OR high after 60s |
 | `confirmation_failed symbol=XYZ` | Entry window | False breakout — price retreated |
 | `intel_gate_blocked sym=XYZ tier=doubtful` | Entry window | alt-agi blocked entry |
-| `order_submitted symbol=XYZ qty=N ... [bracket]` | Entry window | Bracket order sent to Alpaca |
-| `bracket_legs_recorded symbol=XYZ stop=... target=...` | Entry window | Broker stop/target leg IDs recorded |
+| `order_submitted symbol=XYZ qty=N ... [oto]` | Entry window | OTO entry + stop leg sent to Alpaca |
+| `oto_stop_leg_recorded symbol=XYZ stop=...` | Entry window | Broker stop leg ID recorded (no target — ADR-008) |
 | `position_closed symbol=XYZ qty=N pnl=...` | Any | Trade completed; P&L recorded |
 | `breakeven_trigger symbol=XYZ` | Monitoring | 1R profit reached; moving stop to entry |
 | `entry_window_closed` | 15:00 ET | No new entries after this point |

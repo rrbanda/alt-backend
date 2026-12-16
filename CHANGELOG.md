@@ -9,6 +9,15 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+**Exit rule — hold to EOD, 2R profit target removed (ADR-008)**
+
+- `RULE_MANIFEST["profit_target_r"]` (2.0, ALT_ADAPTATION) replaced by `RULE_MANIFEST["exit_rule"] = "stop_or_eod"` (PUBLISHED_RULE). Zarattini, Barbon & Aziz (2024, SSRN 4729284) hold to the close; the strategy has a low win rate and its edge comes from a few large winners that a fixed 2R target truncates. Exits are the protective stop or the 15-minute EOD flatten.
+- Entries are now Alpaca **OTO** orders (`order_class=oto`, `stop_loss` only) — the stop stays atomic on fill. `BuyIntent.take_profit_price` removed; `_submit_profit_target` deleted; `_calculate_bracket_pricing` → `_calculate_entry_limit`; `_record_bracket_submission` records only the STOP command. Legacy TARGET cancel/adopt paths kept for pre-change positions.
+- Backtest `production()` preset: `profit_target_r=None`.
+- The manifest digest changes (new `config_digest` / `candidate_snap_id`); `VERSION` unchanged. Deploy between sessions only.
+
 ### Fixed
 
 **Intelligence sizing safety — post-allocation modifiers may only reduce risk**

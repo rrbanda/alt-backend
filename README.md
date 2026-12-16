@@ -32,8 +32,8 @@ graph LR
 2. **Observe the opening range** — For the first 5 minutes of trading (9:30–9:35), the system records the high and low price for each stock. This range becomes the "breakout level."
 
 3. **Trade breakouts** — When a stock's price breaks above its opening range high with elevated volume, the system enters a position with:
-   - A **stop-loss** at the opening range low (limits downside)
-   - A **profit target** at 2× the risk (captures upside)
+   - A **stop-loss** at the opening range low (limits downside), attached to the entry as an OTO leg
+   - **No profit target** — winners are held to the EOD flatten (Zarattini et al.: low win rate, edge from large winners)
    - A **60-second confirmation** window to filter false breakouts
 
 4. **Manage risk** — The system monitors all positions continuously, moves stops to breakeven after reaching 1× profit, and enforces a daily loss limit.
@@ -51,7 +51,7 @@ graph LR
 | **Holding period** | Minutes to hours (always flat by close) |
 | **Risk per trade** | 0.25% of account equity |
 | **Daily loss limit** | $500 — flattens all positions if breached |
-| **Profit target** | 2× the risk (2R) |
+| **Exit** | Stop or EOD flatten only — no profit target (`exit_rule = stop_or_eod`, ADR-008) |
 | **Universe** | Up to 30 US equities, ranked by relative volume |
 | **Data feed** | IEX (paper) / SIP (production) via Alpaca |
 

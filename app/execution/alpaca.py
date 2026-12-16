@@ -226,8 +226,7 @@ class AlpacaExecutor(Executor):
     async def submit_entry(self, intent: BuyIntent) -> SubmittedOrder:
         is_market = getattr(intent, "order_type", "limit") == "market"
         stop_p = getattr(intent, "stop_price", None)
-        target_p = getattr(intent, "take_profit_price", None)
-        is_bracket = stop_p is not None and target_p is not None
+        has_stop_leg = stop_p is not None
 
         body: dict[str, Any] = {
             "symbol": intent.symbol,
@@ -239,12 +238,11 @@ class AlpacaExecutor(Executor):
         }
         if not is_market:
             body["limit_price"] = str(intent.limit_price)
-        if is_bracket:
-            # Bracket order: entry + stop-loss + take-profit in one request.
-            # Eliminates the OCA group problem — Alpaca natively handles the
-            # cancel-on-fill relationship between stop and target legs.
-            body["order_class"] = "bracket"
-            body["take_profit"] = {"limit_price": str(target_p)}
+        if has_stop_leg:
+            # OTO (one-triggers-other): entry + protective stop_loss leg in one request.
+            # The stop activates atomically on fill. No take_profit leg is ever sent —
+            # exit_rule is stop_or_eod (hold to EOD flatten).
+            body["order_class"] = "oto"
             body["stop_loss"] = {"stop_price": str(stop_p)}
 
         r = await _post_with_retry(self._client, f"{self._base}/v2/orders", json=body)
@@ -263,7 +261,7 @@ class AlpacaExecutor(Executor):
                 )
         r.raise_for_status()
         d = r.json()
-        stop_bid, target_bid = _bracket_leg_ids(d) if is_bracket else ("", "")
+        stop_bid, target_bid = _bracket_leg_ids(d) if has_stop_leg else ("", "")
         return SubmittedOrder(
             broker_order_id=d.get("id", ""),
             client_order_id=d.get("client_order_id", intent.client_order_id),

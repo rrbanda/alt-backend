@@ -279,7 +279,7 @@ The order intent ledger. Every order sent to the broker has a corresponding comm
 |-------|---------|------------|
 | `ENTRY` | Entry limit order | `_insert_entry_to_db` |
 | `STOP` | Protective stop-market | `_submit_stop_and_persist`, breakeven move |
-| `TARGET` | Profit-target limit (bracket leg) | `_submit_profit_target` |
+| `TARGET` | Legacy only — 2R target legs of positions opened before ADR-008; no longer written | (removed `_submit_profit_target`) |
 | `EXIT` | Market exit (EOD or emergency) | `_eod_submit_market_exit`, `_submit_residual_exit` |
 | `EMERGENCY_EXIT` | Market exit after stop failure | `_emergency_close` |
 
@@ -334,8 +334,7 @@ Intelligence consumption audit trail. One row per accepted signal showing which 
 4. [transaction commits]
 5. executor.submit_entry() → Alpaca
 6. orb_commands   — INSERT ENTRY command row (after broker returns broker_order_id)
-7. orb_commands   — INSERT STOP command row  (bracket legs)
-8. orb_commands   — INSERT TARGET command row (bracket legs)
+7. orb_commands   — INSERT STOP command row  (OTO stop leg; no TARGET — ADR-008)
 ```
 
 **Why this order?**

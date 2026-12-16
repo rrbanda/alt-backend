@@ -273,9 +273,7 @@ async def _record_bracket_submission(
     sym: str,
     broker_order_id: str,
     stop_broker_id: str,
-    target_broker_id: str,
     stop_ref: Decimal,
-    target_price: Decimal | None,
     qty: int,
     entry_limit: Decimal,
     order_type: str,
@@ -283,15 +281,17 @@ async def _record_bracket_submission(
     executor: Executor,
     session: ORBSessionState | None = None,
 ) -> None:
-    """Persist post-submission state: mark SUBMITTED in DB, record bracket legs if present.
+    """Persist post-submission state: mark SUBMITTED in DB, record the OTO stop leg.
 
-    For bracket orders: inserts STOP + TARGET commands so reconcile_position
-    skips re-placement (the broker already has them live), then immediately
-    transitions position to PROTECTED.
-    For non-bracket orders: marks SUBMITTED and schedules cancel-if-unfilled task.
+    For OTO orders (entry + stop_loss leg): inserts the STOP command so
+    reconcile_position skips re-placement (the broker already has it), then
+    transitions the DB position to PROTECTED. No TARGET command — exit_rule is
+    stop_or_eod.
+    Without a stop leg: marks SUBMITTED; reconcile places the stop after fill.
+    Both paths schedule the cancel-if-unfilled TTL task.
     """
     sess = session if session is not None else _sess()
-    is_bracket = bool(stop_broker_id and target_broker_id)
+    is_bracket = bool(stop_broker_id)  # OTO entry with a live stop leg
     async with _sessions.begin() as db:
         await db.execute(
             text(
@@ -299,12 +299,10 @@ async def _record_bracket_submission(
             ),
             {"oid": broker_order_id, "pid": position_id},
         )
-        if is_bracket and target_price:
+        if is_bracket:
             stop_cid = hashlib.sha256(f"stop:{position_id}:{qty}".encode()).hexdigest()[:32]
-            target_cid = hashlib.sha256(f"target:{position_id}:{qty}".encode()).hexdigest()[:32]
             for cid, ctype, bid, pf, pv in [
                 (stop_cid, "STOP", stop_broker_id, "stop_price", str(stop_ref)),
-                (target_cid, "TARGET", target_broker_id, "limit_price", str(target_price)),
             ]:
                 await db.execute(
                     text("""INSERT INTO orb_commands (id, position_id, command_type, payload, submitted_at)
@@ -333,15 +331,10 @@ async def _record_bracket_submission(
             # the fill event routes through reconcile_position which transitions correctly.
             sess.active_positions[position_id].stop_order_id = stop_broker_id
             orb_positions_open.inc()
-            logger.info(
-                "bracket_legs_recorded symbol=%s stop=%s target=%s",
-                sym,
-                stop_broker_id[:8],
-                target_broker_id[:8],
-            )
+            logger.info("oto_stop_leg_recorded symbol=%s stop=%s", sym, stop_broker_id[:8])
 
     sess.active_positions[position_id].broker_order_id = broker_order_id
-    if is_bracket and target_price:
+    if is_bracket:
         sess.session_stats["filled"] = sess.session_stats.get("filled", 0) + 1
     if not is_bracket:
         sess.active_positions[position_id].transition(ORBPositionState.SUBMITTED)
@@ -351,10 +344,10 @@ async def _record_bracket_submission(
         qty,
         entry_limit,
         broker_order_id[:8] if broker_order_id else "?",
-        " [bracket]" if is_bracket else "",
+        " [oto]" if is_bracket else "",
     )
     orb_orders_submitted.labels(
-        symbol=sym, order_type="bracket" if is_bracket else order_type
+        symbol=sym, order_type="oto" if is_bracket else order_type
     ).inc()
 
     _cancel_ttl = (

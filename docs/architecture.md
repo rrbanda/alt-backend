@@ -289,14 +289,15 @@ allocation at a time.
 CANCELED — entry never filled, TTL expired or EOD cleanup
 ```
 
-### Bracket orders
+### Entry orders (OTO — stop leg only)
 
-The entry order is submitted as a **bracket** (OCA group):
-- **Entry leg** — limit buy at `OR_high + 0.025 × ATR14`
-- **Stop leg** — stop-market sell at `entry − 0.10 × ATR14`
-- **Target leg** — limit sell at `entry + 2 × (entry − stop)` (2R target)
+The entry order is submitted as an Alpaca **OTO** order (`order_class=oto`):
+- **Entry leg** — limit buy at `OR_high + 0.025 × ATR14` (market for the ETF floor)
+- **Stop leg** — stop-market sell at the stop reference (OR low)
+- **No target leg** — `RULE_MANIFEST["exit_rule"] = "stop_or_eod"`: hold to the EOD
+  flatten (ADR-008). The 2R take-profit was removed.
 
-Alpaca activates the stop and target legs after the entry fills. The critical detail:
+Alpaca activates the stop leg after the entry fills. The critical detail:
 bracket stop legs have status **`"held"`** until the entry fills, then transition to
 `"new"`. Code that checks for an active stop must include `"held"` in the recognized
 active statuses — missing this caused the 403 storm observed in production (see

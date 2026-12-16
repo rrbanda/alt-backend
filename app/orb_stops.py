@@ -23,7 +23,6 @@ from app.execution.intents import (
     ORBPositionState,
     ORBSessionState,
     StopIntent,
-    TargetIntent,
 )
 from app.orb_risk import is_halted, mark_suspected_halt
 from app.orb_utilities import (
@@ -32,7 +31,6 @@ from app.orb_utilities import (
     REJECT_INSUFFICIENT_QTY,
     classify_broker_rejection,
 )
-from app.research import alt_orb
 
 logger = structlog.get_logger(__name__)
 
@@ -303,59 +301,6 @@ async def _submit_stop_and_persist(
     return broker_stop_id
 
 
-async def _submit_profit_target(
-    position_id: str,
-    sym: str,
-    remaining_shares: int,
-    avg_entry: Decimal,
-    actual_stop_price: Decimal,
-    oca_group_id: str,
-    executor: Executor,
-) -> None:
-    """Submit 2R profit-target limit sell alongside the protective stop. Non-fatal on failure."""
-    target_r = alt_orb.RULE_MANIFEST["profit_target_r"][0]
-    if not (actual_stop_price and avg_entry > actual_stop_price):
-        return
-    risk_per_share_val = avg_entry - actual_stop_price
-    target_price = alt_orb.tick_round_down(avg_entry + target_r * risk_per_share_val)
-    target_cmd_id = hashlib.sha256(f"target:{position_id}:{remaining_shares}".encode()).hexdigest()[:32]
-    try:
-        async with _sessions.begin() as db:
-            await db.execute(
-                text("""INSERT INTO orb_commands (id, position_id, command_type, payload, submitted_at)
-                        VALUES (:id, :pid, 'TARGET', :payload, now()) ON CONFLICT (id) DO NOTHING"""),
-                dict(id=target_cmd_id, pid=position_id,
-                     payload=json.dumps({"symbol": sym, "qty": remaining_shares,
-                                         "limit_price": str(target_price), "client_order_id": target_cmd_id})),
-            )
-        target_result = await executor.submit_target(
-            TargetIntent(symbol=sym, quantity=remaining_shares, limit_price=target_price,
-                         client_order_id=target_cmd_id, oca_group=oca_group_id)
-        )
-        target_bid = target_result.broker_order_id
-        logger.info("target_placed symbol=%s qty=%d target=%s broker_id=%s",
-                    sym, remaining_shares, target_price,
-                    target_bid[:8] if target_bid else "?")
-        # Write broker_order_id back so _cancel_residual_target can find and cancel it.
-        # Without this, the cancel path falls through all four fallbacks and silently skips.
-        if target_bid:
-            async with _sessions.begin() as db:
-                await db.execute(
-                    text("""UPDATE orb_commands
-                            SET payload = payload || jsonb_build_object('broker_order_id', :bid)
-                            WHERE id = :id"""),
-                    {"bid": target_bid, "id": target_cmd_id},
-                )
-    except httpx.HTTPStatusError as target_exc:
-        body = target_exc.response.text[:200] if hasattr(target_exc.response, "text") else ""
-        logger.warning(
-            "target_submit_failed symbol=%s status=%d body=%s — stop remains",
-            sym, target_exc.response.status_code, body,
-        )
-    except Exception as target_exc:
-        logger.warning("target_submit_failed symbol=%s err=%s — stop remains", sym, target_exc)
-
-
 async def _place_or_restore_stop(
     position_id: str,
     sym: str,
@@ -370,7 +315,7 @@ async def _place_or_restore_stop(
     """Place or restore a protective stop when no active stop exists.
 
     Guards against EOD-exit race. Delegates stop submission to
-    _submit_stop_and_persist and target submission to _submit_profit_target.
+    _submit_stop_and_persist. No profit target is placed (exit_rule = stop_or_eod).
     """
     sess = session if session is not None else _sess()
     if active_positions.get(position_id) and active_positions[position_id].eod_exit_attempted:
@@ -435,11 +380,6 @@ async def _place_or_restore_stop(
         if not broker_stop_id:
             asyncio.create_task(_emergency_close(position_id, sym, remaining_shares, executor, session=sess))
             return
-        await _submit_profit_target(
-            position_id=position_id, sym=sym, remaining_shares=remaining_shares,
-            avg_entry=avg_entry, actual_stop_price=actual_stop_price,
-            oca_group_id=oca_group_id, executor=executor,
-        )
     except httpx.HTTPStatusError as exc:
         if exc.response.status_code == 403:
             reason = classify_broker_rejection(exc)

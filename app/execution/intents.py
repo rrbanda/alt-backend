@@ -215,9 +215,10 @@ class BuyIntent:
     limit_price: Decimal  # used for limit orders; ignored for market orders
     client_order_id: str  # deterministic SHA256 ID, persisted before submit
     order_type: str = "limit"  # "limit" or "market"
-    # Bracket order legs — when both are set, submitted as bracket (entry+stop+target in one)
+    # Protective stop attached to the entry as an OTO stop_loss leg. There is no
+    # take-profit field: ALT-ORB-01 exits only via stop or EOD flatten
+    # (RULE_MANIFEST["exit_rule"]).
     stop_price: Decimal | None = None
-    take_profit_price: Decimal | None = None
 
 
 @dataclass(frozen=True)

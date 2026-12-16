@@ -18,7 +18,6 @@ from app.database import async_session_factory as _sessions
 from app.execution.base import Executor
 from app.execution.intents import ORBSessionState
 from app.research import alt_orb
-from app.research.orb_portfolio import COST_RESERVE_PER_SHARE
 
 logger = __import__("structlog").get_logger(__name__)
 
@@ -68,22 +67,19 @@ async def _query_live_exposure(
     return open_risk, gross_used, sym_used
 
 
-def _calculate_bracket_pricing(
+def _calculate_entry_limit(
     entry_limit: Decimal,
-    stop_ref: Decimal,
     or_high: Decimal,
     is_etf_floor: bool,
     is_retest_entry: bool,
     ask: Decimal,
     sym: str = "",
-) -> tuple[Decimal, Decimal | None]:
-    """Compute submitted_limit and bracket target_price for an entry.
+) -> Decimal:
+    """Compute the submitted entry limit price.
 
     Pure function — no side effects, no global state. Extracted for testability.
-
-    Returns:
-        (submitted_limit, target_price)
-        target_price is None when risk_per_share <= 0 (stop at or above entry).
+    There is no profit target (RULE_MANIFEST["exit_rule"] = stop_or_eod): exits are
+    the protective stop or the EOD flatten only.
     """
     submitted_limit = entry_limit
 
@@ -103,19 +99,7 @@ def _calculate_bracket_pricing(
     if is_etf_floor:
         logger.info("etf_market_order symbol=%s — market order (zero slippage risk on ETF)", sym)
 
-    target_price: Decimal | None = None
-    if stop_ref and stop_ref > 0:
-        # Always anchor risk to original entry_limit (= 0.10×ATR above OR high).
-        # On retests submitted_limit shifts up with ask, but position sizing was
-        # calculated against entry_limit — using submitted_limit would inflate the
-        # target and mismatch the actual dollar risk locked by the reservation.
-        # Include COST_RESERVE_PER_SHARE to match portfolio sizing math (orb_portfolio.risk_per_share).
-        risk_per_share = entry_limit - stop_ref + COST_RESERVE_PER_SHARE
-        if risk_per_share > 0:
-            target_r = alt_orb.RULE_MANIFEST["profit_target_r"][0]
-            target_price = alt_orb.tick_round_down(submitted_limit + target_r * risk_per_share)
-
-    return submitted_limit, target_price
+    return submitted_limit
 
 
 def _check_entry_preconditions(

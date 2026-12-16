@@ -37,7 +37,7 @@ from app.orb_persist_entry import (
 )
 from app.orb_risk import check_entry_allowed, is_halted, mark_suspected_halt, session_pnl
 from app.orb_signal import (
-    _calculate_bracket_pricing,
+    _calculate_entry_limit,
     _check_daily_loss_limit,
     _check_entry_preconditions,
     _check_symbol_exclusion,
@@ -588,13 +588,14 @@ async def _submit_bracket_with_recovery(
     submitted_limit: Decimal,
     order_type: str,
     stop_ref: Decimal,
-    target_price: Decimal | None,
     entry_limit: Decimal,
     is_retest: bool,
     executor: Executor,
     sess: ORBSessionState,
 ) -> None:
-    """Submit the bracket entry order and record its broker leg IDs.
+    """Submit the entry order with its OTO stop leg and record the leg ID.
+
+    No take-profit leg (RULE_MANIFEST["exit_rule"] = stop_or_eod).
 
     On submission failure: marks the position RECOVERING and schedules
     reconcile_position to recover via the deterministic client_order_id.
@@ -610,20 +611,17 @@ async def _submit_bracket_with_recovery(
                 client_order_id=position_id,
                 order_type=order_type,
                 stop_price=stop_ref if stop_ref and stop_ref > 0 else None,
-                take_profit_price=target_price,
             )
         )
         _stop_bid = getattr(result, "stop_broker_id", "")
-        _target_bid = getattr(result, "target_broker_id", "")
-        # When a bracket order fills immediately (retest limit above ask), Alpaca's POST
-        # response omits the legs array. Fetch the full order to recover the child IDs so
-        # the STOP/TARGET commands are inserted and reconcile skips re-placement.
-        if target_price and stop_ref and not (_stop_bid and _target_bid):
+        # When an OTO order fills immediately (retest limit above ask), Alpaca's POST
+        # response may omit the legs array. Fetch the full order to recover the stop leg
+        # ID so the STOP command is inserted and reconcile skips re-placement.
+        if stop_ref and stop_ref > 0 and not _stop_bid:
             try:
                 _full = await executor.get_order_state_by_broker_id(result.broker_order_id)
                 if _full:
                     _stop_bid = _full.stop_leg_id or _stop_bid
-                    _target_bid = _full.target_leg_id or _target_bid
             except Exception as _leg_exc:
                 logger.warning(
                     "bracket_leg_fetch_fallback sym=%s err=%s — will reconcile", sym, _leg_exc
@@ -633,9 +631,7 @@ async def _submit_bracket_with_recovery(
             sym=sym,
             broker_order_id=result.broker_order_id,
             stop_broker_id=_stop_bid,
-            target_broker_id=_target_bid,
             stop_ref=stop_ref,
-            target_price=target_price,
             qty=actual_qty,
             entry_limit=entry_limit,
             order_type=order_type,
@@ -913,10 +909,9 @@ async def process_breakout_signal(
         is_etf_floor=_is_etf_floor,
     )
 
-    # Refine submitted price and compute bracket targets.
-    _submitted_limit, _target_price = _calculate_bracket_pricing(
+    # Refine submitted price (no profit target — exit_rule is stop_or_eod).
+    _submitted_limit = _calculate_entry_limit(
         entry_limit=entry_limit,
-        stop_ref=stop_ref,
         or_high=candidate["or_high"],
         is_etf_floor=_is_etf_floor,
         is_retest_entry=_is_retest_entry,
@@ -925,7 +920,7 @@ async def process_breakout_signal(
     )
 
     # M5: For retest entries the ENTRY command was persisted with entry_limit (ask unknown at
-    # DB-write time). Patch the payload now that _calculate_bracket_pricing resolved the actual
+    # DB-write time). Patch the payload now that _calculate_entry_limit resolved the actual
     # ask-adjusted limit — audit trail only, failure does not affect trading.
     if _submitted_limit != entry_limit:
         try:
@@ -950,7 +945,6 @@ async def process_breakout_signal(
         submitted_limit=_submitted_limit,
         order_type=_order_type,
         stop_ref=stop_ref,
-        target_price=_target_price,
         entry_limit=entry_limit,
         is_retest=_is_retest_entry,
         executor=executor,

@@ -138,70 +138,33 @@ def test_daily_loss_limit_positive_pnl_always_passes():
 
 
 # ---------------------------------------------------------------------------
-# _calculate_bracket_pricing — pure
+# _calculate_entry_limit — pure (no profit target: exit_rule = stop_or_eod)
 # ---------------------------------------------------------------------------
 
 
-def test_bracket_pricing_normal_entry():
-    from app.orb_entry import _calculate_bracket_pricing
-    submitted, target = _calculate_bracket_pricing(
-        entry_limit=Decimal("100.00"),
-        stop_ref=Decimal("95.00"),
-        or_high=Decimal("99.75"),
-        is_etf_floor=False,
-        is_retest_entry=False,
-        ask=Decimal("100.05"),
-    )
-    assert submitted == Decimal("100.00")
-    # risk = 100 - 95 + COST_RESERVE(0.01) = 5.01; target = 100 + 2*5.01 = 110.02
-    assert target == Decimal("110.02") or (target is not None and target > Decimal("109"))
+def test_entry_limit_normal_entry():
+    from app.orb_entry import _calculate_entry_limit
+    assert _calculate_entry_limit(
+        entry_limit=Decimal("100.00"), or_high=Decimal("99.75"),
+        is_etf_floor=False, is_retest_entry=False, ask=Decimal("100.05"),
+    ) == Decimal("100.00")
 
 
-def test_bracket_pricing_retest_shifts_limit():
-    from app.orb_entry import _calculate_bracket_pricing
-    submitted, target = _calculate_bracket_pricing(
-        entry_limit=Decimal("100.00"),
-        stop_ref=Decimal("95.00"),
-        or_high=Decimal("99.75"),
-        is_etf_floor=False,
-        is_retest_entry=True,
-        ask=Decimal("101.00"),
-    )
+def test_entry_limit_retest_shifts_limit():
+    from app.orb_entry import _calculate_entry_limit
     # atr_buffer = 100.00 - 99.75 = 0.25; submitted = ask + 0.25 = 101.25
-    assert submitted > Decimal("100.00")
-    assert submitted == Decimal("101.25")
+    assert _calculate_entry_limit(
+        entry_limit=Decimal("100.00"), or_high=Decimal("99.75"),
+        is_etf_floor=False, is_retest_entry=True, ask=Decimal("101.00"),
+    ) == Decimal("101.25")
 
 
-def test_bracket_pricing_etf_floor_no_retest_shift():
-    from app.orb_entry import _calculate_bracket_pricing
-    submitted, target = _calculate_bracket_pricing(
-        entry_limit=Decimal("738.00"),
-        stop_ref=Decimal("733.00"),
-        or_high=Decimal("737.75"),
-        is_etf_floor=True,
-        is_retest_entry=False,
-        ask=Decimal("740.00"),
-    )
-    # ETF floor does not shift even if ask > limit
-    assert submitted == Decimal("738.00")
-
-
-def test_bracket_pricing_zero_risk_no_target():
-    """When stop == entry, risk = COST_RESERVE_PER_SHARE only — a small cost-only target is computed."""
-    from app.orb_entry import _calculate_bracket_pricing
-    from app.research.orb_portfolio import COST_RESERVE_PER_SHARE
-    from app.research.alt_orb import RULE_MANIFEST, tick_round_down
-    submitted, target = _calculate_bracket_pricing(
-        entry_limit=Decimal("100.00"),
-        stop_ref=Decimal("100.00"),   # stop at entry = zero theoretical risk
-        or_high=Decimal("99.75"),
-        is_etf_floor=False,
-        is_retest_entry=False,
-        ask=Decimal("100.05"),
-    )
-    # risk = 0 + COST_RESERVE_PER_SHARE = 0.01; target = 100.00 + 2.0 * 0.01 = 100.02
-    expected = tick_round_down(Decimal("100.00") + RULE_MANIFEST["profit_target_r"][0] * COST_RESERVE_PER_SHARE)
-    assert target == expected
+def test_entry_limit_etf_floor_no_retest_shift():
+    from app.orb_entry import _calculate_entry_limit
+    assert _calculate_entry_limit(
+        entry_limit=Decimal("738.00"), or_high=Decimal("737.75"),
+        is_etf_floor=True, is_retest_entry=False, ask=Decimal("740.00"),
+    ) == Decimal("738.00")
 
 
 # ---------------------------------------------------------------------------
