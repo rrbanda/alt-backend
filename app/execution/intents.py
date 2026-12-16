@@ -122,7 +122,17 @@ class ORBSessionState:
     spy_prior_close: Decimal | None = None
     spy_below_sma200: bool = False
     vix_stress: bool = False  # VIX > 30 at session start
-    regime_multiplier: float = 1.0  # from MarketRegimeAssessment (BEARISH=0.5, NEUTRAL=0.75)
+    # alt-agi MarketRegimeAssessment, split into signal families so each underlying
+    # signal is applied once (see orb_entry.compute_entry_size):
+    #   agi_direction_multiplier — trend family (BEARISH=0.5, NEUTRAL=0.75), min'd with
+    #                              local spy_below_sma200
+    #   agi_tail_multiplier      — vol-stress family (elevated_tail_risk=0.5), min'd with
+    #                              local vix_stress
+    # regime_multiplier = product of the two, kept for logs/dashboard only.
+    regime_multiplier: float = 1.0
+    agi_direction_multiplier: float = 1.0
+    agi_tail_multiplier: float = 1.0
+    regime_fetched_at: datetime | None = None
     ranking_details: dict[str, dict[str, Any]] = field(default_factory=dict)
     intel_model_tier: str = "deterministic"  # "deterministic" or "agent"
 
@@ -173,6 +183,9 @@ class ORBSessionState:
         self.spy_below_sma200 = False
         self.vix_stress = False
         self.regime_multiplier = 1.0
+        self.agi_direction_multiplier = 1.0
+        self.agi_tail_multiplier = 1.0
+        self.regime_fetched_at = None
         self.ranking_details.clear()
         self.intel_model_tier = "deterministic"
         self.intel_consumer = None

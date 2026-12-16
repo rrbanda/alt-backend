@@ -163,8 +163,12 @@ class Settings(BaseSettings):
     ALT_AGI_REQUEST_TIMEOUT_SECONDS: float = 5.0
     ALT_AGI_CACHE_MAX_SECONDS: int = 300
     ALT_AGI_GATE_THRESHOLD: float = (
-        0.5  # top fraction approved; 0.0 = all pass (effectively disabled)
+        0.5  # approved iff contextual_rank/n <= threshold; <=0 or >=1 = all approved
     )
+    # When False (default) the 'doubtful' tier is LOG-ONLY: the baseline quantity is
+    # traded and the 50% quantity is recorded as a counterfactual. Set True only once
+    # out-of-sample attribution shows doubtful-tier trades underperform.
+    ALT_AGI_DOUBTFUL_SIZING_ENABLED: bool = False
 
     # --- CONFIG.md parameters (exact fractions, do not alter units) ---
     AUTOPILOT_DRIFT_THRESHOLD_PCT: Decimal = Decimal("5.0")  # percentage points, not fraction

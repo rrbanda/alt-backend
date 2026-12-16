@@ -220,8 +220,8 @@ sequenceDiagram
 | Signal | Effect on Trading |
 |--------|------------------|
 | **Pre-market scan** | Builds catalyst-rich universe (vs. ADV fallback) |
-| **MarketRegimeAssessment** | BEARISH → 50% size, NEUTRAL → 75%, tail risk → additional 50% |
-| **CandidateRanking tiers** | `doubtful` → 50% size, `approved` → scaled by predicted return |
+| **MarketRegimeAssessment** | Folded into the single regime haircut (BEARISH 0.5, NEUTRAL 0.75, tail risk 0.5; min with local checks, floor 0.5) — `active_paper` only |
+| **CandidateRanking tiers** | `doubtful` → counterfactual 50% qty recorded (applied only if `ALT_AGI_DOUBTFUL_SIZING_ENABLED=true`); `predicted_return_pct` is log-only |
 | **TRADE_OUTCOME publish** | Closes the feedback loop — alt-agi learns from results |
 
 All signals fail open — if alt-agi is unavailable, the system trades normally with local regime detection.
@@ -230,19 +230,22 @@ All signals fail open — if alt-agi is unavailable, the system trades normally 
 
 ## Position Sizing Stack
 
-Every position goes through up to six size modifiers. Each fails open (1.0×) when unavailable:
+Modifiers after allocation may only **reduce** size (`orb_entry.compute_entry_size`).
+Each fails open (1.0×) when unavailable:
 
 ```
-Base quantity (from 6 capital constraints)
-  × Intel tier        (doubtful → 0.5×)
-  × Bear regime       (SPY < SMA200 → 0.5×)
-  × VIX stress        (VIXY spike > 5% → 0.5×)
-  × Regime multiplier (alt-agi: BEARISH → 0.5×, NEUTRAL → 0.75×)
-  × Predicted return   (±20% scale within approved tier)
-  × Model confidence  (deterministic-only + heavy deployment → 0.85×)
+Base quantity (from 6 capital constraints — includes the 0.25% per-trade risk budget)
+  × Intel tier        (doubtful → 0.5×, ONLY if ALT_AGI_DOUBTFUL_SIZING_ENABLED; else log-only)
+  × Regime haircut    max(0.5, min(SPY<SMA200 0.5, VIXY spike 0.5,
+                                   alt-agi BEARISH 0.5 / NEUTRAL 0.75, alt-agi tail 0.5))
+  × Model confidence  (active_paper, deterministic-only + heavy deployment → 0.85×)
+  (predicted_return_pct: log-only counterfactual, never applied)
   ─────────────────────────────────────────────
-  → Final quantity    (must be ≥ 5 shares, else rejected)
+  → Final quantity    (invariant: ≤ base qty and planned risk ≤ risk budget; ≥ 5 shares)
 ```
+
+alt-agi factors apply only in `active_paper`. The regime is re-fetched with every
+tier fetch (09:35:30, 09:39:30, 10:30) because alt-agi publishes it at ~09:35 ET.
 
 ---
 

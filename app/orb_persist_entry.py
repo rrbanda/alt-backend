@@ -89,12 +89,16 @@ async def _persist_attribution_safe(
     candidate_snapshot_id: str | None,
     candidate_content_digest: str | None,
     session: ORBSessionState | None = None,
+    shadow_quantity: int | None = None,
 ) -> None:
     """Persist decision attribution in a SEPARATE transaction.
 
     Records which intelligence tier (approved/doubtful/unranked) this symbol was
     classified as at freeze time, and what consumption result was recorded.
-    shadow_quantity is always None — intelligence gates candidates, not quantities.
+    shadow_quantity is the counterfactual quantity the doubtful-tier 50% reduction
+    WOULD have produced (set for doubtful symbols in active_paper; None otherwise).
+    When ALT_AGI_DOUBTFUL_SIZING_ENABLED is False, actual == baseline and
+    shadow_quantity carries the counterfactual for out-of-sample evaluation.
 
     Failure here MUST NOT abort or interrupt the trading transaction.
     Uses its own DB session so a rollback cannot affect orb_positions/commands.
@@ -141,7 +145,7 @@ async def _persist_attribution_safe(
                     "policy_id": POLICY_ID,
                     "policy_version": POLICY_VERSION,
                     "baseline_qty": baseline_quantity,
-                    "shadow_qty": None,  # gate is binary — no graded sizing
+                    "shadow_qty": shadow_quantity,
                     "actual_qty": actual_quantity,
                     "consumption_result": consumption_result,
                     "reason_code": intelligence_tier,  # tier name as the reason code

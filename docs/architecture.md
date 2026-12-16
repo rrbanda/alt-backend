@@ -363,13 +363,17 @@ read-only FastAPI image that alt-agi polls to import backend ORB session data.
           → sess.intel_tier updated with real tiers (approved/doubtful/unranked)
           → This is when the intelligence gate becomes effective
 
-Entry     process_breakout_signal() applies sizing:
-          if tier == "doubtful" and gate_active:
-              _actual_qty = baseline_qty // 2   ← 50% size reduction
-          Additional modifiers:
-              regime_multiplier (from MarketRegimeAssessment)
-              predicted_return_pct (continuous ±20% scale)
-              model_id haircut (deterministic-only → 85%)
+          Every tier fetch also refreshes MarketRegimeAssessment (alt-agi
+          publishes it ~09:35 ET; the pre-market fetch finds nothing valid).
+
+Entry     process_breakout_signal() → compute_entry_size() (reduce-only):
+          doubtful (gate_active): 50% ONLY if ALT_AGI_DOUBTFUL_SIZING_ENABLED,
+              otherwise baseline traded, 50% qty stored as shadow_quantity
+          one regime haircut = max(0.5, min(SPY<SMA200, VIX stress,
+              alt-agi direction, alt-agi tail))   ← never multiplied
+          predicted_return_pct: log-only counterfactual
+          model_id haircut (active_paper, deterministic-only → 85%)
+          invariant: final_qty ≤ alloc.quantity, planned_risk ≤ risk budget
 ```
 
 ### Fail-open design
@@ -384,7 +388,7 @@ Gate modes (`ALT_AGI_CONSUMER_MODE`):
 |------|----------|
 | `disabled` | No intelligence — all signals at full size |
 | `shadow` | Tiers fetched and recorded but sizing unaffected |
-| `active_paper` | Gate enforced — `"doubtful"` signals discarded |
+| `active_paper` | Tiers + alt-agi regime applied to sizing; `"doubtful"` 50% only with `ALT_AGI_DOUBTFUL_SIZING_ENABLED=true` |
 
 ### Attribution
 
@@ -487,7 +491,8 @@ remaining 28, so every frozen candidate is streamed.
 ```bash
 ALT_AGI_API_URL=http://alt-agi:8090
 ALT_AGI_CONSUMER_MODE=active_paper   # disabled | shadow | active_paper
-ALT_AGI_GATE_THRESHOLD=0.50
+ALT_AGI_GATE_THRESHOLD=0.50           # approved iff rank/n <= t; <=0 or >=1 → all approved
+ALT_AGI_DOUBTFUL_SIZING_ENABLED=false # doubtful 50% reduction log-only until enabled
 ALT_AGI_PREMARKET_SCAN_ENABLED=true
 ```
 

@@ -22,6 +22,7 @@ from app.execution.base import Executor
 from app.execution.intents import ORBSessionState
 from app.orb_utilities import _et
 from app.research import alt_orb
+from app.services.intelligence_consumer import regime_size_factors, resolve_gate_threshold
 
 logger = __import__("structlog").get_logger(__name__)
 
@@ -193,6 +194,48 @@ async def finalize_candidates(
     return top20
 
 
+async def _refresh_market_regime(session: ORBSessionState | None = None) -> bool:
+    """Fetch alt-agi MarketRegimeAssessment and update the session's regime factors.
+
+    Timing: alt-agi publishes market-regime at ~09:35 ET (valid_until +4h). The
+    worker's first call (~08:00-08:55, pre-market) therefore usually finds only
+    yesterday's expired record and leaves the factors at 1.0. This function is
+    also called from _fetch_intel_tiers_at_freeze (09:35:30, 09:39:30 refresh,
+    10:30 rescan, F9 restore), so entries are sized with the current regime.
+
+    Fail-safe: when the fetch fails or returns nothing, the previously applied
+    factors are KEPT (never reset upward). Returns True if factors were updated.
+    """
+    sess = session if session is not None else _sess()
+    consumer = sess.intel_consumer
+    if not consumer or not getattr(consumer, "enabled", False):
+        return False
+    fetch = getattr(consumer, "fetch_market_regime", None)
+    if fetch is None:
+        return False
+    try:
+        regime = await fetch()
+    except Exception as exc:
+        logger.debug("market_regime fetch failed err=%s — keeping prior factors", exc)
+        return False
+    factors = regime_size_factors(regime)
+    if factors is None:
+        logger.debug(
+            "market_regime unavailable — keeping direction=%.2f tail=%.2f",
+            sess.agi_direction_multiplier, sess.agi_tail_multiplier,
+        )
+        return False
+    sess.agi_direction_multiplier, sess.agi_tail_multiplier = factors
+    sess.regime_multiplier = sess.agi_direction_multiplier * sess.agi_tail_multiplier
+    sess.regime_fetched_at = datetime.now(UTC)
+    logger.info(
+        "market_regime: direction=%s direction_factor=%.2f tail_factor=%.2f multiplier=%.2f",
+        regime.get("direction", "UNKNOWN") if isinstance(regime, dict) else "UNKNOWN",
+        sess.agi_direction_multiplier, sess.agi_tail_multiplier, sess.regime_multiplier,
+    )
+    return True
+
+
 async def _fetch_intel_tiers_at_freeze(
     candidates: list[dict[str, Any]], cand_snap_id: str, session: ORBSessionState | None = None
 ) -> dict[str, Any]:
@@ -210,6 +253,11 @@ async def _fetch_intel_tiers_at_freeze(
     if not sess.intel_consumer or not getattr(sess.intel_consumer, "enabled", False):
         return {}
 
+    # Refresh the market regime alongside every tier fetch: the pre-market (~08:55)
+    # fetch precedes alt-agi's ~09:35 publication. Never raises; keeps prior factors
+    # on failure.
+    await _refresh_market_regime(session=sess)
+
     if not cand_snap_id:
         logger.debug("intel_tier_fetch: no snap_id — skipping (all candidates unranked)")
         return {}
@@ -222,7 +270,7 @@ async def _fetch_intel_tiers_at_freeze(
             candidate_snapshot_id=cand_snap_id,
             strategy_id=alt_orb.ID,
         )
-        threshold = float(getattr(settings, "ALT_AGI_GATE_THRESHOLD", 0.5) or 0.5)
+        threshold = resolve_gate_threshold(getattr(settings, "ALT_AGI_GATE_THRESHOLD", None))
         _tier_fn = getattr(sess.intel_consumer, "get_candidate_tiers", None)
         if _tier_fn is None:
             return {}
@@ -250,11 +298,11 @@ async def _fetch_intel_tiers_at_freeze(
             getattr(settings, "ALT_AGI_CONSUMER_MODE", "disabled"),
             threshold,
         )
-        return dict(tiers) if tiers else {}
     except Exception as exc:
         logger.warning("intel_tier_fetch_failed err=%s — all candidates proceed (fail-open)", exc)
         sess.intel_tier = {}
         return {}
+    return dict(tiers) if tiers else {}
 
 
 async def _collect_or_rest_batch(

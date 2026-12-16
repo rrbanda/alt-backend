@@ -345,10 +345,10 @@ def test_case_1_threshold_controls_approved_fraction():
     approved_30 = sum(1 for t in tiers_30.values() if t == "approved")
     assert approved_30 == 3, f"threshold=0.3 should approve 3/10, got {approved_30}"
 
-    # Threshold=0.0 → cutoff=1 (at least 1 always approved per implementation)
+    # Threshold=0.0 → gate disabled: every ranked candidate approved (documented)
     tiers_0 = consumer.get_candidate_tiers(candidates, ranking, threshold=0.0)
     approved_0 = sum(1 for t in tiers_0.values() if t == "approved")
-    assert approved_0 >= 1, "At least 1 must always be approved"
+    assert approved_0 == 10, "threshold=0.0 disables the gate — all approved"
 
 
 def test_case_2_shadow_mode_gate_not_active():
@@ -377,7 +377,8 @@ def test_case_3_active_paper_gate_excludes_doubtful():
         {"symbol": "TSLA", "contextual_rank": 2},   # bottom → doubtful
         {"symbol": "NVDA", "contextual_rank": 3},   # bottom → doubtful
     ])
-    tiers = consumer.get_candidate_tiers(candidates, ranking, threshold=0.33)
+    # rank/n <= threshold (alt-agi rule): 1/3 <= 0.34, 2/3 > 0.34
+    tiers = consumer.get_candidate_tiers(candidates, ranking, threshold=0.34)
     # Only AAPL approved; TSLA and NVDA are doubtful
     # In active_paper mode, doubtful candidates get 50% position size (not skipped)
     assert tiers["AAPL"] == "approved"

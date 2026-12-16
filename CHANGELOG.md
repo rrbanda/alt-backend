@@ -11,6 +11,17 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+**Intelligence sizing safety — post-allocation modifiers may only reduce risk**
+
+- **`predicted_return_pct` upsized volatile names by up to +20% risk** (`orb_entry.py`): the approved-tier `clip(pred/1.5, 0.8, 1.2)` scale ran after `orb_portfolio.allocate()`, so a 1.2× scale breached the per-trade risk budget and every other allocation constraint (cash, symbol notional, liquidity, buying power) with no re-cap. alt-agi's value is ATR/or_open × regime × catalyst multipliers — a volatility measure, not a validated return forecast — so it is now a **log-only counterfactual** (`pred_ret_counterfactual_qty`) in both directions.
+- **Final per-trade invariant** (`orb_entry.compute_entry_size`): all modifiers now run in one pure function that enforces `final_qty <= alloc.quantity` and `planned_risk <= RISK_PER_TRADE × effective_equity`, clamping and logging `SIZING_INVARIANT_CLAMPED` if ever violated. `planned_risk` is recomputed as exact per-share risk × final shares.
+- **Stacked regime haircuts could compound to 1/16** (`orb_entry.py`): SPY<SMA200, VIX stress, alt-agi direction (largely SPY vs SMA50/SMA200 — the same signal) and alt-agi tail risk are now one regime haircut `max(0.5, min(...))` instead of a product.
+- **`doubtful` tier 50% reduction is log-only by default**: new `ALT_AGI_DOUBTFUL_SIZING_ENABLED` (default `false`). The counterfactual quantity is persisted to `orb_decision_attribution.shadow_quantity`. Tier computation and attribution are unchanged.
+- **Intelligence-derived modifiers leaked into shadow/disabled modes**: alt-agi regime and the deterministic-model 0.85× haircut now apply only when the gate is active (`active_paper`).
+- **`ALT_AGI_GATE_THRESHOLD=0.0` was silently coerced to 0.5** (`float(x or 0.5)` in `orb_or_collection.py` and `intelligence_consumer.py`): new `resolve_gate_threshold()` only defaults on missing/blank/invalid values.
+- **Tier rule inconsistent with alt-agi**: worker used `rank <= max(1, int(n×t))`; alt-agi publishes `rank/n <= t`. Worker now uses `rank/n <= t` exactly (n=1 → doubtful at t=0.5; ties share a tier); `t <= 0` or `t >= 1` → all approved.
+- **Market regime read before it is published**: the worker fetched `MarketRegimeAssessment` pre-market (~08:00–08:55 ET) but alt-agi publishes it at ~09:35 ET (valid 4h), so the multiplier was effectively always 1.0. The regime is now refreshed on every tier fetch (09:35:30, 09:39:30, 10:30, F9 restore); a failed refresh keeps the last applied factors.
+
 **Trading correctness — critical**
 
 - **P&L double-counted on concurrent position close** (`orb_fills.py`): When two `reconcile_position` tasks simultaneously detected `remaining_shares == 0` for the same position, both accumulated `sess.realized_pnl` before either committed the CLOSED state transition. A -$272 trade would appear as -$544, prematurely triggering the daily loss limit. Fixed by making `_process_position_close` return a `bool` (`was_first_close`) and gating P&L accumulation on that value. The check-and-set is atomic at the asyncio cooperative scheduling level (no `await` between `is_terminal()` and `transition()`).
