@@ -922,12 +922,15 @@ async def process_breakout_signal(
     # M5: For retest entries the ENTRY command was persisted with entry_limit (ask unknown at
     # DB-write time). Patch the payload now that _calculate_entry_limit resolved the actual
     # ask-adjusted limit — audit trail only, failure does not affect trading.
+    # NOTE: never write ``:param::type`` in text() — SQLAlchemy's bind regex skips a name
+    # followed by ':' so the literal ``:lp::text`` reached asyncpg (syntax error at ":").
+    # Use CAST(:param AS type). Guarded by tests/test_sql_bind_casts.py.
     if _submitted_limit != entry_limit:
         try:
             async with _sessions.begin() as _upd_db:
                 await _upd_db.execute(
                     text("""UPDATE orb_commands
-                            SET payload = payload || jsonb_build_object('limit_price', :lp::text)
+                            SET payload = payload || jsonb_build_object('limit_price', CAST(:lp AS text))
                             WHERE id = :pid AND command_type = 'ENTRY'"""),
                     {"lp": str(_submitted_limit), "pid": position_id},
                 )
