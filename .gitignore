@@ -6,3 +6,6 @@ __pycache__/
 kube/secrets.yaml
 backtest_data/
 backtest_runs/
+
+# Local run logs (backtest download/engine output)
+*.log

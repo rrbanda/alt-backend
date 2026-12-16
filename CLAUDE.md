@@ -45,7 +45,7 @@ The two strategies share infrastructure (database, FastAPI app, config) but have
 | `orb_entry.py` | Breakout handler, `process_breakout_signal`, `_cancel_if_unfilled` | Entry window |
 | `orb_signal.py` | Signal validation, entry-limit pricing, preconditions, RS check | Entry window |
 | `orb_persist_entry.py` | Entry DB writes, attribution, bracket submission records | Entry window |
-| `orb_stops.py` | Stop/target submission, emergency close, breakeven management | Post-fill |
+| `orb_stops.py` | Stop submission (OTO stop leg; no profit target, ADR-008), emergency close, breakeven management | Post-fill |
 | `orb_fills.py` | Fill event handling, position close, residual cancellation | Real-time |
 | `orb_monitor.py` | `reconcile_position`, periodic polling, EOD exit helpers | Continuous |
 | `orb_eod.py` | EOD phase, `eod_liquidation`, EOD exit steps | Close-15min |
