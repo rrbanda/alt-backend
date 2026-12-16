@@ -244,32 +244,56 @@ def is_sector_allowed(
 
 
 async def _fetch_premarket_scan_symbols(session_date: str) -> list[dict[str, Any]]:
-    """Fetch pre-market scan candidates from alt-agi gap scanner.
+    """Fetch pre-market scan candidates from alt-agi.
 
-    Uses /v1/market-data/gap-scanner with quality filters (min_price, min_volume,
-    min_gap_pct, min_rvol) so alt-agi returns only tradeable names. The old
-    /v1/premarket-scan endpoint did not exist — every call 404'd and the backend
-    silently fell back to ADV top-30.
+    Two-tier approach:
+      1. /v1/premarket-scan — intelligence-processed candidates (PremktScanResult).
+         This is alt-agi's curated output with catalyst scoring applied.
+      2. /v1/market-data/gap-scanner — raw TradingView screener data with
+         RULE_MANIFEST-aligned quality filters. Used when tier 1 is unavailable.
 
-    Returns list of candidate dicts (symbol, gap_pct, relative_volume, …)
-    or empty list if alt-agi is unavailable. Always fails open.
+    Returns list of candidate dicts or empty list (→ ADV fallback). Always fails open.
     """
     if not getattr(settings, "ALT_AGI_PREMARKET_SCAN_ENABLED", True):
         return []
     agi_url = getattr(settings, "ALT_AGI_API_URL", "")
     agi_token = getattr(settings, "ALT_AGI_API_TOKEN", "")
     if not agi_url:
-        logger.debug("premarket_scan: ALT_AGI_API_URL not configured — using ADV fallback")
+        logger.debug("premarket_scan: ALT_AGI_API_URL not configured")
         return []
 
-    url = f"{agi_url.rstrip('/')}/v1/market-data/gap-scanner"
+    headers = {"Authorization": f"Bearer {agi_token}"} if agi_token else {}
+
+    # Tier 1: intelligence-processed scan
     try:
         async with httpx.AsyncClient(timeout=15.0) as client:
-            headers = {"Authorization": f"Bearer {agi_token}"} if agi_token else {}
             resp = await client.get(
-                url,
+                f"{agi_url.rstrip('/')}/v1/premarket-scan",
+                params={"session_date": session_date},
+                headers=headers,
+            )
+        if resp.status_code == 200:
+            data = resp.json()
+            if data.get("available"):
+                candidates = data.get("candidates", [])
+                if candidates:
+                    logger.info(
+                        "premarket_scan: tier1 (intelligence) %d candidates",
+                        len(candidates),
+                    )
+                    return list(candidates)
+    except Exception as exc:
+        logger.debug("premarket_scan: tier1 failed err=%s", exc)
+
+    # Tier 2: raw gap scanner with RULE_MANIFEST filters
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.get(
+                f"{agi_url.rstrip('/')}/v1/market-data/gap-scanner",
                 params={
-                    "min_gap_pct": float(alt_orb.RULE_MANIFEST["premarket_gap_min_pct"][0] * 100),
+                    "min_gap_pct": float(
+                        alt_orb.RULE_MANIFEST["premarket_gap_min_pct"][0] * 100
+                    ),
                     "min_rvol": float(alt_orb.RULE_MANIFEST["rvol_threshold"][0]),
                     "min_price": float(alt_orb.RULE_MANIFEST["universe_price_min"][0]),
                     "min_volume": 300000,
@@ -277,23 +301,20 @@ async def _fetch_premarket_scan_symbols(session_date: str) -> list[dict[str, Any
                 },
                 headers=headers,
             )
-        if resp.status_code != 200:
-            logger.debug(
-                "premarket_scan: alt-agi returned %d — using ADV fallback", resp.status_code
-            )
-            return []
-        data = resp.json()
-        candidates = data.get("results", [])
-        if not candidates:
-            logger.debug("premarket_scan: no results — using ADV fallback")
-            return []
-        logger.info(
-            "premarket_scan: fetched %d candidates session=%s", len(candidates), session_date
-        )
-        return list(candidates)
+        if resp.status_code == 200:
+            data = resp.json()
+            candidates = data.get("results", [])
+            if candidates:
+                logger.info(
+                    "premarket_scan: tier2 (gap-scanner) %d candidates",
+                    len(candidates),
+                )
+                return list(candidates)
     except Exception as exc:
-        logger.debug("premarket_scan: fetch failed err=%s — using ADV fallback", exc)
-        return []
+        logger.debug("premarket_scan: tier2 failed err=%s", exc)
+
+    logger.debug("premarket_scan: both tiers unavailable — ADV fallback")
+    return []
 
 
 def _filter_assets_by_bars(
