@@ -278,8 +278,36 @@ async def _build(monkeypatch, consumer) -> tuple[ORBSessionState, list[str]]:
     return sess, [u["symbol"] for u in universe]
 
 
-async def test_freeze_drops_exactly_hard_excluded_symbols(monkeypatch, caplog):
-    caplog.set_level("WARNING")
+@pytest.fixture
+def session_log():
+    """Capture app.orb_session WARNING+ messages with a handler on that logger itself.
+
+    pytest's log capture relies on propagation to the root logger, which the app's
+    logging setup (configured by other test modules) can disable — making log
+    assertions depend on test order. A handler on the logger is order-independent.
+    """
+    import logging
+
+    lg = logging.getLogger("app.orb_session")
+    records: list[str] = []
+
+    class _ListHandler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record.getMessage())
+
+    handler = _ListHandler(level=logging.WARNING)
+    prev_disabled, prev_level = lg.disabled, lg.level
+    lg.disabled = False
+    lg.setLevel(logging.WARNING)
+    lg.addHandler(handler)
+    try:
+        yield records
+    finally:
+        lg.removeHandler(handler)
+        lg.disabled, lg.level = prev_disabled, prev_level
+
+
+async def test_freeze_drops_exactly_hard_excluded_symbols(monkeypatch, session_log):
     sess, syms = await _build(monkeypatch, _FakeConsumer(_ok_fetch()))
     assert syms == ["NVDA", "PENNY", "RSMD", "AAPL"]
     assert sess.eligibility_excluded == {
@@ -291,7 +319,7 @@ async def test_freeze_drops_exactly_hard_excluded_symbols(monkeypatch, caplog):
     assert stats["status"] == "APPLIED" and stats["intelligence_id"] == f"eligibility-{SD}"
     assert set(stats["excluded"]) == {"HALT", "SPLT", "THIN"}
     assert stats["assessed"] == len(SYMBOLS)
-    assert "eligibility_excluded symbol=HALT reasons=HALTED" in caplog.text
+    assert any("eligibility_excluded symbol=HALT reasons=HALTED" in m for m in session_log)
 
 
 async def test_freeze_custom_reason_set_adds_price_below_min(monkeypatch):
@@ -309,15 +337,14 @@ async def test_freeze_custom_reason_set_adds_price_below_min(monkeypatch):
     RuntimeError("boom"),
     {"HALT": (False, ["HALTED"])},  # wrong return type from a consumer
 ])
-async def test_freeze_fails_open(monkeypatch, caplog, result):
-    caplog.set_level("WARNING")
+async def test_freeze_fails_open(monkeypatch, session_log, result):
     sess, syms = await _build(monkeypatch, _FakeConsumer(result))  # type: ignore[arg-type]
     assert syms == UNIVERSE_SYMS
     assert sess.eligibility_excluded == {}
     stats = sess.session_stats["eligibility"]
     assert stats["status"] != "APPLIED" and stats["excluded"] == {}
     assert stats["limitations"] and stats["limitations"][0].startswith("ELIGIBILITY_")
-    assert "eligibility_fail_open stage=freeze_0925" in caplog.text
+    assert any("eligibility_fail_open stage=freeze_0925" in m for m in session_log)
 
 
 async def test_freeze_fails_open_on_timeout(monkeypatch):
