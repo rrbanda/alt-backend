@@ -19,7 +19,6 @@ from app.orb_session import _insert_universe_rows, _persist_universe_source
 from app.routers.intelligence_export import _session_universe_source
 
 
-
 def _row(sym: str, **kw):
     return {"symbol": sym, "asset_id": f"id-{sym}", "atr14": Decimal("1.25"),
             "adv20": Decimal("2e8"), "prior_close": Decimal("42.10"), "rank": 3, **kw}
