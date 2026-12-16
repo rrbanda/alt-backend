@@ -218,6 +218,8 @@ class ORBStream:
                     await self._handle_status(msg)
                 elif t in ("subscription", "error") and self._status_sub_pending:
                     self._handle_status_subscription_reply(msg)
+                elif t == "error":
+                    logger.warning("ORBStream server error: %s", msg)
                 # bars ("b") not subscribed — trades only for real-time OR
             except Exception as exc:
                 logger.debug("ORBStream: message handling error: %s — %s", exc, msg)
@@ -373,6 +375,44 @@ class ORBStream:
             self._prev_price[symbol] = None
 
         return self._finalized[symbol]
+
+    async def replace_symbols(self, symbols: list[str], symbol_cap: int = 30) -> None:
+        """Re-point the live subscription at `symbols` (full-universe selection at 09:35).
+
+        Unsubscribes removed symbols BEFORE subscribing new ones so the server-side count
+        never exceeds the IEX cap, and keeps one connection (the free plan allows one).
+        If the socket is down the new list is used by the reconnect loop's subscribe.
+        """
+        if len(symbols) > symbol_cap:
+            raise ValueError(f"SYMBOL_CAP_EXCEEDED: {len(symbols)} > {symbol_cap}")
+        old = list(self._symbols)
+        removed = [s for s in old if s not in symbols]
+        added = [s for s in symbols if s not in old]
+        self._symbols = list(symbols)
+        ws = self._ws
+        if ws is None or not self._connected or (not removed and not added):
+            logger.info("ORBStream symbols replaced offline added=%d removed=%d", len(added),
+                        len(removed))
+            return
+        with_status = self._on_status is not None and self.status_feed_available is True
+        try:
+            if removed:
+                msg: dict[str, Any] = {"action": "unsubscribe", "trades": removed}
+                if with_status:
+                    msg["statuses"] = removed
+                await ws.send(json.dumps(msg))
+            if added:
+                msg = {"action": "subscribe", "trades": added}
+                if with_status:
+                    msg["statuses"] = added
+                await ws.send(json.dumps(msg))
+        except Exception as exc:
+            # A failed send means the socket is broken; reconnect subscribes self._symbols.
+            logger.warning("ORBStream replace_symbols send failed: %s — reconnect resubscribes",
+                           exc)
+            return
+        logger.info("ORBStream symbols replaced live added=%s removed=%d total=%d",
+                    added, len(removed), len(self._symbols))
 
     def mark_entry_accepted(self, symbol: str) -> None:
         """Call after broker accepts an entry order — prevents duplicate signals."""

@@ -331,7 +331,9 @@ async def _collect_or_rest_batch(
                     or_end_str,
                     timeframe="1Min",
                     feed=sess.resolved_feed,
-                    limit=10,
+                    # Page size covers all bars in the batch (6 × 100 symbols): one request.
+                    # limit=10 paged ~60 requests per 100 symbols through the shared limiter.
+                    limit=10000,
                 )
                 for sym, raw_bars in bars.items():
                     sym_bars = or_window_bars(raw_bars, session_date)
@@ -367,8 +369,12 @@ async def _finalize_or_from_stream(
     symbols_with_baseline: list[Any],
     session_date: date,
     session: ORBSessionState | None = None,
+    prefer_batch: bool = False,
 ) -> None:
     """Finalize opening range data from the IEX WebSocket stream or REST fallback (F1).
+
+    prefer_batch=True (full-universe RVOL selection): the REST bars that ranked the
+    symbols are authoritative, so RVOL at finalize equals RVOL at selection.
 
     Two-step process to ensure correct finalization:
     1. Call stream.finalize_opening_range() to move accumulator → finalized state.
@@ -402,7 +408,7 @@ async def _finalize_or_from_stream(
     if stream:
         for sym in symbols_with_baseline:
             rest_snap = None
-            if sym not in stream._accum:
+            if prefer_batch or sym not in stream._accum:
                 rest_snap = _from_batch(sym)  # already fetched by _collect_or_rest_batch
             if sym not in stream._accum and rest_snap is None:
                 try:

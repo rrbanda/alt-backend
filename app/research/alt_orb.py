@@ -113,6 +113,17 @@ RULE_MANIFEST: dict[str, tuple] = {
         "(alt-agi re-scans 09:15-09:25 and supersedes its early record). The pre-market "
         "(~08:00) build is kept only as the fallback if the 09:25 rebuild fails or is empty.",
     ),
+    "full_universe_rvol_selection": (
+        "opt_in",
+        PUBLISHED_RULE,
+        "Paper-aligned selection (Zarattini, Barbon & Aziz 2024, SSRN 4729284): rank ALL "
+        "eligible US stocks (price > $5, 14d avg volume >= 1M, ATR14 > $0.50) by 09:30-09:35 "
+        "RVOL vs the 14-session average 09:30-09:35 volume and take the top 20 with RVOL >= 1. "
+        "Enabled only by ALTOGUARDA_ORB_FULL_UNIVERSE_RVOL=true (default off). Numerator and "
+        "baseline both use the live IEX feed (free plan cannot read same-day SIP bars), so "
+        "RVOL is an IEX ratio. The 09:25 premarket universe remains the fallback on any "
+        "failure. ETF exclusion is an asset-name heuristic (paper: CRSP share codes 10/11).",
+    ),
     "max_names_per_sector": (
         6,
         ALT_ADAPTATION,

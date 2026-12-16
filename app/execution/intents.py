@@ -166,6 +166,11 @@ class ORBSessionState:
     stop_forbidden_count: dict[str, int] = field(default_factory=dict)  # position_id → 403s
     background_tasks: set[asyncio.Task[None]] = field(default_factory=set)
 
+    # Full-universe RVOL selection (ALTOGUARDA_ORB_FULL_UNIVERSE_RVOL): premarket prep task
+    # resolving to a FullUniverse (eligible symbols + 14-session IEX OR baselines) or None.
+    full_universe_task: asyncio.Task | None = None  # type: ignore[type-arg]
+    universe_source: str = "premarket"  # "premarket" | "full_universe_rvol"
+
     def reset(self) -> None:
         """Clear all mutable state for a new session. Call at session start."""
         self.active_positions.clear()
@@ -193,6 +198,10 @@ class ORBSessionState:
         self.cand_snap_id = None
         self.cand_digest = None
         self.intel_refresh_task = None
+        if self.full_universe_task is not None and not self.full_universe_task.done():
+            self.full_universe_task.cancel()
+        self.full_universe_task = None
+        self.universe_source = "premarket"
         self.attribution_tasks.clear()
         self.processed_fill_ids.clear()
         self.short_cover_attempted.clear()
