@@ -133,8 +133,14 @@ RULE_MANIFEST: dict[str, tuple] = {
         "arrives after the freeze blocks entries in those symbols. Rationale: halted names "
         "cannot be traded; a split within +/-2 sessions corrupts the ATR14 and 14-session RVOL "
         "baselines; illiquid names (< $20M average dollar volume) break the paper's liquidity "
-        "assumptions. Only removes symbols, never adds; a missing, stale, malformed or "
-        "non-deterministic record means no exclusions (fail open). Toggle: "
+        "assumptions. Exclusions are applied before the stream cap and, on the full-universe "
+        "path, before the top-20 RVOL cut, so an excluded name's slot can go to the "
+        "next-ranked symbol that passes all normal filters; the 09:25 freeze and 09:30 "
+        "re-check themselves only remove. A provably newer record lifts a HALTED exclusion "
+        "when the symbol is eligible or resumed (entry gate only: a name already removed "
+        "from the universe is not re-added; after the candidate freeze only candidates); "
+        "SPLIT_WITHIN_2_SESSIONS and ILLIQUID are sticky for the session. A missing, stale, "
+        "malformed or non-deterministic record means no exclusions (fail open). Toggle: "
         "ALTOGUARDA_ORB_ELIGIBILITY_EXCLUSIONS; codes: ALTOGUARDA_ORB_ELIGIBILITY_HARD_REASONS.",
     ),
     "max_names_per_sector": (

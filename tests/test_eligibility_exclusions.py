@@ -210,7 +210,11 @@ def test_manifest_documents_eligibility_rule():
     value, prov, note = alt_orb.RULE_MANIFEST["eligibility_hard_exclusions"]
     assert prov == alt_orb.ALT_ADAPTATION
     assert set(value.split(",")) == DEFAULT_ELIGIBILITY_HARD_REASONS
-    assert "fail open" in note and "never adds" in note
+    assert "fail open" in note
+    # exclusions run before the stream cap / top-20 RVOL cut, so a slot can be backfilled
+    assert "never adds" not in note and "next-ranked" in note
+    # halts can lift on a newer record; split / illiquid are sticky
+    assert "HALTED" in note and "sticky" in note
     assert "eligibility_hard_exclusions" in alt_orb.config()["rules"]
 
 
