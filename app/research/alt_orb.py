@@ -124,6 +124,19 @@ RULE_MANIFEST: dict[str, tuple] = {
         "RVOL is an IEX ratio. The 09:25 premarket universe remains the fallback on any "
         "failure. ETF exclusion is an asset-name heuristic (paper: CRSP share codes 10/11).",
     ),
+    "eligibility_hard_exclusions": (
+        "HALTED,SPLIT_WITHIN_2_SESSIONS,ILLIQUID",
+        ALT_ADAPTATION,
+        "At the 09:25 universe freeze and the 09:35 full-universe selection, drop symbols "
+        "that alt-agi's deterministic EligibilityAssessment (PUBLIC_OBSERVATION, published "
+        "09:15-09:28 ET) marks eligible=false for one of these reason codes; a record that "
+        "arrives after the freeze blocks entries in those symbols. Rationale: halted names "
+        "cannot be traded; a split within +/-2 sessions corrupts the ATR14 and 14-session RVOL "
+        "baselines; illiquid names (< $20M average dollar volume) break the paper's liquidity "
+        "assumptions. Only removes symbols, never adds; a missing, stale, malformed or "
+        "non-deterministic record means no exclusions (fail open). Toggle: "
+        "ALTOGUARDA_ORB_ELIGIBILITY_EXCLUSIONS; codes: ALTOGUARDA_ORB_ELIGIBILITY_HARD_REASONS.",
+    ),
     "max_names_per_sector": (
         6,
         ALT_ADAPTATION,

@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import json
 import logging
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
@@ -87,6 +88,16 @@ def _is_operational(record: dict) -> bool:
     return True
 
 
+def _not_expired(record: dict[str, Any]) -> bool:
+    """True if valid_until is present, parseable and in the future."""
+    valid_until = record.get("valid_until")
+    if not valid_until:
+        return False
+    try:
+        return datetime.fromisoformat(str(valid_until).replace("Z", "+00:00")) >= _now_utc()
+    except (ValueError, TypeError):  # unparseable or naive timestamp
+        return False
+
 def regime_size_factors(regime: dict[str, Any] | None) -> tuple[float, float] | None:
     """Map a MarketRegimeAssessment typed_output to (direction_factor, tail_factor).
 
@@ -123,6 +134,94 @@ def regime_size_factors(regime: dict[str, Any] | None) -> tuple[float, float] | 
     return direction_factor, tail_factor
 
 
+# ── Eligibility (alt-agi EligibilityAssessment) ──────────────────────────────
+# Reason codes come from alt-agi alt_agi/pipeline/event_risk.py build_eligibility();
+# BLOCKING_REASONS there = {HALTED, SPLIT_WITHIN_2_SESSIONS, PRICE_BELOW_MIN, ILLIQUID}.
+DEFAULT_ELIGIBILITY_HARD_REASONS: frozenset[str] = frozenset(
+    {"HALTED", "SPLIT_WITHIN_2_SESSIONS", "ILLIQUID"}
+)
+_ELIGIBILITY_ACCEPTED_STATUSES = ("COMPLETE", "INSUFFICIENT_DATA")  # latter: halts feed down
+
+
+def parse_hard_reasons(raw: object) -> frozenset[str]:
+    """Comma-separated reason codes → frozenset (upper-cased). Blank/invalid → default."""
+    if isinstance(raw, (list, tuple, set, frozenset)):
+        items = [str(x) for x in raw]
+    elif isinstance(raw, str):
+        items = raw.split(",")
+    else:
+        return DEFAULT_ELIGIBILITY_HARD_REASONS
+    codes = frozenset(x.strip().upper() for x in items if x and x.strip())
+    return codes or DEFAULT_ELIGIBILITY_HARD_REASONS
+
+
+@dataclass
+class EligibilityFetch:
+    """Outcome of fetch_eligibility.
+
+    ``symbols`` is {symbol: (eligible, reasons)} only when status == "OK"; otherwise None
+    and ``status`` names the fail-open reason (DISABLED, NOT_CONFIGURED, UNAVAILABLE,
+    MISSING, STALE, MALFORMED, NON_DETERMINISTIC).
+    """
+
+    status: str
+    symbols: dict[str, tuple[bool, list[str]]] | None = None
+    intelligence_id: str | None = None
+    record_status: str | None = None
+    limitations: list[str] = field(default_factory=list)
+
+    @property
+    def ok(self) -> bool:
+        return self.status == "OK" and self.symbols is not None
+
+
+def parse_eligibility_symbols(typed: object, session_date: str) -> dict[str, tuple[bool, list[str]]]:
+    """Validate an EligibilityAssessment typed_output. Raises ValueError on any malformation.
+
+    Strict: one malformed symbol entry rejects the whole record (fail open — no
+    exclusions) rather than acting on a partially understood contract.
+    """
+    if isinstance(typed, str):
+        typed = json.loads(typed)
+    if not isinstance(typed, dict):
+        raise ValueError("typed_output is not an object")
+    if typed.get("session_date") != session_date:
+        raise LookupError(f"typed_output.session_date={typed.get('session_date')!r}")
+    rows = typed.get("symbols")
+    if not isinstance(rows, list):
+        raise ValueError("symbols is not a list")
+    out: dict[str, tuple[bool, list[str]]] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            raise ValueError("symbol entry is not an object")
+        sym, eligible, reasons = row.get("symbol"), row.get("eligible"), row.get("reasons")
+        if not isinstance(sym, str) or not sym.strip():
+            raise ValueError("symbol missing")
+        if not isinstance(eligible, bool):
+            raise ValueError(f"{sym}: eligible is not a bool")
+        if not isinstance(reasons, list) or not all(isinstance(r, str) for r in reasons):
+            raise ValueError(f"{sym}: reasons is not a list of strings")
+        out[sym.strip().upper()] = (eligible, list(reasons))
+    return out
+
+
+def eligibility_exclusions(
+    symbols: dict[str, tuple[bool, list[str]]] | None,
+    hard_reasons: frozenset[str] | set[str],
+) -> dict[str, list[str]]:
+    """Symbols to exclude: eligible is False AND a reason is in ``hard_reasons``. Pure.
+
+    Returns {symbol: reasons} (all of alt-agi's reasons, for attribution).
+    """
+    if not symbols:
+        return {}
+    return {
+        sym: reasons
+        for sym, (eligible, reasons) in symbols.items()
+        if eligible is False and any(r in hard_reasons for r in reasons)
+    }
+
+
 class IntelligenceConsumer:
     """Intelligence consumer that gates candidates at freeze time.
 
@@ -151,6 +250,8 @@ class IntelligenceConsumer:
         self._strategy_id = strategy_id
         self._installation_id = installation_id
         self._mode = mode
+        # False when built without ALT_AGI_API_URL (base_url is then a placeholder).
+        self.api_configured = bool(self._base)
 
     @property
     def enabled(self) -> bool:
@@ -415,6 +516,97 @@ class IntelligenceConsumer:
             return None
 
 
+    async def fetch_eligibility(self, session_date: str) -> EligibilityFetch:
+        """Fetch today's deterministic EligibilityAssessment from alt-agi.
+
+        Independent of the consumer mode (eligibility is a hard exclusion filter gated by
+        ALTOGUARDA_ORB_ELIGIBILITY_EXCLUSIONS, like the premarket scan it assesses). Reads
+        GET /v1/intelligence (the record, with model_id and supersession) rather than
+        /v1/market-data/eligibility, whose unpublished fallback is computed on demand and
+        carries no producer. Only model_id == "deterministic" records are accepted, the
+        same rule as fetch_market_regime / fetch_candidate_ranking. The record must be
+        for ``session_date`` (context and typed_output), PUBLIC_OBSERVATION, unexpired,
+        and status COMPLETE or INSUFFICIENT_DATA (halts feed down: split/liquidity codes
+        are still valid, HALTED simply cannot appear).
+
+        Never raises: every failure is a non-OK status (caller fails open).
+        """
+        if not self.api_configured:
+            return EligibilityFetch(status="NOT_CONFIGURED")
+        try:
+            result = await self._get(
+                "/v1/intelligence",
+                {
+                    "typed_output_type": "EligibilityAssessment",
+                    "strategy_id": self._strategy_id,
+                    "environment": str(getattr(settings, "ENVIRONMENT", "paper")),
+                    "session_date": session_date,
+                    "exclude_expired": "true",
+                    "exclude_fixtures": "true",
+                    "exclude_superseded": "false",
+                    "limit": 20,
+                },
+            )
+        except Exception as exc:
+            return EligibilityFetch(status="UNAVAILABLE", limitations=[f"fetch failed: {exc!r}"])
+        try:
+            items = [i for i in (result or {}).get("items", []) if isinstance(i, dict)]
+        except AttributeError:
+            return EligibilityFetch(status="MALFORMED", limitations=["response is not an object"])
+        if not items:
+            return EligibilityFetch(status="MISSING")
+
+        deterministic = [i for i in items if i.get("model_id") == "deterministic"]
+        superseded = {i.get("supersedes_id") for i in deterministic if i.get("supersedes_id")}
+        fallback = EligibilityFetch(status="MISSING")
+        for item in items:  # alt-agi orders by recorded_at DESC
+            iid = item.get("intelligence_id")
+            if item.get("model_id") != "deterministic":
+                logger.info(
+                    "intel_advisory_eligibility_ignored model_id=%s intelligence_id=%s",
+                    item.get("model_id") or "<missing>", iid,
+                )
+                if fallback.status == "MISSING":
+                    fallback = EligibilityFetch(status="NON_DETERMINISTIC", intelligence_id=iid)
+                continue
+            if iid in superseded:
+                continue
+            raw_ctx = item.get("context")
+            ctx: dict[str, Any] = raw_ctx if isinstance(raw_ctx, dict) else {}
+            if ctx.get("session_date") != session_date:
+                fallback = EligibilityFetch(
+                    status="STALE", intelligence_id=iid,
+                    limitations=[f"record session_date={ctx.get('session_date')!r}"],
+                )
+                continue
+            if ctx.get("source_type") != "PUBLIC_OBSERVATION":
+                continue
+            if item.get("status") not in _ELIGIBILITY_ACCEPTED_STATUSES:
+                fallback = EligibilityFetch(
+                    status="UNAVAILABLE", intelligence_id=iid, record_status=item.get("status"),
+                )
+                continue
+            if not _not_expired(item):
+                fallback = EligibilityFetch(status="STALE", intelligence_id=iid,
+                                            limitations=["record expired"])
+                continue
+            try:
+                symbols = parse_eligibility_symbols(item.get("typed_output"), session_date)
+            except LookupError as exc:
+                return EligibilityFetch(status="STALE", intelligence_id=iid, limitations=[str(exc)])
+            except (ValueError, TypeError) as exc:
+                return EligibilityFetch(status="MALFORMED", intelligence_id=iid,
+                                        limitations=[str(exc)])
+            lims = item.get("limitations")
+            return EligibilityFetch(
+                status="OK",
+                symbols=symbols,
+                intelligence_id=iid,
+                record_status=item.get("status"),
+                limitations=[str(x) for x in lims] if isinstance(lims, list) else [],
+            )
+        return fallback
+
 async def record_attribution(
     db_session,
     *,
@@ -501,12 +693,14 @@ def build_consumer_from_settings() -> IntelligenceConsumer:
         logger.info(
             "Intelligence consumer: disabled (ALT_AGI_API_URL not configured or mode=disabled)"
         )
-        return IntelligenceConsumer(
+        consumer = IntelligenceConsumer(
             base_url=base_url or "http://localhost:8090",
             api_token=api_token,
             mode="disabled",
             installation_id=installation_id,
         )
+        consumer.api_configured = bool(base_url)
+        return consumer
 
     threshold = resolve_gate_threshold(getattr(settings, "ALT_AGI_GATE_THRESHOLD", None))
     logger.info(
