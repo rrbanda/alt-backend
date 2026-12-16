@@ -9,7 +9,9 @@
 # PAPER_IMAGE can be overridden if you need a specific digest:
 #   PAPER_IMAGE="ghcr.io/rrbanda/alt-backend-paper@sha256:<digest>" bash kube/apply.sh
 #
-# Reader + alt-agi always use :latest (CI-updated on every push to main).
+# ALT_AGI_IMAGE pins alt-agi to a verified digest (default ghcr.io/rrbanda/alt-agi:latest):
+#   ALT_AGI_IMAGE="ghcr.io/rrbanda/alt-agi@sha256:<digest>" bash kube/apply.sh
+# Reader always uses :latest (CI-updated on every push to main).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -70,9 +72,10 @@ if [[ -z "$PAPER_IMAGE" ]]; then
     info "Auto-detected: $PAPER_IMAGE"
 fi
 
-# Fixed GHCR images for reader and alt-agi (always :latest, CI-updated on every push)
+# Reader image is fixed (:latest, CI-updated on every push). The alt-agi image can be
+# pinned to a verified digest: ALT_AGI_IMAGE=ghcr.io/rrbanda/alt-agi@sha256:<digest>
 READER_IMAGE="ghcr.io/rrbanda/alt-backend-reader:latest"
-AGI_IMAGE="ghcr.io/rrbanda/alt-agi:latest"
+AGI_IMAGE="${ALT_AGI_IMAGE:-ghcr.io/rrbanda/alt-agi:latest}"
 
 # ── 1. Pull all images from GHCR ──────────────────────────────────────────────
 step "1. Pull images from GHCR"

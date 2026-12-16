@@ -1,0 +1,13 @@
+---
+# Scoped alt-agi principals — one token per consumer (mirrors kube/apply.sh ensure_token).
+# name → vault variable (defined in ansible/vault/secrets.yml, see ansible/vault/README.md).
+# deploy.yml registers each as podman secret alt-agi-token-<name> and
+# templates/kube-secrets.yml.j2 builds ALT_AGI_API_TOKENS (SHA-256 digests + scopes).
+agi_token_vars:
+  pipeline:   vault_alt_agi_token_pipeline     # write — alt-agi's own deterministic pipeline
+  orb-worker: vault_alt_agi_token_orb_worker   # write — reads intel, publishes TRADE_OUTCOME
+  api:        vault_alt_agi_token_api          # read
+  reader:     vault_alt_agi_token_reader       # read
+  alt-ui:     vault_alt_agi_token_alt_ui       # read — browser-exposed
+  hermes:     vault_alt_agi_token_hermes       # write — agent via the alt-agi MCP server
+  operator:   vault_alt_agi_token_operator     # admin — humans only; not injected into pods

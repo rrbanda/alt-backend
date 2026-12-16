@@ -58,6 +58,7 @@ backtest = ["pyarrow>=15", "pandas>=2.2"]
 dev = [
     "jsonschema[format]>=4.25",
     "PyYAML>=6",
+    "Jinja2>=3.1",  # tests/test_deploy_config.py renders the ansible secrets template
     "pytest>=8",
     "pytest-asyncio>=0.23",
     "pytest-cov>=5",
