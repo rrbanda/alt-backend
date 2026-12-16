@@ -8,6 +8,7 @@ from datetime import UTC, date, datetime, time, timedelta
 
 from sqlalchemy import text
 
+from app.config import settings
 from app.database import async_session_factory as _sessions
 from app.execution.base import Executor
 from app.execution.intents import ORBSessionState
@@ -241,6 +242,114 @@ async def _session_eod_phase(
             pass
 
 
+async def _publish_trade_outcome(
+    session_date: date, session: ORBSessionState | None = None
+) -> None:
+    """Publish TRADE_OUTCOME snapshot to alt-agi after session close.
+
+    Sends closed trade results so the session-debrief skill can evaluate
+    performance and refine the ranking model. Fail-open — a publish failure
+    does not affect the trading session or DB state.
+    """
+    sess = session if session is not None else _sess()
+    agi_url = getattr(settings, "ALT_AGI_API_URL", "")
+    agi_token = getattr(settings, "ALT_AGI_API_TOKEN", "")
+    if not agi_url:
+        return
+
+    try:
+        async with _sessions() as db:
+            rows = (
+                (
+                    await db.execute(
+                        text("""SELECT symbol, realized_pnl_usd, actual_quantity,
+                               actual_avg_entry, actual_stop_price, close_reason
+                        FROM orb_positions
+                        WHERE session_id=:sid AND state='CLOSED'"""),
+                        {"sid": sess.session_id},
+                    )
+                )
+                .mappings()
+                .all()
+            )
+
+        if not rows:
+            return
+
+        closed_trades = []
+        for r in rows:
+            closed_trades.append({
+                "symbol": r["symbol"],
+                "gross_pnl": float(r["realized_pnl_usd"] or 0),
+                "quantity": int(r["actual_quantity"] or 0),
+                "avg_entry": float(r["actual_avg_entry"] or 0),
+                "stop_price": float(r["actual_stop_price"] or 0),
+                "close_reason": r.get("close_reason", ""),
+                "costs_known": True,
+            })
+
+        import hashlib
+        import uuid
+
+        from app.research import alt_orb
+
+        snap_id = f"trade-outcome-{session_date}-{uuid.uuid4().hex[:8]}"
+        now = datetime.now(UTC)
+        payload = {
+            "snapshot_id": snap_id,
+            "snapshot_type": "TRADE_OUTCOME",
+            "context": {
+                "installation_id": "alt-backend-orb-worker",
+                "environment": str(getattr(settings, "ENVIRONMENT", "paper")),
+                "account_ref": str(
+                    getattr(settings, "ALTOGUARDA_PAPER_ACCOUNT_ID", "")
+                ),
+                "strategy_id": alt_orb.ID,
+                "strategy_version": alt_orb.VERSION,
+                "config_digest": alt_orb.config()["digest"],
+                "data_feed": sess.resolved_feed,
+                "source_type": "PAPER_ACTUAL",
+            },
+            "source_ref": f"orb-session-{session_date}",
+            "content_digest": hashlib.sha256(
+                json.dumps(closed_trades, sort_keys=True).encode()
+            ).hexdigest()[:16],
+            "observed_at": now.isoformat(),
+            "available_at": now.isoformat(),
+            "quality": "COMPLETE",
+            "payload": {
+                "session_date": str(session_date),
+                "session_id": sess.session_id,
+                "closed_trades": closed_trades,
+                "session_stats": dict(sess.session_stats),
+            },
+        }
+
+        import httpx
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            headers = {"Authorization": f"Bearer {agi_token}"} if agi_token else {}
+            headers["Content-Type"] = "application/json"
+            resp = await client.post(
+                f"{agi_url.rstrip('/')}/v1/snapshots",
+                headers=headers,
+                json=payload,
+            )
+        if resp.status_code in (200, 201):
+            logger.info(
+                "trade_outcome_published session=%s trades=%d snap=%s",
+                session_date, len(closed_trades), snap_id[:16],
+            )
+        elif resp.status_code == 409:
+            logger.debug("trade_outcome_already_exists snap=%s", snap_id[:16])
+        else:
+            logger.warning(
+                "trade_outcome_publish_failed status=%d body=%s",
+                resp.status_code, resp.text[:200],
+            )
+    except Exception as exc:
+        logger.debug("trade_outcome_publish_error err=%s — non-fatal", exc)
+
+
 async def _session_post_cleanup(session_date: date, session: ORBSessionState | None = None) -> None:
     """Cancel pending confirmation tasks and persist session stats to DB."""
     sess = session if session is not None else _sess()
@@ -299,6 +408,10 @@ async def _session_post_cleanup(session_date: date, session: ORBSessionState | N
             logger.warning("session_stats_persist_failed err=%s", exc)
 
     logger.info("orb_session_complete date=%s", session_date)
+
+    # Publish TRADE_OUTCOME to alt-agi so the session-debrief skill has data.
+    # Without this, the entire learning loop (debrief → ExperimentResult → patches) is dead.
+    await _publish_trade_outcome(session_date, sess)
 
     # Clear module-level session state so stale state is never accessible
     # between sessions. The assert in _sess() catches any post-session access.

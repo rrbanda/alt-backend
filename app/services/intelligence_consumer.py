@@ -151,21 +151,16 @@ class IntelligenceConsumer:
                 return cached_val
 
         try:
-            # Pass environment and account_ref so alt-agi enforces source-type isolation:
-            # PAPER_ACTUAL is only consumable when environment=paper (never environment=live).
-            # This matches the strict isolation rules added in alt-agi's generalized framework.
             result = await self._get(
                 "/v1/intelligence",
                 {
                     "typed_output_type": "CandidateRanking",
                     "strategy_id": strategy_id or self._strategy_id,
-                    "session_date": session_date,
                     "environment": str(getattr(settings, "ENVIRONMENT", "paper")),
-                    "account_ref": str(getattr(settings, "ALTOGUARDA_PAPER_ACCOUNT_ID", "")),
                     "exclude_expired": "true",
                     "exclude_fixtures": "true",
                     "exclude_superseded": "true",
-                    "limit": 20,
+                    "limit": 5,
                 },
             )
         except (httpx.HTTPError, Exception) as exc:

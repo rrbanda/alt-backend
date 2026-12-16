@@ -244,11 +244,15 @@ def is_sector_allowed(
 
 
 async def _fetch_premarket_scan_symbols(session_date: str) -> list[dict[str, Any]]:
-    """Fetch pre-market scan candidates from alt-agi /v1/premarket-scan.
+    """Fetch pre-market scan candidates from alt-agi gap scanner.
+
+    Uses /v1/market-data/gap-scanner with quality filters (min_price, min_volume,
+    min_gap_pct, min_rvol) so alt-agi returns only tradeable names. The old
+    /v1/premarket-scan endpoint did not exist — every call 404'd and the backend
+    silently fell back to ADV top-30.
 
     Returns list of candidate dicts (symbol, gap_pct, relative_volume, …)
-    or empty list if alt-agi is unavailable, not configured, or scan not ready.
-    Always fails open — empty list causes ADV fallback in build_universe.
+    or empty list if alt-agi is unavailable. Always fails open.
     """
     if not getattr(settings, "ALT_AGI_PREMARKET_SCAN_ENABLED", True):
         return []
@@ -258,21 +262,31 @@ async def _fetch_premarket_scan_symbols(session_date: str) -> list[dict[str, Any
         logger.debug("premarket_scan: ALT_AGI_API_URL not configured — using ADV fallback")
         return []
 
-    url = f"{agi_url.rstrip('/')}/v1/premarket-scan"
+    url = f"{agi_url.rstrip('/')}/v1/market-data/gap-scanner"
     try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
+        async with httpx.AsyncClient(timeout=15.0) as client:
             headers = {"Authorization": f"Bearer {agi_token}"} if agi_token else {}
-            resp = await client.get(url, params={"session_date": session_date}, headers=headers)
+            resp = await client.get(
+                url,
+                params={
+                    "min_gap_pct": 2.0,
+                    "min_rvol": 2.0,
+                    "min_price": 10.0,
+                    "min_volume": 500000,
+                    "limit": 50,
+                },
+                headers=headers,
+            )
         if resp.status_code != 200:
             logger.debug(
                 "premarket_scan: alt-agi returned %d — using ADV fallback", resp.status_code
             )
             return []
         data = resp.json()
-        if not data.get("available"):
-            logger.debug("premarket_scan: not available — using ADV fallback")
+        candidates = data.get("results", [])
+        if not candidates:
+            logger.debug("premarket_scan: no results — using ADV fallback")
             return []
-        candidates = data.get("candidates", [])
         logger.info(
             "premarket_scan: fetched %d candidates session=%s", len(candidates), session_date
         )

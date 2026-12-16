@@ -81,7 +81,7 @@ def test_fetch_returns_empty_when_unavailable():
 
 
 def test_fetch_returns_candidates_when_available():
-    """When alt-agi returns candidates with available=True, they pass through."""
+    """When alt-agi gap scanner returns results, they pass through."""
     import app.orb_universe as universe_mod
 
     expected = [
@@ -97,7 +97,7 @@ def test_fetch_returns_candidates_when_available():
                 mock_client.__aexit__ = AsyncMock(return_value=None)
                 mock_resp = MagicMock()
                 mock_resp.status_code = 200
-                mock_resp.json.return_value = {"available": True, "candidates": expected}
+                mock_resp.json.return_value = {"results": expected}
                 mock_client.get = AsyncMock(return_value=mock_resp)
                 mock_cls.return_value = mock_client
                 return await universe_mod._fetch_premarket_scan_symbols("2024-01-02")
