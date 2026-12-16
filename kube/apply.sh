@@ -163,16 +163,21 @@ python3 - <<'PYEOF'
 import hashlib, json, yaml, os
 D = os.environ
 
-def _entry(name, env, scopes):
-    return {"name": name, "token_sha256": hashlib.sha256(D[env].encode()).hexdigest(), "scopes": scopes}
+def _entry(name, env, scopes, environments=None):
+    e = {"name": name, "token_sha256": hashlib.sha256(D[env].encode()).hexdigest(), "scopes": scopes}
+    if environments:
+        e["environments"] = environments   # least privilege: account environments this token may read/write
+    return e
 
+# Paper consumers are limited to the paper environment (a live worker needs its own
+# entry with ["live"]); pipeline and operator are unrestricted (pipeline polls both).
 AGI_API_TOKENS = json.dumps([
     _entry("pipeline",   "AGI_TOKEN_PIPELINE", ["write"]),
-    _entry("orb-worker", "AGI_TOKEN_WORKER",   ["write"]),
-    _entry("api",        "AGI_TOKEN_API",      ["read"]),
-    _entry("reader",     "AGI_TOKEN_READER",   ["read"]),
-    _entry("alt-ui",     "AGI_TOKEN_UI",       ["read"]),
-    _entry("hermes",     "AGI_TOKEN_HERMES",   ["write"]),
+    _entry("orb-worker", "AGI_TOKEN_WORKER",   ["write"], ["paper"]),
+    _entry("api",        "AGI_TOKEN_API",      ["read"], ["paper"]),
+    _entry("reader",     "AGI_TOKEN_READER",   ["read"], ["paper"]),
+    _entry("alt-ui",     "AGI_TOKEN_UI",       ["read"], ["paper"]),
+    _entry("hermes",     "AGI_TOKEN_HERMES",   ["write"], ["paper"]),
     _entry("operator",   "AGI_TOKEN_OPERATOR", ["admin"]),
 ])
 docs = [

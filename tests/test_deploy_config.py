@@ -30,6 +30,12 @@ EXPECTED_SCOPES = {
     "pipeline": ["write"], "orb-worker": ["write"], "api": ["read"], "reader": ["read"],
     "alt-ui": ["read"], "hermes": ["write"], "operator": ["admin"],
 }
+# Least privilege: paper consumers are limited to the paper environment; pipeline and
+# operator are unrestricted (no "environments" key).
+EXPECTED_ENVIRONMENTS = {
+    "orb-worker": ["paper"], "api": ["paper"], "reader": ["paper"],
+    "alt-ui": ["paper"], "hermes": ["paper"],
+}
 
 
 def _vault() -> dict[str, str]:
@@ -93,7 +99,10 @@ def test_template_renders_six_secrets_with_scoped_tokens():
         token = vault[f"vault_alt_agi_token_{p['name'].replace('-', '_')}"]
         assert p["token_sha256"] == hashlib.sha256(token.encode()).hexdigest()
         assert p["scopes"] == EXPECTED_SCOPES[p["name"]]
-        assert set(p) == {"name", "token_sha256", "scopes"}
+        expected_keys = {"name", "token_sha256", "scopes"} | (
+            {"environments"} if p["name"] in EXPECTED_ENVIRONMENTS else set())
+        assert set(p) == expected_keys
+        assert p.get("environments") == EXPECTED_ENVIRONMENTS.get(p["name"])
 
 
 def test_shared_agent_key_is_never_an_alt_agi_token():
@@ -117,9 +126,11 @@ def test_template_fails_when_a_token_is_missing():
 def test_principals_match_kube_apply_sh():
     """Same principal names and scopes in both deploy paths."""
     src = (ROOT / "kube" / "apply.sh").read_text()
-    entries = re.findall(r'_entry\("([\w-]+)",\s*"\w+",\s*\[([^\]]*)\]\)', src)
-    from_apply = {n: [s.strip().strip('"') for s in sc.split(",")] for n, sc in entries}
+    entries = re.findall(r'_entry\("([\w-]+)",\s*"\w+",\s*\[([^\]]*)\](?:,\s*\[([^\]]*)\])?\)', src)
+    from_apply = {n: [s.strip().strip('"') for s in sc.split(",")] for n, sc, _ in entries}
+    envs_apply = {n: [e.strip().strip('"') for e in ev.split(",")] for n, _, ev in entries if ev}
     assert from_apply == EXPECTED_SCOPES
+    assert envs_apply == EXPECTED_ENVIRONMENTS
     for name in EXPECTED_SCOPES:
         assert f"ensure_token {name})" in src
 

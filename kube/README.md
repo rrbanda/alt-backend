@@ -163,3 +163,12 @@ PAPER_IMAGE="$PAPER_IMAGE" bash kube/apply.sh
 # alt-agi defaults to :latest; pin a verified digest with ALT_AGI_IMAGE:
 ALT_AGI_IMAGE="ghcr.io/rrbanda/alt-agi@sha256:<digest>" PAPER_IMAGE="$PAPER_IMAGE" bash kube/apply.sh
 ```
+
+
+### Token environment restrictions
+
+alt-agi token entries may carry an `environments` list. Paper consumers
+(`orb-worker`, `api`, `reader`, `alt-ui`, `hermes`) are limited to `["paper"]`; reads of
+any other account environment return 403 and LIVE_ACTUAL records are never returned to
+them. `pipeline` and `operator` are unrestricted. When a live worker is introduced, give it
+its own principal with `["live"]` rather than widening the paper tokens.
