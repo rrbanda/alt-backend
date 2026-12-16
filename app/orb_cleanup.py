@@ -49,36 +49,82 @@ async def _cancel_residual_order(
         logger.debug("residual_%s_cancel_failed symbol=%s err=%s", label, sym, exc)
 
 
+_TERMINAL_ORDER_STATUSES = ("canceled", "expired", "rejected", "filled", "replaced")
+
+
+def _payload_broker_id(cmd: Any) -> str | None:
+    """Broker order id recorded in an orb_commands payload (both historical keys)."""
+    raw = cmd.get("payload") if hasattr(cmd, "get") else None
+    if raw is None:
+        return None
+    try:
+        payload = raw if isinstance(raw, dict) else json.loads(raw or "{}")
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    return payload.get("broker_order_id") or payload.get("broker_id") or None
+
+
 async def _cancel_residual_stop_and_target(
     sym: str,
     sell_cmds: list[Any],
     executor: Executor,
+    stop_order_id: str | None = None,
 ) -> None:
     """Cancel any open STOP and TARGET orders for a residual position.
 
     Must complete before submitting the market EXIT to avoid Alpaca rejecting
     it as over-selling. Best-effort: individual cancel failures are logged
     and ignored since the position must be closed regardless.
+
+    Bracket (OTO/OCO) stop and target legs carry broker-assigned client ids, so a
+    lookup by our command id alone misses them. Broker ids are therefore taken from
+    the position's stop_order_id and each command's payload broker_order_id, followed
+    through replace chains with resolve_live_order_id (as the EOD path does), and only
+    then is our client id used as a fallback.
     """
+    from app.orb_stops import resolve_live_order_id  # noqa: PLC0415
+
+    targets: list[tuple[str, str]] = []  # (label, broker id)
+    if stop_order_id:
+        targets.append(("stop", stop_order_id))
     for cmd in sell_cmds:
+        label = str(cmd["command_type"]).lower()
+        bid = _payload_broker_id(cmd)
+        if not bid:
+            try:
+                st = await executor.get_order_state(cmd["id"])
+                bid = st.broker_order_id if st is not None else None
+            except Exception as exc:
+                logger.debug(
+                    "residual_cancel_lookup_failed symbol=%s type=%s err=%s",
+                    sym, cmd["command_type"], exc,
+                )
+        if bid:
+            targets.append((label, bid))
+
+    seen: set[str] = set()
+    for label, bid in targets:
         try:
-            st = await executor.get_order_state(cmd["id"])
-            if st and st.status not in ("canceled", "expired", "rejected", "filled"):
-                cancelled = await executor.cancel_order(st.broker_order_id)
-                if cancelled:
-                    logger.info("residual_cancel_%s symbol=%s", cmd["command_type"].lower(), sym)
-                else:
-                    logger.warning(
-                        "residual_cancel_returned_false %s symbol=%s broker_id=%s",
-                        cmd["command_type"].lower(),
-                        sym,
-                        st.broker_order_id[:8],
-                    )
+            live = await resolve_live_order_id(executor, bid)
+            if live in seen:
+                continue
+            seen.add(live)
+            st = await executor.get_order_state_by_broker_id(live)
+            if st is None or st.status in _TERMINAL_ORDER_STATUSES:
+                continue
+            cancelled = await executor.cancel_order(live)
+            if cancelled:
+                logger.info("residual_cancel_%s symbol=%s broker_id=%s", label, sym, live[:8])
+            else:
+                logger.warning(
+                    "residual_cancel_returned_false %s symbol=%s broker_id=%s",
+                    label, sym, live[:8],
+                )
         except Exception as exc:
-            logger.debug(
-                "residual_cancel_failed symbol=%s type=%s err=%s", sym, cmd["command_type"], exc
-            )
-    if sell_cmds:
+            logger.debug("residual_cancel_failed symbol=%s type=%s err=%s", sym, label, exc)
+    if targets:
         await asyncio.sleep(2)
 
 
@@ -156,7 +202,7 @@ async def _close_one_residual_position(p: Any, executor: Executor) -> None:
         sell_cmds = (
             (
                 await db.execute(
-                    text("""SELECT id, command_type FROM orb_commands
+                    text("""SELECT id, command_type, payload FROM orb_commands
                     WHERE position_id=:pid
                       AND command_type IN ('STOP', 'TARGET')"""),
                     {"pid": position_id},
@@ -167,7 +213,9 @@ async def _close_one_residual_position(p: Any, executor: Executor) -> None:
         )
 
     # Step 2: cancel open STOP/TARGET before placing EXIT
-    await _cancel_residual_stop_and_target(sym, list(sell_cmds), executor)
+    await _cancel_residual_stop_and_target(
+        sym, list(sell_cmds), executor, stop_order_id=p.get("stop_order_id")
+    )
 
     # Step 3: verify broker actually holds the shares
     try:
