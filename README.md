@@ -2,7 +2,7 @@
 
 **Autonomous paper trading that runs itself every market day.**
 
-Altoguarda watches the US stock market open, identifies stocks breaking out of their opening price range with unusual volume, enters bracket orders with built-in stop-loss and profit targets, and closes everything before the bell. No human intervention required.
+Altoguarda watches the US stock market open, identifies stocks breaking out of their opening price range with unusual volume, enters with a broker-side stop-loss attached to the order (no profit target — winners ride to the close), and closes everything before the bell. No human intervention required.
 
 > **Paper trading only.** Real-money execution is permanently disabled in the code. This system trades on Alpaca's simulated account to validate the strategy before any live deployment.
 

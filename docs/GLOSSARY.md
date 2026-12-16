@@ -116,10 +116,10 @@ The quality classification assigned to each candidate by alt-agi's intelligence 
 
 ## OCA group (One-Cancels-All)
 
-An Alpaca order grouping where filling one leg automatically cancels all other legs. In bracket orders, the stop and target are OCA members: when the stop fills (position closed at a loss), the target is cancelled; when the target fills (profit taken), the stop is cancelled.
+An Alpaca order grouping where filling one leg automatically cancels the others. **Legacy for ORB:** before ADR-008, bracket entries paired a stop and a 2R target as OCA legs. Entries are now OTO (one-triggers-other): the filled entry triggers a single stop leg, and the position exits on that stop or the EOD flatten — there is no target leg to cancel.
 
-**Code:** `app/orb_persist_entry.py:_record_bracket_submission` → `oca_group_id` field  
-**Example:** `oca-{position_id[:24]}`. Stop fills at 10:45 AM. Alpaca cancels the target order automatically.
+**Code:** `app/orb_entry.py:_submit_bracket_with_recovery` (OTO entry, stop leg only); legacy `TARGET` rows are only cancelled, never written (`docs/data-model.md`)  
+**Example:** Entry fills at 09:41; the stop leg goes live. Stop fills at 10:45 → position CLOSED. No stop fill → EOD flatten cancels the stop and sells at market.
 
 ---
 

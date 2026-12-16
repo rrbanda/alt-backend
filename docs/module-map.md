@@ -133,7 +133,6 @@ so the session resumes as if it never stopped.
 |----------|--------|------|
 | `_place_or_restore_stop` | `orb_stops` | Stop placement dispatcher |
 | `_submit_stop_and_persist` | `orb_stops` | Submit stop + persist command |
-| `_submit_profit_target` | `orb_stops` | Submit OCA target order |
 | `_fix_stop_coverage` | `orb_stops` | Detect/fix stop quantity mismatch |
 | `_reissue_stop_after_cancel` | `orb_stops` | Cancel + reissue cycle |
 | `_check_and_move_breakeven` | `orb_stops` | 1R profit → move stop to entry |
