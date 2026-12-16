@@ -27,11 +27,14 @@ premarket universe. Request counts and timings are logged on every run.
 from __future__ import annotations
 
 import asyncio
+import functools
+import json
 import math
 import re
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time
 from decimal import Decimal
+from pathlib import Path
 from typing import Any
 
 import structlog
@@ -260,16 +263,47 @@ def _norm_sector(raw: Any) -> str | None:
     return val or None
 
 
+SECTOR_MAP_PATH = Path(__file__).resolve().parent / "research" / "data" / "orb_sector_map.json"
+SECTOR_MAP_MAX_AGE_DAYS = 45  # refresh with scripts/refresh_sector_map.py
+
+
+@functools.lru_cache(maxsize=1)
+def load_sector_map(path: Path = SECTOR_MAP_PATH) -> dict[str, str]:
+    """Checked-in symbol → sector reference (TradingView taxonomy, same as the scan).
+
+    Gives the full-universe sector cap coverage for names outside the premarket scan.
+    Missing or unreadable → {} (the cap then only sees scan sectors). A stale map is
+    still used — sectors rarely change — but logged so it gets refreshed.
+    """
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        sectors = {str(k).upper(): str(v) for k, v in (doc.get("sectors") or {}).items() if v}
+    except Exception as exc:
+        logger.warning("sector_map_unavailable path=%s err=%r — scan sectors only", path, exc)
+        return {}
+    as_of = doc.get("as_of")
+    try:
+        age = (datetime.now(UTC).date() - date.fromisoformat(str(as_of))).days
+    except ValueError:
+        age = None
+    if age is None or age > SECTOR_MAP_MAX_AGE_DAYS:
+        logger.warning("sector_map_stale as_of=%s age_days=%s — run scripts/refresh_sector_map.py",
+                       as_of, age)
+    return sectors
+
+
 def take_top_with_sector_cap(
     ranked: list[tuple[str, Decimal]],
     n: int,
     cap: int,
     sector_of: dict[str, str | None],
+    unknown_cap: int | None = None,
 ) -> tuple[list[tuple[str, Decimal]], list[str], list[str]]:
     """Top ``n`` of ``ranked`` with at most ``cap`` names per sector. Pure.
 
-    Symbols with an unknown sector are never capped (same rule as the scan universe,
-    RULE_MANIFEST max_names_per_sector). Returns (top, cap_skipped, unknown_sector_taken).
+    Unknown-sector symbols share one bucket capped at ``unknown_cap``; ``None`` leaves
+    them uncapped (only when no sector reference exists — capping them then would
+    collapse the list). Returns (top, cap_skipped, unknown_sector_taken).
     """
     counts: dict[str, int] = {}
     top: list[tuple[str, Decimal]] = []
@@ -285,6 +319,9 @@ def take_top_with_sector_cap(
                 continue
             counts[sector] = counts.get(sector, 0) + 1
         else:
+            if unknown_cap is not None and len(unknown) >= unknown_cap:
+                skipped.append(sym)
+                continue
             unknown.append(sym)
         top.append((sym, rv))
     return top, skipped, unknown
@@ -363,13 +400,20 @@ async def select_full_universe(
     cap = int(alt_orb.RULE_MANIFEST["max_names_per_sector"][0])
     prior = {u["symbol"]: u for u in fallback_universe}
     scan_sectors = sectors or {}
+    ref_sectors = load_sector_map()
     sector_of: dict[str, str | None] = {
         sym: _norm_sector(fu.eligible.get(sym, {}).get("sector"))
         or _norm_sector((prior.get(sym) or {}).get("sector"))
         or _norm_sector(scan_sectors.get(sym))
+        or _norm_sector(ref_sectors.get(sym.upper()))
         for sym, _ in ranked
     }
-    top, cap_skipped, unknown_sector = take_top_with_sector_cap(ranked, n, cap, sector_of)
+    # With the reference map loaded, unknowns are rare (new listings) and share one
+    # capped bucket so they cannot bypass the cap; without it, stay uncapped.
+    unknown_cap = cap if ref_sectors else None
+    top, cap_skipped, unknown_sector = take_top_with_sector_cap(
+        ranked, n, cap, sector_of, unknown_cap=unknown_cap
+    )
     if cap_skipped:
         logger.info(
             "full_universe_sector_cap_skip cap=%d skipped=%s",
@@ -377,8 +421,9 @@ async def select_full_universe(
         )
     if unknown_sector:
         logger.warning(
-            "full_universe_sector_unknown count=%d/%d symbols=%s — uncapped (no sector in "
-            "eligibility data or premarket scan)", len(unknown_sector), len(top), unknown_sector,
+            "full_universe_sector_unknown count=%d/%d symbols=%s bucket_cap=%s — not in "
+            "eligibility data, premarket scan or sector map", len(unknown_sector), len(top),
+            unknown_sector, unknown_cap if unknown_cap is not None else "none (no sector map)",
         )
     if not top:
         logger.warning(

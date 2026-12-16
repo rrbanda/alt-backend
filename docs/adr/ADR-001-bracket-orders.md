@@ -1,6 +1,6 @@
 # ADR-001: Bracket Orders Over Separate OCA-Linked Stop+Target
 
-**Status:** Accepted  
+**Status:** Superseded by [ADR-008](ADR-008-hold-to-eod-exit.md) — entries are now OTO (stop leg only, no profit target)  
 **Date:** 2026-12-03  
 **Context:** ORB entry order management
 

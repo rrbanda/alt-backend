@@ -100,3 +100,22 @@ only. Run downloads outside market hours: the backtest key shares Alpaca's
   data dir with `--feed iex` and compare the selected sets.
 * Arms share days and symbols, so they are positively correlated. The independent
   Welch test is conservative for the difference.
+* Price thresholds (the `$5` prefilter, `worker_current` price floor and the paper
+  universe's `min_open_price`) use **unadjusted** prices. The download fetches a
+  second, close-only `daily_raw/` set (`adjustment=raw`, one cheap pass per year);
+  the prefilter stores `prior_close_raw`, and split-adjusted opens are scaled by
+  `prior_close_raw / prior_close` (the future split factor — a unit conversion, no
+  price look-ahead). Without it, a $2 stock that later reverse-split 1:10 shows as
+  $20 and passes the floor. Ratios (gap %, RVOL), ATR and dollar ADV stay on adjusted
+  data, where splits cancel out. Residual: on a split's effective day the prior-day
+  factor is off by that split's ratio. Existing data dirs: run the download once
+  more (fetches `daily_raw`), then `--refresh-prefilter` (no network). Without
+  `daily_raw` the prefilter logs a warning and falls back to adjusted closes.
+* alt-agi intelligence is fetched with offset pagination (200 per page). Days whose
+  fetch fails are not cached and are listed as `agi_unavailable_days` in
+  `variants.json` / a warning in `variants.md`; the `variants` command exits 1 when
+  catalyst arms ran with unavailable days, and refuses to run catalyst arms without
+  `--agi-url`.
+* A download batch that fails leaves its day (or year, for daily bars) unmarked in
+  the manifest, so the next run retries it instead of treating missing symbols as
+  "no data".

@@ -38,6 +38,8 @@ ET = ZoneInfo("America/New_York")
 DAILY_START = date(2015, 10, 1)   # extra history so ATR14 exists from 2016-01-04
 ASSETS_PATH = DATA_ROOT / "assets.parquet"
 DAILY_DIR = DATA_ROOT / "daily"
+# Unadjusted closes: absolute price thresholds ($5) must not see future splits.
+DAILY_RAW_DIR = DATA_ROOT / "daily_raw"
 PREFILTER_DIR = DATA_ROOT / "prefilter"
 OPENING5_DIR = DATA_ROOT / "opening5"
 MINUTE_DIR = DATA_ROOT / "minute"
@@ -97,12 +99,18 @@ def _bars_to_objs(rows: list[dict]) -> list[_Bar]:  # type: ignore[type-arg]
 
 
 def _compute_prefilter_row(
-    sym: str, session_date: date, bars_before: list[dict]  # type: ignore[type-arg]
+    sym: str,
+    session_date: date,
+    bars_before: list[dict],  # type: ignore[type-arg]
+    raw_close_by_date: dict[str, str] | None = None,
 ) -> dict | None:  # type: ignore[type-arg]
     """Return a prefilter row for (sym, session_date) or None if insufficient data.
 
     Uses only bars with date < session_date (no look-ahead).
     Passes exactly the last 30 bars (or fewer, min 15) to atr14.
+    The $5 price floor uses the UNADJUSTED prior close when ``raw_close_by_date`` has
+    it (split-adjusted history would let a later reverse split lift a sub-$5 name
+    over the floor); otherwise it falls back to the adjusted close.
     """
     # Deferred import — no DB / network at module import time
     from app.research.alt_orb import atr14  # noqa: PLC0415
@@ -127,6 +135,13 @@ def _compute_prefilter_row(
         return None
 
     prior_close = Decimal(str(bars_before[-1]["close"]))
+    prior_close_raw: Decimal | None = None
+    raw_val = (raw_close_by_date or {}).get(str(bars_before[-1].get("date", ""))[:10])
+    if raw_val not in (None, ""):
+        try:
+            prior_close_raw = Decimal(str(raw_val))
+        except Exception:
+            prior_close_raw = None
 
     # Apply pre-filter thresholds
     if len(bars_before) < MIN_ATR_BARS:
@@ -135,7 +150,8 @@ def _compute_prefilter_row(
         return None
     if atr_val <= PREFILTER_ATR_MIN:
         return None
-    if prior_close <= PREFILTER_PRICE_MIN:
+    floor_price = prior_close_raw if prior_close_raw is not None else prior_close
+    if floor_price <= PREFILTER_PRICE_MIN:
         return None
 
     return {
@@ -144,6 +160,8 @@ def _compute_prefilter_row(
         "atr14": str(atr_val),
         "adv14": str(adv),
         "prior_close": str(prior_close),
+        # "" when unknown (no daily_raw download) → consumers fall back to prior_close
+        "prior_close_raw": str(prior_close_raw) if prior_close_raw is not None else "",
     }
 
 
@@ -203,8 +221,17 @@ def download_daily(
     end: date | None = None,
     feed: str = "sip",
     force: bool = False,
+    adjustment: str = "split",
 ) -> None:
-    """Download split-adjusted daily bars in annual chunks."""
+    """Download daily bars in annual chunks.
+
+    ``adjustment="split"`` (default) → daily/ (ATR, ADV, ratios). ``"raw"`` → daily_raw/
+    with symbol/date/close only: the unadjusted prior close for absolute price
+    thresholds, so a later reverse split cannot lift a sub-$5 name over the floor.
+    """
+    raw = adjustment == "raw"
+    dataset = "daily_raw" if raw else "daily"
+    out_dir = DAILY_RAW_DIR if raw else DAILY_DIR
     if end is None:
         end = date.today() - timedelta(days=1)
 
@@ -216,8 +243,8 @@ def download_daily(
 
     for year in range(start.year, end.year + 1):
         yr_str = str(year)
-        if not force and manifest.is_complete("daily", yr_str):
-            logger.info("daily %s: already complete, skipping", yr_str)
+        if not force and manifest.is_complete(dataset, yr_str):
+            logger.info("%s %s: already complete, skipping", dataset, yr_str)
             continue
 
         yr_start = max(start, date(year, 1, 1))
@@ -229,6 +256,7 @@ def download_daily(
 
         all_rows: list[dict] = []  # type: ignore[type-arg]
         req_count = 0
+        failed_batches = 0
         for i in range(0, len(all_symbols), BARS_BATCH):
             batch = all_symbols[i : i + BARS_BATCH]
             try:
@@ -238,12 +266,16 @@ def download_daily(
                     end=yr_end.isoformat(),
                     timeframe="1Day",
                     feed=feed,
-                    adjustment="split",
+                    adjustment=adjustment,
                     limit=10000,
                 )
                 req_count += 1
                 for sym, sym_bars in bars.items():
                     for b in sym_bars:
+                        if raw:
+                            all_rows.append({"symbol": sym, "date": b["t"][:10],
+                                             "close": str(b.get("c", ""))})
+                            continue
                         all_rows.append({
                             "symbol": sym,
                             "date": b["t"][:10],  # ISO date string
@@ -256,15 +288,20 @@ def download_daily(
                             "trade_count": int(b.get("n", 0) or 0),
                         })
             except Exception as exc:
-                logger.warning("daily %s: batch %d failed: %s", yr_str, i, exc)
+                failed_batches += 1
+                logger.warning("%s %s: batch %d failed: %s", dataset, yr_str, i, exc)
 
         if all_rows:
             df = pd.DataFrame(all_rows)
-            path = DAILY_DIR / f"{yr_str}.parquet"
+            path = out_dir / f"{yr_str}.parquet"
             write_parquet(df, path)
-            logger.info("daily %s: saved %d bars", yr_str, len(df))
+            logger.info("%s %s: saved %d bars", dataset, yr_str, len(df))
 
-        manifest.mark_complete("daily", yr_str, requests=req_count)
+        if failed_batches:
+            logger.error("%s %s: %d batch(es) failed — NOT marked complete; re-run to retry",
+                         dataset, yr_str, failed_batches)
+            continue
+        manifest.mark_complete(dataset, yr_str, requests=req_count)
 
 
 # ---------------------------------------------------------------------------
@@ -302,6 +339,18 @@ def download_prefilter(
     for sym in all_daily:
         all_daily[sym].sort(key=lambda r: r["date"])
 
+    # Unadjusted closes (optional: absent → adjusted fallback, logged once)
+    raw_closes: dict[str, dict[str, str]] = {}
+    for yr in years_needed:
+        path = DAILY_RAW_DIR / f"{yr}.parquet"
+        if path.exists():
+            rdf = read_parquet(path)
+            for sym_r, d_r, c_r in zip(rdf["symbol"], rdf["date"], rdf["close"], strict=True):
+                raw_closes.setdefault(str(sym_r), {})[str(d_r)[:10]] = str(c_r)
+    if not raw_closes:
+        logger.warning("prefilter: no daily_raw data — price floor uses split-adjusted closes "
+                       "(look-ahead from future splits); run the download to fetch raw closes")
+
     rows_by_year: dict[int, list[dict]] = {}  # type: ignore[type-arg]
 
     for d in days:
@@ -312,7 +361,7 @@ def download_prefilter(
         for sym, bars in all_daily.items():
             # Only bars strictly before d
             bars_before = [b for b in bars if str(b.get("date", "")) < d_iso]
-            row = _compute_prefilter_row(sym, d, bars_before)
+            row = _compute_prefilter_row(sym, d, bars_before, raw_closes.get(sym))
             if row is not None:
                 rows_by_year.setdefault(d.year, []).append(row)
 
@@ -325,7 +374,8 @@ def download_prefilter(
             existing = read_parquet(path)
             new_df = pd.DataFrame(rows)
             combined = pd.concat([existing, new_df], ignore_index=True)
-            combined = combined.drop_duplicates(subset=["date", "symbol"])
+            # keep="last": a --force recompute replaces stale rows
+            combined = combined.drop_duplicates(subset=["date", "symbol"], keep="last")
             write_parquet(combined, path)
         else:
             write_parquet(pd.DataFrame(rows), path)
@@ -407,7 +457,8 @@ def download_opening5(
             if path.exists():
                 existing = read_parquet(path)
                 combined = pd.concat([existing, df], ignore_index=True)
-                combined = combined.drop_duplicates(subset=["date", "symbol"])
+                # keep="last": a --force recompute replaces stale rows
+                combined = combined.drop_duplicates(subset=["date", "symbol"], keep="last")
                 write_parquet(combined, path)
             else:
                 write_parquet(df, path)
@@ -508,6 +559,7 @@ def download_minute(
 
         rows: list[dict] = []  # type: ignore[type-arg]
         req_count = 0
+        failed_batches = 0
         for i in range(0, len(symbols), BARS_BATCH):
             batch = symbols[i : i + BARS_BATCH]
             try:
@@ -535,12 +587,17 @@ def download_minute(
                             "vwap": str(b.get("vw", "")),
                         })
             except Exception as exc:
+                failed_batches += 1
                 logger.warning("minute %s: batch %d failed: %s", d_iso, i, exc)
 
         if rows:
             path = MINUTE_DIR / str(d.year) / f"{d_iso}.parquet"
             write_parquet(pd.DataFrame(rows), path)
 
+        if failed_batches:
+            logger.error("minute %s: %d batch(es) failed — NOT marked complete; re-run to retry",
+                         d_iso, failed_batches)
+            continue
         manifest.mark_complete("minute", d_iso, requests=req_count)
         logger.info("minute %s: %d symbols, %d bars", d_iso, len(symbols), len(rows))
 
@@ -583,6 +640,7 @@ def download_premarket(
         bar_end = datetime(d.year, d.month, d.day, 9, 20, tzinfo=ET).isoformat()
         rows: list[dict] = []  # type: ignore[type-arg]
         req = 0
+        failed_batches = 0
         for i in range(0, len(syms), PREMARKET_BATCH):
             batch = syms[i : i + PREMARKET_BATCH]
             try:
@@ -590,6 +648,7 @@ def download_premarket(
                                        feed=feed, adjustment="split", limit=10000)
                 req += 1
             except Exception as exc:
+                failed_batches += 1
                 logger.warning("premarket %s: batch %d failed: %s", d_iso, i, exc)
                 continue
             for sym, sym_bars in bars.items():
@@ -603,6 +662,14 @@ def download_premarket(
                 new_df = pd.concat([read_parquet(path), new_df], ignore_index=True)
                 new_df = new_df.drop_duplicates(subset=["date", "symbol"], keep="last")
             write_parquet(new_df, path)
+        if failed_batches:
+            # Partial data is kept (rows above), but the day stays incomplete so the next
+            # run retries it — otherwise missing symbols silently read as "no gap".
+            logger.error(
+                "premarket %s: %d batch(es) failed — day NOT marked complete; re-run to retry",
+                d_iso, failed_batches,
+            )
+            continue
         manifest.mark_complete("premarket", d_iso, requests=req)
         logger.info("premarket %s: %d/%d symbols with bars", d_iso, len(rows), len(syms))
 
@@ -669,6 +736,7 @@ def run_download(
     feed: str = "sip",
     force: bool = False,
     client: AlpacaClient | None = None,
+    refresh_prefilter: bool = False,
 ) -> Manifest:
     """Run the full stage-1 download pipeline.
 
@@ -683,7 +751,9 @@ def run_download(
     try:
         download_assets(_client, manifest, force=force)
         download_daily(_client, manifest, start=DAILY_START, end=end, feed=feed, force=force)
-        download_prefilter(manifest, start=start, end=end, force=force)
+        download_daily(_client, manifest, start=DAILY_START, end=end, feed=feed, force=force,
+                       adjustment="raw")
+        download_prefilter(manifest, start=start, end=end, force=force or refresh_prefilter)
         download_opening5(_client, manifest, start=start, end=end, feed=feed, force=force)
         download_minute(_client, manifest, start=start, end=end, feed=feed, force=force)
     finally:

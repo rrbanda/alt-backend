@@ -76,7 +76,6 @@ async def test_failed_replace_leaves_original_stop_live():
 
 # ── Review findings: double counting, stale ids, tick rounding, rejection latch ──
 
-from app.execution.intents import BuyIntent  # noqa: E402
 from app.orb_fills import _accumulate_fill_data  # noqa: E402
 from app.orb_stops import _BREAKEVEN_REJECTED, _stop_tick, resolve_live_order_id  # noqa: E402
 
@@ -166,3 +165,72 @@ async def test_rejected_replace_is_not_retried_every_cycle():
 ])
 def test_breakeven_stop_is_tick_rounded_up(raw, expected):
     assert str(_stop_tick(Decimal(raw))) == expected
+
+
+# ── EOD ownership: breakeven must not race the EOD stop cancel ──
+
+from app.orb_monitor import _eod_cancel_stop_and_wait  # noqa: E402
+from app.orb_stops import _check_and_move_breakeven  # noqa: E402
+
+
+def _http_err(code: int):
+    import httpx
+
+    req = httpx.Request("PATCH", "http://x")
+    return httpx.HTTPStatusError(str(code), request=req, response=httpx.Response(code, request=req))
+
+
+@pytest.mark.asyncio
+async def test_breakeven_skipped_once_eod_owns_position():
+    ex = SimulatedExecutor()
+    stop_oid = await _open_stop(ex)
+    ex.get_symbol_holding = AsyncMock(return_value=100)  # type: ignore[method-assign]
+    ex.replace_stop = AsyncMock()  # type: ignore[method-assign]
+    pos = SimpleNamespace(stop_order_id=stop_oid, eod_exit_attempted=True)
+    sess = SimpleNamespace(active_positions={"p1": pos})
+    with patch("app.orb_stops._sessions", _sessions_factory(_FakeDB())):
+        await _replace_stop_at_breakeven("p1", "NVDA", Decimal("100.25"), 100, stop_oid, ex, sess)
+        await _check_and_move_breakeven("p1", ex, session=sess)  # type: ignore[arg-type]
+    ex.replace_stop.assert_not_awaited()
+    assert ex.broker_orders[stop_oid]["status"] == "new"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", [408, 429])
+async def test_transient_replace_errors_are_retried(code):
+    ex = SimulatedExecutor()
+    stop_oid = await _open_stop(ex)
+    ex.get_symbol_holding = AsyncMock(return_value=100)  # type: ignore[method-assign]
+    ex.replace_stop = AsyncMock(side_effect=_http_err(code))  # type: ignore[method-assign]
+    sess = SimpleNamespace(active_positions={"p8": SimpleNamespace(stop_order_id=stop_oid)})
+    _BREAKEVEN_REJECTED.discard("p8")
+    with patch("app.orb_stops._sessions", _sessions_factory(_FakeDB())):
+        await _replace_stop_at_breakeven("p8", "NVDA", Decimal("100.25"), 100, stop_oid, ex, sess)
+        await _replace_stop_at_breakeven("p8", "NVDA", Decimal("100.25"), 100, stop_oid, ex, sess)
+    assert "p8" not in _BREAKEVEN_REJECTED
+    assert ex.replace_stop.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_eod_cancel_chases_stop_replaced_mid_cancel():
+    """Breakeven PATCH lands between EOD's resolve and cancel: the old id goes
+    'replaced'. EOD must cancel the replacement instead of waiting 30s and then
+    submitting a market exit that the live replacement stop starves of shares."""
+    ex = SimulatedExecutor()
+    stop_oid = await _open_stop(ex)
+    real_cancel = ex.cancel_order
+    replaced: dict[str, str] = {}
+
+    async def cancel_races_replace(oid):
+        if oid == stop_oid and not replaced:
+            r = await ex.replace_stop(stop_oid, Decimal("100.25"), client_order_id="be-race")
+            replaced["new"] = r.broker_order_id
+            return False  # cancel of a replaced order is a no-op at the broker
+        return await real_cancel(oid)
+
+    ex.cancel_order = cancel_races_replace  # type: ignore[method-assign]
+    sess = SimpleNamespace(active_positions={})
+    with patch("app.orb_monitor.asyncio.sleep", AsyncMock()):
+        filled = await _eod_cancel_stop_and_wait("p1", "NVDA", stop_oid, ex, sess)  # type: ignore[arg-type]
+    assert filled is False
+    assert ex.broker_orders[replaced["new"]]["status"] == "canceled"

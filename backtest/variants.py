@@ -58,6 +58,7 @@ class Variant:
     filters: list[Filter] = field(default_factory=list)
     description: str = ""
     worker_stock_slots: int = WORKER_STOCK_SLOTS
+    needs_agi: bool = False  # filters read alt-agi features; meaningless without a source
 
 
 # ── filters ────────────────────────────────────────────────────────────────
@@ -96,10 +97,10 @@ def builtin_variants() -> dict[str, Variant]:
                 "09:25 premarket-narrowed universe (gap>=2% then ADV, 28 slots) + ETF floor"),
         Variant("baseline_no_conflicting_catalyst", "paper",
                 [exclude_catalyst_status("CONFLICTING")],
-                "baseline minus alt-agi CONFLICTING catalysts (absent passes)"),
+                "baseline minus alt-agi CONFLICTING catalysts (absent passes)", needs_agi=True),
         Variant("baseline_confirmed_catalyst", "paper",
                 [require_catalyst_status("CONFIRMED")],
-                "baseline, alt-agi CONFIRMED catalysts only (absent fails)"),
+                "baseline, alt-agi CONFIRMED catalysts only (absent fails)", needs_agi=True),
         Variant("baseline_pm_gap_up", "paper", [min_premarket_change(Decimal("0"))],
                 "baseline, premarket change > 0"),
     ]
@@ -129,7 +130,10 @@ def reconstruct_worker_universe(
             continue
         pc = f.get("prior_close")
         adv = f.get("adv14")
-        if pc is None or adv is None or Decimal(str(pc)) <= price_min:
+        # Price floor on the unadjusted close when known (a later reverse split must
+        # not lift a sub-$5 name over it); dollar ADV stays adjusted×adjusted = raw.
+        floor_pc = f.get("prior_close_raw", pc)
+        if pc is None or adv is None or floor_pc is None or Decimal(str(floor_pc)) <= price_min:
             continue
         gap = f.get("premarket_change_pct")
         rows.append((sym, Decimal(str(pc)) * Decimal(str(adv)),
@@ -262,6 +266,16 @@ def render_report(arms: list[ArmResult], meta: dict[str, Any]) -> str:
         f"(+ {meta['slippage_ticks']} tick/side), commission per preset.",
         f"Feature sources: {meta['features']}.",
         "",
+    ]
+    unavailable = meta.get("agi_unavailable_days") or []
+    if unavailable:
+        lines += [
+            f"> **WARNING: alt-agi unavailable on {len(unavailable)} day(s)** "
+            f"({', '.join(unavailable[:10])}{' …' if len(unavailable) > 10 else ''}). "
+            "Catalyst variants read those days as 'no catalyst'; their results are biased.",
+            "",
+        ]
+    lines += [
         "| Variant | Trades | Avg R | σ(R) | Win rate | Sharpe | Max DD | Return |"
         " Δ avg R vs first | p (Welch) |",
         "|---|---|---|---|---|---|---|---|---|---|",

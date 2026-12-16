@@ -157,6 +157,9 @@ for s in altoguarda-db-env altoguarda-api-env altoguarda-worker-env altoguarda-r
     podman secret rm "$s" 2>/dev/null || true
 done
 
+SECRETS_FILE=$(umask 077; mktemp "${TMPDIR:-/tmp}/altoguarda_secrets.XXXXXX")
+trap 'rm -f "$SECRETS_FILE"' EXIT
+export SECRETS_FILE
 export DB_ADMIN EXECUTOR_DB READER_DB BROKER_KEY BROKER_SECRET_VAL BROKER_NUMBER AGENT_API_KEY SCRIPT_DIR
 export AGI_TOKEN_PIPELINE AGI_TOKEN_WORKER AGI_TOKEN_API AGI_TOKEN_READER AGI_TOKEN_UI AGI_TOKEN_HERMES AGI_TOKEN_OPERATOR
 python3 - <<'PYEOF'
@@ -169,10 +172,12 @@ def _entry(name, env, scopes, environments=None):
         e["environments"] = environments   # least privilege: account environments this token may read/write
     return e
 
-# Paper consumers are limited to the paper environment (a live worker needs its own
-# entry with ["live"]); pipeline and operator are unrestricted (pipeline polls both).
+# Every machine principal is limited to the paper environment (a live consumer needs
+# its own entry with ["live"]). The pipeline's PUBLIC_OBSERVATION / "public" records are
+# exempt from environment checks in alt-agi, so ["paper"] only blocks live-scoped writes.
+# operator (humans only, not injected into any pod) stays unrestricted.
 AGI_API_TOKENS = json.dumps([
-    _entry("pipeline",   "AGI_TOKEN_PIPELINE", ["write"]),
+    _entry("pipeline",   "AGI_TOKEN_PIPELINE", ["write"], ["paper"]),
     _entry("orb-worker", "AGI_TOKEN_WORKER",   ["write"], ["paper"]),
     _entry("api",        "AGI_TOKEN_API",      ["read"], ["paper"]),
     _entry("reader",     "AGI_TOKEN_READER",   ["read"], ["paper"]),
@@ -191,7 +196,8 @@ docs = [
     {'apiVersion':'v1','kind':'Secret','metadata':{'name':'altoguarda-api-env'},
      'stringData':{'POSTGRES_PASSWORD':D['READER_DB'],'AGENT_API_KEY':D['AGENT_API_KEY'],'ALT_AGI_API_TOKEN':D['AGI_TOKEN_API'],
                    'ALPACA_KEY_ID':D['BROKER_KEY'],'ALPACA_SECRET_KEY':D['BROKER_SECRET_VAL'],
-                   'ALPACA_BASE_URL':D.get('ALPACA_BASE_URL','https://paper-api.alpaca.markets'),
+                   # Hardcoded: paper only — never inherit ALPACA_BASE_URL from the operator shell.
+                   'ALPACA_BASE_URL':'https://paper-api.alpaca.markets',
                    'ALTOGUARDA_PAPER_ACCOUNT_ID':D['BROKER_NUMBER']}},
     {'apiVersion':'v1','kind':'Secret','metadata':{'name':'altoguarda-worker-env'},
      'stringData':{
@@ -217,13 +223,19 @@ docs = [
                    'ALT_AGI_MARKETAUX_API_TOKEN':os.environ.get('MARKETAUX_TOKEN',''),
                    'ALT_AGI_SEC_EDGAR_USER_AGENT':os.environ.get('SEC_EDGAR_USER_AGENT','altagi/1.0 contact@altoguarda.com')}},
 ]
-with open('/tmp/altoguarda_secrets.yaml','w') as f:
+# SECRETS_FILE was created exclusively by mktemp under umask 077 (mode 0600 from the
+# start) — no guessable path, no chmod-after-write window. Removed after kube play,
+# and by the EXIT trap on any failure.
+path = D['SECRETS_FILE']
+fd = os.open(path, os.O_WRONLY | os.O_TRUNC, 0o600)
+os.fchmod(fd, 0o600)
+with os.fdopen(fd, 'w') as f:
     yaml.dump_all(docs,f,default_flow_style=False,allow_unicode=True)
-os.chmod('/tmp/altoguarda_secrets.yaml', 0o600)
-print('secrets written to /tmp/altoguarda_secrets.yaml (outside repo, mode 0600) — 6 secrets')
+print('secrets written to a private temp file (mode 0600, removed after apply) — 6 secrets')
 PYEOF
 
-podman kube play "/tmp/altoguarda_secrets.yaml"
+podman kube play "$SECRETS_FILE"
+rm -f "$SECRETS_FILE"
 info "Secrets applied"
 
 # ── 4. alt-agi pod (no DB dependency — start first) ───────────────────────────

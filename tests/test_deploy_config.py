@@ -30,10 +30,10 @@ EXPECTED_SCOPES = {
     "pipeline": ["write"], "orb-worker": ["write"], "api": ["read"], "reader": ["read"],
     "alt-ui": ["read"], "hermes": ["write"], "operator": ["admin"],
 }
-# Least privilege: paper consumers are limited to the paper environment; pipeline and
-# operator are unrestricted (no "environments" key).
+# Least privilege: every machine principal (incl. pipeline) is limited to the paper
+# environment; only the human operator is unrestricted (no "environments" key).
 EXPECTED_ENVIRONMENTS = {
-    "orb-worker": ["paper"], "api": ["paper"], "reader": ["paper"],
+    "pipeline": ["paper"], "orb-worker": ["paper"], "api": ["paper"], "reader": ["paper"],
     "alt-ui": ["paper"], "hermes": ["paper"],
 }
 
@@ -188,6 +188,40 @@ def test_deploy_registers_token_secrets_and_image_is_configurable():
     assert 'AGI_IMAGE="${ALT_AGI_IMAGE:-ghcr.io/rrbanda/alt-agi:latest}"' in apply_sh
 
 
+def test_preflight_resolves_every_deploy_image_before_teardown():
+    pre = yaml.safe_load((ANSIBLE / "preflight.yml").read_text())[0]
+    dep = yaml.safe_load((ANSIBLE / "deploy.yml").read_text())[0]
+    for k in ("paper_image", "reader_image", "agi_image"):
+        assert pre["vars"][k] == dep["vars"][k], k
+    task = next(t for t in pre["tasks"]
+                if t.get("name") == "Assert every image reference resolves in its registry")
+    assert task["loop"] == ["{{ paper_image }}", "{{ reader_image }}", "{{ agi_image }}"]
+    assert "skopeo inspect" in task["ansible.builtin.shell"]
+    wf = yaml.safe_load(WORKFLOW.read_text())
+    steps = wf["jobs"]["deploy"]["steps"]
+    names = [s.get("name", "") for s in steps]
+    pre_idx = names.index("Ansible: Preflight (vault tokens present, images resolvable)")
+    assert names.index("Resolve paper image digest") < pre_idx
+    assert "paper_image=$PAPER_IMAGE" in steps[pre_idx]["run"]
+
+
+def test_apply_sh_secrets_file_is_private_and_paper_url_hardcoded():
+    src = (ROOT / "kube" / "apply.sh").read_text()
+    assert "/tmp/altoguarda_secrets.yaml" not in src           # no fixed, guessable path
+    assert 'SECRETS_FILE=$(umask 077; mktemp' in src
+    assert "trap 'rm -f \"$SECRETS_FILE\"' EXIT" in src
+    assert "D.get('ALPACA_BASE_URL'" not in src                  # never inherited from shell
+    assert "'ALPACA_BASE_URL':'https://paper-api.alpaca.markets'" in src
+
+
+def test_ansible_secrets_file_removed_even_on_failure():
+    doc = yaml.safe_load((ANSIBLE / "deploy.yml").read_text())[0]
+    blk = next(t for t in doc["tasks"]
+               if t.get("name") == "Apply kube secrets (temp file always removed)")
+    assert [t["name"] for t in blk["always"]] == ["Remove secrets temp file"]
+    assert all(t.get("no_log") for t in blk["block"])
+
+
 # ── workflow ────────────────────────────────────────────────────────────────
 
 
@@ -204,7 +238,7 @@ def test_workflow_guard_gates_every_step_and_never_cancels_mid_deploy():
             continue
         assert "steps.window.outputs.proceed == 'true'" in s.get("if", ""), s.get("name")
     names = [s.get("name", "") for s in steps]
-    assert names.index("Ansible: Preflight (scoped alt-agi tokens present in vault)") < next(
+    assert names.index("Ansible: Preflight (vault tokens present, images resolvable)") < next(
         i for i, n in enumerate(names) if n.startswith("Ansible: Teardown"))
 
 
@@ -249,3 +283,15 @@ def test_guard_writes_output(tmp_path, monkeypatch):
     assert g.main() == 0
     assert out.read_text() == "proceed=false\n"
     assert "Deploy skipped" in summ.read_text()
+
+
+def test_alt_agi_liveness_probe_does_not_need_curl():
+    """podman kube play runs httpGet probes as `curl` inside the container; the hardened
+    alt-agi image ships no curl, so the probe must be an exec using the image's Python."""
+    doc = next(d for d in yaml.safe_load_all((ROOT / "kube" / "agi.yaml").read_text())
+               if d and d.get("kind") == "Pod")
+    probe = doc["spec"]["containers"][0]["livenessProbe"]
+    assert "httpGet" not in probe
+    cmd = probe["exec"]["command"]
+    assert cmd[0] == "python" and "urllib.request" in cmd[-1] and "/health" in cmd[-1]
+    assert probe["timeoutSeconds"] >= 5

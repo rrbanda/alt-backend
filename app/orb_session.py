@@ -671,12 +671,15 @@ async def _apply_full_universe_selection(
 
     new_syms = [u["symbol"] for u in sel.universe if u["symbol"] in sel.baseline]
     try:
+        # Re-subscribe BEFORE persisting: if the switch fails, the DB must not already
+        # claim universe_source=full_universe_rvol (or carry re-labelled upserted rows).
+        # A DB failure after a successful re-subscribe is undone by the stream restore below.
+        if stream is not None:
+            await stream.replace_symbols(new_syms[:STREAM_SYMBOL_CAP], symbol_cap=STREAM_SYMBOL_CAP)
         if sess.session_id:
             async with _sessions.begin() as db:
                 await _insert_universe_rows(db, sess.session_id, sel.universe, upsert=True)
                 await _persist_universe_source(db, sess.session_id, "full_universe_rvol")
-        if stream is not None:
-            await stream.replace_symbols(new_syms[:STREAM_SYMBOL_CAP], symbol_cap=STREAM_SYMBOL_CAP)
     except Exception as exc:
         logger.warning("full_universe_fallback reason=APPLY_FAILED err=%r", exc)
         if stream is not None:

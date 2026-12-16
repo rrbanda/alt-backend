@@ -513,7 +513,11 @@ async def _periodic_reconciliation(
                     orb_reconcile_errors.inc()
                 # Breakeven check: move stop to entry price after 1R profit
                 _pos_check = sess.active_positions.get(pid)
-                if _pos_check and _pos_check.state == ORBPositionState.PROTECTED:
+                if (
+                    _pos_check
+                    and _pos_check.state == ORBPositionState.PROTECTED
+                    and not _pos_check.eod_exit_attempted
+                ):
                     try:
                         await _check_and_move_breakeven(pid, executor, session=sess)
                     except asyncio.CancelledError:
@@ -671,6 +675,19 @@ async def _eod_cancel_stop_and_wait(
                 return True
             if st_os.status in ORDER_DEAD_STATUSES:
                 return False
+            if st_os.status == "replaced":
+                # A breakeven replace raced our cancel: the replacement now holds the
+                # shares. Chase it and cancel that one, otherwise the market exit is
+                # rejected for insufficient qty and the position survives the close.
+                new_oid = await resolve_live_order_id(executor, stop_order_id)
+                if new_oid != stop_order_id:
+                    logger.warning(
+                        "eod_stop_replaced_during_cancel symbol=%s old=%s new=%s — cancelling replacement",
+                        sym, stop_order_id[:8], new_oid[:8],
+                    )
+                    stop_order_id = new_oid
+                    await executor.cancel_order(stop_order_id)
+                continue
             logger.debug("eod_stop_waiting symbol=%s status=%s", sym, st_os.status)
         # 30s elapsed — do one final check before proceeding with market exit.
         # If the stop filled in the gap, avoid submitting a competing sell.

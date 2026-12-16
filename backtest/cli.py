@@ -68,7 +68,8 @@ def cmd_download(args: argparse.Namespace) -> int:
 
     client = AlpacaClient()
     try:
-        manifest = run_download(start=start, end=end, feed=feed, force=force, client=client)
+        manifest = run_download(start=start, end=end, feed=feed, force=force, client=client,
+                                refresh_prefilter=bool(getattr(args, "refresh_prefilter", False)))
     finally:
         client.close()
 
@@ -416,6 +417,12 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Re-download data even if already cached",
     )
+    dl.add_argument(
+        "--refresh-prefilter",
+        action="store_true",
+        help="Recompute prefilter rows (cheap, no network) — e.g. after daily_raw was "
+             "first downloaded, so the $5 floor uses unadjusted closes",
+    )
 
     # data-report
     sub.add_parser("data-report", help="Write backtest_runs/data_report.md")
@@ -628,6 +635,11 @@ def cmd_variants(args: argparse.Namespace) -> int:
     if unknown:
         logger.error("unknown variants: %s (known: %s)", unknown, sorted(registry))
         return 1
+    needs_agi = [n for n in names if registry[n].needs_agi]
+    if needs_agi and not args.agi_url:
+        logger.error("variants %s need alt-agi features — pass --agi-url (or ALT_AGI_API_URL); "
+                     "without it every catalyst reads as absent", needs_agi)
+        return 1
 
     base = paper() if args.preset == "paper" else production()
     params = replace(base.params, allow_short=bool(args.allow_short),
@@ -643,12 +655,14 @@ def cmd_variants(args: argparse.Namespace) -> int:
     out_root.mkdir(parents=True, exist_ok=True)
 
     sources: list = [PremarketFeatureSource(DATA_ROOT)]  # type: ignore[type-arg]
+    agi_source = None
     if args.agi_url:
-        sources.append(AltAgiFeatureSource(
+        agi_source = AltAgiFeatureSource(
             args.agi_url, token=os.environ.get("ALT_AGI_API_TOKEN", ""),
             available_from=args.agi_from,
             cache_dir=Path(args.agi_cache) if args.agi_cache else out_root / "agi_cache",
-        ))
+        )
+        sources.append(agi_source)
     features = CompositeFeatureSource(sources)
 
     arms = run_variants(cfg, [registry[n] for n in names], out_root, features, DATA_ROOT)
@@ -656,6 +670,9 @@ def cmd_variants(args: argparse.Namespace) -> int:
         "start": args.start, "end": args.end, "preset": args.preset,
         "long_only": not args.allow_short, "slippage_per_share": args.slippage_per_share,
         "slippage_ticks": costs.slippage_ticks_entry, "features": features.name,
+        "agi_unavailable_days": sorted(
+            d.isoformat() for d in (agi_source.unavailable_days if agi_source else ())
+        ),
     }
     (out_root / "variants.md").write_text(render_report(arms, meta), encoding="utf-8")
     (out_root / "variants.json").write_text(json.dumps(
@@ -665,6 +682,11 @@ def cmd_variants(args: argparse.Namespace) -> int:
         print(f"{a.name:40s} trades={a.trades:5d} avgR={a.avg_r:+.3f} "
               f"win={a.win_rate:.1%} sharpe={a.sharpe:.2f} maxDD={a.max_dd:.1%}")
     print(f"Report: {out_root / 'variants.md'}")
+    if meta["agi_unavailable_days"] and needs_agi:
+        logger.error("alt-agi was unavailable on %d day(s) %s — catalyst arms %s are biased; "
+                     "re-run (failed days are not cached)",
+                     len(meta["agi_unavailable_days"]), meta["agi_unavailable_days"], needs_agi)
+        return 1
     return 0
 
 

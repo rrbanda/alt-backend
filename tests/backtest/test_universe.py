@@ -243,3 +243,42 @@ def test_ranking_deterministic_on_equal_rvol(
     syms = [c.symbol for c in candidates]
     # AAA should come before ZZZ (same rvol → alpha sort)
     assert syms.index("AAA") < syms.index("ZZZ")
+
+
+@needs_pyarrow
+def test_price_floor_uses_unadjusted_open(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A $2 stock that later reverse-split 1:10 shows a $20 adjusted open; the $5 floor
+    must see the $2 it actually traded at. A name without raw data keeps adjusted."""
+    monkeypatch.setenv("BACKTEST_DATA_DIR", str(tmp_path))
+    import importlib  # noqa: PLC0415
+
+    import backtest.cache  # noqa: PLC0415
+    importlib.reload(backtest.cache)
+
+    d = date(2024, 1, 10)
+    d_iso = d.isoformat()
+    pf = pd.DataFrame([
+        {**_make_pf_row(d_iso, "RSPLIT", prior_close=20.0), "prior_close_raw": "2.0"},
+        {**_make_pf_row(d_iso, "NORMAL", prior_close=20.0), "prior_close_raw": ""},
+    ])
+    _write_parquet(pf, tmp_path / "prefilter" / "2024.parquet")
+
+    from backtest.calendar import trading_days  # noqa: PLC0415
+    window_start = date.fromordinal(d.toordinal() - 30)
+    prior_days = trading_days(window_start, date.fromordinal(d.toordinal() - 1))[-14:]
+    rows = []
+    for sym in ("RSPLIT", "NORMAL"):
+        rows.append(_make_or_row(d_iso, sym, volume=200000, o="20.00", h="21.00",
+                                 lo="19.50", c="20.80"))
+        for pd_day in prior_days:
+            rows.append(_make_or_row(pd_day.isoformat(), sym, volume=50000))
+    _write_parquet(pd.DataFrame([r for r in rows if r["date"].startswith("2024")]),
+                   tmp_path / "opening5" / "2024.parquet")
+    rows_2023 = [r for r in rows if r["date"].startswith("2023")]
+    if rows_2023:
+        _write_parquet(pd.DataFrame(rows_2023), tmp_path / "opening5" / "2023.parquet")
+
+    from backtest.universe import build_candidates  # noqa: PLC0415
+    syms = {c.symbol for c in build_candidates(d, _params())}
+    assert "NORMAL" in syms
+    assert "RSPLIT" not in syms

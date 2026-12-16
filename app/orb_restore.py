@@ -363,7 +363,9 @@ async def _restore_snap_id_and_intel(
             sess.cand_digest = candidate_content_digest(
                 sess.candidates, existing_sid, alt_orb.config()["digest"]
             )
-            await _fetch_intel_tiers_at_freeze(sess.candidates, sess.cand_snap_id or "")
+            await _fetch_intel_tiers_at_freeze(
+                sess.candidates, sess.cand_snap_id or "", session=sess
+            )
 
 
 async def _session_restore_branch(

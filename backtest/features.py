@@ -162,6 +162,9 @@ class PremarketFeatureSource:
             adv = Decimal(str(p["adv14"]))
             m = pm.get((key, sym))
             feats: dict[str, Any] = {"prior_close": prior_close, "adv14": adv}
+            raw_pc = p.get("prior_close_raw")
+            if raw_pc not in (None, "") and str(raw_pc) != "nan":
+                feats["prior_close_raw"] = Decimal(str(raw_pc))
             if m is not None and prior_close > 0:
                 last = Decimal(str(m["pm_last"]))
                 feats["premarket_change_pct"] = (last - prior_close) / prior_close
@@ -227,6 +230,10 @@ def catalyst_features(records: Iterable[dict[str, Any]]) -> Features:
     }
 
 
+AGI_PAGE_LIMIT = 200  # alt-agi GET /v1/intelligence max page size
+AGI_MAX_PAGES = 50
+
+
 class AltAgiFeatureSource:
     """CatalystAssessment features from alt-agi at ``known_at`` (default 09:35 ET).
 
@@ -258,6 +265,9 @@ class AltAgiFeatureSource:
         self._fetch = fetch
         self.timeout = timeout
         self._mem: dict[date, list[dict[str, Any]]] = {}
+        # Days whose fetch failed: reported separately so an outage is not mistaken for
+        # "no catalyst" (which vetoes every candidate in require-status variants).
+        self.unavailable_days: set[date] = set()
 
     def known_at(self, d: date) -> datetime:
         return et_datetime(d, self._at)
@@ -273,8 +283,9 @@ class AltAgiFeatureSource:
         if d in self._mem:
             return self._mem[d]
         cache_file = self.cache_dir / f"{d.isoformat()}.json" if self.cache_dir else None
+        items: list[dict[str, Any]]
         if cache_file is not None and cache_file.exists():
-            items = json.loads(cache_file.read_text())
+            items = list(json.loads(cache_file.read_text()))
         else:
             known = self.known_at(d)
             params = {
@@ -286,15 +297,15 @@ class AltAgiFeatureSource:
                 # Server-side "now" filters are meaningless for history: re-apply PIT locally.
                 "exclude_expired": "false",
                 "exclude_superseded": "false",
-                "limit": 200,
+                "limit": AGI_PAGE_LIMIT,
             }
             headers = {"Authorization": f"Bearer {self.token}"} if self.token else {}
             fetch = self._fetch or self._http_get
             try:
-                body = fetch(f"{self.base_url}/v1/intelligence", params, headers)
-                items = list(body.get("items") or [])
+                items = self._fetch_all_pages(fetch, params, headers)
             except Exception as exc:
-                logger.warning("alt_agi features %s unavailable: %s — treated as absent", d, exc)
+                logger.warning("alt_agi features %s UNAVAILABLE: %s — reported, not cached", d, exc)
+                self.unavailable_days.add(d)
                 self._mem[d] = []
                 return []  # not cached on disk: a transient error must not freeze absence
             if cache_file is not None:
@@ -302,6 +313,25 @@ class AltAgiFeatureSource:
                 cache_file.write_text(json.dumps(items, default=str))
         self._mem[d] = items
         return items
+
+    def _fetch_all_pages(
+        self, fetch: Any, params: dict[str, Any], headers: dict[str, str]
+    ) -> list[dict[str, Any]]:
+        """Follow offset pagination (alt-agi caps ``limit`` at 200). Truncation would drop
+        records depending on server sort order, so exceeding AGI_MAX_PAGES raises."""
+        items: list[dict[str, Any]] = []
+        for page in range(AGI_MAX_PAGES):
+            body = fetch(f"{self.base_url}/v1/intelligence",
+                         {**params, "offset": page * AGI_PAGE_LIMIT}, headers)
+            batch = list(body.get("items") or [])
+            items.extend(batch)
+            has_more = body.get("has_more")
+            last_page = has_more is False or (has_more is None and len(batch) < AGI_PAGE_LIMIT)
+            if not batch or last_page:
+                return items
+        raise RuntimeError(
+            f"more than {AGI_MAX_PAGES * AGI_PAGE_LIMIT} records — refusing to truncate"
+        )
 
     def features_for(self, d: date, symbols: Sequence[str]) -> Features:
         if not self.base_url or (self.available_from and d < self.available_from):
