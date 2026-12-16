@@ -95,9 +95,14 @@ we use exact 09:30–09:34 one-minute bars instead.
    * runs one batched 1-minute bars pass for every rankable symbol plus the ETF floor;
    * computes RVOL and takes the top 20 with RVOL >= 1, at most 6 per sector
      (`max_names_per_sector`, as for the scan universe). Sector comes from the
-     eligibility row, else the premarket universe item, else the premarket scan; a
-     name with no known sector is uncapped and counted in
-     `full_universe_sector_unknown`;
+     eligibility row, else the premarket universe item, else the premarket scan, else
+     the checked-in reference map `app/research/data/orb_sector_map.json` (~2,700
+     liquid US stocks, same TradingView taxonomy as the scan). With the map loaded,
+     the few names it lacks (new listings) share one "unknown" bucket, also capped at
+     6, and are logged in `full_universe_sector_unknown`. If the map is missing they
+     stay uncapped (logged `sector_map_unavailable`). Refresh it monthly with
+     `python scripts/refresh_sector_map.py` and commit; older than 45 days logs
+     `sector_map_stale`;
    * appends the ETF floor (SPY/QQQ, exempt from the threshold as before);
    * carries premarket-scan fields (sector, tv_rvol, ...) onto overlapping names as a
      prior or feature, and logs the overlap.

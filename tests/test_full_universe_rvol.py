@@ -28,6 +28,15 @@ from app.orb_full_universe import (
 from app.orb_utilities import ET
 from app.research import alt_orb
 
+_REAL_LOAD_SECTOR_MAP = fu_mod.load_sector_map  # captured before the autouse stub
+
+
+@pytest.fixture(autouse=True)
+def _no_sector_map(monkeypatch):
+    """Synthetic symbols are not in the checked-in sector map; tests that exercise the
+    map install their own via monkeypatch."""
+    monkeypatch.setattr(fu_mod, "load_sector_map", lambda *a, **k: {})
+
 D = date(2026, 12, 16)  # Wednesday
 
 
@@ -495,3 +504,42 @@ async def test_early_start_schedules_full_universe_prep(monkeypatch):
         await orb_session._build_fresh_universe(D, object(), session=sess)
     assert sess.full_universe_task is not None
     await sess.full_universe_task
+
+
+# ── sector reference map: cap coverage beyond the premarket scan ────────────
+
+
+async def test_select_uses_sector_map_for_names_outside_scan(monkeypatch):
+    fu = _fu(30)
+    # 10 Technology names at the top known ONLY via the reference map
+    ref = {f"S{i:03d}": "Electronic Technology" for i in range(20, 30)}
+    ref.update({f"S{i:03d}": "Finance" for i in range(0, 20)})
+    monkeypatch.setattr(fu_mod, "load_sector_map", lambda *a, **k: ref)
+    ex = FakeExecutor({f"S{i:03d}": 400 + i * 10 for i in range(30)})
+    sel = await select_full_universe(fu, [], {}, D, ex)
+    assert sel is not None
+    stocks = [u["symbol"] for u in sel.universe if not u.get("is_etf_floor")]
+    assert stocks[:6] == ["S029", "S028", "S027", "S026", "S025", "S024"]
+    assert all(s not in stocks for s in ("S023", "S022", "S021", "S020"))  # capped
+    assert len(stocks) == 12                           # 6 tech + 6 Finance
+    assert sel.counts["sector_cap_skipped"] == 4 + 14  # 4 tech + 14 Finance beyond 6
+    assert sel.counts["unknown_sector"] == 0
+
+
+async def test_unknown_bucket_capped_when_map_loaded(monkeypatch):
+    fu = _fu(25)
+    monkeypatch.setattr(fu_mod, "load_sector_map", lambda *a, **k: {"OTHER": "Finance"})
+    ex = FakeExecutor({f"S{i:03d}": 400 for i in range(25)})
+    sel = await select_full_universe(fu, [], {}, D, ex)
+    assert sel is not None
+    assert sel.counts["unknown_sector"] == 6     # new listings share one capped bucket
+
+
+def test_load_sector_map_reads_checked_in_file_and_tolerates_missing(tmp_path):
+    loader = _REAL_LOAD_SECTOR_MAP.__wrapped__
+    m = loader(fu_mod.SECTOR_MAP_PATH)
+    assert len(m) > 1000 and m.get("NVDA")      # checked-in snapshot is populated
+    assert loader(tmp_path / "missing.json") == {}
+    bad = tmp_path / "bad.json"
+    bad.write_text("{not json")
+    assert loader(bad) == {}
