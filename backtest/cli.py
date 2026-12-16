@@ -68,7 +68,8 @@ def cmd_download(args: argparse.Namespace) -> int:
 
     client = AlpacaClient()
     try:
-        manifest = run_download(start=start, end=end, feed=feed, force=force, client=client)
+        manifest = run_download(start=start, end=end, feed=feed, force=force, client=client,
+                                refresh_prefilter=bool(getattr(args, "refresh_prefilter", False)))
     finally:
         client.close()
 
@@ -415,6 +416,12 @@ def _build_parser() -> argparse.ArgumentParser:
         "--force",
         action="store_true",
         help="Re-download data even if already cached",
+    )
+    dl.add_argument(
+        "--refresh-prefilter",
+        action="store_true",
+        help="Recompute prefilter rows (cheap, no network) — e.g. after daily_raw was "
+             "first downloaded, so the $5 floor uses unadjusted closes",
     )
 
     # data-report

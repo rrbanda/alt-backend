@@ -130,7 +130,10 @@ def reconstruct_worker_universe(
             continue
         pc = f.get("prior_close")
         adv = f.get("adv14")
-        if pc is None or adv is None or Decimal(str(pc)) <= price_min:
+        # Price floor on the unadjusted close when known (a later reverse split must
+        # not lift a sub-$5 name over it); dollar ADV stays adjusted×adjusted = raw.
+        floor_pc = f.get("prior_close_raw", pc)
+        if pc is None or adv is None or floor_pc is None or Decimal(str(floor_pc)) <= price_min:
             continue
         gap = f.get("premarket_change_pct")
         rows.append((sym, Decimal(str(pc)) * Decimal(str(adv)),

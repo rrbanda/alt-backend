@@ -372,3 +372,71 @@ def test_premarket_partial_download_not_marked_complete(tmp_path: Path, monkeypa
     dl.download_premarket(_Client(), m, D, D)               # retry: both batches succeed
     assert _Client.calls == 4
     assert m.is_complete("premarket", D.isoformat())
+
+
+# ── unadjusted price floor: future splits must not move names across $5 ──
+
+
+def _daily_rows(close: str, n: int = 30) -> list[dict]:
+    c = Decimal(close)
+    return [{"date": f"2024-01-{i + 1:02d}", "high": str(c + 1), "low": str(c - 1),
+             "close": close, "volume": 2_000_000} for i in range(n)]
+
+
+def test_prefilter_price_floor_uses_unadjusted_close():
+    from backtest.download import _compute_prefilter_row
+
+    # Traded at $2, later reverse split 1:10 → adjusted history shows $20.
+    rows = _daily_rows("20")
+    raw = {r["date"]: "2" for r in rows}
+    assert _compute_prefilter_row("RS", D, rows) is not None          # old: wrongly kept
+    assert _compute_prefilter_row("RS", D, rows, raw) is None          # raw $2 < $5 floor
+    # Traded at $30, later forward split 1:10 → adjusted shows $3 (ATR still > 0.50).
+    fwd = _daily_rows("3")
+    kept = _compute_prefilter_row("FS", D, fwd, {r["date"]: "30" for r in fwd})
+    assert kept is not None and kept["prior_close_raw"] == "30"
+    assert kept["prior_close"] == "3"                                  # ratios stay adjusted
+
+
+def test_split_factor_and_worker_universe_use_raw_price():
+    from backtest.universe import split_factor
+
+    assert split_factor({"prior_close": "20", "prior_close_raw": "2"}) == Decimal("0.1")
+    assert split_factor({"prior_close": "20", "prior_close_raw": ""}) == 1   # unknown → 1
+    assert split_factor({"prior_close": "20"}) == 1
+    feats = {
+        "RS": {"prior_close": Decimal("20"), "prior_close_raw": Decimal("2"),
+               "adv14": Decimal("5000000"), "premarket_change_pct": Decimal("0.05")},
+        "OK": {"prior_close": Decimal("20"), "adv14": Decimal("5000000"),
+               "premarket_change_pct": Decimal("0.05")},
+    }
+    picked = reconstruct_worker_universe(feats)
+    assert "RS" not in picked and "OK" in picked
+
+
+def test_download_daily_raw_writes_close_only(tmp_path: Path, monkeypatch):
+    import backtest.download as dl
+    from backtest.cache import Manifest
+
+    monkeypatch.setattr(dl, "ASSETS_PATH", tmp_path / "assets.parquet")
+    (tmp_path / "assets.parquet").touch()
+    monkeypatch.setattr(dl, "read_parquet", lambda p: pd.DataFrame({"symbol": ["A"]}))
+    monkeypatch.setattr(dl, "DAILY_RAW_DIR", tmp_path / "daily_raw")
+    written: dict = {}
+    monkeypatch.setattr(dl, "write_parquet", lambda df, p: written.update({p: df}))
+    seen: dict = {}
+
+    class _Client:
+        def get_bars(self, batch, **kw):
+            seen.update(kw)
+            return {"A": [{"t": "2024-01-02T05:00:00Z", "o": 1, "h": 2, "l": 1, "c": "1.5",
+                           "v": 10}]}
+
+    m = Manifest(tmp_path / "manifest.json")
+    dl.download_daily(_Client(), m, start=date(2024, 1, 1), end=date(2024, 1, 31),
+                      adjustment="raw")
+    assert seen["adjustment"] == "raw"
+    (path, df), = written.items()
+    assert path == tmp_path / "daily_raw" / "2024.parquet"
+    assert list(df.columns) == ["symbol", "date", "close"]
+    assert m.is_complete("daily_raw", "2024") and not m.is_complete("daily", "2024")

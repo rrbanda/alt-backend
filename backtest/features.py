@@ -162,6 +162,9 @@ class PremarketFeatureSource:
             adv = Decimal(str(p["adv14"]))
             m = pm.get((key, sym))
             feats: dict[str, Any] = {"prior_close": prior_close, "adv14": adv}
+            raw_pc = p.get("prior_close_raw")
+            if raw_pc not in (None, "") and str(raw_pc) != "nan":
+                feats["prior_close_raw"] = Decimal(str(raw_pc))
             if m is not None and prior_close > 0:
                 last = Decimal(str(m["pm_last"]))
                 feats["premarket_change_pct"] = (last - prior_close) / prior_close

@@ -14,7 +14,7 @@ import logging
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
-from typing import Literal
+from typing import Any, Literal
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +34,23 @@ class Candidate:
     or_close: Decimal
     or_volume: int
     prior_close: Decimal
+
+
+def split_factor(row: Any) -> Decimal:
+    """raw / split-adjusted prior close from a prefilter row; 1 when unknown. Pure.
+
+    Multiplying a split-adjusted price by this gives the price as it actually traded,
+    which is what absolute thresholds (the $5 floor) must compare against.
+    """
+    raw = row.get("prior_close_raw") if hasattr(row, "get") else None
+    adj = row.get("prior_close") if hasattr(row, "get") else None
+    try:
+        if raw in (None, "") or adj in (None, "") or str(raw) == "nan":
+            return Decimal(1)
+        r, a = Decimal(str(raw)), Decimal(str(adj))
+        return r / a if a > 0 and r > 0 else Decimal(1)
+    except Exception:
+        return Decimal(1)
 
 
 def build_candidates(
@@ -84,6 +101,7 @@ def build_candidates(
             "atr14": Decimal(str(row["atr14"])),
             "adv14": Decimal(str(row["adv14"])),
             "prior_close": Decimal(str(row["prior_close"])),
+            "split_factor": split_factor(row),
         }
 
     # Load opening5 for today and prior sessions (need 14 prior + today)
@@ -154,8 +172,9 @@ def build_candidates(
         if side == "short" and not params.allow_short:
             continue
 
-        # Price filter
-        if or_open <= params.min_open_price:
+        # Price filter on the UNADJUSTED open: bars are split-adjusted, so scale by
+        # raw/adjusted prior close (the future split factor; exact except on a split day).
+        if or_open * pf_lookup[sym]["split_factor"] <= params.min_open_price:
             continue
 
         # RVOL computation
