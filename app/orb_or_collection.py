@@ -230,6 +230,14 @@ async def _fetch_intel_tiers_at_freeze(
         sess.intel_tier = tiers
         sess.intel_fetch_time = datetime.now(UTC)
 
+        # Extract per-symbol predicted_return_pct and risk_estimate_pct
+        _details_fn = getattr(sess.intel_consumer, "get_ranking_details", None)
+        if _details_fn:
+            sess.ranking_details = _details_fn(ranking)
+        _tier_fn2 = getattr(sess.intel_consumer, "get_model_tier", None)
+        if _tier_fn2:
+            sess.intel_model_tier = _tier_fn2(ranking)
+
         approved = sum(1 for t in tiers.values() if t == "approved")
         doubtful = sum(1 for t in tiers.values() if t == "doubtful")
         unranked = sum(1 for t in tiers.values() if t == "unranked")

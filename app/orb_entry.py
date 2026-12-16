@@ -707,6 +707,59 @@ async def process_breakout_signal(
                 )
                 return
 
+        # MarketRegimeAssessment multiplier (from alt-agi, fetched at 8:55 AM).
+        # Applies AFTER local regime checks (SPY SMA200, VIX) so they stack.
+        if sess.regime_multiplier < 1.0 and _actual_qty > 0:
+            _pre_regime_qty = _actual_qty
+            _actual_qty = max(0, int(_actual_qty * sess.regime_multiplier))
+            planned_risk = planned_risk * _actual_qty / _pre_regime_qty if _pre_regime_qty else planned_risk
+            logger.info(
+                "regime_multiplier_applied sym=%s pre=%d post=%d multiplier=%.2f",
+                sym, _pre_regime_qty, _actual_qty, sess.regime_multiplier,
+            )
+            if _actual_qty < _MIN_QUANTITY:
+                await _persist_signal_rejection(
+                    session_id, candidate, trigger_price, trigger_time,
+                    f"BELOW_MIN_QUANTITY_REGIME:{_actual_qty}",
+                )
+                return
+
+        # predicted_return_pct: continuous scale within approved tier (±20%).
+        _rd = sess.ranking_details.get(sym, {})
+        _pred_ret = _rd.get("predicted_return_pct")
+        if _pred_ret is not None and _intel_tier_for_sym == "approved" and _actual_qty > 0:
+            _scale = min(1.2, max(0.8, _pred_ret / 1.5))
+            _pre_pred_qty = _actual_qty
+            _actual_qty = max(0, int(_actual_qty * _scale))
+            planned_risk = planned_risk * _actual_qty / _pre_pred_qty if _pre_pred_qty else planned_risk
+            if _actual_qty != _pre_pred_qty:
+                logger.info(
+                    "predicted_return_scaled sym=%s pred=%.2f scale=%.2f pre=%d post=%d",
+                    sym, _pred_ret, _scale, _pre_pred_qty, _actual_qty,
+                )
+
+        # model_id: when only deterministic (no Hermes), apply 15% haircut if heavily deployed.
+        if (
+            sess.intel_model_tier == "deterministic"
+            and _actual_qty > 0
+            and len(sess.active_positions) >= settings.ALTOGUARDA_ORB_MAX_OPEN_POSITIONS * 0.6
+        ):
+            _pre_model_qty = _actual_qty
+            _actual_qty = max(0, int(_actual_qty * 0.85))
+            planned_risk = planned_risk * _actual_qty / _pre_model_qty if _pre_model_qty else planned_risk
+            logger.info(
+                "deterministic_haircut sym=%s pre=%d post=%d tier=%s open_positions=%d",
+                sym, _pre_model_qty, _actual_qty, sess.intel_model_tier,
+                len(sess.active_positions),
+            )
+
+        if _actual_qty < _MIN_QUANTITY:
+            await _persist_signal_rejection(
+                session_id, candidate, trigger_price, trigger_time,
+                f"BELOW_MIN_QUANTITY_FINAL:{_actual_qty}",
+            )
+            return
+
         # F3: insert signal → position → reservation → command in FK dependency order
         await _insert_entry_to_db(
             db=db,

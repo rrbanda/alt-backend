@@ -122,6 +122,9 @@ class ORBSessionState:
     spy_prior_close: Decimal | None = None
     spy_below_sma200: bool = False
     vix_stress: bool = False  # VIX > 30 at session start
+    regime_multiplier: float = 1.0  # from MarketRegimeAssessment (BEARISH=0.5, NEUTRAL=0.75)
+    ranking_details: dict[str, dict] = field(default_factory=dict)
+    intel_model_tier: str = "deterministic"  # "deterministic" or "agent"
 
     # Re-arm tracking
     session_rearm_count: dict[str, int] = field(default_factory=dict)
@@ -169,6 +172,9 @@ class ORBSessionState:
         self.spy_prior_close = None
         self.spy_below_sma200 = False
         self.vix_stress = False
+        self.regime_multiplier = 1.0
+        self.ranking_details.clear()
+        self.intel_model_tier = "deterministic"
         self.intel_consumer = None
         self.intel_fetch_time = None
         self.cand_snap_id = None

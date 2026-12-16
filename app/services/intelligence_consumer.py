@@ -256,6 +256,84 @@ class IntelligenceConsumer:
 
         return tiers
 
+    def get_ranking_details(
+        self,
+        ranking_record: dict | None,
+    ) -> dict[str, dict]:
+        """Extract per-symbol predicted_return_pct and risk_estimate_pct from rankings.
+
+        Returns {symbol: {"predicted_return_pct": float|None, "risk_estimate_pct": float|None,
+                          "reasoning": str|None}}.
+        Empty dict if ranking_record is unavailable.
+        """
+        if not ranking_record:
+            return {}
+        typed = ranking_record.get("typed_output", {})
+        if isinstance(typed, str):
+            try:
+                typed = json.loads(typed)
+            except Exception:
+                return {}
+        rankings = typed.get("rankings", []) if isinstance(typed, dict) else []
+        details: dict[str, dict] = {}
+        for rec in rankings:
+            sym = rec.get("symbol")
+            if sym:
+                details[sym] = {
+                    "predicted_return_pct": rec.get("predicted_return_pct"),
+                    "risk_estimate_pct": rec.get("risk_estimate_pct"),
+                    "reasoning": rec.get("reasoning"),
+                }
+        return details
+
+    @staticmethod
+    def get_model_tier(ranking_record: dict | None) -> str:
+        """Return 'agent' if Hermes/LLM ran, 'deterministic' otherwise."""
+        if not ranking_record:
+            return "deterministic"
+        model_id = ranking_record.get("model_id", "deterministic") or "deterministic"
+        return "deterministic" if model_id == "deterministic" else "agent"
+
+    async def fetch_market_regime(
+        self,
+        strategy_id: str | None = None,
+    ) -> dict | None:
+        """Fetch MarketRegimeAssessment from alt-agi.
+
+        Returns the typed_output dict with direction, tail_scenarios, etc.
+        or None if unavailable. Fail-open.
+        """
+        if not self.enabled:
+            return None
+        try:
+            result = await self._get(
+                "/v1/intelligence",
+                {
+                    "typed_output_type": "MarketRegimeAssessment",
+                    "strategy_id": strategy_id or self._strategy_id,
+                    "environment": str(getattr(settings, "ENVIRONMENT", "paper")),
+                    "exclude_expired": "true",
+                    "exclude_fixtures": "true",
+                    "limit": 1,
+                },
+            )
+            items = result.get("items", [])
+            if not items:
+                return None
+            item = items[0]
+            if not _is_operational(item):
+                return None
+            typed = item.get("typed_output", {})
+            if isinstance(typed, str):
+                try:
+                    typed = json.loads(typed)
+                except Exception:
+                    return None
+            return typed if isinstance(typed, dict) else None
+        except Exception as exc:
+            logger.debug("market_regime fetch failed: %s", exc)
+            return None
+
 
 async def record_attribution(
     db_session,
