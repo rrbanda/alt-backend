@@ -718,15 +718,19 @@ def test_limitations_are_deduplicated_and_capped():
     assert stats["limitations"][-1] == "…truncated"
 
 
-def test_unknown_hard_reason_codes_are_dropped_not_silently_disabling(caplog):
-    from app.services.intelligence_consumer import (
-        DEFAULT_ELIGIBILITY_HARD_REASONS,
-        parse_hard_reasons,
-    )
+def test_unknown_hard_reason_codes_are_dropped_not_silently_disabling(monkeypatch):
+    from unittest.mock import MagicMock
 
-    assert parse_hard_reasons("HALTD") == DEFAULT_ELIGIBILITY_HARD_REASONS   # typo → defaults
-    assert parse_hard_reasons("halted, ILIQUID") == frozenset({"HALTED"})   # typo dropped
-    assert "eligibility_hard_reasons_unknown" in caplog.text
+    import app.services.intelligence_consumer as ic
+
+    # Patch the module logger: caplog depends on global logging config, which other
+    # tests (structlog setup) change in the full suite.
+    log = MagicMock()
+    monkeypatch.setattr(ic, "logger", log)
+    assert ic.parse_hard_reasons("HALTD") == ic.DEFAULT_ELIGIBILITY_HARD_REASONS  # → defaults
+    assert ic.parse_hard_reasons("halted, ILIQUID") == frozenset({"HALTED"})      # dropped
+    assert log.warning.call_count == 2
+    assert "eligibility_hard_reasons_unknown" in log.warning.call_args.args[0]
 
 
 async def test_restore_branch_starts_eligibility_recheck(monkeypatch):
