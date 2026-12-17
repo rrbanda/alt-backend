@@ -1,6 +1,7 @@
 """Best-effort critical alerts to a webhook (Slack-compatible JSON).
 
-Prometheus + Alertmanager (kube/k8s/components/monitoring/) is the primary alerting path on Kubernetes.
+Prometheus + Alertmanager (kube/k8s/components/monitoring/) is the primary alerting
+path on Kubernetes.
 This covers deployments without it (a single VM running podman) and the events that
 must reach a human even if metrics are not scraped: a crashed session, a lost
 single-instance lock, a stuck reconciliation loop.
