@@ -366,18 +366,19 @@ def corner_set(overrides: Any = None, features: EngineFeatures | None = None,
     return ()
 
 
-def required_corners(features: EngineFeatures | None = None) -> dict[str, Any] | None:
-    """Catalog ``required_corners``: the corner names the runner always posts — ``always``
-    for every experiment, plus ``exit_params_add`` when an override is one of
-    ``exit_params``. alt-agi refuses a result missing any of them. None: engine without
-    brackets (v1.5 modes or plain arms; nothing required beyond the v1.5 rule)."""
+def required_corners(features: EngineFeatures | None = None) -> list[str] | None:
+    """Catalog ``required_corners`` (alt-agi ExperimentCatalog: list[str], 2..16 unique
+    names): the corners the runner posts for EVERY experiment — the all-pessimistic and
+    all-optimistic extremes. alt-agi refuses a result missing any of them. None: engine
+    without brackets (v1.5 modes / plain arms).
+
+    TODO(contract): the exit_order corner the runner additionally posts for overrides of
+    EXIT_PARAMS is posted but not declared required — declaring it needs a per-parameter
+    required-corners field in alt-agi's catalog contract."""
     f = features or engine_features()
     if not f.fidelity_brackets:
         return None
-    base = [c.name for c in corner_set({}, f)]
-    extra = [c.name for c in corner_set({next(iter(sorted(EXIT_PARAMS))): None}, f)
-             if c.name not in base]
-    return {"always": base, "exit_params": sorted(EXIT_PARAMS), "exit_params_add": extra}
+    return [c.name for c in corner_set({}, f)]
 
 
 # ---------------------------------------------------------------------------
@@ -603,8 +604,14 @@ _GAPS_COMMON: tuple[str, ...] = (
 #   ALTOGUARDA_ORB_MAX_DAILY_LOSS_USD=500 (= the code default production() reads) and sets
 #   no capital ceiling (effective_equity = account equity).
 #
+# * research_only (derived from PROMOTION_MAP): params whose live behaviour is not a
+#   constant a promotion could edit (profit_target_r: live has no take-profit leg; rvol_min:
+#   threshold shared with the unmodelled premarket scan) — a PROMOTABLE verdict could never
+#   become a PR, and the backtest models behaviour live does not have.
+#
 # Hence fidelity_ok: entry_cutoff_min_before_close, eod_exit_min_before_close,
-# profit_target_r, breakeven_at_r. Not ok: rvol_min, top_n, min_open_price (universe).
+# breakeven_at_r. Not ok: rvol_min, top_n, min_open_price (universe), profit_target_r
+# (research_only).
 
 _GAPS_BRACKETED: tuple[tuple[str, str, Any], ...] = (
     ("universe_selection",
@@ -623,6 +630,23 @@ def _legacy_gap_dicts(texts: tuple[str, ...]) -> list[dict[str, Any]]:
             for i, t in enumerate(texts)]
 
 
+def _research_only_gap(active: set[str]) -> dict[str, Any] | None:
+    """Params with no live counterpart a promotion could edit (PROMOTION_MAP unmapped):
+    the backtest models something live does not do (e.g. a take-profit leg — live
+    exit_rule is stop_or_eod, alt_orb RULE_MANIFEST), so a verdict can never become a
+    promotion PR. They are research-only: fidelity_ok=false -> always provisional."""
+    names = [s.name for s in PARAM_SPECS
+             if s.name in active and PROMOTION_MAP[s.name].unmapped_reason]
+    if not names:
+        return None
+    why = "; ".join(f"{n}: {PROMOTION_MAP[n].unmapped_reason}" for n in names)
+    return {"id": "research_only",
+            "description": ("research-only (no live code path a promotion could set, so "
+                            "the backtest models behaviour live does not have and no "
+                            "verdict can become a PR): " + why)[:1000],
+            "affects": names}
+
+
 def fidelity_gaps(features: EngineFeatures | None = None) -> list[dict[str, Any]]:
     """Unbracketed engine-vs-live gaps, contract v1.6 shape {id, description, affects}."""
     f = features or engine_features()
@@ -637,6 +661,9 @@ def fidelity_gaps(features: EngineFeatures | None = None) -> list[dict[str, Any]
     for gid, text, affects in _GAPS_BRACKETED:
         aff: Any = affects if affects == "all" else [n for n in affects if n in active]
         out.append({"id": gid, "description": text, "affects": aff})
+    ro = _research_only_gap(active)
+    if ro is not None:
+        out.append(ro)
     return out
 
 

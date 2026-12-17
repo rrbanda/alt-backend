@@ -196,17 +196,28 @@ missing token, or the engine checkout is not clean at origin/main).
   calls Alpaca) and pins it in `$EXPERIMENT_STATE_DIR/equity-pins/<experiment_id>.json`
   before any engine run; replications (and later forward runs) reuse the pin. The equity
   and the compounding flag are part of `baseline_digest`, so a replication sized
-  differently is "baseline changed" at alt-agi. Missing key, unreachable pod, non-ACTIVE
-  account, non-positive equity or `as_of` older than 3 trading days → runner-failure
+  differently is "baseline changed" at alt-agi. Missing key, unreachable pod, non-200,
+  status other than `ACTIVE` or non-positive equity → runner-failure
   `equity_unavailable: ...`; a replication without a pin → `equity_pin_missing: ...`. There
-  is no $100k fallback. The pinned equity is in the result notes.
+  is no $100k fallback. The pinned equity is in the result notes. Limitation: freshness
+  cannot be checked — the pod stamps `as_of` with its own fetch time while proxying Alpaca
+  live, so the runner only knows the pod answered now with an ACTIVE account.
+  Expected after deploying this: primaries that ran before equity pinning have no pin, so
+  their replications fail with `equity_pin_missing` (fail closed) until alt-agi requeues
+  a fresh primary; they were sized at the simulated $100k and could not replicate anyway.
+- **Research-only params**: catalog params without a live promotion target
+  (`PROMOTION_MAP` unmapped: `profit_target_r` — live has no take-profit leg — and
+  `rvol_min`) carry a `research_only` fidelity gap, so `fidelity_ok=false` and every
+  verdict on them stays provisional.
 - **Machine-readable failures**: runner-failure `error` starts with a reason token —
   `window_too_long estimated_hours=H available_hours=A runs=R days=D: ...` when even a full
   night (20:05 → deadline) cannot fit the claim, `equity_unavailable`,
   `equity_pin_missing`. A claim that merely does not fit *tonight* stays a plain
   `DeadlineExceeded` (retried).
-- **Required corners**: the catalog publishes `required_corners` (`always`,
-  `exit_params`, `exit_params_add`); alt-agi refuses a result missing any of them.
+- **Required corners**: the catalog publishes `required_corners` = the two extreme corners
+  every result carries (alt-agi refuses a result missing one). The exit_order corner posted
+  for exit-param overrides is not declared required (needs a per-parameter field in
+  alt-agi's catalog contract).
 - **Runtime budget**: measured 6.2 s per arm-day (one engine run over one trading day,
   production preset, nice 19, 2022 sample). A 3-year window (~756 trading days):
   2 corners = 2.6 h with cached baselines / 5.2 h cold; 3 corners (exit params) = 3.9 h /

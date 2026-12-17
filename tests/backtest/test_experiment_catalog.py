@@ -429,8 +429,10 @@ def test_fidelity_bracketed_engine_per_parameter(monkeypatch: pytest.MonkeyPatch
     cat = build_catalog()
     fid = cat["fidelity"]
     assert fid["status"] == "partial"
-    assert [g["id"] for g in fid["gaps"]] == ["universe_selection"]
+    assert [g["id"] for g in fid["gaps"]] == ["universe_selection", "research_only"]
     assert fid["gaps"][0]["affects"] == ["rvol_min", "top_n", "min_open_price"]
+    assert fid["gaps"][1]["affects"] == ["rvol_min", "profit_target_r"]
+    assert "no take-profit leg" in fid["gaps"][1]["description"]
     text = " ".join(g["description"] for g in fid["gaps"])
     for gone in ("queue position", "09:35:30", "exit intra-bar", "alt-agi sizing",
                  "account scale"):
@@ -441,20 +443,57 @@ def test_fidelity_bracketed_engine_per_parameter(monkeypatch: pytest.MonkeyPatch
     assert "daily_loss_limit_usd: modelled like live" in nb
     assert "account scale: every arm is sized at the live paper account equity" in nb
     assert "no flatten model" not in nb
-    assert cat["required_corners"] == {
-        "always": [PESS, OPT],
-        "exit_params": ["breakeven_at_r", "eod_exit_min_before_close", "profit_target_r"],
-        "exit_params_add": [PESS_TF]}
+    # alt-agi ExperimentCatalog.required_corners: list[str], 2..16 unique names
+    assert cat["required_corners"] == [PESS, OPT]
 
 
 def test_exit_and_timing_params_are_fidelity_ok(monkeypatch: pytest.MonkeyPatch) -> None:
     """Pins the v1.6 result: with sizing at the pinned live equity no unbracketed gap
-    affects the exit / timing params; the universe gap blocks the selection params."""
+    affects the exit / timing params that have a live promotion target; the universe gap
+    blocks the selection params and research_only every PROMOTION_MAP-unmapped param."""
     _pin(monkeypatch, BRACKETED_ENGINE)
     ok = {p["name"]: p["fidelity_ok"] for p in build_catalog()["params"]}
     assert ok == {"rvol_min": False, "top_n": False, "min_open_price": False,
                   "entry_cutoff_min_before_close": True, "eod_exit_min_before_close": True,
-                  "profit_target_r": True, "breakeven_at_r": True}
+                  "profit_target_r": False, "breakeven_at_r": True}
+    for name, flag in ok.items():  # never fidelity_ok without a live promotion target
+        assert not (flag and PROMOTION_MAP[name].unmapped_reason), name
+
+
+def _alt_agi_schema() -> dict:
+    import json  # noqa: PLC0415
+    return json.loads((Path(__file__).parent / "fixtures"
+                       / "alt_agi_experiment_catalog.schema.json").read_text())
+
+
+@pytest.mark.parametrize("engine", ["legacy", "live_entry", "bracketed"])
+def test_catalog_validates_against_alt_agi_contract(monkeypatch: pytest.MonkeyPatch,
+                                                    engine: str) -> None:
+    """build_catalog() must pass alt-agi's ExperimentCatalog (PUT /v1/experiments/catalog,
+    extra=forbid): the vendored JSON schema (source sha in its $comment) plus the model
+    validators the schema cannot express."""
+    import jsonschema  # noqa: PLC0415
+    _pin(monkeypatch, {"legacy": LEGACY_ENGINE, "live_entry": LIVE_ENTRY_ENGINE,
+                       "bracketed": BRACKETED_ENGINE}[engine])
+    schema = _alt_agi_schema()
+    assert "e90f57852ffc316c71de32c174f179d49448d628" in schema["$comment"]
+    cat = build_catalog("a" * 40)
+    jsonschema.validate(cat, schema)
+    # model validators (alt_agi/contracts/experiments.py)
+    fid = cat["fidelity"]
+    assert fid["status"] in ("matched", "partial")
+    assert not (fid["status"] == "partial" and not fid["gaps"])
+    assert len({g["id"] for g in fid["gaps"]}) == len(fid["gaps"])
+    all_gap = any(g["affects"] == "all" for g in fid["gaps"])
+    named = {n for g in fid["gaps"] if isinstance(g["affects"], list) for n in g["affects"]}
+    for p in cat["params"]:
+        assert not (p.get("fidelity_ok") and (all_gap or p["name"] in named)), p["name"]
+    rc = cat.get("required_corners")
+    if rc is not None:
+        assert 2 <= len(rc) <= 16 and len(set(rc)) == len(rc)
+    # a dict-shaped required_corners (the pre-fix shape) is rejected by the contract
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate({**cat, "required_corners": {"always": [PESS, OPT]}}, schema)
 
 
 def test_required_corners_absent_without_brackets(monkeypatch: pytest.MonkeyPatch) -> None:

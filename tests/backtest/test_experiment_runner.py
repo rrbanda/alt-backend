@@ -971,13 +971,10 @@ def _acct(**kw: Any) -> dict[str, Any]:
 def test_parse_account_equity_validates() -> None:
     eq, as_of = er.parse_account_equity(_acct(), LIVE_NOW, WEEKDAY)
     assert eq == Decimal("101234.57") and as_of.startswith("2026-12-17T21:00")
-    # 3 trading days old is fine, 4 is stale
-    assert er.parse_account_equity(_acct(as_of="2026-12-14T21:00:00+00:00"), LIVE_NOW,
-                                   WEEKDAY)[0] > 0
-    for bad, msg in ((_acct(as_of="2026-12-11T21:00:00+00:00"), "stale"),
-                     (_acct(status="ACCOUNT_CLOSED"), "not ACTIVE"),
+    for bad, msg in ((_acct(status="ACCOUNT_CLOSED"), "not ACTIVE"),
+                     (_acct(status=""), "not ACTIVE"), (_acct(status=None), "not ACTIVE"),
+                     ({"equity": 1000.0}, "not ACTIVE"),
                      (_acct(equity=0), "not positive"), (_acct(equity="x"), "not a number"),
-                     (_acct(as_of="2026-12-17T21:00:00"), "no timezone"),
                      ([], "not an object")):
         with pytest.raises(er.EquityUnavailable, match=msg) as ei:
             er.parse_account_equity(bad, LIVE_NOW, WEEKDAY)

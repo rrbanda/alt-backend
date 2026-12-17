@@ -22,8 +22,9 @@ per run so a verdict can be required to hold under both readings:
 * ``exit_order`` — order of the adverse and favourable extremes inside one bar:
   ``"stop_first"`` (default, the historical behaviour for stop vs target): the stop in
   force at the bar's start is checked first and wins over a target in the same bar; a
-  breakeven trigger counts only when the bar CLOSES at/through the trigger (the live
-  monitor polls the bid, so a wick may never be seen) and the moved stop is active from
+  breakeven trigger counts only when the bar CLOSES at least one tick through the trigger
+  (the live monitor polls the BID, so a wick may never be seen and the bid sits under
+  the last trade) and the moved stop is active from
   the next bar; no target or breakeven trigger inside the entry bar (the high may precede
   the fill). ``"target_first"``: the favourable extreme comes first — a target beats the
   stop in the same bar (also in the entry bar: the high may follow the fill), a breakeven
@@ -285,7 +286,7 @@ def try_exit(
                 return ExitFill(max(target, o) if long else min(target, o),
                                 ts, "TARGET", _stop_hit(current_stop, h, lo))
             if be_wick:
-                current_stop = tick_round_down_simple(entry_price, tick)
+                current_stop = breakeven_stop(entry_price, long)
                 breakeven_triggered = True
             if _stop_hit(current_stop, h, lo):
                 return ExitFill(_stop_fill(current_stop, o), ts, "STOP", be_wick)
@@ -297,9 +298,11 @@ def try_exit(
         if target_hit:
             assert target is not None
             return ExitFill(max(target, o) if long else min(target, o), ts, "TARGET", False)
+        # the live monitor triggers on the BID (orb_stops._should_move_to_breakeven); the
+        # pessimistic reading puts the bid one tick under the bar's last trade
         if be_trigger is not None and not breakeven_triggered and _be_reached(
-                _to_dec(bar["close"])):
-            current_stop = tick_round_down_simple(entry_price, tick)
+                _to_dec(bar["close"]) - tick if long else _to_dec(bar["close"]) + tick):
+            current_stop = breakeven_stop(entry_price, long)
             breakeven_triggered = True
 
     # EOD exit — no exit within regular trading bars
@@ -316,6 +319,14 @@ def try_exit(
 
     # Bars ran out before eod_ts with eod_exit_at_close=False → data gap
     return ExitFill(fill, last_bar["ts"], "EOD_DATA_GAP", False)
+
+
+def breakeven_stop(entry_price: Decimal, long: bool = True) -> Decimal:
+    """The moved stop, like live orb_stops._stop_tick: the entry rounded to the broker tick
+    toward breakeven-or-better (UP for a long's sell stop, DOWN for a short's)."""
+    from decimal import ROUND_DOWN, ROUND_UP  # noqa: PLC0415
+    return entry_price.quantize(tick_size(entry_price),
+                                rounding=ROUND_UP if long else ROUND_DOWN)
 
 
 def tick_round_down_simple(price: Decimal, tick: Decimal) -> Decimal:

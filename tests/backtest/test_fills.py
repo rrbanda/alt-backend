@@ -378,3 +378,33 @@ def test_invalid_bracket_values_rejected():
         _x([], fill_mode="queue")
     with pytest.raises(ValueError, match="exit_order"):
         _x([], exit_order="random")
+
+
+def test_breakeven_stop_rounds_like_live_stop_tick():
+    """Live moves the stop to orb_stops._stop_tick(avg_entry): rounded UP to the tick."""
+    from app.orb_stops import _stop_tick  # noqa: PLC0415
+
+    from backtest.fills import breakeven_stop  # noqa: PLC0415
+    for px in ("100.004", "100.00", "50.0451", "0.50005", "12.3456"):
+        assert breakeven_stop(Decimal(px)) == _stop_tick(Decimal(px)), px
+    assert breakeven_stop(Decimal("100.004")) == Decimal("100.01")
+    assert breakeven_stop(Decimal("100.004"), long=False) == Decimal("100.00")
+    # an unrounded entry (slippage) moves the stop to the next cent above it
+    eb = _bar(_E, "100.004", "100.05", "99.95", "100.00")
+    bars = [_b(0, "100.20", "101.20", "100.10", "100.60"),   # wick arms (target_first)
+            _b(1, "100.60", "100.70", "100.005", "100.30")]  # low under 100.01
+    xf = try_exit(bars=bars, side="long", entry_bar_ts=_E, entry_bar=eb,
+                  entry_price=Decimal("100.004"), stop=Decimal("99.00"), target=None,
+                  breakeven_at_r=Decimal("1.0"), eod_ts="2024-01-02T20:45:00+00:00",
+                  eod_exit_at_close=False, slippage_ticks_exit=0, exit_order="target_first")
+    assert (xf.exit_ts, xf.exit_price) == (bars[1]["ts"], Decimal("100.01"))
+
+
+def test_breakeven_stop_first_needs_the_bid_a_tick_above_the_trigger():
+    """stop_first: the bid is read one tick under the close (live triggers on the bid)."""
+    at = [_b(0, "100.20", "101.20", "100.10", "101.00"),   # close == trigger: bid below
+          _b(1, "101.00", "101.10", "99.50", "99.80"),
+          _b(2, "99.80", "99.90", "98.90", "99.00")]
+    assert _x(at, be="1.0").exit_price == Decimal("99.00")   # never armed
+    above = [_b(0, "100.20", "101.20", "100.10", "101.01"), *at[1:]]
+    assert _x(above, be="1.0").exit_price == Decimal("100.00")

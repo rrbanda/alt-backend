@@ -524,27 +524,21 @@ def too_close_to_deadline(now: datetime, deadline: datetime) -> bool:
 EQUITY_URL_ENV = "ALTOGUARDA_API_URL"            # default http://127.0.0.1:18849
 EQUITY_KEY_ENV = "ALTOGUARDA_API_READER_KEY"     # = vault_agent_api_key
 EQUITY_PATH = "/api/v1/live/account"
-EQUITY_MAX_AGE_TRADING_DAYS = 3
 EQUITY_PIN_DIR = "equity-pins"
-
-
-def _trading_days_between(a: date, b: date,
-                          is_trading_day: Callable[[date], bool]) -> int:
-    """Trading days in (a, b]."""
-    n, d = 0, a
-    while d < b:
-        d += timedelta(days=1)
-        n += int(is_trading_day(d))
-    return n
 
 
 def parse_account_equity(payload: Any, now: datetime,
                          is_trading_day: Callable[[date], bool]) -> tuple[Decimal, str]:
-    """Validate a /api/v1/live/account body → (equity, as_of). Raises EquityUnavailable."""
+    """Validate a /api/v1/live/account body → (equity, as_of). Raises EquityUnavailable.
+
+    Requires status == "ACTIVE" and a positive finite equity. Freshness cannot be judged:
+    the pod stamps ``as_of`` with its own fetch time (it proxies Alpaca live), so a stale
+    upstream value is indistinguishable from a fresh one — the guarantees are only that the
+    pod answered 200 now with an ACTIVE account. ``as_of`` is recorded as provenance."""
     if not isinstance(payload, dict):
         raise EquityUnavailable("account response is not an object")
-    status = str(payload.get("status") or "")
-    if status and status != "ACTIVE":
+    status = payload.get("status")
+    if status != "ACTIVE":
         raise EquityUnavailable(f"account status {status!r} is not ACTIVE")
     try:
         eq = Decimal(str(payload.get("equity")))
@@ -552,20 +546,8 @@ def parse_account_equity(payload: Any, now: datetime,
         raise EquityUnavailable(f"equity {payload.get('equity')!r} is not a number") from exc
     if not eq.is_finite() or eq <= 0:
         raise EquityUnavailable(f"equity {eq} is not positive")
-    raw = payload.get("as_of")
-    try:
-        as_of = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
-    except ValueError as exc:
-        raise EquityUnavailable(f"as_of {raw!r} is not ISO-8601") from exc
-    if as_of.tzinfo is None:
-        raise EquityUnavailable(f"as_of {raw!r} has no timezone")
-    age = _trading_days_between(as_of.astimezone(ET).date(), now.astimezone(ET).date(),
-                                is_trading_day)
-    if age > EQUITY_MAX_AGE_TRADING_DAYS or as_of > now + timedelta(minutes=5):
-        raise EquityUnavailable(
-            f"account equity as_of {as_of.isoformat()} is stale ({age} trading days old; "
-            f"max {EQUITY_MAX_AGE_TRADING_DAYS})", age_trading_days=age)
-    return eq.quantize(Decimal("0.01")), as_of.isoformat()
+    as_of = str(payload.get("as_of") or now.isoformat())
+    return eq.quantize(Decimal("0.01")), as_of
 
 
 def fetch_live_equity(now: datetime, is_trading_day: Callable[[date], bool], *,
