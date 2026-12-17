@@ -200,6 +200,7 @@ def _claim_payload(overrides: dict[str, Any] | None = None, **kw: Any) -> dict[s
     p: dict[str, Any] = {
         "experiment": {"experiment_id": "exp-1", "hypothesis": "h"},
         "claim_id": "clm-1", "phase": "replication",
+        "pinned": {"engine_ref": SHA, "engine_digest": EDIGEST, "baseline_digest": None},
         "window": {"start": "2022-01-03", "end": "2022-01-07",
                    "in_sample_end": "2022-01-05", "out_of_sample_start": "2022-01-06"},
         "catalog_version": cat["catalog_version"],
@@ -264,13 +265,21 @@ def _deps(engine: Any, now: datetime | list[datetime] = NIGHT, ref: str = SHA,
           digest: str | None = "d1", ref_fn: Any = None,
           edigest: str = EDIGEST) -> er.RunnerDeps:
     clock = now if isinstance(now, list) else [now]
-    return er.RunnerDeps(
+    deps = er.RunnerDeps(
         engine=engine,
         base_candidates=lambda d, p: [SimpleNamespace(symbol="AAA"), SimpleNamespace(symbol="BBB")],
         minute_symbols=lambda d: {"AAA"},
         now=lambda: clock[0], engine_ref=ref_fn or (lambda: ref), data_digest=lambda: digest,
         engine_digest=lambda data: edigest, is_trading_day=lambda d: d.weekday() < 5,
     )
+
+    def pinned(claim: er.Claim, runs_dir: Path, deadline: datetime) -> dict[str, Any]:
+        # stands in for the pinned-worktree subprocess: same compute_arms, in-process
+        er.claim_pin(claim)
+        return er.compute_arms(claim, runs_dir=runs_dir, deadline=deadline, deps=deps,
+                               catalog_version=build_catalog()["catalog_version"])
+    deps.pinned_arms = pinned
+    return deps
 
 
 def test_runner_posts_result(tmp_path: Path) -> None:

@@ -9,7 +9,8 @@ alt-agi `experiment-loop-contract` v1 + v1.1 + v1.2 + v1.3 + v1.4.
 | Piece | File |
 |---|---|
 | Parameter catalog (allowlist, bounds, `not_backtestable`, promotion map) | `backtest/experiment_catalog.py` |
-| Runner (catalog publish, claim, baseline/variant, metrics, result/failure) | `backtest/experiment_runner.py` |
+| Runner (catalog publish, claim, baseline/variant, pinned replications, result/failure) | `backtest/experiment_runner.py` |
+| Posted per-arm metrics + daily series (inside the engine digest) | `backtest/experiment_metrics.py` |
 | Promoter (PRs for PROMOTABLE experiments, PR-state sync) | `backtest/experiment_promoter.py` |
 | Engine code digest (contract v1.4) | `backtest/engine_digest.py` |
 | Nightly wrapper (runs from the pinned worktree) | `ops/experiment-nightly.sh` |
@@ -92,10 +93,19 @@ origin/main moves almost daily, so `engine_ref` cannot be the replication / cach
 Every runner-result also carries `engine_digest` (64 hex, `backtest/engine_digest.py`):
 sha256 over sorted `"<repo-relative path>\0<sha256(file)>\n"` lines for every repo-local
 module reachable from the engine entry points (`backtest.engine`, `backtest.universe`,
-`backtest.experiment_catalog`) — backtest/ modules and the app/ modules they import,
+`backtest.experiment_catalog`, `backtest.experiment_metrics`, `backtest.metrics`,
+`backtest.calendar`) — backtest/ modules and the app/ modules they import,
 plus the parent package `__init__.py` files — followed by `uv.lock` (or `absent`), a
 fingerprint of the interpreter's installed distributions (`name==version` + Python
-major.minor; the lockfile is not tracked) and the data manifest digest (or `none`).
+major.minor; the lockfile is not tracked) and the data digest (or `none`).
+
+Data digest: sha256 over `manifest.json` plus `"<relative path>\0<fingerprint>\n"` for
+every other file under `BACKTEST_DATA_DIR` (sorted; `*.tmp` and dot files skipped), where
+fingerprint = sha256(size + first 64 KiB + last 64 KiB). For parquet the tail holds the
+footer (schema, row-group row counts, column statistics), so a rewrite that adds rows
+changes it even at equal size; the whole ~1.2 GB / ~1.8k-file cache costs ~0.2 GB of
+reads. mtime is not used. `download_minute_extra` also records each rewritten day under
+`minute_extra` in the manifest. `None` (no baseline caching) when there is no manifest.
 Excluded: `experiment_runner.py`, `experiment_promoter.py`, `cli.py`, `engine_digest.py`.
 The module walk is static (every `import` / `from … import` in a module, including
 function-level ones and literal `importlib.import_module(...)`, resolved against the repo
@@ -106,6 +116,30 @@ anything in the closure imports them. Editing docs/, app/routers/ or the runner 
 change the digest; editing any engine module, uv.lock, the environment or the data does.
 alt-agi requires primary and replication to report the same `engine_digest` and
 `baseline_digest`.
+
+### Replications run the primary's engine
+
+The engine closure (especially with the live entry path) changes most nights, and a
+replication runs on a later night than its primary. So **primaries** run on the current
+clean origin/main, and **replications** run the code at the primary's `engine_ref`,
+which alt-agi echoes in the claim (`pinned.engine_ref`, with `pinned.engine_digest` /
+`pinned.baseline_digest`; fallback `experiment.evaluation_plan.primary_engine_ref`):
+
+1. the sha must be 40-hex and an ancestor of origin/main (`git merge-base
+   --is-ancestor`), otherwise runner-failure (`PinError`);
+2. `~/.altoguarda/experiment-runner/pinned/<sha>` is created (`git worktree add
+   --detach <sha>`) or reused (reset + clean if not clean at the sha);
+3. both arms run in a subprocess **from that tree**: `python -m backtest.cli
+   experiment-arm --request <runs>/<id>/replication/arm-request.json --out
+   .../arm-result.json` (PYTHONPATH/cwd = pinned tree; it refuses unless it imported the
+   pinned tree's code at the sha). The pinned code validates overrides against its own
+   catalog, runs the engine, computes the arm metrics and its `engine_digest`;
+4. the parent (latest main) only handles alt-agi, persistence and posting. If the
+   pinned tree's `engine_digest` differs from the primary's (environment or data drift)
+   the result says so in `notes` and alt-agi decides; `engine_ref` = the pinned sha.
+
+Pinned worktrees unused for 30 days are removed (`git worktree remove`). Only commits
+that contain the `experiment-arm` command can be pinned.
 `BACKTEST_DATA_DIR` stays on the shared read-only cache (default
 `$ALT_BACKEND_REPO_DIR/backtest_data`). `--print-catalog` / `--dry-run` work from any
 checkout (local output only, never posted).

@@ -118,3 +118,46 @@ def test_real_repo_closure() -> None:
         assert rel in files
     assert not any(f.startswith(("app/routers/", "tests/", "docs/")) for f in files)
     assert not set(files) & ed.EXCLUDED
+
+
+def test_metrics_modules_are_in_the_closure(tmp_path: Path) -> None:
+    files = ed.engine_source_files()
+    assert {"backtest/metrics.py", "backtest/experiment_metrics.py"} <= set(files)
+    # editing metrics.py changes the digest (fake repo with the real entry-point shape)
+    repo = _repo(tmp_path)
+    (repo / "backtest/metrics.py").write_text("def compute_metrics():\n    return 1\n")
+    (repo / "backtest/experiment_metrics.py").write_text(
+        "from backtest.metrics import compute_metrics\n")
+    eps = (*EPS, "backtest.experiment_metrics")
+    before = ed.engine_digest("m1", repo, entry_points=eps, env_fingerprint="e")
+    (repo / "backtest/metrics.py").write_text("def compute_metrics():\n    return 2\n")
+    assert ed.engine_digest("m1", repo, entry_points=eps, env_fingerprint="e") != before
+
+
+def _data(tmp_path: Path) -> Path:
+    root = tmp_path / "data"
+    (root / "minute" / "2022").mkdir(parents=True)
+    (root / "manifest.json").write_text('{"minute": {}}')
+    (root / "minute" / "2022" / "2022-01-03.parquet").write_bytes(b"A" * 200_000 + b"FOOTER1")
+    (root / "daily.parquet").write_bytes(b"small")
+    return root
+
+
+def test_data_digest_tracks_files_not_only_the_manifest(tmp_path: Path) -> None:
+    root = _data(tmp_path)
+    before = ed.data_digest(root)
+    assert before and len(before) == 64 and ed.data_digest(root) == before
+    big = root / "minute" / "2022" / "2022-01-03.parquet"
+    big.write_bytes(b"A" * 200_000 + b"FOOTER2")  # same size, new footer, manifest unchanged
+    changed = ed.data_digest(root)
+    assert changed != before
+    (root / "minute" / "2022" / "2022-01-04.parquet").write_bytes(b"new day")
+    assert ed.data_digest(root) != changed
+    (root / "minute" / "2022" / "2022-01-04.parquet").unlink()
+    (root / "x.parquet.tmp").write_bytes(b"partial")
+    (root / ".DS_Store").write_bytes(b"junk")
+    assert ed.data_digest(root) == changed
+    (root / "manifest.json").write_text('{"minute": {"x": 1}}')
+    assert ed.data_digest(root) != changed
+    (root / "manifest.json").unlink()
+    assert ed.data_digest(root) is None

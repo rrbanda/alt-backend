@@ -12,7 +12,8 @@ origin/main moved for unrelated reasons (docs, routers, CI, ...):
 * ``uv.lock`` (or ``absent``) and the installed distributions of the running
   interpreter (``name==version``, sorted, + Python major.minor) — the lockfile is not
   tracked, so the environment actually used is pinned too;
-* the data cache manifest digest (BACKTEST_DATA_DIR/manifest.json, or ``none``).
+* the data digest (``data_digest``: manifest.json + a fingerprint of every cache file,
+  or ``none``).
 
 Module walk: the engine uses function-level (lazy) imports, so a ``sys.modules`` walk
 after importing the entry points would miss most of them (universe → app.research.alt_orb
@@ -32,6 +33,7 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import os
 import sys
 from collections.abc import Iterable
 from pathlib import Path
@@ -44,6 +46,9 @@ ENTRY_POINTS: tuple[str, ...] = (
     "backtest.engine",
     "backtest.universe",
     "backtest.experiment_catalog",
+    "backtest.experiment_metrics",  # the posted per-arm metrics + daily series
+    "backtest.metrics",
+    "backtest.calendar",            # trading-day calendar for splits / daily series
 )
 # Never part of the digest (and not followed): runner, promoter, CLI glue, this file.
 EXCLUDED: frozenset[str] = frozenset({
@@ -138,6 +143,54 @@ def python_env_fingerprint() -> str:
                     for d in metadata.distributions()})
     blob = f"python=={sys.version_info.major}.{sys.version_info.minor}\n" + "\n".join(dists)
     return hashlib.sha256(blob.encode()).hexdigest()
+
+
+EDGE_BYTES = 64 * 1024
+
+
+def file_fingerprint(p: Path) -> str:
+    """sha256 over size + first 64 KiB + last 64 KiB.
+
+    Cheap enough for the whole cache (~1.8k files / ~1.2 GB → ~0.2 GB read) and, for
+    parquet, the tail holds the footer (schema, row-group row counts, column statistics
+    and offsets), so a rewrite that adds or changes rows changes the fingerprint even when
+    the size happens to match. mtime is deliberately not used (copies/touches change it,
+    in-place rewrites can preserve it)."""
+    size = p.stat().st_size
+    h = hashlib.sha256(str(size).encode() + b"\0")
+    with open(p, "rb") as f:
+        h.update(f.read(EDGE_BYTES))
+        if size > EDGE_BYTES:
+            f.seek(max(EDGE_BYTES, size - EDGE_BYTES))
+            h.update(f.read(EDGE_BYTES))
+    return h.hexdigest()
+
+
+def data_digest(data_root: Path | None = None) -> str | None:
+    """Digest of the bar cache: manifest.json bytes + ``"<rel path>\0<fingerprint>\n"``
+    for every other file (sorted; temp and hidden files skipped). None when there is no
+    manifest (→ no baseline caching). Files rewritten without a manifest update (e.g. an
+    older download_minute_extra) still change it."""
+    if data_root is None:
+        from backtest.cache import DATA_ROOT  # noqa: PLC0415
+        data_root = DATA_ROOT
+    manifest = data_root / "manifest.json"
+    if not manifest.is_file():
+        return None
+    h = hashlib.sha256(b"manifest\0" + _sha(manifest).encode() + b"\n")
+    files: list[tuple[str, Path]] = []
+    for dirpath, dirnames, filenames in os.walk(data_root):
+        dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+        for name in filenames:
+            if name.startswith(".") or name.endswith(".tmp") or ".tmp." in name:
+                continue
+            path = Path(dirpath) / name
+            rel = path.relative_to(data_root).as_posix()
+            if rel != "manifest.json":
+                files.append((rel, path))
+    for rel, path in sorted(files):
+        h.update(f"{rel}\0{file_fingerprint(path)}\n".encode())
+    return h.hexdigest()
 
 
 def _sha(p: Path) -> str:

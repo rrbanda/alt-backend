@@ -497,6 +497,11 @@ def _build_parser() -> argparse.ArgumentParser:
                     help="Print the parameter catalog and exit")
     ep.add_argument("--no-nice", action="store_true", help="Do not lower CPU priority")
 
+    ap = sub.add_parser("experiment-arm",
+                        help="(internal) run both arms of a replication in a pinned worktree")
+    ap.add_argument("--request", required=True, type=Path)
+    ap.add_argument("--out", required=True, type=Path)
+
     pp = sub.add_parser("experiments-promote",
                         help="Open PRs for PROMOTABLE experiments; sync PR state")
     pp.add_argument("--github-repo", default="rrbanda/alt-backend")
@@ -837,6 +842,9 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_experiments(args)
     if args.command == "experiments-promote":
         return cmd_experiments_promote(args)
+    if args.command == "experiment-arm":
+        from backtest.experiment_runner import run_arm_request  # noqa: PLC0415
+        return run_arm_request(args.request, args.out)
     if args.command in ("ablation", "holdout"):
         logger.error("'%s' is not yet implemented (stage 3)", args.command)
         return 1

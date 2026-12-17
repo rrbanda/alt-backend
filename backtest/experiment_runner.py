@@ -23,7 +23,6 @@ import dataclasses
 import hashlib
 import json
 import logging
-import math
 import os
 import re
 import subprocess
@@ -42,15 +41,21 @@ from zoneinfo import ZoneInfo
 import httpx
 
 from backtest.config import RunConfig, config_hash
+from backtest.engine_digest import data_digest as compute_data_digest
 from backtest.engine_digest import engine_digest as compute_engine_digest
 from backtest.experiment_catalog import build_catalog, build_run_config, validate_overrides
+from backtest.experiment_metrics import (  # noqa: F401 — re-exported
+    PROFIT_FACTOR_CAP,
+    arm_metrics,
+    daily_series,
+    segment_metrics,
+)
 
 logger = logging.getLogger(__name__)
 
 ET = ZoneInfo("America/New_York")
 LABEL = "BAR_MODELED"
 TOKEN_ENV = "ALT_AGI_EXPERIMENT_RUNNER_TOKEN"
-PROFIT_FACTOR_CAP = 1000.0
 QUIET_START = dtime(7, 30)
 QUIET_END = dtime(16, 15)
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -264,98 +269,6 @@ def parse_claim(payload: dict[str, Any]) -> Claim:
 # ---------------------------------------------------------------------------
 
 
-def _finite(x: float, cap: float | None = None) -> float:
-    if math.isnan(x):
-        return 0.0
-    if math.isinf(x):
-        return (cap if cap is not None else 0.0) * (1 if x > 0 else -1)
-    return float(x)
-
-
-def segment_metrics(day_results: list[Any], start: date | None = None,
-                    end: date | None = None) -> dict[str, float | int]:
-    """Contract metric block M for the days in [start, end] (ISO-date inclusive).
-
-    Equity metrics start from the segment's first-day equity, so in-sample and
-    out-of-sample are each measured as their own run of the same equity curve.
-    """
-    from backtest.metrics import compute_metrics  # noqa: PLC0415
-    lo = start.isoformat() if start else ""
-    hi = end.isoformat() if end else "9999"
-    days = [dr for dr in day_results if lo <= str(dr.date)[:10] <= hi]
-    rs: list[float] = [r for dr in days for r in _trade_rs(dr)]
-    n = len(rs)
-    mean_r = sum(rs) / n if n else 0.0
-    std_r = math.sqrt(sum((r - mean_r) ** 2 for r in rs) / (n - 1)) if n > 1 else 0.0
-    if not days:
-        m = None
-    else:
-        m = compute_metrics(days, Decimal(str(days[0].equity_start)))
-    return {
-        "n_trades": n,
-        "mean_r": _finite(mean_r),
-        "std_r": _finite(std_r),
-        "hit_ratio": _finite(m.hit_ratio) if m else 0.0,
-        "expectancy_r": _finite(m.expectancy_r) if m else 0.0,
-        "profit_factor": _finite(m.profit_factor, PROFIT_FACTOR_CAP) if m and n else 0.0,
-        "sharpe": _finite(m.sharpe) if m else 0.0,
-        "max_drawdown": _finite(m.max_drawdown) if m else 0.0,
-        "total_return": _finite(m.total_return) if m else 0.0,
-    }
-
-
-def _trade_rs(day: Any) -> list[float]:
-    rs: list[float] = []
-    for t in day.trades:
-        try:
-            rs.append(float(t.r_multiple))
-        except (TypeError, ValueError):
-            pass
-    return rs
-
-
-def daily_series(day_results: list[Any], start: date, end: date,
-                 is_trading_day: Callable[[date], bool]) -> list[dict[str, Any]]:
-    """[{date, sum_r, n}] for EVERY trading day in [start, end] (contract v1.3).
-
-    Days the engine did not report (no candidates / no data) are zero-trade days, so
-    both arms of a claim always carry the identical date list. Uses the same R values
-    as ``segment_metrics`` (sum of n == n_trades, sum of sum_r == n_trades * mean_r).
-    """
-    by_date: dict[str, list[float]] = {}
-    for dr in day_results:
-        key = str(dr.date)[:10]
-        if start.isoformat() <= key <= end.isoformat():
-            by_date.setdefault(key, []).extend(_trade_rs(dr))
-    out: list[dict[str, Any]] = []
-    d = start
-    while d <= end:
-        if is_trading_day(d):
-            rs = by_date.pop(d.isoformat(), [])
-            out.append({"date": d.isoformat(), "sum_r": _finite(math.fsum(rs)), "n": len(rs)})
-        d += timedelta(days=1)
-    stray = sorted(k for k, rs in by_date.items() if rs)
-    if stray:
-        raise ValueError(f"engine reported trades on non-trading days {stray[:5]}")
-    return out
-
-
-def arm_metrics(day_results: list[Any], claim: Claim,
-                is_trading_day: Callable[[date], bool] | None = None,
-                ) -> dict[str, dict[str, Any]]:
-    """Per-segment metric blocks M (+ ``daily`` when a trading-day calendar is given)."""
-    segs = {"full": (claim.start, claim.end),
-            "in_sample": (claim.start, claim.in_sample_end),
-            "out_of_sample": (claim.oos_start, claim.end)}
-    out: dict[str, dict[str, Any]] = {}
-    for name, (lo, hi) in segs.items():
-        block: dict[str, Any] = dict(segment_metrics(day_results, lo, hi))
-        if is_trading_day is not None:
-            block["daily"] = daily_series(day_results, lo, hi, is_trading_day)
-        out[name] = block
-    return out
-
-
 # ---------------------------------------------------------------------------
 # Provenance: engine ref, data digest, baseline cache
 # ---------------------------------------------------------------------------
@@ -412,14 +325,9 @@ def describe_ref(repo: Path = REPO_ROOT) -> str:
 
 
 def data_manifest_digest(data_root: Path | None = None) -> str | None:
-    """sha256 of BACKTEST_DATA_DIR/manifest.json (None when absent → no caching)."""
-    if data_root is None:
-        from backtest.cache import DATA_ROOT  # noqa: PLC0415
-        data_root = DATA_ROOT
-    p = data_root / "manifest.json"
-    if not p.exists():
-        return None
-    return hashlib.sha256(p.read_bytes()).hexdigest()
+    """Data digest of BACKTEST_DATA_DIR (manifest + per-file fingerprint; None when there
+    is no manifest → no caching). See backtest.engine_digest.data_digest."""
+    return compute_data_digest(data_root)
 
 
 def baseline_digest(cfg: RunConfig) -> str:
@@ -601,16 +509,17 @@ class RunnerDeps:
     engine_ref: Callable[[], str] = pinned_engine_ref
     data_digest: Callable[[], str | None] = data_manifest_digest
     engine_digest: Callable[[str | None], str] = compute_engine_digest
+    pinned_arms: Callable[[Claim, Path, datetime], dict[str, Any]] = \
+        lambda claim, runs_dir, deadline: run_pinned_arms(claim, runs_dir, deadline)
     is_trading_day: Callable[[date], bool] = _is_trading_day
 
 
-def execute_claim(claim: Claim, *, runs_dir: Path, deadline: datetime,
-                  deps: RunnerDeps, catalog_version: str,
-                  require_clean: bool = True) -> dict[str, Any]:
-    """Run both arms for a claim and return the runner-result body.
-
-    ``require_clean=False`` is only for the local ``--dry-run`` (never posted)."""
-    t0 = time.monotonic()
+def compute_arms(claim: Claim, *, runs_dir: Path, deadline: datetime,
+                 deps: RunnerDeps, catalog_version: str,
+                 require_clean: bool = True) -> dict[str, Any]:
+    """Validate the claim against THIS tree's catalog, run both arms and compute the
+    metrics: the code-dependent part of the runner-result body. Runs in-process for
+    primaries and inside the pinned worktree (``experiment-arm``) for replications."""
     if claim.catalog_version and claim.catalog_version != catalog_version:
         raise ValueError(f"catalog_version mismatch: claim {claim.catalog_version[:12]} vs "
                          f"runner {catalog_version[:12]}")
@@ -673,9 +582,7 @@ def execute_claim(claim: Claim, *, runs_dir: Path, deadline: datetime,
                  "boundary; rs/range filters, sector cap, VIX/alt-agi regime, macro blackout "
                  "and SPY<SMA200 haircut are not modelled (see catalog not_backtestable)")
     notes.append("data: Alpaca SIP bars (live RVOL is IEX)")
-    body = {
-        "claim_id": claim.claim_id,
-        "phase": claim.phase,
+    return {
         "engine_ref": ref,
         "engine_digest": edigest,
         "catalog_version": catalog_version,
@@ -684,15 +591,237 @@ def execute_claim(claim: Claim, *, runs_dir: Path, deadline: datetime,
         "baseline_digest": baseline_digest(base_cfg),
         "arms": {"baseline": arm_metrics(base_days, claim, deps.is_trading_day),
                  "variant": arm_metrics(var_days, claim, deps.is_trading_day)},
-        "runtime_seconds": round(time.monotonic() - t0, 1),
-        "label": LABEL,
         "notes": notes,
     }
+
+
+PART_KEYS = ("engine_ref", "engine_digest", "catalog_version", "baseline_config_hash",
+             "variant_config_hash", "baseline_digest", "arms", "notes")
+
+
+def execute_claim(claim: Claim, *, runs_dir: Path, deadline: datetime,
+                  deps: RunnerDeps, catalog_version: str,
+                  require_clean: bool = True) -> dict[str, Any]:
+    """Run both arms for a claim, persist and return the runner-result body.
+
+    Primaries run on this clean origin/main checkout; replications run in a worktree
+    pinned at the primary's engine_ref (``deps.pinned_arms``) so both phases use the
+    same engine code. ``require_clean=False`` is only for the local ``--dry-run``."""
+    t0 = time.monotonic()
+    if claim.phase == "replication" and require_clean:
+        part = deps.pinned_arms(claim, runs_dir, deadline)
+    else:
+        part = compute_arms(claim, runs_dir=runs_dir, deadline=deadline, deps=deps,
+                            catalog_version=catalog_version, require_clean=require_clean)
+    missing = [k for k in PART_KEYS if k not in part]
+    if missing:
+        raise ValueError(f"arm result missing {missing}")
+    body = {"claim_id": claim.claim_id, "phase": claim.phase,
+            **{k: part[k] for k in PART_KEYS},
+            "runtime_seconds": round(time.monotonic() - t0, 1), "label": LABEL}
     expires = claim.expires_at or (deps.now() + timedelta(hours=CLAIM_TTL_HOURS))
     _write_json(result_path(runs_dir, claim, PENDING), {
         "experiment_id": claim.experiment_id, "phase": claim.phase,
         "claim_expires_at": expires.isoformat(), "body": body})
     return body
+
+
+# ---------------------------------------------------------------------------
+# Replications: run the primary's engine from a pinned worktree
+# ---------------------------------------------------------------------------
+
+STATE_DIR = Path(os.environ.get("EXPERIMENT_STATE_DIR",
+                                str(Path.home() / ".altoguarda" / "experiment-runner")))
+PINNED_MAX_AGE_DAYS = 30
+ARM_REQUEST = "arm-request.json"
+ARM_RESULT = "arm-result.json"
+
+
+class PinError(Exception):
+    """The replication's pinned engine cannot be used (missing, unknown, not on main)."""
+
+
+@dataclass(frozen=True)
+class Pin:
+    engine_ref: str
+    engine_digest: str | None
+    baseline_digest: str | None
+
+
+def claim_pin(claim: Claim) -> Pin:
+    """The primary's engine pin from a replication claim: ``pinned`` (alt-agi v1.4
+    claim) or ``experiment.evaluation_plan.primary_engine_*`` as a fallback."""
+    raw = claim.raw
+
+    def obj(v: Any) -> dict[str, Any]:
+        return v if isinstance(v, dict) else {}
+
+    pinned = obj(raw.get("pinned"))
+    plan = obj(obj(raw.get("experiment") or raw).get("evaluation_plan"))
+    ref = pinned.get("engine_ref") or plan.get("primary_engine_ref")
+    if not isinstance(ref, str) or not _SHA40.match(ref):
+        raise PinError(f"replication claim has no clean pinned engine_ref ({ref!r})")
+    return Pin(ref, pinned.get("engine_digest") or plan.get("primary_engine_digest"),
+               pinned.get("baseline_digest") or plan.get("baseline_digest"))
+
+
+def _is_ancestor_of_main(repo: Path, sha: str) -> bool:
+    try:
+        r = subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", sha,
+                            "refs/remotes/origin/main"], capture_output=True, text=True,
+                           timeout=60)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise PinError(f"cannot check ancestry of {sha[:12]}: {exc}") from exc
+    if r.returncode not in (0, 1):
+        raise PinError(f"unknown engine_ref {sha[:12]}: {r.stderr.strip()[:200]}")
+    return r.returncode == 0
+
+
+def _tree_at(tree: Path, sha: str) -> bool:
+    try:
+        return (_git(tree, "rev-parse", "HEAD").strip() == sha
+                and not _git(tree, "status", "--porcelain").strip())
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def ensure_pinned_worktree(sha: str, *, repo: Path = REPO_ROOT,
+                           state_dir: Path | None = None) -> Path:
+    """Create or reuse ``<state>/pinned/<sha>``: a clean detached worktree at ``sha``
+    that is an ancestor of origin/main. Raises PinError otherwise."""
+    if not _SHA40.match(sha):
+        raise PinError(f"engine_ref {sha!r} is not a 40-hex sha")
+    if not _is_ancestor_of_main(repo, sha):
+        raise PinError(f"engine_ref {sha[:12]} is not an ancestor of origin/main")
+    root = (state_dir or STATE_DIR) / "pinned"
+    tree = root / sha
+    try:
+        if (tree / ".git").exists():
+            if not _tree_at(tree, sha):
+                _git(tree, "checkout", "--quiet", "--force", "--detach", sha)
+                _git(tree, "clean", "-fdxq")
+        else:
+            root.mkdir(parents=True, exist_ok=True)
+            _git(repo, "worktree", "prune")
+            _git(repo, "worktree", "add", "--quiet", "--detach", str(tree), sha)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise PinError(f"cannot prepare pinned worktree for {sha[:12]}: {exc}") from exc
+    if not _tree_at(tree, sha):
+        raise PinError(f"pinned worktree {tree} is not clean at {sha[:12]}")
+    (root / f"{sha}.last-used").touch()
+    return tree
+
+
+def prune_pinned_worktrees(*, now: float | None = None, repo: Path = REPO_ROOT,
+                           state_dir: Path | None = None, keep: frozenset[str] = frozenset(),
+                           max_age_days: int = PINNED_MAX_AGE_DAYS) -> list[str]:
+    """Remove pinned worktrees not used for ``max_age_days``. Returns removed shas."""
+    root = (state_dir or STATE_DIR) / "pinned"
+    if not root.is_dir():
+        return []
+    cutoff = (now if now is not None else time.time()) - max_age_days * 86400
+    removed: list[str] = []
+    for tree in sorted(root.iterdir()):
+        sha = tree.name
+        if not (tree.is_dir() and _SHA40.match(sha)) or sha in keep:
+            continue
+        marker = root / f"{sha}.last-used"
+        last = (marker if marker.exists() else tree).stat().st_mtime
+        if last >= cutoff:
+            continue
+        try:
+            _git(repo, "worktree", "remove", "--force", str(tree))
+        except (OSError, subprocess.SubprocessError):
+            import shutil  # noqa: PLC0415
+            shutil.rmtree(tree, ignore_errors=True)
+            try:
+                _git(repo, "worktree", "prune")
+            except (OSError, subprocess.SubprocessError):
+                pass
+        marker.unlink(missing_ok=True)
+        removed.append(sha)
+        logger.info("pruned pinned worktree %s", sha[:12])
+    return removed
+
+
+def _claim_request(claim: Claim, runs_dir: Path, deadline: datetime, sha: str) -> dict[str, Any]:
+    return {"experiment_id": claim.experiment_id, "claim_id": claim.claim_id,
+            "phase": claim.phase, "start": claim.start.isoformat(),
+            "end": claim.end.isoformat(), "in_sample_end": claim.in_sample_end.isoformat(),
+            "oos_start": claim.oos_start.isoformat(), "overrides": claim.overrides,
+            "catalog_version": claim.catalog_version, "deadline": deadline.isoformat(),
+            "runs_dir": str(runs_dir.resolve()), "engine_ref": sha}
+
+
+def run_pinned_arms(claim: Claim, runs_dir: Path, deadline: datetime, *,
+                    repo: Path = REPO_ROOT, state_dir: Path | None = None,
+                    python: str | None = None) -> dict[str, Any]:
+    """Run both arms with the primary's engine: ``python -m backtest.cli experiment-arm``
+    inside ``<state>/pinned/<engine_ref>`` (that tree's code computes runs, metrics and
+    engine_digest). This process only prepares the tree and reads the JSON result."""
+    import sys  # noqa: PLC0415
+    pin = claim_pin(claim)
+    tree = ensure_pinned_worktree(pin.engine_ref, repo=repo, state_dir=state_dir)
+    prune_pinned_worktrees(repo=repo, state_dir=state_dir, keep=frozenset({pin.engine_ref}))
+    work = runs_dir / claim.experiment_id / claim.phase
+    work.mkdir(parents=True, exist_ok=True)
+    req, out = work / ARM_REQUEST, work / ARM_RESULT
+    out.unlink(missing_ok=True)
+    _write_json(req, _claim_request(claim, runs_dir, deadline, pin.engine_ref))
+    from backtest.cache import DATA_ROOT  # noqa: PLC0415
+    env = {**os.environ, "PYTHONPATH": str(tree), "BACKTEST_DATA_DIR": str(DATA_ROOT.resolve()),
+           "BACKTEST_RUNS_DIR": str(runs_dir.resolve())}
+    budget = max(60.0, (deadline - datetime.now(deadline.tzinfo)).total_seconds() + 120)
+    cmd = [python or sys.executable, "-m", "backtest.cli", "experiment-arm",
+           "--request", str(req.resolve()), "--out", str(out.resolve())]
+    try:
+        proc = subprocess.run(cmd, cwd=tree, env=env, timeout=budget, check=False)
+    except subprocess.TimeoutExpired as exc:
+        raise DeadlineExceeded(f"pinned arm run exceeded {budget:.0f}s") from exc
+    result: dict[str, Any] = json.loads(out.read_text()) if out.exists() else {}
+    if proc.returncode != 0 or not result.get("ok"):
+        raise RuntimeError(f"pinned engine {pin.engine_ref[:12]} arm run failed "
+                           f"(rc={proc.returncode}): {str(result.get('error'))[:1500]}")
+    notes = list(result.get("notes") or [])
+    notes.append(f"replication ran the primary's engine {pin.engine_ref} (pinned worktree)")
+    if pin.engine_digest and result.get("engine_digest") != pin.engine_digest:
+        notes.append("engine_digest differs from the primary's although the code is pinned "
+                     "(environment or data drift)")
+    if pin.baseline_digest and result.get("baseline_digest") != pin.baseline_digest:
+        notes.append("baseline_digest differs from the primary's")
+    result["notes"] = notes
+    return result
+
+
+def run_arm_request(request: Path, out: Path, deps: RunnerDeps | None = None) -> int:
+    """``experiment-arm`` entry point, executed inside a pinned worktree: verifies this
+    process imports the pinned tree's code at the requested sha, runs ``compute_arms``
+    and writes ``{"ok": true, ...part}`` or ``{"ok": false, "error"}`` to ``out``."""
+    try:
+        req = json.loads(request.read_text())
+        sha = str(req["engine_ref"])
+        if Path.cwd().resolve() != REPO_ROOT:
+            raise UncleanCheckout(f"imported backtest from {REPO_ROOT}, not the pinned tree "
+                                  f"{Path.cwd().resolve()}")
+        if not (_SHA40.match(sha) and _tree_at(REPO_ROOT, sha)):
+            raise UncleanCheckout(f"pinned tree {REPO_ROOT} is not clean at {sha[:12]}")
+        claim = Claim(experiment_id=str(req["experiment_id"]), claim_id=str(req["claim_id"]),
+                      phase=str(req["phase"]), start=_d(req["start"], "start"),
+                      end=_d(req["end"], "end"),
+                      in_sample_end=_d(req["in_sample_end"], "in_sample_end"),
+                      oos_start=_d(req["oos_start"], "oos_start"),
+                      overrides=dict(req["overrides"]),
+                      catalog_version=req.get("catalog_version"))
+        deps = dataclasses.replace(deps or RunnerDeps(), engine_ref=lambda: sha)
+        part = compute_arms(claim, runs_dir=Path(req["runs_dir"]),
+                            deadline=datetime.fromisoformat(req["deadline"]), deps=deps,
+                            catalog_version=build_catalog(engine_ref=sha)["catalog_version"])
+    except Exception as exc:  # noqa: BLE001 — reported to the parent runner
+        logger.exception("pinned arm run failed")
+        _write_json(out, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+        return 1
+    _write_json(out, {"ok": True, **part})
+    return 0
 
 
 # ---------------------------------------------------------------------------
