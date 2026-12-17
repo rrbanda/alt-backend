@@ -45,11 +45,16 @@ async def _accumulate_fill_data(
     cmd_rows: list[Any],
     pos_row: Any,
     executor: Executor,
+    sell_fills_by_type: dict[str, int] | None = None,
 ) -> tuple[int, Decimal, int, Decimal, bool, bool, str | None]:
     """Query broker for each order command and accumulate fill quantities.
 
     Returns (cum_buy_qty, cum_buy_cost, cum_sell_qty, cum_sell_proceeds,
              all_entries_terminal, has_active_stop, active_stop_broker_id).
+
+    If ``sell_fills_by_type`` is given it is filled in place with the sold quantity per
+    command type (STOP / EXIT / EMERGENCY_EXIT / TARGET), counted once per broker order
+    like ``cum_sell_qty``; ``classify_exit`` turns it into the position's exit reason.
 
     Pure accumulation — no DB writes. All broker queries use the client_order_id
     (command ID) as the primary lookup, with broker_order_id as a fallback for
@@ -138,6 +143,8 @@ async def _accumulate_fill_data(
                     cum_sell_qty += filled
                     if avg_p > 0:
                         cum_sell_proceeds += avg_p * filled
+                    if sell_fills_by_type is not None and filled:
+                        sell_fills_by_type[ctype] = sell_fills_by_type.get(ctype, 0) + filled
                 if ctype != "TARGET" and status in ORDER_WORKING_STATUSES:
                     # "held" is the status Alpaca assigns to bracket stop/target legs
                     # before the bracket entry order fills. Recognising it as active

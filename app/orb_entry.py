@@ -535,7 +535,7 @@ async def _compute_entry_allocation(
             planned_notional=entry_limit * alloc.quantity,
             planned_risk=planned_risk,
             daytrades_last_5_days=getattr(account, "daytrade_count", 0),
-            consecutive_losses=sess.session_stats.get("stopped", 0),
+            consecutive_losses=sess.session_stats.get("losses", 0),
             session_realized_pnl=sess.realized_pnl,
             now_et=_now_et,
         )

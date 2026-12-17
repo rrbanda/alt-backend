@@ -45,7 +45,7 @@ One row per trading session. Created once at session start; `frozen_at` is set w
 | `frozen_at` | timestamptz | Set at 09:35 ET when OR collection completes. NULL = session not yet frozen |
 | `universe_count` | int | Number of symbols in the morning universe |
 | `candidate_count` | int | Symbols surviving OR → RVOL filtering |
-| `session_stats` | jsonb | Written at session end: `{attempted, filled, stopped, target_hit, eod, gross_pnl}` |
+| `session_stats` | jsonb | Heartbeat (60s) + session end: `{attempted, filled, stopped, eod, emergency, target_hit, unknown, losses, gross_pnl}`. Exit counters come from the sell order that filled (STOP→stopped, EXIT→eod, EMERGENCY_EXIT→emergency; `target_hit` is legacy TARGET legs only, ADR-008). `losses` = every losing close (circuit breaker). `gross_pnl` is USD |
 | `last_active_at` | timestamptz | Heartbeat updated every 60s by orb-worker. Used by the dashboard `worker_alive` flag |
 | `created_at` | timestamptz | Row creation time |
 

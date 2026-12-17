@@ -116,6 +116,35 @@ ORDER_WORKING_STATUSES = frozenset(
     }
 )
 
+# Exit reason of a closed position, keyed by the orb_commands type of the sell that closed
+# it. EXIT is the market liquidation submitted by eod_liquidation (end of day, or a
+# kill-switch / loss-limit flatten). There is no profit target (ADR-008): "target_hit" only
+# counts a legacy TARGET leg. These are also the session_stats counter names.
+EXIT_REASON_BY_COMMAND: dict[str, str] = {
+    "STOP": "stopped",
+    "EXIT": "eod",
+    "EMERGENCY_EXIT": "emergency",
+    "TARGET": "target_hit",
+}
+# Tie-break when two sell types filled the same quantity: liquidation types first.
+_EXIT_PRIORITY = ("EXIT", "EMERGENCY_EXIT", "STOP", "TARGET")
+
+
+def classify_exit(sell_fills_by_type: collections.abc.Mapping[str, int]) -> str:
+    """Exit reason of a closed position from its filled sell quantity per command type.
+
+    The command type that sold the most shares wins (ties go to the liquidation types).
+    Returns "unknown" when no sell fill is known. Never infer the reason from the P&L sign:
+    an end-of-day exit can be a winner or a loser, and so can a breakeven stop.
+    """
+    best: str | None = None
+    best_qty = 0
+    for ctype in _EXIT_PRIORITY:
+        qty = int(sell_fills_by_type.get(ctype, 0) or 0)
+        if qty > best_qty:
+            best, best_qty = ctype, qty
+    return EXIT_REASON_BY_COMMAND[best] if best is not None else "unknown"
+
 # Broker rejection reasons (from the HTTP error body of a 403/422)
 REJECT_INSUFFICIENT_QTY = "INSUFFICIENT_QTY"
 REJECT_BUYING_POWER = "INSUFFICIENT_BUYING_POWER"

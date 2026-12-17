@@ -361,7 +361,8 @@ async def get_orb_session() -> dict[str, Any]:
     """Today's ORB session: phase, stats counters, and realized P&L.
 
     Returns the current (or most recent) session with the session_stats
-    jsonb from orb_sessions — attempted, filled, stopped, target_hit, gross_pnl.
+    jsonb from orb_sessions — attempted, filled, exit counters (stopped, eod,
+    emergency, target_hit), losses, gross_pnl.
     """
     scope = getattr(settings, "gate_scope", "paper")
     async with async_session_factory() as db:
@@ -386,7 +387,7 @@ async def get_orb_session() -> dict[str, Any]:
         return {"session": None, "as_of": _now_utc()}
 
     stats = row["session_stats"] or {}
-    gross_pnl_cents = int(stats.get("gross_pnl", 0) or 0)
+    gross_pnl_usd = _stats_gross_pnl_usd(stats)
 
     return {
         "session_id": row["id"],
@@ -400,7 +401,9 @@ async def get_orb_session() -> dict[str, Any]:
             "stopped": int(stats.get("stopped", 0) or 0),
             "target_hit": int(stats.get("target_hit", 0) or 0),
             "eod": int(stats.get("eod", 0) or 0),
-            "gross_pnl_usd": round(gross_pnl_cents / 100, 2),
+            "emergency": int(stats.get("emergency", 0) or 0),
+            "losses": int(stats.get("losses", 0) or 0),
+            "gross_pnl_usd": gross_pnl_usd,
         },
         "as_of": _now_utc(),
     }
@@ -411,13 +414,24 @@ async def get_orb_session() -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def _exit_reason(pnl: float) -> str:
-    """Infer exit reason from realized P&L sign."""
-    if pnl < -0.01:
-        return "stopped"
-    if pnl > 0.01:
-        return "target_hit"
-    return "eod"
+def _stats_gross_pnl_usd(stats: dict[str, Any]) -> float:
+    """Session gross P&L in USD from orb_sessions.session_stats.
+
+    The worker keeps gross_pnl in cents in memory but every DB write (heartbeat, EOD)
+    converts it to USD, so the persisted value is already dollars — never divide again.
+    """
+    return round(float(stats.get("gross_pnl", 0) or 0), 2)
+
+
+def _exit_reason(sell_types: list[str] | None) -> str:
+    """Exit reason of a closed position from the sell command types it has.
+
+    Same priority as the worker's session counters (EXIT > EMERGENCY_EXIT > STOP); never
+    inferred from the P&L sign — an end-of-day exit can be a winner or a loser.
+    """
+    from app.orb_utilities import classify_exit  # noqa: PLC0415
+
+    return classify_exit({t: 1 for t in (sell_types or [])})
 
 
 @router.get("/orb/trades", dependencies=[Depends(_require_reader), Depends(_check_rate_limit)])
@@ -425,7 +439,8 @@ async def get_orb_trades() -> dict[str, Any]:
     """Today's ORB trades: closed positions with per-trade P&L + open positions with ORB state.
 
     Closed positions include: entry/exit prices, realized P&L, risk multiple,
-    hold duration, and inferred exit reason (stopped / target_hit / eod).
+    hold duration, and exit reason (stopped / eod / emergency / target_hit / unknown)
+    from the sell orders the position has.
     Open positions include: ORB state (PROTECTED/EXITING/RECOVERING), stop price.
     """
     scope = getattr(settings, "gate_scope", "paper")
@@ -454,20 +469,26 @@ async def get_orb_trades() -> dict[str, Any]:
         session_id = sess_row["id"]
         session_date = str(sess_row["session"])
         stats = sess_row["session_stats"] or {}
-        session_pnl = round(int(stats.get("gross_pnl", 0) or 0) / 100, 2)
+        session_pnl = _stats_gross_pnl_usd(stats)
 
         pos_rows = (
             (
                 await db.execute(
                     text("""
-                        SELECT symbol, state,
-                               actual_quantity, actual_avg_entry, actual_stop_price,
-                               planned_quantity, planned_entry_price, planned_stop_price,
-                               planned_risk_usd, realized_pnl_usd,
-                               submitted_at, filled_at, protected_at, closed_at
-                        FROM orb_positions
-                        WHERE session_id = :sid
-                        ORDER BY submitted_at ASC
+                        SELECT p.symbol, p.state,
+                               p.actual_quantity, p.actual_avg_entry, p.actual_stop_price,
+                               p.planned_quantity, p.planned_entry_price, p.planned_stop_price,
+                               p.planned_risk_usd, p.realized_pnl_usd,
+                               p.submitted_at, p.filled_at, p.protected_at, p.closed_at,
+                               (SELECT array_agg(DISTINCT c.command_type)
+                                  FROM orb_commands c
+                                 WHERE c.position_id = p.id
+                                   AND c.command_type IN
+                                       ('STOP', 'EXIT', 'EMERGENCY_EXIT', 'TARGET')
+                               ) AS sell_types
+                        FROM orb_positions p
+                        WHERE p.session_id = :sid
+                        ORDER BY p.submitted_at ASC
                     """),
                     {"sid": session_id},
                 )
@@ -514,7 +535,7 @@ async def get_orb_trades() -> dict[str, Any]:
                     "planned_risk_usd": round(planned_risk, 2),
                     "risk_multiple": risk_multiple,
                     "hold_duration_minutes": hold_min,
-                    "exit_reason": _exit_reason(pnl) if pnl is not None else "unknown",
+                    "exit_reason": _exit_reason(p.get("sell_types")),
                     "submitted_at": p["submitted_at"].isoformat() if p["submitted_at"] else None,
                     "filled_at": p["filled_at"].isoformat() if p["filled_at"] else None,
                     "closed_at": p["closed_at"].isoformat() if p["closed_at"] else None,
@@ -822,7 +843,7 @@ async def get_worker_status() -> dict[str, Any]:
     raw_stats: dict[str, Any] = {}
     if sess and sess.get("session_stats"):
         raw_stats = sess["session_stats"]
-    gross_pnl_cents = int(raw_stats.get("gross_pnl", 0) or 0)
+    gross_pnl_usd = _stats_gross_pnl_usd(raw_stats)
 
     return {
         "phase": phase,
@@ -838,13 +859,15 @@ async def get_worker_status() -> dict[str, Any]:
         "next_event_in_seconds": secs_to_next,
         "next_event_at": next_event_at,
         # Session-level trading stats (populated by orb_worker at EOD and on fills)
-        "session_pnl_usd": round(gross_pnl_cents / 100, 2),
+        "session_pnl_usd": gross_pnl_usd,
         "session_stats": {
             "attempted": int(raw_stats.get("attempted", 0) or 0),
             "filled": int(raw_stats.get("filled", 0) or 0),
             "stopped": int(raw_stats.get("stopped", 0) or 0),
             "target_hit": int(raw_stats.get("target_hit", 0) or 0),
             "eod": int(raw_stats.get("eod", 0) or 0),
+            "emergency": int(raw_stats.get("emergency", 0) or 0),
+            "losses": int(raw_stats.get("losses", 0) or 0),
             "rejected": int(raw_stats.get("rejected", 0) or 0),
         },
         "regime": {

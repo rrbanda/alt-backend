@@ -39,7 +39,7 @@ from app.orb_stops import (
     _submit_stop_and_persist,
     _update_active_position_quantity,
 )
-from app.orb_utilities import ORDER_DEAD_STATUSES, ORDER_TERMINAL_STATUSES
+from app.orb_utilities import ORDER_DEAD_STATUSES, ORDER_TERMINAL_STATUSES, classify_exit
 
 logger = structlog.get_logger(__name__)
 
@@ -284,6 +284,7 @@ async def reconcile_position(
     all_entries_terminal = True
     has_active_stop = False
     active_stop_broker_id: str | None = None
+    sell_fills_by_type: dict[str, int] = {}
 
     (
         cum_buy_qty,
@@ -293,7 +294,9 @@ async def reconcile_position(
         all_entries_terminal,
         has_active_stop,
         active_stop_broker_id,
-    ) = await _accumulate_fill_data(list(cmd_rows), pos_row, executor)
+    ) = await _accumulate_fill_data(
+        list(cmd_rows), pos_row, executor, sell_fills_by_type=sell_fills_by_type
+    )
     if cum_sell_qty > cum_buy_qty:
         await _cover_oversold(position_id, sym, cum_sell_qty - cum_buy_qty, executor, sess)
     remaining_shares = max(0, cum_buy_qty - cum_sell_qty)
@@ -357,17 +360,19 @@ async def reconcile_position(
             sess.session_stats["gross_pnl"] = sess.session_stats.get("gross_pnl", 0) + int(
                 round(pnl_gross * 100)
             )
-            # Keep stopped/target_hit counters current so run_all_live_guards() circuit
-            # breaker evaluates the correct consecutive-loss state during the live session.
+            # Exit counters (stopped / eod / emergency / target_hit / unknown) come from
+            # which sell order actually filled, never from the P&L sign. "losses" counts every
+            # losing close for the run_all_live_guards() circuit breaker, whatever the exit.
+            reason = classify_exit(sell_fills_by_type)
+            sess.session_stats[reason] = sess.session_stats.get(reason, 0) + 1
             if pnl_gross < 0:
-                sess.session_stats["stopped"] = sess.session_stats.get("stopped", 0) + 1
-            elif pnl_gross > 0:
-                sess.session_stats["target_hit"] = sess.session_stats.get("target_hit", 0) + 1
+                sess.session_stats["losses"] = sess.session_stats.get("losses", 0) + 1
             logger.info(
-                "session_pnl_update symbol=%s trade_pnl=%s cumulative=%s",
+                "session_pnl_update symbol=%s trade_pnl=%s cumulative=%s exit_reason=%s",
                 sym,
                 pnl_gross,
                 sess.realized_pnl,
+                reason,
             )
         return
 
