@@ -11,6 +11,7 @@ import pytest
 import backtest.experiment_catalog as ec
 from backtest.config import StrategyParams, production
 from backtest.experiment_catalog import (
+    BRACKETED_ENGINE,
     LEGACY_ENGINE,
     LIVE_ENTRY_ENGINE,
     PARAM_SPECS,
@@ -234,8 +235,11 @@ def test_plan_edits_fails_safe() -> None:
 
 def test_fidelity_legacy_engine_lists_entry_gaps() -> None:
     cat = build_catalog()
-    gaps = fidelity_gaps(LEGACY_ENGINE)
-    assert cat["fidelity"] == {"status": "partial", "gaps": list(gaps)}
+    gaps = [g["description"] for g in fidelity_gaps(LEGACY_ENGINE)]
+    assert cat["fidelity"] == {"status": "partial", "gaps": fidelity_gaps(LEGACY_ENGINE)}
+    # pre-v1.6 engines: nothing is bracketed, every gap blocks every parameter
+    assert all(g["affects"] == "all" for g in cat["fidelity"]["gaps"])
+    assert not any(p["fidelity_ok"] for p in cat["params"])
     for kw in ("retest", "rs_filter", "2026-2027", "sma200", "entry_limit", "ETF floor",
                "daily loss", "exit intra-bar", "universe", "alt-agi sizing"):
         assert any(kw in g for g in gaps), kw
@@ -245,9 +249,9 @@ def test_fidelity_live_entry_engine_drops_closed_gaps(monkeypatch: pytest.Monkey
     legacy = build_catalog()
     _pin(monkeypatch, LIVE_ENTRY_ENGINE)
     cat = build_catalog()
-    gaps = cat["fidelity"]["gaps"]
+    assert cat["fidelity"]["gaps"] == fidelity_gaps(LIVE_ENTRY_ENGINE)
+    gaps = [g["description"] for g in cat["fidelity"]["gaps"]]
     assert cat["fidelity"]["status"] == "partial"  # biasing gaps remain
-    assert gaps == list(fidelity_gaps(LIVE_ENTRY_ENGINE))
     # the six gaps the live-parity entry path closed are gone
     for closed in ("bar open on a gap through", "not applied by the engine", "2026-2027",
                    "no sma200 column", "sizes from OR_high", "backtest sizes at OR_high"):
@@ -267,12 +271,13 @@ def test_fidelity_live_entry_without_ambiguity_mode(monkeypatch: pytest.MonkeyPa
     f = dataclasses.replace(LIVE_ENTRY_ENGINE, ambiguity_mode=False)
     _pin(monkeypatch, f)
     assert f.ambiguity_modes == ()
-    assert any("no ambiguity_mode" in g for g in build_catalog()["fidelity"]["gaps"])
+    assert any("no ambiguity_mode" in g["description"]
+               for g in build_catalog()["fidelity"]["gaps"])
     assert LIVE_ENTRY_ENGINE.ambiguity_modes == ("conservative", "optimistic")
 
 
 def test_fidelity_matched_only_without_gaps(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(ec, "fidelity_gaps", lambda features=None: ())
+    monkeypatch.setattr(ec, "fidelity_gaps", lambda features=None: [])
     assert build_catalog()["fidelity"] == {"status": "matched", "gaps": []}
 
 
@@ -317,7 +322,7 @@ def test_detect_engine_features_on_this_tree() -> None:
     f = ec.detect_engine_features()
     assert f.ambiguity_mode == ("ambiguity_mode" in fields)
     if (REPO / "backtest" / "live_entry.py").exists():
-        assert f == LIVE_ENTRY_ENGINE
+        assert f == BRACKETED_ENGINE
 
 
 def test_build_run_config_sets_ambiguity_mode() -> None:
@@ -376,3 +381,144 @@ def test_time_range_publishes_bounds_and_validates_from_them() -> None:
     assert "at most 120" in validate_overrides({"dead_zone": ["09:35", "11:36"]})[1][0]
     assert "15:55" in validate_overrides({"dead_zone": ["15:00", "15:56"]})[1][0]
     assert "09:35" in validate_overrides({"dead_zone": ["09:34", "10:00"]})[1][0]
+
+
+# ---------------------------------------------------------------------------
+# Contract v1.6: bracket corners + per-parameter fidelity
+# ---------------------------------------------------------------------------
+
+PESS = "amb=conservative|fill=through|exit=stop_first|agi=max_haircut"
+OPT = "amb=optimistic|fill=touch|exit=target_first|agi=off"
+PESS_TF = "amb=conservative|fill=through|exit=target_first|agi=max_haircut"
+
+
+def test_corner_set_v16_exact() -> None:
+    f = BRACKETED_ENGINE
+    for ov in ({"rvol_min": 2.0}, {"top_n": 10}, {"min_open_price": 10.0},
+               {"entry_cutoff_min_before_close": 60}):
+        assert [c.name for c in ec.corner_set(ov, f)] == [PESS, OPT]
+    for ov in ({"profit_target_r": "2.0"}, {"breakeven_at_r": "1.0"},
+               {"eod_exit_min_before_close": 20}, {"rvol_min": 2.0, "breakeven_at_r": "1.0"}):
+        assert [c.name for c in ec.corner_set(ov, f)] == [PESS, OPT, PESS_TF]
+    c = ec.corner_set({"breakeven_at_r": "1.0"}, f)[2]
+    assert dict(c.settings) == {"ambiguity_mode": "conservative", "fill_mode": "through",
+                                "exit_order": "target_first", "agi_sizing": "max_haircut"}
+    # older engines: v1.5 modes / nothing
+    assert [c.name for c in ec.corner_set({"top_n": 10}, LIVE_ENTRY_ENGINE)] == [
+        "conservative", "optimistic"]
+    assert ec.corner_set({"top_n": 10}, LEGACY_ENGINE) == ()
+
+
+def test_build_run_config_applies_corner() -> None:
+    c = ec.corner_set({"breakeven_at_r": "1.0"}, BRACKETED_ENGINE)[1]
+    cfg = build_run_config({"breakeven_at_r": "1.0"}, date(2022, 1, 3), date(2022, 1, 7),
+                           "v", corner=c)
+    p = cfg.params
+    assert (p.ambiguity_mode, p.fill_mode, p.exit_order, p.agi_sizing) == (
+        "optimistic", "touch", "target_first", "off")
+    assert p.breakeven_at_r == Decimal("1.0")
+    with pytest.raises(ValueError, match="invalid fill_mode"):
+        build_run_config(None, date(2022, 1, 3), date(2022, 1, 7), "b",
+                         corner=ec.Corner("x", (("fill_mode", "queue"),)))
+
+
+def test_fidelity_bracketed_engine_per_parameter(monkeypatch: pytest.MonkeyPatch) -> None:
+    """v1.6 engine + runner sizing at the pinned live equity: only the universe gap is
+    left and it blocks exactly the selection params."""
+    _pin(monkeypatch, BRACKETED_ENGINE)
+    cat = build_catalog()
+    fid = cat["fidelity"]
+    assert fid["status"] == "partial"
+    assert [g["id"] for g in fid["gaps"]] == ["universe_selection", "research_only"]
+    assert fid["gaps"][0]["affects"] == ["rvol_min", "top_n", "min_open_price"]
+    assert fid["gaps"][1]["affects"] == ["rvol_min", "profit_target_r"]
+    assert "no take-profit leg" in fid["gaps"][1]["description"]
+    text = " ".join(g["description"] for g in fid["gaps"])
+    for gone in ("queue position", "09:35:30", "exit intra-bar", "alt-agi sizing",
+                 "account scale"):
+        assert gone not in text, gone
+    assert all(len(g["description"]) <= 1000 for g in fid["gaps"])
+    nb = " ".join(cat["not_backtestable"])
+    assert PESS in nb and OPT in nb and PESS_TF in nb
+    assert "daily_loss_limit_usd: modelled like live" in nb
+    assert "account scale: every arm is sized at the live paper account equity" in nb
+    assert "no flatten model" not in nb
+    # alt-agi ExperimentCatalog.required_corners: list[str], 2..16 unique names
+    assert cat["required_corners"] == [PESS, OPT]
+
+
+def test_exit_and_timing_params_are_fidelity_ok(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pins the v1.6 result: with sizing at the pinned live equity no unbracketed gap
+    affects the exit / timing params that have a live promotion target; the universe gap
+    blocks the selection params and research_only every PROMOTION_MAP-unmapped param."""
+    _pin(monkeypatch, BRACKETED_ENGINE)
+    ok = {p["name"]: p["fidelity_ok"] for p in build_catalog()["params"]}
+    assert ok == {"rvol_min": False, "top_n": False, "min_open_price": False,
+                  "entry_cutoff_min_before_close": True, "eod_exit_min_before_close": True,
+                  "profit_target_r": False, "breakeven_at_r": True}
+    for name, flag in ok.items():  # never fidelity_ok without a live promotion target
+        assert not (flag and PROMOTION_MAP[name].unmapped_reason), name
+
+
+def _alt_agi_schema() -> dict:
+    import json  # noqa: PLC0415
+    return json.loads((Path(__file__).parent / "fixtures"
+                       / "alt_agi_experiment_catalog.schema.json").read_text())
+
+
+@pytest.mark.parametrize("engine", ["legacy", "live_entry", "bracketed"])
+def test_catalog_validates_against_alt_agi_contract(monkeypatch: pytest.MonkeyPatch,
+                                                    engine: str) -> None:
+    """build_catalog() must pass alt-agi's ExperimentCatalog (PUT /v1/experiments/catalog,
+    extra=forbid): the vendored JSON schema (source sha in its $comment) plus the model
+    validators the schema cannot express."""
+    import jsonschema  # noqa: PLC0415
+    _pin(monkeypatch, {"legacy": LEGACY_ENGINE, "live_entry": LIVE_ENTRY_ENGINE,
+                       "bracketed": BRACKETED_ENGINE}[engine])
+    schema = _alt_agi_schema()
+    assert "e90f57852ffc316c71de32c174f179d49448d628" in schema["$comment"]
+    cat = build_catalog("a" * 40)
+    jsonschema.validate(cat, schema)
+    # model validators (alt_agi/contracts/experiments.py)
+    fid = cat["fidelity"]
+    assert fid["status"] in ("matched", "partial")
+    assert not (fid["status"] == "partial" and not fid["gaps"])
+    assert len({g["id"] for g in fid["gaps"]}) == len(fid["gaps"])
+    all_gap = any(g["affects"] == "all" for g in fid["gaps"])
+    named = {n for g in fid["gaps"] if isinstance(g["affects"], list) for n in g["affects"]}
+    for p in cat["params"]:
+        assert not (p.get("fidelity_ok") and (all_gap or p["name"] in named)), p["name"]
+    rc = cat.get("required_corners")
+    if rc is not None:
+        assert 2 <= len(rc) <= 16 and len(set(rc)) == len(rc)
+    # a dict-shaped required_corners (the pre-fix shape) is rejected by the contract
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate({**cat, "required_corners": {"always": [PESS, OPT]}}, schema)
+
+
+def test_required_corners_absent_without_brackets(monkeypatch: pytest.MonkeyPatch) -> None:
+    _pin(monkeypatch, LIVE_ENTRY_ENGINE)
+    assert "required_corners" not in build_catalog()
+
+
+def test_detection_warns_when_live_entry_exists_but_is_not_detected(
+        tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    root = _write_engine(tmp_path, live=True, modes=True, dead_zone=False)
+    (root / "live_entry.py").write_text("def simulate_entries_renamed(ctx):\n    return None\n")
+    with caplog.at_level("WARNING", logger="backtest.experiment_catalog"):
+        f = ec.detect_engine_features(root)
+    assert not f.live_entry
+    assert any("not detected" in r.getMessage() and "live_entry" in r.getMessage()
+               for r in caplog.records)
+
+
+def test_detect_bracketed_engine_needs_engine_support(tmp_path: Path) -> None:
+    root = _write_engine(tmp_path, live=True, modes=True, dead_zone=False)
+    assert ec.detect_engine_features(root).fidelity_brackets is False
+    (root / "engine.py").write_text(
+        (root / "engine.py").read_text()
+        + "    a, b, c, e = params.fill_mode, params.exit_order, params.agi_sizing, "
+          "params.daily_loss_limit_usd\n")
+    (root / "fills.py").write_text("FILL_MODES = ('touch', 'through')\n"
+                                   "EXIT_ORDERS = ('stop_first', 'target_first')\n")
+    assert ec.detect_engine_features(root) == BRACKETED_ENGINE

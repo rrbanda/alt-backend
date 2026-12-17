@@ -250,7 +250,7 @@ def _run_day_production(
         slippage_dollars,
         taf,
     )
-    from backtest.fills import try_exit  # noqa: PLC0415
+    from backtest.fills import ExitFill, try_exit  # noqa: PLC0415
     from backtest.live_entry import (  # noqa: PLC0415
         DayContext,
         EntryCandidate,
@@ -263,6 +263,12 @@ def _run_day_production(
 
     params = config.params
     costs = config.costs
+    fill_mode = getattr(params, "fill_mode", "touch")
+    exit_order = getattr(params, "exit_order", "stop_first")
+    agi_sizing = getattr(params, "agi_sizing", "off")
+    if agi_sizing not in ("off", "max_haircut"):
+        raise ValueError(f"agi_sizing must be 'off' or 'max_haircut', got {agi_sizing!r}")
+    agi_max = agi_sizing == "max_haircut"
     et = ZoneInfo("America/New_York")
     _, close_dt = session_times(d)
     first_bar = datetime(d.year, d.month, d.day, 9, 35, tzinfo=et)
@@ -311,14 +317,12 @@ def _run_day_production(
     # live book: orders (unfilled) and positions (filled), all non-terminal until exit
     orders: dict[str, dict[str, Any]] = {}
     positions: list[dict[str, Any]] = []
-    trades: list[TradeRecord] = []
 
     def _book(t: datetime) -> dict[str, Any]:
         live_pos = [p for p in positions if t <= p["exit_dt"]]
         realized = sum((p["net_pnl"] for p in positions if t > p["exit_dt"]), Decimal("0"))
         held = sum((p["fill"] * p["qty"] for p in live_pos), Decimal("0"))
         mtm = sum((_mark(p["sym"], t, p["fill"]) * p["qty"] for p in live_pos), Decimal("0"))
-        unreal = mtm - held
         cash = equity_start + realized - held
         reserved = sum((o["worst"] * o["qty"] for o in orders.values()), Decimal("0"))
         planned = [(p["sym"], p["worst"], p["qty"], p["risk"]) for p in live_pos] + [
@@ -326,16 +330,64 @@ def _run_day_production(
         ]
         return {
             "equity": cash + mtm, "cash_free": max(Decimal("0"), cash - reserved),
-            "planned": planned, "session_pnl": realized + unreal,
+            "planned": planned,
         }
 
+    # ── live daily loss limit (app/orb_risk.risk_tick every RISK_TICK_SECONDS=15 and the
+    # entry gate orb_entry -> orb_signal._check_daily_loss_limit) ─────────────────────
+    # session P&L = realized gross P&L of closed positions ((avg_exit - avg_entry) * qty,
+    # orb_monitor) + broker unrealized P&L of open ones; <= -limit blocks every later entry
+    # and flattens: outstanding entry orders are cancelled and every position is sold at
+    # market (orb_risk.flatten_session -> orb_eod.eod_liquidation). Evaluated at every bar
+    # boundary tau; a breach decided at tau sells at the open of each symbol's bar tau
+    # (exit slippage like every market exit), cancels orders still resting at tau and
+    # rejects decisions at t >= tau. The live tick samples the broker mark 4x a minute,
+    # which 1-minute bars cannot reproduce, so the mark inside the bar that ended at tau is
+    # the exit_order bracket: stop_first -> the bar's adverse extreme (low; earliest
+    # possible breach), target_first -> its favourable extreme (high; latest).
+    loss_limit = (None if params.daily_loss_limit_usd is None
+                  else -abs(params.daily_loss_limit_usd))
+    bar_at = {sym: {parse_ts(b["ts"]): b for b in bars} for sym, bars in by_sym.items()}
+    one_min = timedelta(minutes=1)
+    breach: dict[str, datetime | None] = {"at": None, "checked": first_bar}
+
+    def _mark_for_limit(p: dict[str, Any], tau: datetime) -> Decimal:
+        b = bar_at.get(p["sym"], {}).get(tau - one_min)
+        if b is None:
+            return _mark(p["sym"], tau, p["fill"])
+        return Decimal(str(b["high"] if exit_order == "target_first" else b["low"]))
+
+    def _session_pnl_at(tau: datetime) -> Decimal:
+        pnl = Decimal("0")
+        for p in positions:
+            if p["fill_dt"] + one_min > tau:
+                continue
+            if p["exit_dt"] + one_min <= tau:
+                pnl += (p["exit_px"] - p["fill"]) * p["qty"]
+            else:
+                pnl += (_mark_for_limit(p, tau) - p["fill"]) * p["qty"]
+        return pnl
+
+    def _breach_by(upto: datetime) -> datetime | None:
+        """First bar boundary <= upto at which the session P&L breached the limit."""
+        if loss_limit is None or breach["at"] is not None:
+            return breach["at"]
+        checked = breach["checked"]
+        assert checked is not None
+        tau = checked + one_min
+        while tau <= min(upto, close_dt):
+            breach["checked"] = tau
+            if positions and _session_pnl_at(tau) <= loss_limit:
+                breach["at"] = tau
+                break
+            tau += one_min
+        return breach["at"]
+
     def sizer(c: EntryCandidate, t: datetime, worst: Decimal, stop: Decimal) -> SizingDecision:
-        book = _book(t)
-        if (
-            params.daily_loss_limit_usd is not None
-            and book["session_pnl"] <= -abs(params.daily_loss_limit_usd)
-        ):
+        hit = _breach_by(t)
+        if hit is not None and hit <= t:
             return SizingDecision(0, Decimal("0"), "DAILY_LOSS_LIMIT_REACHED")
+        book = _book(t)
         n_open = len(book["planned"])
         if params.max_open_positions is not None and n_open >= params.max_open_positions:
             return SizingDecision(0, Decimal("0"), "MAX_OPEN_POSITIONS")
@@ -355,10 +407,15 @@ def _run_day_production(
         es = compute_entry_size(
             base_qty=sz.quantity, base_planned_risk=base_risk,
             risk_budget=params.risk_per_trade * book["equity"],
-            gate_active=False, intel_tier="unranked",
+            # agi_sizing bracket (live ALT_AGI_CONSUMER_MODE=active_paper, no historical
+            # alt-agi records): "off" = gate inactive (factor 1); "max_haircut" = the
+            # smallest size live can produce — direction/tail factors at the 0.5 regime
+            # floor and the 85% deterministic-model haircut when heavily deployed.
+            gate_active=agi_max, intel_tier="unranked",
             spy_below_sma200=bear_regime, vix_stress=vix_stress_flag,
-            agi_direction_multiplier=1.0, agi_tail_multiplier=1.0,
-            predicted_return_pct=None, intel_model_tier="",
+            agi_direction_multiplier=0.5 if agi_max else 1.0,
+            agi_tail_multiplier=0.5 if agi_max else 1.0,
+            predicted_return_pct=None, intel_model_tier="deterministic" if agi_max else "",
             open_positions=n_open, max_open_positions=params.max_open_positions or 0,
             min_quantity=params.min_quantity,
         )
@@ -376,27 +433,10 @@ def _run_day_production(
     def on_reject(sym: str, t: datetime, reason: str) -> None:
         reject(sym, t.astimezone(ZoneInfo("UTC")).isoformat(), reason)
 
-    def on_fill(ev: EntryFillEvent) -> None:
-        c = ev.cand
-        cand = c.payload
-        orders.pop(c.symbol, None)
-        qty = ev.quantity
-        entry_price = ev.fill_price + sps
-        entry_bar = ev.fill_bar
-        entry_ts = str(entry_bar["ts"])
-        assert c.stop_reference is not None
-        stop = c.stop_reference  # OTO stop leg at the planned stop (orb_entry.py:574)
-        target: Decimal | None = None
-        if params.profit_target_r is not None:
-            target = entry_price + params.profit_target_r * (entry_price - stop)
-        exit_bars = [b for b in by_sym[c.symbol] if parse_ts(b["ts"]) > parse_ts(entry_ts)]
-        xf = try_exit(
-            bars=exit_bars, side="long", entry_bar_ts=entry_ts, entry_bar=entry_bar,
-            entry_price=entry_price, stop=stop, target=target,
-            breakeven_at_r=params.breakeven_at_r, eod_ts=eod_bar_ts,
-            eod_exit_at_close=eod_at_close, slippage_ticks_exit=costs.slippage_ticks_exit,
-            slippage_bps=costs.slippage_bps_extra,
-        )
+    def _record(p: dict[str, Any], xf: Any) -> tuple[TradeRecord, Decimal]:
+        ev = p["ev"]
+        cand = ev.cand.payload
+        qty, entry_price, stop, target = p["qty"], p["fill"], p["stop"], p["target"]
         exit_price = xf.exit_price - sps
         total_comm = entry_commission(costs, qty) + exit_costs_total(costs, qty, exit_price)
         fees_total = sec_fee(costs, exit_price * Decimal(qty)) + taf(costs, qty)
@@ -409,17 +449,12 @@ def _run_day_production(
         net_pnl = gross_pnl - total_comm - fees_total
         rshare = ev.sizing_info.rshare if ev.sizing_info is not None else Decimal("0")
         r_mult = float(net_pnl) / (float(rshare) * qty) if rshare > 0 and qty > 0 else 0.0
-        exit_dt = parse_ts(xf.exit_ts)
-        positions.append({
-            "sym": c.symbol, "worst": ev.worst_entry, "qty": qty, "risk": ev.planned_risk,
-            "fill": entry_price, "exit_dt": exit_dt, "net_pnl": net_pnl,
-        })
-        trades.append(TradeRecord(
-            date=d.isoformat(), symbol=c.symbol, side="long", rvol=str(cand.rvol),
+        rec = TradeRecord(
+            date=d.isoformat(), symbol=cand.symbol, side="long", rvol=str(cand.rvol),
             rvol_rank=cand.rvol_rank, atr14=str(cand.atr14), or_open=str(cand.or_open),
             or_high=str(cand.or_high), or_low=str(cand.or_low), or_volume=cand.or_volume,
             signal_time=ev.signal_ts.astimezone(ZoneInfo("UTC")).isoformat(),
-            entry_time=entry_ts, entry_price=str(entry_price), qty=qty,
+            entry_time=p["entry_ts"], entry_price=str(entry_price), qty=qty,
             stop_initial=str(stop), target=str(target) if target else "",
             exit_time=xf.exit_ts, exit_price=str(exit_price), exit_reason=xf.exit_reason,
             gross_pnl=str(gross_pnl), commission=str(total_comm), fees=str(fees_total),
@@ -427,7 +462,63 @@ def _run_day_production(
             binding_constraint=ev.sizing_info.binding if ev.sizing_info is not None else "",
             same_bar_ambiguity=xf.same_bar_ambiguity, equity_before=str(equity_start),
             entry_type=ev.entry_type, entry_ambiguity=ev.confirm_ambiguous,
-        ))
+        )
+        return rec, net_pnl
+
+    def on_fill(ev: EntryFillEvent) -> None:
+        c = ev.cand
+        orders.pop(c.symbol, None)
+        entry_bar = ev.fill_bar
+        entry_ts = str(entry_bar["ts"])
+        fill_dt = parse_ts(entry_ts)
+        hit = _breach_by(fill_dt)
+        if hit is not None and hit <= fill_dt:
+            # the flatten at `hit` cancelled this order before it filled
+            reject(c.symbol, entry_ts, "DAILY_LOSS_FLATTEN_CANCELLED")
+            return
+        qty = ev.quantity
+        entry_price = ev.fill_price + sps
+        assert c.stop_reference is not None
+        stop = c.stop_reference  # OTO stop leg at the planned stop (orb_entry.py:574)
+        target: Decimal | None = None
+        if params.profit_target_r is not None:
+            target = entry_price + params.profit_target_r * (entry_price - stop)
+        exit_bars = [b for b in by_sym[c.symbol] if parse_ts(b["ts"]) > fill_dt]
+        xf = try_exit(
+            bars=exit_bars, side="long", entry_bar_ts=entry_ts, entry_bar=entry_bar,
+            entry_price=entry_price, stop=stop, target=target,
+            breakeven_at_r=params.breakeven_at_r, eod_ts=eod_bar_ts,
+            eod_exit_at_close=eod_at_close, slippage_ticks_exit=costs.slippage_ticks_exit,
+            slippage_bps=costs.slippage_bps_extra, fill_mode=fill_mode, exit_order=exit_order,
+        )
+        p: dict[str, Any] = {
+            "sym": c.symbol, "worst": ev.worst_entry, "qty": qty, "risk": ev.planned_risk,
+            "fill": entry_price, "fill_dt": fill_dt, "exit_dt": parse_ts(xf.exit_ts),
+            "exit_px": xf.exit_price - sps, "ev": ev, "entry_ts": entry_ts, "stop": stop,
+            "target": target,
+        }
+        p["record"], p["net_pnl"] = _record(p, xf)
+        positions.append(p)
+
+    def _flatten(tau: datetime) -> None:
+        """Apply a daily-loss flatten decided at bar boundary tau (see _breach_by)."""
+        for p in positions:
+            if p["fill_dt"] + one_min > tau or p["exit_dt"] < tau:
+                continue  # not held at tau (fills after tau were cancelled) / already out
+            bars = by_sym[p["sym"]]
+            nxt = next((b for b in bars if parse_ts(b["ts"]) >= tau), None)
+            if nxt is not None:
+                px, ts = Decimal(str(nxt["open"])), str(nxt["ts"])
+            else:  # no later trade: the last known price
+                px = _mark(p["sym"], tau, p["fill"])
+                ts = tau.astimezone(ZoneInfo("UTC")).isoformat()
+            tick = Decimal("0.01") if px >= Decimal("1") else Decimal("0.0001")
+            adj = tick * costs.slippage_ticks_exit
+            if costs.slippage_bps_extra > 0:
+                adj += costs.slippage_bps_extra * Decimal("0.0001") * px
+            xf = ExitFill(px - adj, ts, "DAILY_LOSS_FLATTEN", False)
+            p["exit_dt"], p["exit_px"] = parse_ts(ts), xf.exit_price - sps
+            p["record"], p["net_pnl"] = _record(p, xf)
 
     def _mkt_slip(price: Decimal) -> Decimal:
         tick = Decimal("0.01") if price >= Decimal("1") else Decimal("0.0001")
@@ -442,10 +533,14 @@ def _run_day_production(
         rs_tolerance=params.rs_tolerance, entry_ttl_seconds=params.entry_ttl_seconds,
         retest_ttl_seconds=params.retest_ttl_seconds, confirm_seconds=params.confirm_seconds,
         ambiguity_mode=getattr(params, "ambiguity_mode", "conservative"),
-        market_slippage=_mkt_slip,
+        market_slippage=_mkt_slip, fill_mode=fill_mode,
     )
     counters = simulate_entries(ecands, by_sym, spy_bars, ctx, sizer, on_order, on_cancel,
                                 on_fill, on_reject)
+    hit = _breach_by(close_dt)
+    if hit is not None:
+        _flatten(hit)
+    trades = [p["record"] for p in positions]
     trades.sort(key=lambda tr: (parse_ts(tr.entry_time), tr.rvol_rank))
     return trades, counters, n_missing
 
@@ -518,6 +613,11 @@ def run_backtest(
 
         for d in days:
             day_result = DayResult(date=d.isoformat(), equity_start=equity, equity_end=equity)
+            # sizing equity: the running equity (compounding) or, with compounding off, the
+            # fixed initial equity every session (experiments pin it to the live account
+            # equity — live sizes today's trades from today's account, not from a
+            # simulated 2016-2023 equity path). Intraday P&L still feeds the live book.
+            size_eq = equity if config.compounding else config.initial_equity
 
             # Macro blackout: skip FOMC/CPI/NFP release days entirely
             if params.macro_blackout:
@@ -536,7 +636,7 @@ def run_backtest(
             gross_used_usd = Decimal("0")
             sym_used_usd: dict[str, Decimal] = {}
             # cash_free: for paper mode (max_leverage > 1) we don't track cash tightly
-            cash_free = equity  # simplification: full equity available as cash
+            cash_free = size_eq  # simplification: full equity available as cash
 
             candidates = (candidate_fn or build_candidates)(d, params)
             if not candidates:
@@ -567,7 +667,7 @@ def run_backtest(
                 spy_prior, _ = spy_regime(_spy_daily, d)
                 trades, counters, n_missing = _run_day_production(
                     config=config, d=d, candidates=candidates, all_bars=all_bars,
-                    equity_start=equity, bear_regime=bear_regime,
+                    equity_start=size_eq, bear_regime=bear_regime,
                     vix_stress_flag=(
                         params.vix_stress_reduction and vix_stress(_vixy_daily, d)
                     ),
@@ -630,7 +730,7 @@ def run_backtest(
 
                 sizing = allocate_params(
                     params=params,
-                    equity=equity,
+                    equity=size_eq,
                     cash_free=cash_free,
                     open_risk_usd=open_risk_usd,
                     symbol_used_usd=sym_used_usd.get(sym, Decimal("0")),

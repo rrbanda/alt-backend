@@ -11,8 +11,26 @@ simulation (exits start from the bar AFTER the entry bar), except for the same-b
 stop rule (spec §5.4): if the entry bar's range also hits the stop, that stop
 is taken immediately (conservative).
 
-Known ambiguity: when high and low of a bar both trigger stop and target, stop wins
-(conservative). A counter tracks these occurrences.
+Fidelity brackets (contract v1.6) — two bar-resolution unknowns, each resolved one way
+per run so a verdict can be required to hold under both readings:
+
+* ``fill_mode`` (resting LIMIT orders only: production entry limits, profit targets):
+  ``"touch"`` fills when the bar's low (buy) / high (sell) reaches the limit;
+  ``"through"`` fills only when price traded at least one tick through it (a touch-only
+  fill depends on queue position live and is adversely selected). Stop orders are
+  marketable on trigger and unaffected.
+* ``exit_order`` — order of the adverse and favourable extremes inside one bar:
+  ``"stop_first"`` (default, the historical behaviour for stop vs target): the stop in
+  force at the bar's start is checked first and wins over a target in the same bar; a
+  breakeven trigger counts only when the bar CLOSES at least one tick through the trigger
+  (the live monitor polls the BID, so a wick may never be seen and the bid sits under
+  the last trade) and the moved stop is active from
+  the next bar; no target or breakeven trigger inside the entry bar (the high may precede
+  the fill). ``"target_first"``: the favourable extreme comes first — a target beats the
+  stop in the same bar (also in the entry bar: the high may follow the fill), a breakeven
+  trigger fires on the bar high and the moved stop is checked against the same bar's low
+  (path open → high → low). ``same_bar_ambiguity`` flags every bar where the two orders
+  could disagree.
 """
 
 from __future__ import annotations
@@ -38,6 +56,38 @@ class ExitFill:
     exit_ts: str
     exit_reason: str         # STOP | TARGET | BREAKEVEN | EOD | EOD_DATA_GAP
     same_bar_ambiguity: bool
+
+
+FILL_MODES: tuple[str, ...] = ("touch", "through")
+EXIT_ORDERS: tuple[str, ...] = ("stop_first", "target_first")
+
+
+def tick_size(price: Decimal) -> Decimal:
+    return Decimal("0.01") if price >= Decimal("1") else Decimal("0.0001")
+
+
+def check_fill_mode(fill_mode: str) -> None:
+    if fill_mode not in FILL_MODES:
+        raise ValueError(f"fill_mode must be one of {FILL_MODES}, got {fill_mode!r}")
+
+
+def check_exit_order(exit_order: str) -> None:
+    if exit_order not in EXIT_ORDERS:
+        raise ValueError(f"exit_order must be one of {EXIT_ORDERS}, got {exit_order!r}")
+
+
+def buy_limit_fills(low: Decimal, limit: Decimal, fill_mode: str = "touch") -> bool:
+    """A resting buy limit fills in a bar with this low (see ``fill_mode``). Pure."""
+    if fill_mode == "through":
+        return low <= limit - tick_size(limit)
+    return low <= limit
+
+
+def sell_limit_fills(high: Decimal, limit: Decimal, fill_mode: str = "touch") -> bool:
+    """A resting sell limit fills in a bar with this high (see ``fill_mode``). Pure."""
+    if fill_mode == "through":
+        return high >= limit + tick_size(limit)
+    return high >= limit
 
 
 def _to_dec(v: object) -> Decimal:
@@ -117,23 +167,26 @@ def try_limit_entry(
     side: str,
     limit_price: Decimal,
     ttl_end_ts: str,
+    fill_mode: str = "touch",
 ) -> EntryFill:
-    """Production limit entry: fill on first bar with low <= limit (long).
+    """Production limit entry: fill on first bar with low <= limit (long; ``fill_mode``
+    "through" needs low <= limit - 1 tick).
 
     Fill price = min(limit_price, bar.open). No slippage on limit fills.
     Returns TTL_EXPIRED if no fill within TTL.
     Only for long side currently (production is long-only confirm mode).
     """
+    check_fill_mode(fill_mode)
     for bar in bars:
         ts = bar["ts"]
         if ts >= ttl_end_ts:
             return EntryFill(False, None, None, "TTL_EXPIRED")
         lo = _to_dec(bar["low"])
         o = _to_dec(bar["open"])
-        if side == "long" and lo <= limit_price:
+        if side == "long" and buy_limit_fills(lo, limit_price, fill_mode):
             fill_price = min(limit_price, o)
             return EntryFill(True, fill_price, ts, None)
-        if side == "short" and _to_dec(bar["high"]) >= limit_price:
+        if side == "short" and sell_limit_fills(_to_dec(bar["high"]), limit_price, fill_mode):
             fill_price = max(limit_price, o)
             return EntryFill(True, fill_price, ts, None)
 
@@ -153,33 +206,60 @@ def try_exit(
     eod_exit_at_close: bool,
     slippage_ticks_exit: int = 1,
     slippage_bps: Decimal = Decimal("0"),
+    fill_mode: str = "touch",
+    exit_order: str = "stop_first",
 ) -> ExitFill:
     """Simulate exit: stop, target, breakeven, or EOD — whichever comes first.
 
-    Same-bar rule (conservative): if the entry bar's range also reaches the stop
-    (long: bar.low <= stop), exit at stop immediately.
-
-    Stop wins when stop and target both trigger in the same bar.
+    Same-bar rule: if the entry bar's range also reaches the stop (long: bar.low <= stop),
+    exit at stop immediately (for a resting buy limit the fill precedes any trade below
+    it, so this is certain). ``exit_order`` / ``fill_mode``: see the module docstring.
     """
-    tick = Decimal("0.01") if entry_price >= Decimal("1") else Decimal("0.0001")
+    check_fill_mode(fill_mode)
+    check_exit_order(exit_order)
+    tick = tick_size(entry_price)
+    long = side == "long"
+    target_first = exit_order == "target_first"
 
-    def _slippage_adj(price: Decimal, is_adverse: bool) -> Decimal:
+    def _slippage_adj(price: Decimal) -> Decimal:
         adj = tick * slippage_ticks_exit
         if slippage_bps > 0:
             adj += slippage_bps * Decimal("0.0001") * price
-        return adj if is_adverse else Decimal("0")
+        return adj
 
-    # Same-bar rule: check the entry bar itself for a stop hit
+    def _stop_fill(level: Decimal, o: Decimal) -> Decimal:
+        adj = _slippage_adj(level)
+        return min(level, o) - adj if long else max(level, o) + adj
+
+    def _target_hit(h: Decimal, lo: Decimal) -> bool:
+        if target is None:
+            return False
+        return sell_limit_fills(h, target, fill_mode) if long else buy_limit_fills(
+            lo, target, fill_mode)
+
+    def _stop_hit(level: Decimal, h: Decimal, lo: Decimal) -> bool:
+        return lo <= level if long else h >= level
+
+    be_trigger: Decimal | None = None
+    if breakeven_at_r is not None:
+        be_trigger = (entry_price + breakeven_at_r * (entry_price - stop) if long
+                      else entry_price - breakeven_at_r * (stop - entry_price))
+
+    def _be_reached(price: Decimal) -> bool:
+        assert be_trigger is not None
+        return price >= be_trigger if long else price <= be_trigger
+
     entry_lo = _to_dec(entry_bar["low"])
     entry_hi = _to_dec(entry_bar["high"])
-    if side == "long" and entry_lo <= stop:
-        adj = _slippage_adj(stop, True)
-        fill = min(stop, _to_dec(entry_bar["open"])) - adj
-        return ExitFill(fill, entry_bar_ts, "STOP", False)
-    if side == "short" and entry_hi >= stop:
-        adj = _slippage_adj(stop, True)
-        fill = max(stop, _to_dec(entry_bar["open"])) + adj
-        return ExitFill(fill, entry_bar_ts, "STOP", False)
+    entry_stop_hit = _stop_hit(stop, entry_hi, entry_lo)
+    # target_first: the entry bar's high may follow the fill (the open precedes it, so
+    # the target fills at its limit price, never at the open)
+    if target_first and target is not None and _target_hit(entry_hi, entry_lo):
+        return ExitFill(target, entry_bar_ts, "TARGET", entry_stop_hit)
+    if entry_stop_hit:
+        fill = _stop_fill(stop, _to_dec(entry_bar["open"]))
+        return ExitFill(fill, entry_bar_ts, "STOP",
+                        target is not None and _target_hit(entry_hi, entry_lo))
 
     current_stop = stop
     breakeven_triggered = False
@@ -190,65 +270,40 @@ def try_exit(
         lo = _to_dec(bar["low"])
         o = _to_dec(bar["open"])
 
-        # EOD check: if this bar IS the EOD bar or beyond
-        if eod_exit_at_close:
-            # Exit at close of last bar before EOD (handled below after loop)
-            pass
-        else:
-            # Exit at open of the bar labelled eod_ts
-            if ts >= eod_ts:
-                adj = _slippage_adj(o, True)
-                if side == "long":
-                    fill = o - adj
-                else:
-                    fill = o + adj
-                return ExitFill(fill, ts, "EOD", False)
+        # EOD: exit at the open of the bar labelled eod_ts (eod_exit_at_close: after loop)
+        if not eod_exit_at_close and ts >= eod_ts:
+            adj = _slippage_adj(o)
+            return ExitFill(o - adj if long else o + adj, ts, "EOD", False)
 
-        # Breakeven update: if previous bar triggered breakeven, current_stop is now entry
-        if breakeven_at_r is not None and not breakeven_triggered:
-            if side == "long":
-                be_trigger = entry_price + breakeven_at_r * (entry_price - stop)
-                if h >= be_trigger:
-                    current_stop = tick_round_down_simple(entry_price, tick)
-                    breakeven_triggered = True
-            else:
-                be_trigger = entry_price - breakeven_at_r * (stop - entry_price)
-                if lo <= be_trigger:
-                    current_stop = tick_round_down_simple(entry_price, tick)
-                    breakeven_triggered = True
+        target_hit = _target_hit(h, lo)
+        be_wick = (be_trigger is not None and not breakeven_triggered
+                   and _be_reached(h if long else lo))
 
-        # Stop check
-        stop_hit = (side == "long" and lo <= current_stop) or (
-            side == "short" and h >= current_stop
-        )
-        # Target check
-        target_hit = target is not None and (
-            (side == "long" and h >= target) or (side == "short" and lo <= target)
-        )
+        if target_first:
+            # path open -> favourable extreme -> adverse extreme
+            if target_hit:
+                assert target is not None
+                return ExitFill(max(target, o) if long else min(target, o),
+                                ts, "TARGET", _stop_hit(current_stop, h, lo))
+            if be_wick:
+                current_stop = breakeven_stop(entry_price, long)
+                breakeven_triggered = True
+            if _stop_hit(current_stop, h, lo):
+                return ExitFill(_stop_fill(current_stop, o), ts, "STOP", be_wick)
+            continue
 
-        if stop_hit and target_hit:
-            # Same bar: stop wins (conservative)
-            adj = _slippage_adj(current_stop, True)
-            if side == "long":
-                fill = min(current_stop, o) - adj
-            else:
-                fill = max(current_stop, o) + adj
-            return ExitFill(fill, ts, "STOP", True)
-
-        if stop_hit:
-            adj = _slippage_adj(current_stop, True)
-            if side == "long":
-                fill = min(current_stop, o) - adj
-            else:
-                fill = max(current_stop, o) + adj
-            return ExitFill(fill, ts, "STOP", False)
-
-        if target_hit and target is not None:
-            if side == "long":
-                fill = max(target, o)   # limit — no slippage
-            else:
-                fill = min(target, o)
-            return ExitFill(fill, ts, "TARGET", False)
+        # stop_first: path open -> adverse extreme -> favourable extreme -> close
+        if _stop_hit(current_stop, h, lo):
+            return ExitFill(_stop_fill(current_stop, o), ts, "STOP", target_hit or be_wick)
+        if target_hit:
+            assert target is not None
+            return ExitFill(max(target, o) if long else min(target, o), ts, "TARGET", False)
+        # the live monitor triggers on the BID (orb_stops._should_move_to_breakeven); the
+        # pessimistic reading puts the bid one tick under the bar's last trade
+        if be_trigger is not None and not breakeven_triggered and _be_reached(
+                _to_dec(bar["close"]) - tick if long else _to_dec(bar["close"]) + tick):
+            current_stop = breakeven_stop(entry_price, long)
+            breakeven_triggered = True
 
     # EOD exit — no exit within regular trading bars
     if not bars:
@@ -256,17 +311,22 @@ def try_exit(
 
     last_bar = bars[-1]
     last_close = _to_dec(last_bar["close"])
-    adj = _slippage_adj(last_close, True)
-    if side == "long":
-        fill = last_close - adj
-    else:
-        fill = last_close + adj
+    adj = _slippage_adj(last_close)
+    fill = last_close - adj if long else last_close + adj
 
     if eod_exit_at_close:
         return ExitFill(fill, last_bar["ts"], "EOD", False)
 
     # Bars ran out before eod_ts with eod_exit_at_close=False → data gap
     return ExitFill(fill, last_bar["ts"], "EOD_DATA_GAP", False)
+
+
+def breakeven_stop(entry_price: Decimal, long: bool = True) -> Decimal:
+    """The moved stop, like live orb_stops._stop_tick: the entry rounded to the broker tick
+    toward breakeven-or-better (UP for a long's sell stop, DOWN for a short's)."""
+    from decimal import ROUND_DOWN, ROUND_UP  # noqa: PLC0415
+    return entry_price.quantize(tick_size(entry_price),
+                                rounding=ROUND_UP if long else ROUND_DOWN)
 
 
 def tick_round_down_simple(price: Decimal, tick: Decimal) -> Decimal:

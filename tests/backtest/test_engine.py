@@ -9,6 +9,7 @@ import importlib.util
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
+from typing import Any
 
 import pandas as pd
 import pytest
@@ -293,3 +294,41 @@ def test_mark_index_matches_linear_scan() -> None:
         for t in probes:
             assert mark_at(idx, t, fb) == linear(bars, t, fb)
     assert mark_at(None, t0, fb) == fb
+
+
+def test_compounding_off_sizes_every_session_at_initial_equity(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """compounding=False (experiment runner: pinned live equity): each session's sizing
+    equity is initial_equity; the reported equity path still accumulates P&L."""
+    import dataclasses as dc  # noqa: PLC0415
+
+    import backtest.engine as eng  # noqa: PLC0415
+    from backtest.config import production  # noqa: PLC0415
+    seen: list[Decimal] = []
+
+    def fake_day(**kw: Any) -> Any:
+        from backtest.live_entry import DayCounters  # noqa: PLC0415
+        seen.append(kw["equity_start"])
+        tr = eng.TradeRecord(**{f: "" for f in eng._TRADE_FIELDS
+                               if f not in ("rvol_rank", "or_volume", "qty",
+                                            "same_bar_ambiguity", "entry_ambiguity")},
+                             rvol_rank=1, or_volume=1, qty=1, same_bar_ambiguity=False)
+        tr.net_pnl = "100"
+        tr.entry_time = "2022-01-03T14:40:00+00:00"
+        return [tr], DayCounters(), 0
+
+    monkeypatch.setattr(eng, "_run_day_production", fake_day)
+    monkeypatch.setattr(eng, "_load_minute_bars", lambda d: [{"symbol": "X"}])
+    cand = lambda d, p: [object()]  # noqa: E731
+    base = production(start=date(2022, 1, 3), end=date(2022, 1, 5))
+    base = dc.replace(base, params=dc.replace(base.params, macro_blackout=False,
+                                              bear_regime_reduction=False,
+                                              vix_stress_reduction=False, rs_filter=False))
+    for compounding, expected in ((True, ["100000", "100100", "100200"]),
+                                  (False, ["90000", "90000", "90000"])):
+        seen.clear()
+        cfg = dc.replace(base, compounding=compounding,
+                         initial_equity=Decimal("100000" if compounding else "90000"))
+        days = eng.run_backtest(cfg, tmp_path / str(compounding), candidate_fn=cand)
+        assert [str(x) for x in seen] == expected
+        assert days[-1].equity_end == cfg.initial_equity + 300

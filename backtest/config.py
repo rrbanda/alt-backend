@@ -10,7 +10,8 @@ Allowed production imports (spec §4.2 — read-only, no DB / network at import)
   app.research.orb_portfolio.{RISK_PER_TRADE, MAX_PORTFOLIO_RISK,
       MAX_SYMBOL_NOTIONAL, LIQUIDITY_CAP_PCT, COST_RESERVE_PER_SHARE}
   app.orb_entry._MIN_QUANTITY (and, in the engine, the pure compute_entry_size)
-  app.config.Settings field default ALTOGUARDA_ORB_MAX_OPEN_POSITIONS (code default, not env)
+  app.config.Settings field defaults ALTOGUARDA_ORB_MAX_OPEN_POSITIONS and
+  ALTOGUARDA_ORB_MAX_DAILY_LOSS_USD (code defaults, not env)
 """
 
 from __future__ import annotations
@@ -86,6 +87,15 @@ class StrategyParams:
     # "conservative" (ambiguous = no crossing / close decides) | "optimistic"
     # (ambiguous = crossing at the level / confirmation passes). See backtest/live_entry.py.
     ambiguity_mode: str = "conservative"
+    # contract v1.6 fidelity brackets (backtest/fills.py): limit orders fill on a "touch"
+    # of the limit or only when price trades "through" it by >= 1 tick; intra-bar order of
+    # adverse vs favourable extremes for exits ("stop_first" | "target_first", also the
+    # breakeven trigger and the daily-loss mark); "touch" / "stop_first" = historical
+    # behaviour. Production only: agi_sizing "off" (gate inactive) | "max_haircut"
+    # (alt-agi active_paper factors at their floor, see engine._run_day_production).
+    fill_mode: str = "touch"
+    exit_order: str = "stop_first"
+    agi_sizing: str = "off"
     entry_ttl_seconds: int = 60          # production only
     retest_ttl_seconds: int = 600        # production only
     rs_filter: bool = False              # production relative-strength vs SPY
@@ -127,7 +137,9 @@ class RunConfig:
     start: date
     end: date
     initial_equity: Decimal = Decimal("100000")
-    compounding: bool = True             # size off current equity (paper compounds — VERIFY)
+    # True: size off the running simulated equity (paper compounds — VERIFY); False: size
+    # every session off initial_equity (experiment runner: the pinned live account equity)
+    compounding: bool = True
     params: StrategyParams = field(default_factory=StrategyParams)
     costs: CostModel = field(default_factory=CostModel)
 
@@ -176,6 +188,10 @@ def production(
     from app.research import alt_orb, orb_portfolio  # noqa: PLC0415
 
     rm = alt_orb.RULE_MANIFEST
+    # live daily loss limit (orb_signal._check_daily_loss_limit reads the same setting):
+    # code default, "NONE" = unlimited. The engine models the entry block + flatten.
+    _dll = str(Settings.model_fields["ALTOGUARDA_ORB_MAX_DAILY_LOSS_USD"].default).strip()
+    daily_loss_limit = None if not _dll or _dll.upper() == "NONE" else abs(Decimal(_dll))
 
     params = StrategyParams(
         # universe
@@ -219,6 +235,7 @@ def production(
         max_symbol_notional_pct=orb_portfolio.MAX_SYMBOL_NOTIONAL,
         liquidity_cap_pct=orb_portfolio.LIQUIDITY_CAP_PCT,
         cost_reserve_per_share=orb_portfolio.COST_RESERVE_PER_SHARE,
+        daily_loss_limit_usd=daily_loss_limit,
         min_quantity=orb_entry._MIN_QUANTITY,
         max_open_positions=int(
             Settings.model_fields["ALTOGUARDA_ORB_MAX_OPEN_POSITIONS"].default

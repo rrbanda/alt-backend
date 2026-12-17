@@ -13,11 +13,14 @@ backtest/engine_digest.py) pins the code + environment + data that produce the n
 alt-agi compares it across primary and replication, and the baseline cache is keyed by
 (engine_digest, baseline_digest, window). The runner never decides a verdict; alt-agi
 computes p-values, deltas and verdicts.
-Contract v1.5: when the engine has ``ambiguity_mode`` (feature-detected, see
-experiment_catalog.engine_features) every arm runs under conservative AND optimistic and
-the result carries ``modes``; top-level ``arms`` = conservative. The baseline cache key
-includes the mode, and a finish-time projection (WorkBudget) aborts early when the
-roughly doubled work cannot finish before the deadline.
+Contract v1.5/v1.6: every arm runs at each fidelity-bracket corner of
+``experiment_catalog.corner_set`` (feature-detected from the engine: v1.6 corners
+"amb=…|fill=…|exit=…|agi=…", 2 or 3 per claim; v1.5 engines the two ambiguity modes) and
+the result carries ``modes`` keyed by corner name; top-level ``arms`` = the first
+(all-pessimistic / conservative) corner. The baseline cache key includes the corner. An
+up-front estimate (measured seconds per arm-day x days x runs, ``ArmDayRate``) refuses a
+claim that cannot fit before the deadline, and a finish-time projection (WorkBudget)
+aborts early when a running claim falls behind.
 Results are BAR_MODELED. Never writes BACKTEST_DATA_DIR; runs go under
 BACKTEST_RUNS_DIR (default backtest_runs/experiments/).
 """
@@ -36,7 +39,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from datetime import time as dtime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -49,8 +52,11 @@ from backtest.config import RunConfig, config_hash
 from backtest.engine_digest import data_digest as compute_data_digest
 from backtest.engine_digest import engine_digest as compute_engine_digest
 from backtest.experiment_catalog import (
+    PESSIMISTIC_CORNER,
+    Corner,
     build_catalog,
     build_run_config,
+    corner_set,
     engine_features,
     validate_overrides,
 )
@@ -84,6 +90,36 @@ class DeadlineExceeded(Exception):
 
 class ClaimError(Exception):
     """The claim response could not be interpreted."""
+
+
+class ReasonedFailure(Exception):
+    """A failure with a machine-readable reason: the runner-failure ``error`` starts with
+    ``<reason>`` (and ``key=value`` details) so alt-agi can react without parsing prose."""
+    reason = "runner_error"
+
+    def __init__(self, message: str, **details: Any) -> None:
+        super().__init__(message)
+        self.details = details
+
+    def failure_text(self) -> str:
+        kv = " ".join(f"{k}={v}" for k, v in self.details.items())
+        return f"{self.reason}{(' ' + kv) if kv else ''}: {self}"
+
+
+class WindowTooLong(ReasonedFailure, DeadlineExceeded):
+    """The claim's window cannot finish within even a full night (20:05 → deadline), so
+    it would fail every night until its attempts run out."""
+    reason = "window_too_long"
+
+
+class EquityUnavailable(ReasonedFailure):
+    """The live paper account equity could not be read, or is invalid / stale."""
+    reason = "equity_unavailable"
+
+
+class EquityPinMissing(ReasonedFailure):
+    """A replication / forward run has no equity pinned by its primary."""
+    reason = "equity_pin_missing"
 
 
 class AltAgiHTTPError(RuntimeError):
@@ -189,6 +225,10 @@ class Claim:
     overrides: dict[str, Any]
     catalog_version: str | None
     raw: dict[str, Any] = field(default_factory=dict, repr=False)
+    # live paper account equity every arm is sized at (pinned per experiment; set by
+    # execute_claim before any engine run — compute_arms refuses a claim without it)
+    account_equity: Decimal | None = None
+    equity_note: str = ""
 
     @property
     def expires_at(self) -> datetime | None:
@@ -341,25 +381,30 @@ def data_manifest_digest(data_root: Path | None = None) -> str | None:
 
 
 def baseline_digest(cfg: RunConfig) -> str:
-    """sha256 of the baseline's effective StrategyParams (contract v1.3), independent of
-    the run window / name so primary and replication share it."""
-    blob = json.dumps(dataclasses.asdict(cfg.params), sort_keys=True, default=str,
-                      separators=(",", ":"))
+    """sha256 of the baseline's effective StrategyParams (contract v1.3) plus the sizing
+    equity and compounding flag (account scale), independent of the run window / name so
+    primary and replication share it — a replication sized at a different equity shows up
+    as "baseline changed" at alt-agi and fails closed."""
+    eff = {**dataclasses.asdict(cfg.params), "initial_equity": str(cfg.initial_equity),
+           "compounding": bool(cfg.compounding)}
+    blob = json.dumps(eff, sort_keys=True, default=str, separators=(",", ":"))
     return hashlib.sha256(blob.encode()).hexdigest()
 
 
 def baseline_cache_key(cfg: RunConfig, engine_digest: str,
-                       ambiguity_mode: str | None = None) -> str:
-    """Contract v1.4: (engine_digest, baseline_digest, window) + v1.5 ambiguity_mode. The
-    engine digest already covers the code, environment and data manifest; engine_ref is
-    deliberately absent so an unrelated commit on main does not invalidate the cache.
-    The mode is keyed explicitly (not only through baseline_digest); ``None`` (engine
-    without ambiguity_mode) keeps the v1.4 key."""
+                       ambiguity_mode: str | None = None, corner: str | None = None) -> str:
+    """Contract v1.4: (engine_digest, baseline_digest, window) + v1.5 ambiguity_mode /
+    v1.6 corner name. The engine digest already covers the code, environment and data
+    manifest; engine_ref is deliberately absent so an unrelated commit on main does not
+    invalidate the cache. The mode / corner is keyed explicitly (not only through
+    baseline_digest); neither (engine without brackets) keeps the v1.4 key."""
     key: dict[str, Any] = {"engine_digest": engine_digest,
                            "baseline_digest": baseline_digest(cfg),
                            "start": cfg.start.isoformat(), "end": cfg.end.isoformat()}
     if ambiguity_mode is not None:
         key["ambiguity_mode"] = ambiguity_mode
+    if corner is not None:
+        key["corner"] = corner
     blob = json.dumps(key, sort_keys=True)
     return hashlib.sha256(blob.encode()).hexdigest()
 
@@ -449,8 +494,128 @@ def next_deadline(now: datetime, hhmm: str = "07:00", max_hours: float | None = 
     return dl
 
 
+NIGHTLY_START = dtime(20, 5)  # launchd start (ops/launchd), local = US/Eastern
+
+
+def full_night_seconds(now: datetime, deadline: datetime) -> float:
+    """The longest a claim could ever run: from the nightly 20:05 ET start to the
+    deadline's clock time (at least what is left tonight)."""
+    d = deadline.astimezone(ET)
+    start = datetime.combine(d.date() - timedelta(days=1), NIGHTLY_START, tzinfo=ET)
+    return max((d - start).total_seconds(), (deadline - now).total_seconds())
+
+
 def too_close_to_deadline(now: datetime, deadline: datetime) -> bool:
     return deadline - now < timedelta(minutes=MIN_RUN_MINUTES)
+
+
+# ---------------------------------------------------------------------------
+# Live account equity (account scale): source + per-experiment pin
+# ---------------------------------------------------------------------------
+#
+# Source: the alt-backend api pod's read-only GET /api/v1/live/account (127.0.0.1:18849 on
+# the deploy host). It proxies Alpaca's GET /v2/account — the account whose equity live
+# sizes from (orb_portfolio.effective_equity; no capital ceiling is configured). The runner
+# never talks to Alpaca itself and gets no new write power: the endpoint is read-only and
+# authenticated with the reader key (vault_agent_api_key, AGENT_API_KEY on the pods). The
+# reader export (/api/v1/intelligence-export) and alt-agi PORTFOLIO snapshots carry no
+# equity ("Account equity requires Alpaca API"), so they cannot serve.
+
+EQUITY_URL_ENV = "ALTOGUARDA_API_URL"            # default http://127.0.0.1:18849
+EQUITY_KEY_ENV = "ALTOGUARDA_API_READER_KEY"     # = vault_agent_api_key
+EQUITY_PATH = "/api/v1/live/account"
+EQUITY_PIN_DIR = "equity-pins"
+
+
+def parse_account_equity(payload: Any, now: datetime,
+                         is_trading_day: Callable[[date], bool]) -> tuple[Decimal, str]:
+    """Validate a /api/v1/live/account body → (equity, as_of). Raises EquityUnavailable.
+
+    Requires status == "ACTIVE" and a positive finite equity. Freshness cannot be judged:
+    the pod stamps ``as_of`` with its own fetch time (it proxies Alpaca live), so a stale
+    upstream value is indistinguishable from a fresh one — the guarantees are only that the
+    pod answered 200 now with an ACTIVE account. ``as_of`` is recorded as provenance."""
+    if not isinstance(payload, dict):
+        raise EquityUnavailable("account response is not an object")
+    status = payload.get("status")
+    if status != "ACTIVE":
+        raise EquityUnavailable(f"account status {status!r} is not ACTIVE")
+    try:
+        eq = Decimal(str(payload.get("equity")))
+    except (InvalidOperation, ValueError) as exc:
+        raise EquityUnavailable(f"equity {payload.get('equity')!r} is not a number") from exc
+    if not eq.is_finite() or eq <= 0:
+        raise EquityUnavailable(f"equity {eq} is not positive")
+    as_of = str(payload.get("as_of") or now.isoformat())
+    return eq.quantize(Decimal("0.01")), as_of
+
+
+def fetch_live_equity(now: datetime, is_trading_day: Callable[[date], bool], *,
+                      transport: httpx.BaseTransport | None = None) -> tuple[Decimal, str]:
+    """Read the live paper account equity from the api pod (see the block comment)."""
+    key = os.environ.get(EQUITY_KEY_ENV, "").strip()
+    if not key:
+        raise EquityUnavailable(f"{EQUITY_KEY_ENV} is not set (the api pod's reader key)")
+    base = os.environ.get(EQUITY_URL_ENV, "http://127.0.0.1:18849").rstrip("/")
+    try:
+        with httpx.Client(timeout=15.0, transport=transport) as c:
+            r = c.get(base + EQUITY_PATH, headers={"Authorization": f"Bearer {key}"})
+    except httpx.HTTPError as exc:
+        raise EquityUnavailable(f"{base}{EQUITY_PATH} unreachable: "
+                                f"{type(exc).__name__}") from exc
+    if r.status_code != 200:
+        raise EquityUnavailable(f"{base}{EQUITY_PATH} answered HTTP {r.status_code}",
+                                http_status=r.status_code)
+    try:
+        payload = r.json()
+    except ValueError as exc:
+        raise EquityUnavailable("account response is not JSON") from exc
+    return parse_account_equity(payload, now, is_trading_day)
+
+
+def _default_pin_dir() -> Path:
+    state: Path = STATE_DIR
+    return state / EQUITY_PIN_DIR
+
+
+def _pin_path(pin_dir: Path, experiment_id: str) -> Path:
+    if not SAFE_ID.match(experiment_id):
+        raise ClaimError(f"unsafe experiment_id {experiment_id!r}")
+    return pin_dir / f"{experiment_id}.json"
+
+
+def load_equity_pin(pin_dir: Path, experiment_id: str) -> dict[str, Any] | None:
+    path = _pin_path(pin_dir, experiment_id)
+    if not path.exists():
+        return None
+    raw: dict[str, Any] = json.loads(path.read_text())
+    eq = Decimal(str(raw["equity"]))
+    if not eq.is_finite() or eq <= 0:
+        raise EquityPinMissing(f"equity pin {path} is invalid ({eq})")
+    return raw
+
+
+def resolve_account_equity(claim: Claim, *, pin_dir: Path, now: datetime,
+                           is_trading_day: Callable[[date], bool],
+                           fetch: Callable[[], tuple[Decimal, str]]) -> tuple[Decimal, str]:
+    """The equity this experiment is sized at: its pin when one exists (every phase), else
+    — primary only — the live equity now, pinned before any engine run. A replication or
+    forward run without a pin fails closed (never a silent $100k fallback)."""
+    pin = load_equity_pin(pin_dir, claim.experiment_id)
+    if pin is not None:
+        eq = Decimal(str(pin["equity"]))
+        return eq, (f"account equity {eq} pinned {pin.get('pinned_at')} (live as_of "
+                    f"{pin.get('as_of')}, {pin.get('source')}); compounding off")
+    if claim.phase != "primary":
+        raise EquityPinMissing(
+            f"no equity pinned for {claim.experiment_id} (its primary ran elsewhere or "
+            f"before equity pinning); the {claim.phase} cannot be sized like the primary")
+    eq, as_of = fetch()
+    rec = {"experiment_id": claim.experiment_id, "equity": str(eq), "as_of": as_of,
+           "source": f"api {EQUITY_PATH}", "pinned_at": now.isoformat(), "label": LABEL}
+    _write_json(_pin_path(pin_dir, claim.experiment_id), rec)
+    return eq, (f"account equity {eq} pinned {rec['pinned_at']} (live as_of {as_of}, "
+                f"{rec['source']}); compounding off")
 
 
 # ---------------------------------------------------------------------------
@@ -546,6 +711,49 @@ class WorkBudget:
                 f"{d}); aborted early")
 
 
+RATE_FILE = "arm-day-rate.json"
+RATE_ENV = "EXPERIMENT_SECONDS_PER_ARM_DAY"  # seed / override for the up-front estimate
+
+
+@dataclass
+class ArmDayRate:
+    """Measured wall-clock seconds per simulated arm-day (one engine run over one trading
+    day), persisted under runs_dir so the next claim can be estimated BEFORE it starts:
+    ``days x runs x seconds_per_arm_day x PROJECTION_SAFETY`` where runs = corners
+    (variants) + uncached baselines. Updated after every completed claim (mean of the old
+    value and the new measurement); ``EXPERIMENT_SECONDS_PER_ARM_DAY`` overrides it."""
+    seconds_per_arm_day: float | None = None
+
+    @classmethod
+    def load(cls, runs_dir: Path) -> ArmDayRate:
+        env = os.environ.get(RATE_ENV, "").strip()
+        if env:
+            try:
+                return cls(max(0.0, float(env)))
+            except ValueError:
+                logger.warning("%s=%r is not a number; ignored", RATE_ENV, env)
+        try:
+            raw = json.loads((runs_dir / RATE_FILE).read_text())
+            return cls(float(raw["seconds_per_arm_day"]))
+        except (OSError, ValueError, KeyError, TypeError):
+            return cls()
+
+    def estimate_seconds(self, days: int, runs: int) -> float | None:
+        if self.seconds_per_arm_day is None:
+            return None
+        return days * runs * self.seconds_per_arm_day * PROJECTION_SAFETY
+
+    def record(self, budget: WorkBudget, runs_dir: Path) -> None:
+        units = budget.completed_runs * len(budget.days)
+        if budget.started is None or units < PROJECTION_MIN_DAYS:
+            return
+        measured = max(0.0, (budget.now() - budget.started).total_seconds() / units)
+        old = self.seconds_per_arm_day
+        self.seconds_per_arm_day = measured if old is None else (old + measured) / 2
+        _write_json(runs_dir / RATE_FILE, {"seconds_per_arm_day": self.seconds_per_arm_day,
+                                           "last_measured": measured, "label": LABEL})
+
+
 def run_arm(config: RunConfig, out_dir: Path, *, engine: Engine, base_candidates: CandidateFn,
             deadline: datetime, now: Callable[[], datetime],
             minute_symbols: Callable[[date], set[str] | None] | None,
@@ -592,9 +800,14 @@ class RunnerDeps:
     pinned_arms: Callable[[Claim, Path, datetime], dict[str, Any]] = \
         lambda claim, runs_dir, deadline: run_pinned_arms(claim, runs_dir, deadline)
     is_trading_day: Callable[[date], bool] = _is_trading_day
-    # contract v1.5: modes every arm runs under; () = engine without ambiguity_mode
-    ambiguity_modes: Callable[[], tuple[str, ...]] = \
-        lambda: engine_features().ambiguity_modes
+    # contract v1.5/v1.6: the corners every arm of a claim runs at (from its overrides);
+    # () = engine without brackets (one plain run, result provisional at alt-agi)
+    corners: Callable[[Any], tuple[Corner, ...]] = \
+        lambda overrides: corner_set(overrides, engine_features())
+    # account scale: live paper equity source and the per-experiment pin directory
+    fetch_equity: Callable[[datetime, Callable[[date], bool]], tuple[Decimal, str]] = \
+        fetch_live_equity
+    equity_pin_dir: Callable[[], Path] = lambda: _default_pin_dir()
 
 
 def _window_days(start: date, end: date, is_trading_day: Callable[[date], bool]) -> list[date]:
@@ -606,6 +819,13 @@ def _window_days(start: date, end: date, is_trading_day: Callable[[date], bool])
     return out
 
 
+def _v15_mode(c: Corner | None) -> str | None:
+    """v1.5 corner ("conservative"/"optimistic", ambiguity only) → its mode; else None."""
+    if c is not None and len(c.settings) == 1 and c.settings[0][0] == "ambiguity_mode":
+        return c.settings[0][1]
+    return None
+
+
 def compute_arms(claim: Claim, *, runs_dir: Path, deadline: datetime,
                  deps: RunnerDeps, catalog_version: str,
                  require_clean: bool = True) -> dict[str, Any]:
@@ -613,9 +833,9 @@ def compute_arms(claim: Claim, *, runs_dir: Path, deadline: datetime,
     metrics: the code-dependent part of the runner-result body. Runs in-process for
     primaries and inside the pinned worktree (``experiment-arm``) for replications.
 
-    Contract v1.5: on an engine with ``ambiguity_mode`` both arms run under every mode
-    (conservative, optimistic) and the part carries ``modes``; top-level ``arms`` and the
-    config hashes / baseline_digest are the conservative reading. Without it only
+    Contract v1.5/v1.6: both arms run at every corner of ``deps.corners(overrides)`` and
+    the part carries ``modes`` keyed by corner name; top-level ``arms`` and the config
+    hashes / baseline_digest are the first (all-pessimistic) corner. Without brackets only
     ``arms`` is produced (alt-agi marks the verdict provisional)."""
     if claim.catalog_version and claim.catalog_version != catalog_version:
         raise ValueError(f"catalog_version mismatch: claim {claim.catalog_version[:12]} vs "
@@ -623,14 +843,31 @@ def compute_arms(claim: Claim, *, runs_dir: Path, deadline: datetime,
     _, errors = validate_overrides(claim.overrides)
     if errors:
         raise ValueError("overrides rejected by runner catalog: " + "; ".join(errors))
-    modes: tuple[str, ...] = tuple(deps.ambiguity_modes())
-    if modes and modes[0] != "conservative":
-        raise ValueError(f"ambiguity modes {modes} must start with conservative")
-    run_modes: list[str | None] = list(modes) if modes else [None]
-    cfgs = {m: (build_run_config(None, claim.start, claim.end, "experiment-baseline", m),
+    corners: tuple[Corner, ...] = tuple(deps.corners(claim.overrides))
+    if len(corners) == 1:
+        raise ValueError("a bracketed run needs >= 2 corners (contract v1.6)")
+    if corners and _v15_mode(corners[0]) not in (None, "conservative"):
+        raise ValueError(f"v1.5 corners {[c.name for c in corners]} must start with "
+                         "conservative")
+    run_corners: list[Corner | None] = list(corners) if corners else [None]
+
+    if claim.account_equity is None:
+        raise EquityPinMissing("claim has no account equity (account scale); refusing to "
+                               "size at a default equity")
+    equity = claim.account_equity
+
+    def _cfgs(c: Corner | None) -> tuple[RunConfig, RunConfig]:
+        mode = _v15_mode(c)
+        corner = None if c is None or mode is not None else c
+        return (build_run_config(None, claim.start, claim.end, "experiment-baseline", mode,
+                                 corner, account_equity=equity),
                 build_run_config(claim.overrides, claim.start, claim.end,
-                                 "experiment-variant", m))
-            for m in run_modes}
+                                 "experiment-variant", mode, corner, account_equity=equity))
+
+    def _key_name(c: Corner | None) -> str:
+        return "plain" if c is None else c.name
+
+    cfgs = {_key_name(c): _cfgs(c) for c in run_corners}
     ref = deps.engine_ref()
     if require_clean and not _SHA40.match(ref):
         raise UncleanCheckout(f"engine_ref {ref!r} is not a clean 40-hex git sha")
@@ -640,38 +877,62 @@ def compute_arms(claim: Claim, *, runs_dir: Path, deadline: datetime,
         raise ValueError(f"engine_digest {edigest!r} is not 64 hex")
     notes: list[str] = []
 
-    # baseline (cached by engine_digest + baseline_digest + window + mode)
+    # baseline (cached by engine_digest + baseline_digest + window + corner)
     cacheable = digest is not None and bool(_SHA40.match(ref))
     if not cacheable:
         notes.append("baseline not cached (no data manifest or unpinned engine)")
-    keys = {m: baseline_cache_key(cfgs[m][0], edigest, m) for m in run_modes}
-    cached = {m: cacheable and (runs_dir / "baselines" / keys[m][:24] / "days.json").exists()
-              for m in run_modes}
-    budget = WorkBudget(
-        deadline=deadline, now=deps.now,
-        days=_window_days(claim.start, claim.end, deps.is_trading_day),
-        runs=sum(1 for m in run_modes if not cached[m]) + len(run_modes))
+    keys: dict[str, str] = {}
+    for c in run_corners:
+        mode = _v15_mode(c)
+        keys[_key_name(c)] = baseline_cache_key(
+            cfgs[_key_name(c)][0], edigest, mode,
+            None if c is None or mode is not None else c.name)
+    cached = {k: cacheable and (runs_dir / "baselines" / keys[k][:24] / "days.json").exists()
+              for k in keys}
+    days = _window_days(claim.start, claim.end, deps.is_trading_day)
+    runs = sum(1 for k in keys if not cached[k]) + len(keys)
+    rate = ArmDayRate.load(runs_dir)
+    est = rate.estimate_seconds(len(days), runs)
+    if est is not None:
+        finish = deps.now() + timedelta(seconds=est)
+        notes.append(f"estimate: {runs} engine runs x {len(days)} days at "
+                     f"{rate.seconds_per_arm_day:.2f} s/arm-day = {est / 3600:.2f} h")
+        night = full_night_seconds(deps.now(), deadline)
+        if est > night:
+            raise WindowTooLong(
+                f"{runs} runs x {len(days)} days x {rate.seconds_per_arm_day:.2f} s/arm-day "
+                f"x {PROJECTION_SAFETY} cannot finish within a full night "
+                f"({night / 3600:.2f} h); shorten the window",
+                estimated_hours=f"{est / 3600:.2f}", available_hours=f"{night / 3600:.2f}",
+                runs=runs, days=len(days))
+        if finish > deadline:
+            raise DeadlineExceeded(
+                f"estimated finish {finish.isoformat()} ({runs} runs x {len(days)} days x "
+                f"{rate.seconds_per_arm_day:.2f} s x {PROJECTION_SAFETY}) is after the "
+                f"deadline {deadline.isoformat()}; not started")
+    budget = WorkBudget(deadline=deadline, now=deps.now, days=days, runs=runs)
 
     def run(cfg: RunConfig, out: Path) -> tuple[list[Any], ArmStats]:
         return run_arm(cfg, out, engine=deps.engine, base_candidates=deps.base_candidates,
                        deadline=deadline, now=deps.now, minute_symbols=deps.minute_symbols,
                        is_trading_day=deps.is_trading_day, budget=budget)
 
-    arms_by_mode: dict[str | None, dict[str, Any]] = {}
-    for m in run_modes:
-        base_cfg, var_cfg = cfgs[m]
-        tag = "" if m is None else f" [{m}]"
-        sfx = "" if m is None else f"-{m}"
-        bdir = runs_dir / "baselines" / keys[m][:24]
+    arms_by_corner: dict[str, dict[str, Any]] = {}
+    for c in run_corners:
+        k = _key_name(c)
+        base_cfg, var_cfg = cfgs[k]
+        tag = "" if c is None else f" [{c.name}]"
+        sfx = "" if c is None else "-" + (_v15_mode(c) or keys[k][:12])
+        bdir = runs_dir / "baselines" / keys[k][:24]
         cache_file = bdir / "days.json"
-        if cached[m]:
+        if cached[k]:
             base_days = _load_days(json.loads(cache_file.read_text()))
             base_stats = ArmStats(cache_hit=True)
             meta = (json.loads((bdir / "meta.json").read_text())
                     if (bdir / "meta.json").exists() else {})
             base_stats.candidates = int(meta.get("candidates", 0))
             base_stats.missing_minute_bars = int(meta.get("missing_minute_bars", 0))
-            notes.append(f"baseline cache hit {keys[m][:12]}{tag}")
+            notes.append(f"baseline cache hit {keys[k][:12]}{tag}")
         else:
             base_days, base_stats = run(
                 base_cfg, bdir if cacheable
@@ -681,7 +942,8 @@ def compute_arms(claim: Claim, *, runs_dir: Path, deadline: datetime,
                     "config_hash": config_hash(base_cfg), "start": claim.start.isoformat(),
                     "end": claim.end.isoformat(), "engine_digest": edigest,
                     "baseline_digest": baseline_digest(base_cfg), "engine_ref": ref,
-                    "data_manifest": digest, "ambiguity_mode": m,
+                    "data_manifest": digest, "ambiguity_mode": _v15_mode(c),
+                    "corner": None if c is None else c.name,
                     "candidates": base_stats.candidates,
                     "missing_minute_bars": base_stats.missing_minute_bars, "label": LABEL})
                 _write_json(cache_file, _dump_days(base_days))
@@ -692,8 +954,9 @@ def compute_arms(claim: Claim, *, runs_dir: Path, deadline: datetime,
             if st.missing_minute_bars:
                 notes.append(f"{name}{tag}: {st.missing_minute_bars}/{st.candidates} "
                              "candidates had no cached minute bars (recorded as NO_TRIGGER)")
-        arms_by_mode[m] = {"baseline": arm_metrics(base_days, claim, deps.is_trading_day),
-                           "variant": arm_metrics(var_days, claim, deps.is_trading_day)}
+        arms_by_corner[k] = {"baseline": arm_metrics(base_days, claim, deps.is_trading_day),
+                             "variant": arm_metrics(var_days, claim, deps.is_trading_day)}
+    rate.record(budget, runs_dir)
 
     feats = engine_features()
     if feats.live_entry:
@@ -704,14 +967,20 @@ def compute_arms(claim: Claim, *, runs_dir: Path, deadline: datetime,
                      "boundary; rs/range filters, sector cap, VIX/alt-agi regime, macro "
                      "blackout and SPY<SMA200 haircut are not modelled (see catalog "
                      "not_backtestable)")
-    if modes:
-        notes.append("ambiguity modes: every arm ran under " + " and ".join(modes)
-                     + "; top-level arms = conservative")
+    if corners and all(_v15_mode(c) for c in corners):
+        notes.append("ambiguity modes: every arm ran under "
+                     + " and ".join(c.name for c in corners) + "; top-level arms = "
+                     + corners[0].name)
+    elif corners:
+        notes.append("fidelity bracket corners: every arm ran at "
+                     + ", ".join(c.name for c in corners) + "; top-level arms = "
+                     + corners[0].name)
     else:
         notes.append("ambiguity robustness unavailable: engine has no ambiguity_mode, only "
                      "arms posted")
     notes.append("data: Alpaca SIP bars (live RVOL is IEX)")
-    first = run_modes[0]
+    notes.append(claim.equity_note or f"account equity {equity}; compounding off")
+    first = _key_name(run_corners[0])
     base_cfg, var_cfg = cfgs[first]
     part: dict[str, Any] = {
         "engine_ref": ref,
@@ -720,30 +989,43 @@ def compute_arms(claim: Claim, *, runs_dir: Path, deadline: datetime,
         "baseline_config_hash": config_hash(base_cfg),
         "variant_config_hash": config_hash(var_cfg),
         "baseline_digest": baseline_digest(base_cfg),
-        "arms": arms_by_mode[first],
+        "arms": arms_by_corner[first],
         "notes": notes,
     }
-    if modes:
-        part["modes"] = {m: arms_by_mode[m] for m in modes}
+    if corners:
+        part["modes"] = {c.name: arms_by_corner[c.name] for c in corners}
     return part
 
 
 PART_KEYS = ("engine_ref", "engine_digest", "catalog_version", "baseline_config_hash",
              "variant_config_hash", "baseline_digest", "arms", "notes")
-OPTIONAL_PART_KEYS = ("modes",)  # v1.5; absent from engines without ambiguity_mode
+OPTIONAL_PART_KEYS = ("modes",)  # v1.5/v1.6; absent from engines without brackets
+MAX_CORNERS = 16
+_CORNER_NAME = re.compile(r"^[A-Za-z0-9_.:=|,+-]{1,120}$")  # alt-agi RunnerResult
 
 
 def check_modes(part: dict[str, Any]) -> None:
-    """v1.5 shape: ``modes`` = {conservative, optimistic} arms, top-level arms equal to
-    modes.conservative (alt-agi rejects anything else)."""
+    """``modes`` shape alt-agi accepts: v1.5 exactly {conservative, optimistic} with
+    arms == modes.conservative; v1.6 2..16 corners with valid names and arms == the first
+    (all-pessimistic) corner."""
     modes = part.get("modes")
     if modes is None:
         return
     from backtest.experiment_catalog import AMBIGUITY_MODES  # noqa: PLC0415
-    if not isinstance(modes, dict) or set(modes) != set(AMBIGUITY_MODES):
-        raise ValueError(f"modes must have exactly {list(AMBIGUITY_MODES)}")
-    if modes["conservative"] != part["arms"]:
-        raise ValueError("arms must equal modes.conservative")
+    if not isinstance(modes, dict) or not 2 <= len(modes) <= MAX_CORNERS:
+        raise ValueError(f"modes must have 2..{MAX_CORNERS} corners")
+    bad = [n for n in modes if not isinstance(n, str) or not _CORNER_NAME.match(n)]
+    if bad:
+        raise ValueError(f"invalid corner names {bad[:3]}")
+    v15 = set(modes) & set(AMBIGUITY_MODES)
+    if v15 and set(modes) != set(AMBIGUITY_MODES):
+        raise ValueError(f"v1.5 modes must have exactly {list(AMBIGUITY_MODES)}")
+    # the reference corner by name (JSON round-trips may reorder keys)
+    ref = "conservative" if v15 else PESSIMISTIC_CORNER.name
+    if ref not in modes:
+        raise ValueError(f"modes must include the all-pessimistic corner {ref}")
+    if modes[ref] != part["arms"]:
+        raise ValueError(f"arms must equal modes.{ref}")
 
 
 def execute_claim(claim: Claim, *, runs_dir: Path, deadline: datetime,
@@ -755,6 +1037,14 @@ def execute_claim(claim: Claim, *, runs_dir: Path, deadline: datetime,
     pinned at the primary's engine_ref (``deps.pinned_arms``) so both phases use the
     same engine code. ``require_clean=False`` is only for the local ``--dry-run``."""
     t0 = time.monotonic()
+    if claim.phase == "replication" and require_clean:
+        claim_pin(claim)  # the engine pin is checked before anything else
+    if claim.account_equity is None:
+        eq, note = resolve_account_equity(
+            claim, pin_dir=deps.equity_pin_dir(), now=deps.now(),
+            is_trading_day=deps.is_trading_day,
+            fetch=lambda: deps.fetch_equity(deps.now(), deps.is_trading_day))
+        claim = dataclasses.replace(claim, account_equity=eq, equity_note=note)
     if claim.phase == "replication" and require_clean:
         part = deps.pinned_arms(claim, runs_dir, deadline)
     else:
@@ -898,7 +1188,10 @@ def _claim_request(claim: Claim, runs_dir: Path, deadline: datetime, sha: str) -
             "end": claim.end.isoformat(), "in_sample_end": claim.in_sample_end.isoformat(),
             "oos_start": claim.oos_start.isoformat(), "overrides": claim.overrides,
             "catalog_version": claim.catalog_version, "deadline": deadline.isoformat(),
-            "runs_dir": str(runs_dir.resolve()), "engine_ref": sha}
+            "runs_dir": str(runs_dir.resolve()), "engine_ref": sha,
+            "account_equity": (None if claim.account_equity is None
+                               else str(claim.account_equity)),
+            "equity_note": claim.equity_note}
 
 
 def run_pinned_arms(claim: Claim, runs_dir: Path, deadline: datetime, *,
@@ -959,7 +1252,10 @@ def run_arm_request(request: Path, out: Path, deps: RunnerDeps | None = None) ->
                       in_sample_end=_d(req["in_sample_end"], "in_sample_end"),
                       oos_start=_d(req["oos_start"], "oos_start"),
                       overrides=dict(req["overrides"]),
-                      catalog_version=req.get("catalog_version"))
+                      catalog_version=req.get("catalog_version"),
+                      account_equity=(Decimal(str(req["account_equity"]))
+                                      if req.get("account_equity") else None),
+                      equity_note=str(req.get("equity_note") or ""))
         deps = dataclasses.replace(deps or RunnerDeps(), engine_ref=lambda: sha)
         part = compute_arms(claim, runs_dir=Path(req["runs_dir"]),
                             deadline=datetime.fromisoformat(req["deadline"]), deps=deps,
@@ -1080,7 +1376,9 @@ def run_once(client: AltAgiClient, *, runs_dir: Path, deadline: datetime,
                       catalog_version=catalog["catalog_version"])
     except Exception as exc:  # noqa: BLE001 — every failure is reported to alt-agi
         logger.exception("experiment %s failed", exp_id)
-        _report_failure(client, exp_id, claim_id, f"{type(exc).__name__}: {exc}")
+        text = (exc.failure_text() if isinstance(exc, ReasonedFailure)
+                else f"{type(exc).__name__}: {exc}")
+        _report_failure(client, exp_id, claim_id, text)
         return 1
     try:
         post_persisted(client, result_path(runs_dir, claim, PENDING))
