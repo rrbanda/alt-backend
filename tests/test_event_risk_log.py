@@ -119,17 +119,24 @@ def _sess(consumer: Any) -> ORBSessionState:
     return s
 
 
+def _enforced(records: list[logging.LogRecord]) -> list[str]:
+    return [r.getMessage() for r in records
+            if r.levelno == logging.INFO and "eligibility excluded (enforced)" in r.getMessage()]
+
+
 def _would_block(records: list[logging.LogRecord]) -> list[str]:
     return [r.getMessage() for r in records
             if r.levelno == logging.WARNING and "would-block (log-only)" in r.getMessage()]
 
 
-async def test_success_records_symbols_flags_and_would_block(warnings_log):
+async def test_success_records_symbols_flags_enforced_by_default(warnings_log):
+    """Default (exclusions on): hard-reason ineligibles are logged INFO enforced."""
     sess = _sess(_Consumer(_elig_resp(), _cal_resp()))
     snap = await erl.log_event_risk(D, "freeze_0925", ["NVDA", "HALT", "SPLT", "MISS"], sess)
 
     assert sess.session_stats["event_risk"]["freeze_0925"] is snap
-    assert snap["mode"] == "LOG_ONLY"
+    assert snap["event_calendar_mode"] == "LOG_ONLY"
+    assert snap["eligibility_enforcement"] == "ENFORCED"
     assert snap["eligibility"]["status"] == "OK"
     assert snap["eligibility"]["record_status"] == "COMPLETE"
     assert snap["symbols"]["NVDA"]["eligible"] is True
@@ -138,20 +145,41 @@ async def test_success_records_symbols_flags_and_would_block(warnings_log):
         "halt_status": "HALTED", "liquidity_tier": "TIER_1", "split_within_2_sessions": False}
     assert snap["symbols"]["SPLT"]["blocking_reasons"] == ["SPLIT_WITHIN_2_SESSIONS"]
     assert snap["symbols"]["MISS"] == {"status": erl.NOT_ASSESSED}
-    assert snap["would_block"] == ["HALT", "SPLT"]
+    assert snap["enforced"] == ["HALT", "SPLT"] and snap["would_block"] == []
     cal = snap["event_calendar"]
     assert cal["status"] == "OK" and cal["high_importance_in_session"] is True
     assert cal["high_importance_premarket"] is False and cal["is_early_close"] is False
     assert cal["market_events"][0]["event_type"] == "FOMC_DECISION"
     assert cal["earnings"] == [{"symbol": "NVDA", "timing": "BMO", "affects_session_open": True}]
 
-    msgs = _would_block(warnings_log)
+    msgs = _enforced(warnings_log)
     assert len(msgs) == 2 and "symbol=HALT" in msgs[0] and "symbol=SPLT" in msgs[1]
+    assert not _would_block(warnings_log)
     erl._persist.assert_awaited_once()
 
     view = erl.symbol_event_risk(snap, "nvda")
     assert view["earnings_affects_session_open"] is True
     assert view["high_importance_in_session"] is True
+
+
+async def test_exclusions_off_logs_would_block_warning(monkeypatch, warnings_log):
+    monkeypatch.setattr(settings, "ALTOGUARDA_ORB_ELIGIBILITY_EXCLUSIONS", False)
+    sess = _sess(_Consumer(_elig_resp(), _cal_resp()))
+    snap = await erl.log_event_risk(D, "freeze_0925", ["NVDA", "HALT", "SPLT"], sess)
+    assert snap["eligibility_enforcement"] == "LOG_ONLY"
+    assert snap["enforced"] == [] and snap["would_block"] == ["HALT", "SPLT"]
+    msgs = _would_block(warnings_log)
+    assert len(msgs) == 2 and "symbol=HALT" in msgs[0]
+    assert not _enforced(warnings_log)
+
+
+async def test_non_hard_reason_is_would_block_even_when_enforcing(warnings_log):
+    """PRICE_BELOW_MIN is not a default hard reason: the worker does not exclude it."""
+    rows = [_row("PNNY", False, ["PRICE_BELOW_MIN"])]
+    sess = _sess(_Consumer(_elig_resp(rows), _cal_resp()))
+    snap = await erl.log_event_risk(D, "freeze_0925", ["PNNY"], sess)
+    assert snap["enforced"] == [] and snap["would_block"] == ["PNNY"]
+    assert len(_would_block(warnings_log)) == 1
 
 
 async def test_published_path_only_no_live_param():
@@ -223,8 +251,8 @@ async def test_insufficient_data_record_is_logged_with_note(warnings_log):
     assert snap["eligibility"]["record_status"] == "INSUFFICIENT_DATA"
     assert "INSUFFICIENT_DATA" in snap["eligibility"]["note"]
     assert snap["symbols"]["NVDA"]["halt_status"] == "UNKNOWN"
-    assert snap["would_block"] == ["THIN"]
-    assert "record_status=INSUFFICIENT_DATA" in _would_block(warnings_log)[0]
+    assert snap["enforced"] == ["THIN"]
+    assert "record_status=INSUFFICIENT_DATA" in _enforced(warnings_log)[0]
 
 
 async def test_symbol_missing_from_assessment_is_not_assessed():
@@ -248,7 +276,7 @@ async def test_persist_failure_is_swallowed(monkeypatch):
     broken_db = MagicMock(begin=MagicMock(side_effect=RuntimeError("db down")))
     with patch.object(erl, "_sessions", broken_db):
         snap = await erl.log_event_risk(D, "freeze_0925", ["HALT"], sess)
-    assert snap["would_block"] == ["HALT"]
+    assert snap["enforced"] == ["HALT"]
 
 
 # ── proof: universe, entry gate and order quantities are unchanged ──────────
@@ -262,12 +290,12 @@ def _u(sym: str) -> dict[str, Any]:
 UNIVERSE = ["NVDA", "HALT", "SPLT", "AAPL"]
 
 
-async def test_freeze_universe_unchanged_by_default_and_would_block_logged(
-    monkeypatch, warnings_log
-):
-    """Default config: even with an eligibility record marking HALT/SPLT ineligible (both
-    on the enforcing /v1/intelligence path and the market-data path) the universe is
-    unchanged, nothing is excluded, and the log-only snapshot records would-block."""
+@pytest.mark.parametrize("enforce", [True, False])
+async def test_freeze_recording_does_not_change_enforcement(monkeypatch, warnings_log, enforce):
+    """Recording is observe-only: with exclusions on (default) the universe / entry gate are
+    exactly the enforcing path's result and the dropped names are logged enforced; with
+    exclusions off nothing is excluded and the names are logged would-block (log-only)."""
+    monkeypatch.setattr(settings, "ALTOGUARDA_ORB_ELIGIBILITY_EXCLUSIONS", enforce)
     legacy = EligibilityFetch(status="OK", intelligence_id="e", record_status="COMPLETE",
                               symbols={"HALT": (False, ["HALTED"]),
                                        "SPLT": (False, ["SPLIT_WITHIN_2_SESSIONS"])})
@@ -294,11 +322,19 @@ async def test_freeze_universe_unchanged_by_default_and_would_block_logged(
     universe, swb, _bl = await orb_session._build_fresh_universe(D, object(), session=sess)
     await asyncio.gather(*list(sess.background_tasks))
 
-    assert [u["symbol"] for u in universe] == UNIVERSE
-    assert swb == UNIVERSE
-    assert sess.eligibility_excluded == {} and sess.eligibility_dropped == set()
-    assert sess.session_stats["event_risk"]["freeze_0925"]["would_block"] == ["HALT", "SPLT"]
-    assert len(_would_block(warnings_log)) == 2
+    expected = ["NVDA", "AAPL"] if enforce else UNIVERSE
+    assert [u["symbol"] for u in universe] == expected
+    assert swb == expected
+    snap = sess.session_stats["event_risk"]["freeze_0925"]
+    if enforce:
+        assert set(sess.eligibility_excluded) == {"HALT", "SPLT"}
+        assert snap["enforced"] == ["HALT", "SPLT"] and snap["would_block"] == []
+        assert len(_enforced(warnings_log)) == 2 and not _would_block(warnings_log)
+    else:
+        assert sess.eligibility_excluded == {} and sess.eligibility_dropped == set()
+        assert snap["enforced"] == [] and snap["would_block"] == ["HALT", "SPLT"]
+        assert len(_would_block(warnings_log)) == 2 and not _enforced(warnings_log)
+    assert snap["event_calendar"]["high_importance_in_session"] is True
 
     from app.orb_risk import KillSwitch, check_entry_allowed
     account = AccountState(id="A", account_number="A", equity=Decimal("100000"),
@@ -306,7 +342,10 @@ async def test_freeze_universe_unchanged_by_default_and_would_block_logged(
     with patch("app.orb_risk.read_kill_switch", new_callable=AsyncMock,
                return_value=KillSwitch()), \
          patch("app.orb_risk.is_macro_blackout_day", return_value=None):
-        assert await check_entry_allowed("HALT", account, sess) is None
+        assert await check_entry_allowed("HALT", account, sess) == (
+            "ELIGIBILITY_EXCLUDED" if enforce else None)
+        # event-calendar flags (high_importance_in_session=True) never block
+        assert await check_entry_allowed("NVDA", account, sess) is None
 
 
 async def test_attribution_quantities_unchanged_and_event_risk_logged(warnings_log):

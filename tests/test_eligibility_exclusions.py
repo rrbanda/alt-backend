@@ -34,12 +34,6 @@ D = date(2026, 12, 16)
 SD = D.isoformat()
 
 
-@pytest.fixture(autouse=True)
-def _enforce_exclusions(monkeypatch):
-    """These tests cover the opt-in enforcing mode; the default is log-only (OFF)."""
-    monkeypatch.setattr(settings, "ALTOGUARDA_ORB_ELIGIBILITY_EXCLUSIONS", True)
-
-
 def _sym(symbol: str, eligible: bool, reasons: list[str]) -> dict[str, Any]:
     return {
         "symbol": symbol, "eligible": eligible, "reasons": reasons,
@@ -207,9 +201,7 @@ def test_parse_hard_reasons():
     assert parse_hard_reasons("halted, PRICE_BELOW_MIN ,") == {"HALTED", "PRICE_BELOW_MIN"}
     assert parse_hard_reasons("") == DEFAULT_ELIGIBILITY_HARD_REASONS
     assert parse_hard_reasons(None) == DEFAULT_ELIGIBILITY_HARD_REASONS
-    from app.config import Settings
-
-    assert Settings.model_fields["ALTOGUARDA_ORB_ELIGIBILITY_EXCLUSIONS"].default is False
+    assert settings.ALTOGUARDA_ORB_ELIGIBILITY_EXCLUSIONS is True
     assert parse_hard_reasons(settings.ALTOGUARDA_ORB_ELIGIBILITY_HARD_REASONS) == {
         "HALTED", "SPLIT_WITHIN_2_SESSIONS", "ILLIQUID"}
 

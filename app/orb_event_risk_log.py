@@ -1,29 +1,36 @@
-"""LOG-ONLY premarket event risk: alt-agi eligibility + event calendar.
+"""Premarket event-risk recording: alt-agi eligibility + event calendar.
 
-Owner decision (2026-12-16): the eligibility gate is LOG-ONLY. This module reads
-alt-agi's two premarket PUBLIC_OBSERVATION records at the universe freeze (~09:25 ET)
-and the candidate freeze (09:35:30 ET) and records them next to the decision
-attribution. It NEVER changes the universe, candidates, quantities or order
-submission — nothing in this module returns a value that any trading path reads.
+Reads alt-agi's two premarket PUBLIC_OBSERVATION records at the universe freeze
+(~09:25 ET) and the candidate freeze (09:35:30 ET) and records them next to the
+decision attribution. This module only OBSERVES: nothing it returns is read by a
+trading path, so it never changes the universe, candidates, quantities or orders.
 
   GET /v1/market-data/eligibility?session_date=     → per-symbol eligible / reasons /
       halt_status / liquidity_tier / split_within_2_sessions (+ record status)
   GET /v1/market-data/event-calendar?session_date=  → high_importance_in_session,
       high_importance_premarket, is_early_close, market_events[], earnings[]
 
+Eligibility hard exclusions (HALTED / SPLIT_WITHIN_2_SESSIONS / ILLIQUID) are a safety
+rule enforced separately by app/orb_session.py (ALTOGUARDA_ORB_ELIGIBILITY_EXCLUSIONS,
+default on). Here, an ineligible symbol whose reasons hit an enforced hard reason is
+logged INFO ``eligibility excluded (enforced)``; any other ineligible symbol (flag off,
+or a non-hard reason such as PRICE_BELOW_MIN) is logged WARNING ``eligibility
+would-block (log-only)`` so shadow divergence is countable. Event-calendar flags are
+always log-only.
+
 Only the published record is used (``published: true``); ``live=true`` is never
 requested and an unpublished (computed-on-demand) response is logged as NOT_PUBLISHED.
 
 Fail open: every fetch runs in a background task with a short timeout; disabled /
-unconfigured / error / timeout / malformed / stale → status logged ("unavailable"),
-trading continues on baseline. No function here raises.
+unconfigured / error / timeout / malformed / stale → status logged ("unavailable").
+No function here raises.
 
 Where it is recorded:
   * sess.session_stats["event_risk"] (merged into orb_sessions.session_stats JSONB —
     no schema change; orb_decision_attribution has no extensible column);
-  * structured logs: ``event_risk_logged`` (session level), ``eligibility would-block
-    (log-only)`` (WARNING, one per candidate with eligible=false — countable shadow
-    divergence) and ``attribution_event_risk`` (per traded symbol, at attribution time).
+  * structured logs: ``event_risk_logged`` (session level), the per-symbol
+    enforced / would-block lines above, and ``attribution_event_risk`` (per traded
+    symbol, at attribution time).
 """
 
 from __future__ import annotations
@@ -34,9 +41,13 @@ import logging
 from datetime import date
 from typing import Any
 
+from app.config import settings
 from app.database import async_session_factory as _sessions
 from app.execution.intents import ORBSessionState
-from app.services.intelligence_consumer import KNOWN_ELIGIBILITY_BLOCKING_REASONS
+from app.services.intelligence_consumer import (
+    KNOWN_ELIGIBILITY_BLOCKING_REASONS,
+    parse_hard_reasons,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +58,17 @@ _MAX_MARKET_EVENTS = 30
 _MAX_EARNINGS = 100
 
 NOT_ASSESSED = "NOT_ASSESSED"
+
+
+def _enforced_reasons() -> frozenset[str]:
+    """Hard reasons the worker enforces (empty when ALTOGUARDA_ORB_ELIGIBILITY_EXCLUSIONS is off).
+
+    Mirrors orb_session.eligibility_exclusions_enabled / eligibility_hard_reasons (not
+    imported: orb_session imports this module).
+    """
+    if not bool(getattr(settings, "ALTOGUARDA_ORB_ELIGIBILITY_EXCLUSIONS", True)):
+        return frozenset()
+    return parse_hard_reasons(getattr(settings, "ALTOGUARDA_ORB_ELIGIBILITY_HARD_REASONS", None))
 
 
 def _sess() -> ORBSessionState:
@@ -191,7 +213,7 @@ async def log_event_risk(
     symbols: list[str],
     session: ORBSessionState | None = None,
 ) -> dict[str, Any]:
-    """Fetch, summarize, log and persist the event-risk snapshot. LOG-ONLY; never raises.
+    """Fetch, summarize, log and persist the event-risk snapshot. Observe-only; never raises.
 
     Returns the snapshot (for tests); callers on trading paths must ignore it.
     """
@@ -206,7 +228,7 @@ async def log_event_risk(
         cal = _summarize(cal_resp, summarize_event_calendar, sd)
         syms = sorted({str(s).upper() for s in symbols if s})
         snapshot: dict[str, Any] = {
-            "mode": "LOG_ONLY",
+            "event_calendar_mode": "LOG_ONLY",
             "stage": stage,
             "session_date": sd,
             "eligibility": elig,
@@ -214,17 +236,28 @@ async def log_event_risk(
         }
         per_symbol = {s: symbol_event_risk(snapshot, s)["eligibility"] for s in syms}
         snapshot["symbols"] = per_symbol
-        would_block = sorted(s for s, e in per_symbol.items() if e.get("eligible") is False)
+        enforced_reasons = _enforced_reasons()
+        ineligible = sorted(s for s, e in per_symbol.items() if e.get("eligible") is False)
+        enforced = [s for s in ineligible
+                    if set(per_symbol[s].get("reasons") or []) & enforced_reasons]
+        would_block = [s for s in ineligible if s not in enforced]
+        snapshot["eligibility_enforcement"] = "ENFORCED" if enforced_reasons else "LOG_ONLY"
+        snapshot["enforced_reasons"] = sorted(enforced_reasons)
+        snapshot["enforced"] = enforced
         snapshot["would_block"] = would_block
         stages = sess.session_stats.setdefault("event_risk", {})
         stages[stage] = snapshot
         stages["latest"] = stage
 
-        for sym in would_block:
+        for sym in ineligible:
             entry = per_symbol[sym]
-            logger.warning(
-                "eligibility would-block (log-only) symbol=%s blocking_reasons=%s reasons=%s "
+            is_enforced = sym in enforced
+            logger.log(
+                logging.INFO if is_enforced else logging.WARNING,
+                "%s symbol=%s blocking_reasons=%s reasons=%s "
                 "halt_status=%s liquidity_tier=%s stage=%s intelligence_id=%s record_status=%s",
+                "eligibility excluded (enforced)" if is_enforced
+                else "eligibility would-block (log-only)",
                 sym, ",".join(entry.get("blocking_reasons") or []),
                 ",".join(entry.get("reasons") or []), entry.get("halt_status"),
                 entry.get("liquidity_tier"), stage, elig.get("intelligence_id"),
@@ -232,23 +265,25 @@ async def log_event_risk(
             )
         if elig.get("status") != "OK" or cal.get("status") != "OK":
             logger.info(
-                "event_risk_unavailable stage=%s eligibility=%s event_calendar=%s — log-only, "
-                "trading on baseline", stage, elig.get("status"), cal.get("status"),
+                "event_risk_unavailable stage=%s eligibility=%s event_calendar=%s — "
+                "recording only, trading unaffected", stage, elig.get("status"), cal.get("status"),
             )
         logger.info(
             "event_risk_logged stage=%s eligibility=%s record_status=%s assessed=%d "
-            "not_assessed=%d would_block=%d event_calendar=%s high_importance_in_session=%s "
+            "not_assessed=%d enforced=%d would_block=%d event_calendar=%s "
+            "high_importance_in_session=%s "
             "high_importance_premarket=%s is_early_close=%s",
             stage, elig.get("status"), elig.get("record_status"),
             sum(1 for e in per_symbol.values() if "eligible" in e),
             sum(1 for e in per_symbol.values() if e.get("status") == NOT_ASSESSED),
-            len(would_block), cal.get("status"), cal.get("high_importance_in_session"),
+            len(enforced), len(would_block), cal.get("status"),
+            cal.get("high_importance_in_session"),
             cal.get("high_importance_premarket"), cal.get("is_early_close"),
         )
         await _persist(sess)
         return snapshot
-    except Exception as exc:  # defensive: log-only must never surface
-        logger.warning("event_risk_log_failed stage=%s err=%r — ignored (log-only)", stage, exc)
+    except Exception as exc:  # defensive: recording must never surface
+        logger.warning("event_risk_log_failed stage=%s err=%r — ignored", stage, exc)
         return {}
 
 
@@ -274,7 +309,7 @@ async def _persist(sess: ORBSessionState) -> None:
     try:
         await asyncio.wait_for(_write(), timeout=_PERSIST_TIMEOUT_SECONDS)
     except Exception as exc:  # includes TimeoutError
-        logger.warning("event_risk_persist_failed err=%r — continuing (log-only)", exc)
+        logger.warning("event_risk_persist_failed err=%r — continuing", exc)
 
 
 def start_event_risk_log(
@@ -309,7 +344,8 @@ def log_attribution_event_risk(sess: ORBSessionState, symbol: str, signal_id: st
             "attribution_event_risk symbol=%s signal=%s stage=%s eligible=%s blocking_reasons=%s "
             "halt_status=%s liquidity_tier=%s split_within_2_sessions=%s eligibility_status=%s "
             "record_status=%s high_importance_in_session=%s high_importance_premarket=%s "
-            "is_early_close=%s earnings_affects_session_open=%s event_calendar=%s mode=LOG_ONLY",
+            "is_early_close=%s earnings_affects_session_open=%s event_calendar=%s "
+            "event_calendar_mode=LOG_ONLY",
             view["symbol"], signal_id, (snap or {}).get("stage"), e.get("eligible"),
             ",".join(e.get("blocking_reasons") or []), e.get("halt_status"),
             e.get("liquidity_tier"), e.get("split_within_2_sessions"), e.get("status", "OK"),

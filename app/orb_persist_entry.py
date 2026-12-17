@@ -109,7 +109,7 @@ async def _persist_attribution_safe(
     from app.orb_event_risk_log import log_attribution_event_risk
     from app.services.intelligence_consumer import POLICY_ID, POLICY_VERSION
 
-    # LOG-ONLY: alt-agi eligibility + event-calendar flags for this symbol (never raises,
+    # Record alt-agi eligibility + event-calendar flags for this symbol (never raises,
     # never affects the quantities recorded below or the order already submitted).
     log_attribution_event_risk(sess, symbol, signal_id)
 
