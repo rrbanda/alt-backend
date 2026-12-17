@@ -27,6 +27,7 @@ from app.database import async_session_factory as _sessions
 from app.execution.base import Executor
 from app.execution.intents import BreakoutCallback, ORBSessionState
 from app.metrics import orb_candidates
+from app.orb_event_risk_log import start_event_risk_log
 from app.orb_full_universe import (
     PREP_LATEST_START_ET,
     full_universe_enabled,
@@ -476,7 +477,7 @@ def _append_limitation(stats: dict[str, Any], text: str) -> None:
 
 
 def eligibility_exclusions_enabled() -> bool:
-    return bool(getattr(settings, "ALTOGUARDA_ORB_ELIGIBILITY_EXCLUSIONS", True))
+    return bool(getattr(settings, "ALTOGUARDA_ORB_ELIGIBILITY_EXCLUSIONS", False))
 
 
 def eligibility_hard_reasons() -> frozenset[str]:
@@ -810,6 +811,12 @@ async def _build_fresh_universe(
     await _persist_session_and_scan(session_date, universe, scan_candidates, session=sess)
     await _persist_eligibility_stats(session=sess)
 
+    # LOG-ONLY event risk (alt-agi eligibility + event calendar): background, fail open;
+    # never changes the universe, candidates or orders.
+    start_event_risk_log(
+        session_date, "freeze_0925", [u.get("symbol") for u in universe], session=sess
+    )
+
     return universe, symbols_with_baseline, baseline
 
 
@@ -1011,6 +1018,11 @@ async def _session_or_collection_branch(
 
     # Post-freeze eligibility re-check (background; cancelled with background_tasks at EOD)
     start_eligibility_recheck(session_date, session=sess)
+    # LOG-ONLY event risk for the frozen candidates (background; never affects entries)
+    start_event_risk_log(
+        session_date, "candidate_freeze",
+        [c.get("symbol") for c in sess.candidates if isinstance(c, dict)], session=sess,
+    )
     finalized_at = _brk_ctx.finalized_at  # for return value and logging
     # (do NOT call stream.finalize_opening_range again — already done above)
 
