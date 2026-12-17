@@ -13,6 +13,11 @@ backtest/engine_digest.py) pins the code + environment + data that produce the n
 alt-agi compares it across primary and replication, and the baseline cache is keyed by
 (engine_digest, baseline_digest, window). The runner never decides a verdict; alt-agi
 computes p-values, deltas and verdicts.
+Contract v1.5: when the engine has ``ambiguity_mode`` (feature-detected, see
+experiment_catalog.engine_features) every arm runs under conservative AND optimistic and
+the result carries ``modes``; top-level ``arms`` = conservative. The baseline cache key
+includes the mode, and a finish-time projection (WorkBudget) aborts early when the
+roughly doubled work cannot finish before the deadline.
 Results are BAR_MODELED. Never writes BACKTEST_DATA_DIR; runs go under
 BACKTEST_RUNS_DIR (default backtest_runs/experiments/).
 """
@@ -43,7 +48,12 @@ import httpx
 from backtest.config import RunConfig, config_hash
 from backtest.engine_digest import data_digest as compute_data_digest
 from backtest.engine_digest import engine_digest as compute_engine_digest
-from backtest.experiment_catalog import build_catalog, build_run_config, validate_overrides
+from backtest.experiment_catalog import (
+    build_catalog,
+    build_run_config,
+    engine_features,
+    validate_overrides,
+)
 from backtest.experiment_metrics import (  # noqa: F401 — re-exported
     PROFIT_FACTOR_CAP,
     arm_metrics,
@@ -338,13 +348,19 @@ def baseline_digest(cfg: RunConfig) -> str:
     return hashlib.sha256(blob.encode()).hexdigest()
 
 
-def baseline_cache_key(cfg: RunConfig, engine_digest: str) -> str:
-    """Contract v1.4: (engine_digest, baseline_digest, window). The engine digest already
-    covers the code, environment and data manifest; engine_ref is deliberately absent so
-    an unrelated commit on main does not invalidate the cache."""
-    blob = json.dumps({"engine_digest": engine_digest, "baseline_digest": baseline_digest(cfg),
-                       "start": cfg.start.isoformat(), "end": cfg.end.isoformat()},
-                      sort_keys=True)
+def baseline_cache_key(cfg: RunConfig, engine_digest: str,
+                       ambiguity_mode: str | None = None) -> str:
+    """Contract v1.4: (engine_digest, baseline_digest, window) + v1.5 ambiguity_mode. The
+    engine digest already covers the code, environment and data manifest; engine_ref is
+    deliberately absent so an unrelated commit on main does not invalidate the cache.
+    The mode is keyed explicitly (not only through baseline_digest); ``None`` (engine
+    without ambiguity_mode) keeps the v1.4 key."""
+    key: dict[str, Any] = {"engine_digest": engine_digest,
+                           "baseline_digest": baseline_digest(cfg),
+                           "start": cfg.start.isoformat(), "end": cfg.end.isoformat()}
+    if ambiguity_mode is not None:
+        key["ambiguity_mode"] = ambiguity_mode
+    blob = json.dumps(key, sort_keys=True)
     return hashlib.sha256(blob.encode()).hexdigest()
 
 
@@ -473,12 +489,72 @@ class ArmStats:
     cache_hit: bool = False
 
 
+PROJECTION_MIN_DAYS = 5    # simulated days before the finish-time projection is trusted
+PROJECTION_SAFETY = 1.10   # margin on the projected remaining time
+
+
+class WorkBudget:
+    """Finish-time projection over every engine run a claim still needs.
+
+    With two ambiguity modes a claim runs up to four arms (baseline + variant per mode,
+    minus cached baselines), roughly double the v1.4 work. Each simulated day the runner
+    projects ``now + remaining_days * seconds_per_day * PROJECTION_SAFETY`` (rate measured
+    over all days simulated so far in this claim, across arms and modes) and aborts with
+    DeadlineExceeded as soon as the projection passes the deadline, instead of burning
+    the night and dying at the deadline. ``days`` = trading days of the window; progress
+    inside a run is the position of the simulated date in that list, so days the engine
+    skips (macro blackout, no candidates) do not distort the rate.
+    """
+
+    def __init__(self, *, deadline: datetime, now: Callable[[], datetime], days: list[date],
+                 runs: int) -> None:
+        self.deadline, self.now, self.days = deadline, now, days
+        self.total = len(days) * max(runs, 0)
+        self.completed_runs = 0
+        self.started: datetime | None = None
+
+    def start_run(self) -> None:
+        if self.started is None:
+            self.started = self.now()
+
+    def finish_run(self) -> None:
+        self.completed_runs += 1
+
+    def done_units(self, d: date) -> int:
+        import bisect  # noqa: PLC0415
+        return self.completed_runs * len(self.days) + bisect.bisect_left(self.days, d)
+
+    def projected_finish(self, d: date) -> datetime | None:
+        """Projected end of all remaining runs, or None before PROJECTION_MIN_DAYS."""
+        if self.started is None:
+            return None
+        done = self.done_units(d)
+        if done < PROJECTION_MIN_DAYS:
+            return None
+        t = self.now()
+        per_day = (t - self.started).total_seconds() / done
+        remaining = max(self.total - done, 0) * per_day * PROJECTION_SAFETY
+        return t + timedelta(seconds=remaining)
+
+    def check(self, d: date) -> None:
+        proj = self.projected_finish(d)
+        if proj is not None and proj > self.deadline:
+            done = self.done_units(d)
+            raise DeadlineExceeded(
+                f"projected finish {proj.isoformat()} is after the deadline "
+                f"{self.deadline.isoformat()} ({done}/{self.total} arm-days done at sim day "
+                f"{d}); aborted early")
+
+
 def run_arm(config: RunConfig, out_dir: Path, *, engine: Engine, base_candidates: CandidateFn,
             deadline: datetime, now: Callable[[], datetime],
             minute_symbols: Callable[[date], set[str] | None] | None,
             is_trading_day: Callable[[date], bool] = _is_trading_day,
+            budget: WorkBudget | None = None,
             ) -> tuple[list[Any], ArmStats]:
     stats = ArmStats()
+    if budget is not None:
+        budget.start_run()
 
     def candidate_fn(d: date, params: Any) -> list[Any]:
         t = now()
@@ -486,6 +562,8 @@ def run_arm(config: RunConfig, out_dir: Path, *, engine: Engine, base_candidates
             raise DeadlineExceeded(f"deadline {deadline.isoformat()} reached at {d}")
         if in_quiet_hours(t, is_trading_day):
             raise DeadlineExceeded(f"live hours reached at {t.isoformat()} (sim day {d})")
+        if budget is not None:
+            budget.check(d)
         cands = base_candidates(d, params)
         stats.candidates += len(cands)
         if minute_symbols is not None and cands:
@@ -497,6 +575,8 @@ def run_arm(config: RunConfig, out_dir: Path, *, engine: Engine, base_candidates
     days = engine(config, out_dir, candidate_fn=candidate_fn)
     if now() >= deadline:
         raise DeadlineExceeded(f"deadline {deadline.isoformat()} reached")
+    if budget is not None:
+        budget.finish_run()
     return days, stats
 
 
@@ -512,6 +592,18 @@ class RunnerDeps:
     pinned_arms: Callable[[Claim, Path, datetime], dict[str, Any]] = \
         lambda claim, runs_dir, deadline: run_pinned_arms(claim, runs_dir, deadline)
     is_trading_day: Callable[[date], bool] = _is_trading_day
+    # contract v1.5: modes every arm runs under; () = engine without ambiguity_mode
+    ambiguity_modes: Callable[[], tuple[str, ...]] = \
+        lambda: engine_features().ambiguity_modes
+
+
+def _window_days(start: date, end: date, is_trading_day: Callable[[date], bool]) -> list[date]:
+    out, d = [], start
+    while d <= end:
+        if is_trading_day(d):
+            out.append(d)
+        d += timedelta(days=1)
+    return out
 
 
 def compute_arms(claim: Claim, *, runs_dir: Path, deadline: datetime,
@@ -519,15 +611,26 @@ def compute_arms(claim: Claim, *, runs_dir: Path, deadline: datetime,
                  require_clean: bool = True) -> dict[str, Any]:
     """Validate the claim against THIS tree's catalog, run both arms and compute the
     metrics: the code-dependent part of the runner-result body. Runs in-process for
-    primaries and inside the pinned worktree (``experiment-arm``) for replications."""
+    primaries and inside the pinned worktree (``experiment-arm``) for replications.
+
+    Contract v1.5: on an engine with ``ambiguity_mode`` both arms run under every mode
+    (conservative, optimistic) and the part carries ``modes``; top-level ``arms`` and the
+    config hashes / baseline_digest are the conservative reading. Without it only
+    ``arms`` is produced (alt-agi marks the verdict provisional)."""
     if claim.catalog_version and claim.catalog_version != catalog_version:
         raise ValueError(f"catalog_version mismatch: claim {claim.catalog_version[:12]} vs "
                          f"runner {catalog_version[:12]}")
     _, errors = validate_overrides(claim.overrides)
     if errors:
         raise ValueError("overrides rejected by runner catalog: " + "; ".join(errors))
-    base_cfg = build_run_config(None, claim.start, claim.end, "experiment-baseline")
-    var_cfg = build_run_config(claim.overrides, claim.start, claim.end, "experiment-variant")
+    modes: tuple[str, ...] = tuple(deps.ambiguity_modes())
+    if modes and modes[0] != "conservative":
+        raise ValueError(f"ambiguity modes {modes} must start with conservative")
+    run_modes: list[str | None] = list(modes) if modes else [None]
+    cfgs = {m: (build_run_config(None, claim.start, claim.end, "experiment-baseline", m),
+                build_run_config(claim.overrides, claim.start, claim.end,
+                                 "experiment-variant", m))
+            for m in run_modes}
     ref = deps.engine_ref()
     if require_clean and not _SHA40.match(ref):
         raise UncleanCheckout(f"engine_ref {ref!r} is not a clean 40-hex git sha")
@@ -537,66 +640,110 @@ def compute_arms(claim: Claim, *, runs_dir: Path, deadline: datetime,
         raise ValueError(f"engine_digest {edigest!r} is not 64 hex")
     notes: list[str] = []
 
-    # baseline (cached by engine_digest + baseline_digest + window)
+    # baseline (cached by engine_digest + baseline_digest + window + mode)
     cacheable = digest is not None and bool(_SHA40.match(ref))
-    key = baseline_cache_key(base_cfg, edigest)
-    bdir = runs_dir / "baselines" / key[:24]
-    cache_file = bdir / "days.json"
-    if cacheable and cache_file.exists():
-        base_days = _load_days(json.loads(cache_file.read_text()))
-        base_stats = ArmStats(cache_hit=True)
-        meta = json.loads((bdir / "meta.json").read_text()) if (bdir / "meta.json").exists() \
-            else {}
-        base_stats.candidates = int(meta.get("candidates", 0))
-        base_stats.missing_minute_bars = int(meta.get("missing_minute_bars", 0))
-        notes.append(f"baseline cache hit {key[:12]}")
+    if not cacheable:
+        notes.append("baseline not cached (no data manifest or unpinned engine)")
+    keys = {m: baseline_cache_key(cfgs[m][0], edigest, m) for m in run_modes}
+    cached = {m: cacheable and (runs_dir / "baselines" / keys[m][:24] / "days.json").exists()
+              for m in run_modes}
+    budget = WorkBudget(
+        deadline=deadline, now=deps.now,
+        days=_window_days(claim.start, claim.end, deps.is_trading_day),
+        runs=sum(1 for m in run_modes if not cached[m]) + len(run_modes))
+
+    def run(cfg: RunConfig, out: Path) -> tuple[list[Any], ArmStats]:
+        return run_arm(cfg, out, engine=deps.engine, base_candidates=deps.base_candidates,
+                       deadline=deadline, now=deps.now, minute_symbols=deps.minute_symbols,
+                       is_trading_day=deps.is_trading_day, budget=budget)
+
+    arms_by_mode: dict[str | None, dict[str, Any]] = {}
+    for m in run_modes:
+        base_cfg, var_cfg = cfgs[m]
+        tag = "" if m is None else f" [{m}]"
+        sfx = "" if m is None else f"-{m}"
+        bdir = runs_dir / "baselines" / keys[m][:24]
+        cache_file = bdir / "days.json"
+        if cached[m]:
+            base_days = _load_days(json.loads(cache_file.read_text()))
+            base_stats = ArmStats(cache_hit=True)
+            meta = (json.loads((bdir / "meta.json").read_text())
+                    if (bdir / "meta.json").exists() else {})
+            base_stats.candidates = int(meta.get("candidates", 0))
+            base_stats.missing_minute_bars = int(meta.get("missing_minute_bars", 0))
+            notes.append(f"baseline cache hit {keys[m][:12]}{tag}")
+        else:
+            base_days, base_stats = run(
+                base_cfg, bdir if cacheable
+                else runs_dir / claim.experiment_id / claim.phase / f"baseline{sfx}")
+            if cacheable:
+                _write_json(bdir / "meta.json", {
+                    "config_hash": config_hash(base_cfg), "start": claim.start.isoformat(),
+                    "end": claim.end.isoformat(), "engine_digest": edigest,
+                    "baseline_digest": baseline_digest(base_cfg), "engine_ref": ref,
+                    "data_manifest": digest, "ambiguity_mode": m,
+                    "candidates": base_stats.candidates,
+                    "missing_minute_bars": base_stats.missing_minute_bars, "label": LABEL})
+                _write_json(cache_file, _dump_days(base_days))
+
+        var_days, var_stats = run(
+            var_cfg, runs_dir / claim.experiment_id / claim.phase / f"variant{sfx}")
+        for name, st in (("baseline", base_stats), ("variant", var_stats)):
+            if st.missing_minute_bars:
+                notes.append(f"{name}{tag}: {st.missing_minute_bars}/{st.candidates} "
+                             "candidates had no cached minute bars (recorded as NO_TRIGGER)")
+        arms_by_mode[m] = {"baseline": arm_metrics(base_days, claim, deps.is_trading_day),
+                           "variant": arm_metrics(var_days, claim, deps.is_trading_day)}
+
+    feats = engine_features()
+    if feats.live_entry:
+        notes.append("production entries follow the live-parity path (backtest/live_entry.py);"
+                     " remaining baseline-vs-live gaps: catalog fidelity")
     else:
-        if not cacheable:
-            notes.append("baseline not cached (no data manifest or unpinned engine)")
-        base_days, base_stats = run_arm(
-            base_cfg, bdir if cacheable else runs_dir / claim.experiment_id / claim.phase
-            / "baseline", engine=deps.engine, base_candidates=deps.base_candidates,
-            deadline=deadline, now=deps.now, minute_symbols=deps.minute_symbols,
-            is_trading_day=deps.is_trading_day)
-        if cacheable:
-            _write_json(bdir / "meta.json", {
-                "config_hash": config_hash(base_cfg), "start": claim.start.isoformat(),
-                "end": claim.end.isoformat(), "engine_digest": edigest,
-                "baseline_digest": baseline_digest(base_cfg), "engine_ref": ref,
-                "data_manifest": digest,
-                "candidates": base_stats.candidates,
-                "missing_minute_bars": base_stats.missing_minute_bars, "label": LABEL})
-            _write_json(cache_file, _dump_days(base_days))
-
-    vdir = runs_dir / claim.experiment_id / claim.phase / "variant"
-    var_days, var_stats = run_arm(
-        var_cfg, vdir, engine=deps.engine, base_candidates=deps.base_candidates,
-        deadline=deadline, now=deps.now, minute_symbols=deps.minute_symbols,
-            is_trading_day=deps.is_trading_day)
-
-    for name, st in (("baseline", base_stats), ("variant", var_stats)):
-        if st.missing_minute_bars:
-            notes.append(f"{name}: {st.missing_minute_bars}/{st.candidates} candidates had no "
-                         "cached minute bars (recorded as NO_TRIGGER)")
-    notes.append("production_confirm_limit entries are modelled as stop entries at the OR "
-                 "boundary; rs/range filters, sector cap, VIX/alt-agi regime, macro blackout "
-                 "and SPY<SMA200 haircut are not modelled (see catalog not_backtestable)")
+        notes.append("production_confirm_limit entries are modelled as stop entries at the OR "
+                     "boundary; rs/range filters, sector cap, VIX/alt-agi regime, macro "
+                     "blackout and SPY<SMA200 haircut are not modelled (see catalog "
+                     "not_backtestable)")
+    if modes:
+        notes.append("ambiguity modes: every arm ran under " + " and ".join(modes)
+                     + "; top-level arms = conservative")
+    else:
+        notes.append("ambiguity robustness unavailable: engine has no ambiguity_mode, only "
+                     "arms posted")
     notes.append("data: Alpaca SIP bars (live RVOL is IEX)")
-    return {
+    first = run_modes[0]
+    base_cfg, var_cfg = cfgs[first]
+    part: dict[str, Any] = {
         "engine_ref": ref,
         "engine_digest": edigest,
         "catalog_version": catalog_version,
         "baseline_config_hash": config_hash(base_cfg),
         "variant_config_hash": config_hash(var_cfg),
         "baseline_digest": baseline_digest(base_cfg),
-        "arms": {"baseline": arm_metrics(base_days, claim, deps.is_trading_day),
-                 "variant": arm_metrics(var_days, claim, deps.is_trading_day)},
+        "arms": arms_by_mode[first],
         "notes": notes,
     }
+    if modes:
+        part["modes"] = {m: arms_by_mode[m] for m in modes}
+    return part
 
 
 PART_KEYS = ("engine_ref", "engine_digest", "catalog_version", "baseline_config_hash",
              "variant_config_hash", "baseline_digest", "arms", "notes")
+OPTIONAL_PART_KEYS = ("modes",)  # v1.5; absent from engines without ambiguity_mode
+
+
+def check_modes(part: dict[str, Any]) -> None:
+    """v1.5 shape: ``modes`` = {conservative, optimistic} arms, top-level arms equal to
+    modes.conservative (alt-agi rejects anything else)."""
+    modes = part.get("modes")
+    if modes is None:
+        return
+    from backtest.experiment_catalog import AMBIGUITY_MODES  # noqa: PLC0415
+    if not isinstance(modes, dict) or set(modes) != set(AMBIGUITY_MODES):
+        raise ValueError(f"modes must have exactly {list(AMBIGUITY_MODES)}")
+    if modes["conservative"] != part["arms"]:
+        raise ValueError("arms must equal modes.conservative")
 
 
 def execute_claim(claim: Claim, *, runs_dir: Path, deadline: datetime,
@@ -616,8 +763,9 @@ def execute_claim(claim: Claim, *, runs_dir: Path, deadline: datetime,
     missing = [k for k in PART_KEYS if k not in part]
     if missing:
         raise ValueError(f"arm result missing {missing}")
+    check_modes(part)
     body = {"claim_id": claim.claim_id, "phase": claim.phase,
-            **{k: part[k] for k in PART_KEYS},
+            **{k: part[k] for k in PART_KEYS + OPTIONAL_PART_KEYS if k in part},
             "runtime_seconds": round(time.monotonic() - t0, 1), "label": LABEL}
     expires = claim.expires_at or (deps.now() + timedelta(hours=CLAIM_TTL_HOURS))
     _write_json(result_path(runs_dir, claim, PENDING), {

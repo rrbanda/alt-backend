@@ -1,6 +1,7 @@
 """Experiment runner: split metrics, claim parsing, runner flow against a fake alt-agi."""
 from __future__ import annotations
 
+import dataclasses
 import json
 import math
 from dataclasses import dataclass, field
@@ -14,6 +15,7 @@ import httpx
 import pytest
 
 from backtest import experiment_runner as er
+from backtest.config import StrategyParams
 from backtest.experiment_catalog import build_catalog
 
 ET = er.ET
@@ -254,6 +256,8 @@ class FakeEngine:
                     self.clock[0] += self.tick
                 cands = candidate_fn(d, config.params)
                 r = 0.5 if config.params.rvol_min > Decimal("1") else -0.25
+                if getattr(config.params, "ambiguity_mode", None) == "optimistic":
+                    r -= 0.125
                 day = _day(d.isoformat(), eq, [r] * len(cands))
                 eq = float(day.equity_end)
                 days.append(day)
@@ -263,7 +267,7 @@ class FakeEngine:
 
 def _deps(engine: Any, now: datetime | list[datetime] = NIGHT, ref: str = SHA,
           digest: str | None = "d1", ref_fn: Any = None,
-          edigest: str = EDIGEST) -> er.RunnerDeps:
+          edigest: str = EDIGEST, modes: tuple[str, ...] = ()) -> er.RunnerDeps:
     clock = now if isinstance(now, list) else [now]
     deps = er.RunnerDeps(
         engine=engine,
@@ -271,6 +275,7 @@ def _deps(engine: Any, now: datetime | list[datetime] = NIGHT, ref: str = SHA,
         minute_symbols=lambda d: {"AAA"},
         now=lambda: clock[0], engine_ref=ref_fn or (lambda: ref), data_digest=lambda: digest,
         engine_digest=lambda data: edigest, is_trading_day=lambda d: d.weekday() < 5,
+        ambiguity_modes=lambda: modes,
     )
 
     def pinned(claim: er.Claim, runs_dir: Path, deadline: datetime) -> dict[str, Any]:
@@ -668,3 +673,159 @@ def test_repost_definitive_4xx_rejects_and_continues(tmp_path: Path) -> None:
     assert er.run_once(status_fake.client(), runs_dir=tmp_path, deadline=dl,
                        deps=_deps(FakeEngine())) == er.RC_IDLE
     assert (tmp_path / "exp-1" / "replication" / er.REJECTED).exists()
+
+
+# ---------------------------------------------------------------------------
+# contract v1.5: ambiguity modes
+# ---------------------------------------------------------------------------
+
+MODES = ("conservative", "optimistic")
+needs_mode_field = pytest.mark.skipif(
+    "ambiguity_mode" not in {f.name for f in dataclasses.fields(StrategyParams)},
+    reason="engine without StrategyParams.ambiguity_mode")
+
+
+@needs_mode_field
+def test_both_modes_posted_and_consistent(tmp_path: Path) -> None:
+    fake, eng = FakeAltAgi(_claim_payload()), FakeEngine()
+    rc = er.run_once(fake.client(), runs_dir=tmp_path, deadline=er.next_deadline(NIGHT),
+                     deps=_deps(eng, modes=MODES))
+    assert rc == 0
+    body = fake.posted("runner-result")[0]
+    assert set(body["modes"]) == set(MODES)
+    assert body["arms"] == body["modes"]["conservative"]
+    cons, opt = body["modes"]["conservative"], body["modes"]["optimistic"]
+    assert cons["baseline"]["full"]["expectancy_r"] == pytest.approx(-0.25)
+    assert opt["baseline"]["full"]["expectancy_r"] == pytest.approx(-0.375)
+    assert opt["variant"]["full"]["expectancy_r"] == pytest.approx(0.375)
+    for seg in ("full", "in_sample", "out_of_sample"):  # same days, same metric keys
+        for arm in ("baseline", "variant"):
+            assert set(opt[arm][seg]) == set(cons[arm][seg])
+            assert [d["date"] for d in opt[arm][seg]["daily"]] == \
+                [d["date"] for d in cons[arm][seg]["daily"]]
+    assert [(r.name, r.params.ambiguity_mode) for r in eng.runs] == [
+        ("experiment-baseline", "conservative"), ("experiment-variant", "conservative"),
+        ("experiment-baseline", "optimistic"), ("experiment-variant", "optimistic")]
+    # hashes / digest are the conservative reading (== the preset default)
+    cons_cfg = er.build_run_config(None, date(2022, 1, 3), date(2022, 1, 7),
+                                   "experiment-baseline", "conservative")
+    assert body["baseline_config_hash"] == er.config_hash(cons_cfg)
+    assert body["baseline_digest"] == er.baseline_digest(cons_cfg)
+    assert any("conservative and optimistic" in n for n in body["notes"])
+    # the persisted envelope carries modes too (re-post after an outage)
+    env = json.loads((tmp_path / "exp-1" / "replication" / er.POSTED).read_text())
+    assert env["body"]["modes"] == body["modes"]
+
+
+def test_unsupported_engine_posts_arms_only(tmp_path: Path,
+                                            monkeypatch: pytest.MonkeyPatch) -> None:
+    """Engine without ambiguity_mode (pre-#54): only ``arms``, flagged in the notes."""
+    from backtest import experiment_catalog as ec
+    monkeypatch.setattr(ec, "engine_features", lambda: ec.LEGACY_ENGINE)
+    monkeypatch.setattr(er, "engine_features", lambda: ec.LEGACY_ENGINE)
+    fake, eng = FakeAltAgi(_claim_payload()), FakeEngine()
+    deps = er.RunnerDeps(**{**_deps(eng).__dict__,
+                            "ambiguity_modes": lambda: ec.engine_features().ambiguity_modes})
+    assert er.run_once(fake.client(), runs_dir=tmp_path, deadline=er.next_deadline(NIGHT),
+                       deps=deps) == 0
+    body = fake.posted("runner-result")[0]
+    assert "modes" not in body and len(eng.runs) == 2
+    assert all(getattr(r.params, "ambiguity_mode", "conservative") == "conservative"
+               for r in eng.runs)
+    assert any("ambiguity robustness unavailable" in n for n in body["notes"])
+    assert any("stop entries at the OR boundary" in n for n in body["notes"])
+
+
+def test_default_modes_follow_engine_detection(monkeypatch: pytest.MonkeyPatch) -> None:
+    from backtest import experiment_catalog as ec
+    monkeypatch.setattr(er, "engine_features", lambda: ec.LIVE_ENTRY_ENGINE)
+    assert er.RunnerDeps().ambiguity_modes() == MODES
+    monkeypatch.setattr(er, "engine_features", lambda: ec.LEGACY_ENGINE)
+    assert er.RunnerDeps().ambiguity_modes() == ()
+
+
+def test_baseline_cache_key_per_mode() -> None:
+    cfg = er.build_run_config(None, date(2022, 1, 3), date(2022, 1, 7), "b")
+    keys = {m: er.baseline_cache_key(cfg, EDIGEST, m) for m in (None, *MODES)}
+    assert len(set(keys.values())) == 3
+    # no mode → the v1.4 key (existing caches of mode-less engines stay valid)
+    import hashlib  # noqa: PLC0415
+    v14 = hashlib.sha256(json.dumps(
+        {"engine_digest": EDIGEST, "baseline_digest": er.baseline_digest(cfg),
+         "start": "2022-01-03", "end": "2022-01-07"}, sort_keys=True).encode()).hexdigest()
+    assert keys[None] == v14
+
+
+@needs_mode_field
+def test_baseline_cache_hit_per_mode(tmp_path: Path) -> None:
+    eng = FakeEngine()
+    deps, dl = _deps(eng, modes=MODES), er.next_deadline(NIGHT)
+    first = FakeAltAgi(_claim_payload())
+    assert er.run_once(first.client(), runs_dir=tmp_path, deadline=dl, deps=deps) == 0
+    second = FakeAltAgi(_claim_payload())
+    assert er.run_once(second.client(), runs_dir=tmp_path, deadline=dl, deps=deps) == 0
+    assert [r.name for r in eng.runs[4:]] == ["experiment-variant", "experiment-variant"]
+    assert len(list((tmp_path / "baselines").iterdir())) == 2  # one cache dir per mode
+    body = second.posted("runner-result")[0]
+    assert sum("baseline cache hit" in n for n in body["notes"]) == 2
+    assert body["modes"] == first.posted("runner-result")[0]["modes"]
+
+
+@needs_mode_field
+def test_deadline_projection_aborts_early_with_doubled_work(tmp_path: Path) -> None:
+    """4 arm runs x 5 days at 4 min/day = 80 min > the 60 min to 07:00: the projection
+    aborts after the first PROJECTION_MIN_DAYS days instead of running into the deadline."""
+    clock = [datetime(2026, 12, 17, 6, 0, tzinfo=ET)]
+    eng = FakeEngine(clock=clock, tick=timedelta(minutes=4))
+    fake = FakeAltAgi(_claim_payload())
+    deadline = er.next_deadline(clock[0], is_trading_day=WEEKDAY)
+    rc = er.run_once(fake.client(), runs_dir=tmp_path, deadline=deadline,
+                     deps=_deps(eng, now=clock, modes=MODES))
+    assert rc == 1 and fake.posted("runner-result") == []
+    err = fake.posted("runner-failure")[0]["error"]
+    assert err.startswith("DeadlineExceeded") and "projected finish" in err
+    assert clock[0] <= datetime(2026, 12, 17, 6, 30, tzinfo=ET)  # aborted early
+    assert len(eng.runs) == 2
+
+
+def test_same_rate_without_modes_fits_the_deadline(tmp_path: Path) -> None:
+    """Same per-day cost, one reading only (2 runs x 5 days = 40 min): finishes."""
+    clock = [datetime(2026, 12, 17, 6, 0, tzinfo=ET)]
+    eng = FakeEngine(clock=clock, tick=timedelta(minutes=4))
+    fake = FakeAltAgi(_claim_payload())
+    deadline = er.next_deadline(clock[0], is_trading_day=WEEKDAY)
+    assert er.run_once(fake.client(), runs_dir=tmp_path, deadline=deadline,
+                       deps=_deps(eng, now=clock)) == 0
+    assert clock[0] == datetime(2026, 12, 17, 6, 40, tzinfo=ET)
+
+
+def test_work_budget_projection_counts_cached_runs_out() -> None:
+    days = [date(2022, 1, 3) + timedelta(days=i) for i in range(5)]
+    clock = [datetime(2026, 12, 17, 5, 0, tzinfo=ET)]
+    b = er.WorkBudget(deadline=datetime(2026, 12, 17, 7, 0, tzinfo=ET),
+                      now=lambda: clock[0], days=days, runs=3)
+    b.start_run()
+    assert b.projected_finish(days[2]) is None  # too few days to trust a rate
+    clock[0] += timedelta(minutes=50)
+    b.finish_run()  # 5 days in 50 min → 10 min/day, 10 days left
+    proj = b.projected_finish(days[0])
+    assert proj == clock[0] + timedelta(minutes=110)
+    with pytest.raises(er.DeadlineExceeded, match="projected finish"):
+        b.check(days[0])
+
+
+def test_execute_claim_rejects_inconsistent_modes(tmp_path: Path) -> None:
+    claim = er.parse_claim(_claim_payload())
+    deps = _deps(FakeEngine())
+    arms = {"baseline": {}, "variant": {}}
+    part = {k: "x" for k in er.PART_KEYS}
+    part.update(arms=arms, notes=[], modes={"conservative": {"baseline": 1},
+                                            "optimistic": arms})
+    deps.pinned_arms = lambda c, r, d: part
+    with pytest.raises(ValueError, match="modes.conservative"):
+        er.execute_claim(claim, runs_dir=tmp_path, deadline=er.next_deadline(NIGHT),
+                         deps=deps, catalog_version="v")
+    part["modes"] = {"conservative": arms}
+    with pytest.raises(ValueError, match="exactly"):
+        er.execute_claim(claim, runs_dir=tmp_path, deadline=er.next_deadline(NIGHT),
+                         deps=deps, catalog_version="v")

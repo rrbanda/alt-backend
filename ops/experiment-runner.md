@@ -169,7 +169,14 @@ missing token, or the engine checkout is not clean at origin/main).
   rejected) capped at the next trading-day 07:30 ET (a 07:15 wake-up start no longer
   runs until tomorrow 07:00) and at `--max-hours`. Refuses to start with < 30 minutes
   left. A running arm is aborted at the next simulated day and a runner-failure is
-  posted.
+  posted. Each simulated day also projects the finish of every remaining arm-day
+  (rate so far x 1.1); a claim that cannot finish is aborted as soon as that is known.
+- **Ambiguity modes (contract v1.5)**: on an engine with `StrategyParams.ambiguity_mode`
+  every arm runs under `conservative` and `optimistic` (about twice the runtime; the
+  baseline cache is keyed per mode) and the result carries `modes`, top-level `arms` =
+  conservative. Older engines (e.g. a replication pinned before #54) post `arms` only
+  and alt-agi marks the verdict provisional. The catalog `fidelity` block is derived
+  from the engine (`experiment_catalog.engine_features()`).
 - **Outage-safe results**: a result is persisted as
   `<runs>/<id>/<phase>/runner-result.pending.json` before posting; if alt-agi is
   unreachable, times out or answers 5xx / 408 / 429 it stays pending and is re-posted

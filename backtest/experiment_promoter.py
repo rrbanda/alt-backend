@@ -30,12 +30,14 @@ from pathlib import Path
 from typing import Any
 
 from backtest.experiment_catalog import (
-    NOT_BACKTESTABLE,
     PROMOTION_MAP,
     SPECS_BY_NAME,
     PromotionError,
     build_catalog,
     current_values,
+    engine_features,
+    fidelity_gaps,
+    not_backtestable,
     plan_edits,
 )
 from backtest.experiment_runner import REPO_ROOT, SAFE_ID, AltAgiClient
@@ -187,13 +189,17 @@ def render_pr_body(item: dict[str, Any], edits: dict[str, str]) -> str:
         "## Caveats",
         "",
         "- Results are **BAR_MODELED** (1-minute bars, alt-backend backtest engine), not "
-        "fills: entries are modelled as stops at the OR boundary, not the live "
-        "confirm + bounded-limit entry.",
+        "fills: " + ("entries follow the live confirm + bounded-limit path on 1-minute bars "
+                     "(backtest/live_entry.py)." if engine_features().live_entry else
+                     "entries are modelled as stops at the OR boundary, not the live "
+                     "confirm + bounded-limit entry."),
         "- Data: Alpaca SIP bars from the 2016-01-04 → 2023-02-28 cache; live RVOL is an "
         "IEX ratio and the live universe comes from the 09:25 premarket scan.",
         "- Not modelled by the backtest (live behaviour may interact with this change):",
     ]
-    lines += [f"  - {x}" for x in NOT_BACKTESTABLE]
+    lines += [f"  - {x}" for x in not_backtestable()]
+    lines += ["- Baseline vs live fidelity gaps (can bias the comparison):"]
+    lines += [f"  - {x}" for x in fidelity_gaps()]
     lines += ["", "Review the diff for side effects on the order path before merging; run "
               "the backend test suite."]
     return "\n".join(lines) + "\n"

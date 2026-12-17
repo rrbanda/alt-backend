@@ -4,7 +4,9 @@ The catalog is the allowlist the alt-agi experiment loop validates proposals aga
 (contract: /v1/experiments/catalog). Every entry is a ``StrategyParams`` field that the
 backtest engine (backtest/engine.py) genuinely models AND that the cached data
 (backtest_data/, 2016-01-04 → 2023-02-28) can support over its whole range. Everything
-else production does is listed in ``NOT_BACKTESTABLE`` with the reason.
+else production does is listed by ``not_backtestable()`` with the reason. Both the
+parameter list and the ``fidelity`` block are derived from what this tree's engine models
+(``engine_features()``: legacy stop entries vs the live-parity entry path).
 
 Data-coverage bounds (why some bounds are one-sided at the production value):
   * minute bars are cached only for the RVOL ≥ 1.0 top-40 symbols per day (both
@@ -25,7 +27,9 @@ textual edit at PR time. Parameters whose live behaviour is hard-coded order-pat
 
 from __future__ import annotations
 
+import ast
 import dataclasses
+import functools
 import hashlib
 import json
 import math
@@ -33,6 +37,7 @@ import re
 from dataclasses import dataclass, field
 from datetime import date
 from decimal import Decimal, InvalidOperation
+from pathlib import Path
 from typing import Any
 
 from backtest.config import RunConfig, StrategyParams, production
@@ -123,16 +128,141 @@ PARAM_SPECS: tuple[ParamSpec, ...] = (
 )
 SPECS_BY_NAME: dict[str, ParamSpec] = {s.name: s for s in PARAM_SPECS}
 
-# Verified against the code on origin/main (see module docstring for data reasons).
-NOT_BACKTESTABLE: tuple[str, ...] = (
+# ---------------------------------------------------------------------------
+# Engine feature detection
+# ---------------------------------------------------------------------------
+#
+# The catalog, its fidelity block and the runner's ambiguity modes are derived from what
+# THIS tree's engine actually does, so the same runner code is honest both on an engine
+# that models production entries as stop fills at the OR boundary (legacy) and on the
+# live-parity entry path (backtest/live_entry.py, alt-backend #54). Detection is static
+# (dataclass fields + AST of the engine sources): no engine import, no data access.
+
+AMBIGUITY_MODES: tuple[str, ...] = ("conservative", "optimistic")  # contract v1.5
+_BACKTEST_DIR = Path(__file__).resolve().parent
+
+
+@dataclass(frozen=True)
+class EngineFeatures:
+    # StrategyParams.ambiguity_mode exists and the entry model accepts both readings
+    ambiguity_mode: bool
+    # production() runs the live-parity entry path (confirm + bounded limit + retest, RS /
+    # range filters, historical macro calendar, point-in-time SMA200 / VIXY regime,
+    # concurrent book sized at entry_limit / worst ETF fill)
+    live_entry: bool
+    # the entry path production() uses applies StrategyParams.dead_zone
+    dead_zone_modelled: bool
+
+    @property
+    def ambiguity_modes(self) -> tuple[str, ...]:
+        """The modes every arm must run under (empty: engine cannot resolve ambiguity)."""
+        return AMBIGUITY_MODES if self.ambiguity_mode else ()
+
+
+LEGACY_ENGINE = EngineFeatures(ambiguity_mode=False, live_entry=False, dead_zone_modelled=True)
+LIVE_ENTRY_ENGINE = EngineFeatures(ambiguity_mode=True, live_entry=True,
+                                   dead_zone_modelled=False)
+
+
+def _parse(path: Path) -> ast.Module | None:
+    try:
+        return ast.parse(path.read_text())
+    except (OSError, SyntaxError):
+        return None
+
+
+def _function(tree: ast.Module | None, name: str) -> ast.FunctionDef | None:
+    if tree is None:
+        return None
+    return next((n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == name),
+                None)
+
+
+def _reads_name(node: ast.AST | None, name: str) -> bool:
+    """True if code under ``node`` reads ``name`` (attribute, variable or keyword)."""
+    if node is None:
+        return False
+    for n in ast.walk(node):
+        if (isinstance(n, ast.Attribute) and n.attr == name) or (
+                isinstance(n, ast.Name) and n.id == name) or (
+                isinstance(n, ast.keyword) and n.arg == name):
+            return True
+    return False
+
+
+def _literal_tuple(tree: ast.Module | None, name: str) -> tuple[Any, ...]:
+    if tree is None:
+        return ()
+    for n in tree.body:
+        if isinstance(n, ast.Assign):
+            targets, value = n.targets, n.value
+        elif isinstance(n, ast.AnnAssign) and n.value is not None:
+            targets, value = [n.target], n.value
+        else:
+            continue
+        if any(isinstance(t, ast.Name) and t.id == name for t in targets):
+            try:
+                v = ast.literal_eval(value)
+            except ValueError:
+                return ()
+            return tuple(v) if isinstance(v, (tuple, list)) else ()
+    return ()
+
+
+def detect_engine_features(backtest_dir: Path = _BACKTEST_DIR) -> EngineFeatures:
+    """What the engine in ``backtest_dir`` models (see EngineFeatures)."""
+    fields = {f.name for f in dataclasses.fields(StrategyParams)}
+    engine = _parse(backtest_dir / "engine.py")
+    live = _parse(backtest_dir / "live_entry.py")
+    macro = _parse(backtest_dir / "macro_calendar.py")
+    prod_day = _function(engine, "_run_day_production")
+    live_entry = (
+        production().params.entry_mode == "production_confirm_limit"
+        and prod_day is not None
+        and _function(live, "simulate_entries") is not None
+        and _reads_name(prod_day, "simulate_entries")
+        and _function(macro, "macro_blackout_event") is not None
+        and {"max_open_positions", "vix_stress_reduction"} <= fields
+    )
+    modes = _literal_tuple(live, "AMBIGUITY_MODES")
+    ambiguity = (
+        live_entry
+        and "ambiguity_mode" in fields
+        and set(AMBIGUITY_MODES) <= set(modes)
+        and _reads_name(prod_day, "ambiguity_mode")
+    )
+    if live_entry:
+        dead_zone = _reads_name(prod_day, "dead_zone") or _reads_name(live, "dead_zone")
+    else:
+        dead_zone = _reads_name(engine, "dead_zone")
+    return EngineFeatures(ambiguity_mode=ambiguity, live_entry=live_entry,
+                          dead_zone_modelled=dead_zone)
+
+
+@functools.lru_cache(maxsize=1)
+def _cached_features() -> EngineFeatures:
+    return detect_engine_features()
+
+
+def engine_features() -> EngineFeatures:
+    """This tree's engine features (cached; tests monkeypatch this function)."""
+    return _cached_features()
+
+
+def active_specs(features: EngineFeatures | None = None) -> tuple[ParamSpec, ...]:
+    """Catalog params this engine genuinely models (a param the production entry path
+    ignores would give identical arms → a false NO_EFFECT)."""
+    f = features or engine_features()
+    return tuple(s for s in PARAM_SPECS if s.name != "dead_zone" or f.dead_zone_modelled)
+
+
+# ---------------------------------------------------------------------------
+# What may not be tuned, and why (verified against the code on origin/main)
+# ---------------------------------------------------------------------------
+
+_NB_COMMON: tuple[str, ...] = (
     "max_names_per_sector: live sector cap (RULE_MANIFEST max_names_per_sector, orb_scan / "
     "orb_full_universe); no sector reference in the backtest",
-    "regime haircut VIX stress / alt-agi direction / alt-agi tail factors (orb_entry); no "
-    "historical VIX or alt-agi records in the cache",
-    "bear_regime_reduction (SPY<SMA200 half size): the prefilter cache has no sma200 "
-    "column, so the engine never detects a bear regime (no-op over 2016-2023)",
-    "macro_blackout: app.orb_utilities FOMC/CPI/NFP date sets only cover 2026-2027 "
-    "(no-op over 2016-2023)",
     "doubtful-tier size cut (alt-agi CandidateRanking tier; config flag)",
     "eligibility exclusions (HALTED / SPLIT_WITHIN_2_SESSIONS / ILLIQUID from alt-agi)",
     "event-calendar rules (alt-agi EventCalendar; log-only live)",
@@ -141,22 +271,10 @@ NOT_BACKTESTABLE: tuple[str, ...] = (
     "premarket TradingView scan / 09:25 universe freeze: no historical scan; backtest "
     "ranks the full prefiltered universe (paper selection)",
     "IEX vs SIP RVOL: cache is SIP; live RVOL is an IEX ratio",
-    "entry_mode production_confirm_limit, confirm_seconds, entry_ttl_seconds, "
-    "entry_retest_ttl_seconds, entry limit cap (OR_high + 0.025*ATR; live retest entries "
-    "rest at that limit and never chase, ETF-floor market orders are sized at the worst "
-    "plausible fill): engine models every entry as a stop at the OR boundary, filling "
-    "at the bar open when it gaps through",
-    "rs_filter / rs_tolerance and range_filter (or_range_min_pct, "
-    "or_range_max_atr_multiple): not implemented in the engine",
     "allow_short: live is long_only; borrow/locate costs are not modelled",
-    "include_etf_floor: backtest appends SPY/QQQ with forced RVOL 1.0; live ranks them by "
-    "real RVOL inside the universe",
     "min_adv14 / min_atr14: applied once at download time (prefilter floors), not by "
     "the engine",
     "rvol_min < 1.0 and top_n > 20: minute bars cached only for the RVOL>=1 top-40",
-    "max_portfolio_risk, max_leverage / cash, daily_loss_limit_usd: the engine simulates "
-    "each candidate's trade to completion before the next (no concurrent positions), so "
-    "cumulative caps and intraday loss limits are not modelled",
     "stop_atr_fraction: engine uses the fixed 0.10 in alt_orb.stop_reference_price",
     "feed and cost model (commission/slippage): data and cost assumptions, not rules",
     "stop_mode: not evaluated in R units — the stop defines 1R, so a different stop "
@@ -166,10 +284,75 @@ NOT_BACKTESTABLE: tuple[str, ...] = (
     "minimums only drop or shrink trades)",
 )
 
+_NB_LEGACY: tuple[str, ...] = (
+    "regime haircut VIX stress / alt-agi direction / alt-agi tail factors (orb_entry); no "
+    "historical VIX or alt-agi records in the cache",
+    "bear_regime_reduction (SPY<SMA200 half size): the prefilter cache has no sma200 "
+    "column, so the engine never detects a bear regime (no-op over 2016-2023)",
+    "macro_blackout: app.orb_utilities FOMC/CPI/NFP date sets only cover 2026-2027 "
+    "(no-op over 2016-2023)",
+    "entry_mode production_confirm_limit, confirm_seconds, entry_ttl_seconds, "
+    "entry_retest_ttl_seconds, entry limit cap (OR_high + 0.025*ATR; live retest entries "
+    "rest at that limit and never chase, ETF-floor market orders are sized at the worst "
+    "plausible fill): engine models every entry as a stop at the OR boundary, filling "
+    "at the bar open when it gaps through",
+    "rs_filter / rs_tolerance and range_filter (or_range_min_pct, "
+    "or_range_max_atr_multiple): not implemented in the engine",
+    "include_etf_floor: backtest appends SPY/QQQ with forced RVOL 1.0; live ranks them by "
+    "real RVOL inside the universe",
+    "max_portfolio_risk, max_leverage / cash, daily_loss_limit_usd: the engine simulates "
+    "each candidate's trade to completion before the next (no concurrent positions), so "
+    "cumulative caps and intraday loss limits are not modelled",
+)
 
-# Baseline (production() preset) vs live worker mismatches, verified against origin/main.
-# Single source for the catalog's "fidelity" block; empty → status "matched".
-FIDELITY_GAPS: tuple[str, ...] = (
+_NB_LIVE_ENTRY: tuple[str, ...] = (
+    "entry path (60s confirm, bounded limit OR_high + 0.025*ATR, 600s retest, 2 attempts), "
+    "rs_filter / range_filter, ETF floor, macro_blackout (historical FOMC/CPI/NFP dates), "
+    "SPY<SMA200 and VIXY-stress haircut, concurrent book / max_portfolio_risk / "
+    "max_open_positions: modelled like live (backtest/live_entry.py) but order-path code, "
+    "not tunable constants",
+    "confirm_seconds: the 1-minute bar model supports only the live 60 s",
+    "regime haircut alt-agi direction / tail factors and the 85% heavy-deployment "
+    "haircut (orb_entry.compute_entry_size, active_paper): no historical alt-agi records "
+    "(see fidelity gaps)",
+    "daily_loss_limit_usd: no flatten model (see fidelity gaps)",
+)
+_NB_NO_DEAD_ZONE = (
+    "dead_zone: the live-parity entry path has no dead-zone gate (live removed it "
+    "2026-12-01), so a dead_zone override would not change the variant"
+)
+
+_NB_AMBIGUITY: tuple[str, ...] = (
+    "intra-bar entry ambiguity (crossing / 60 s confirmation inside one 1-min bar): not "
+    "resolvable from bars; every arm runs under ambiguity_mode conservative AND optimistic "
+    "and alt-agi accepts a verdict only when both readings agree (contract v1.5). The two "
+    "readings bracket each ambiguous bar; they do not enumerate mixed per-bar truths",
+    "accepted limitation — cost model: identical commission/fee/slippage assumptions in "
+    "both arms of a paired comparison",
+)
+
+
+def not_backtestable(features: EngineFeatures | None = None) -> tuple[str, ...]:
+    f = features or engine_features()
+    out = _NB_COMMON + (_NB_LIVE_ENTRY if f.live_entry else _NB_LEGACY)
+    if not f.dead_zone_modelled:
+        out += (_NB_NO_DEAD_ZONE,)
+    if f.ambiguity_mode:
+        out += _NB_AMBIGUITY
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Fidelity: baseline (production() preset) vs live worker mismatches
+# ---------------------------------------------------------------------------
+#
+# Status is "matched" only when no gap remains. A difference is listed as a gap when it
+# can bias the PAIRED R comparison between baseline and variant (it affects the two arms
+# differently for some catalog override); differences shown not to (identical in both
+# arms) are accepted limitations in not_backtestable instead.
+
+# Closed by the live-parity entry path (alt-backend #54).
+_GAPS_LEGACY: tuple[str, ...] = (
     "entry: backtest fills a stop at the OR boundary (bar open on a gap through); live "
     "uses a 60s confirm + bounded limit (OR_high + 0.025*ATR) and retest entries rest "
     "at that limit up to 600s, never chasing",
@@ -185,9 +368,55 @@ FIDELITY_GAPS: tuple[str, ...] = (
     "buffer); backtest sizes at OR_high",
 )
 
+# Remain on the live-parity entry path.
+_GAPS_LIVE_ENTRY: tuple[str, ...] = (
+    "limit fills: a limit fills whenever a 1-min bar's low touches it, in full; live "
+    "fills depend on queue position and may be partial. Touch-only fills are adversely "
+    "selected (price reached the limit and reversed), so the error correlates with the "
+    "trade's outcome and differs between arms that take different entries",
+    "OR finalization: live arms the crossing detector at 09:35:30 from the last trade's "
+    "side; the backtest arms it at the 09:35 bar from its open and counts crossings in "
+    "09:35:00-09:35:30, so first-minute entries differ from live and change the "
+    "concurrent book every later sizing decision sees",
+)
 
-def fidelity() -> dict[str, Any]:
-    gaps = list(FIDELITY_GAPS)
+_GAP_NO_AMBIGUITY = (
+    "intra-bar ambiguity: the engine has no ambiguity_mode, so ambiguous crossings / "
+    "confirmations are resolved one way only and a verdict cannot be checked for "
+    "robustness (alt-agi marks it provisional)"
+)
+
+# Both engines.
+_GAPS_COMMON: tuple[str, ...] = (
+    "daily loss limit: live blocks entries and flattens at -$500 session P&L "
+    "(ALTOGUARDA_ORB_MAX_DAILY_LOSS_USD default, realized + unrealized); production() "
+    "keeps daily_loss_limit_usd=None, so losing days are not truncated — path-dependent, "
+    "it binds differently for arms with different trades or exits",
+    "exit intra-bar ordering: stop and target in the same bar → stop; breakeven trigger "
+    "and stop in the same bar are resolved in a fixed order (trigger on the bar high, "
+    "live checks the bid); ambiguity_mode covers entries only, so profit_target_r / "
+    "breakeven_at_r variants carry a one-sided bias against a stop-or-EOD baseline",
+    "universe: no historical TradingView premarket scan (live ranks ~30 premarket names, "
+    "the backtest the full prefiltered universe, where the SPY/QQQ floor rarely reaches "
+    "the top 20), SIP instead of the live IEX RVOL/stream, no max_names_per_sector cap — "
+    "selection overrides (rvol_min, top_n, min_open_price) act on a different population "
+    "than live",
+    "alt-agi sizing: live active_paper applies the alt-agi direction / tail factors and the "
+    "85% heavy-deployment haircut in compute_entry_size; the backtest passes "
+    "gate_active=False, so quantities, min-quantity drops and portfolio-cap binding differ",
+)
+
+
+def fidelity_gaps(features: EngineFeatures | None = None) -> tuple[str, ...]:
+    f = features or engine_features()
+    if not f.live_entry:
+        return _GAPS_LEGACY + _GAPS_COMMON
+    return (_GAPS_LIVE_ENTRY + (() if f.ambiguity_mode else (_GAP_NO_AMBIGUITY,))
+            + _GAPS_COMMON)
+
+
+def fidelity(features: EngineFeatures | None = None) -> dict[str, Any]:
+    gaps = list(fidelity_gaps(features))
     return {"status": "partial" if gaps else "matched", "gaps": gaps}
 
 # ---------------------------------------------------------------------------
@@ -226,14 +455,14 @@ def _params_value(spec: ParamSpec, json_value: Any) -> Any:
 
 def current_values(base: RunConfig | None = None) -> dict[str, Any]:
     params = (base or production()).params
-    return {s.name: _json_value(s, getattr(params, s.name)) for s in PARAM_SPECS}
+    return {s.name: _json_value(s, getattr(params, s.name)) for s in active_specs()}
 
 
 def build_catalog(engine_ref: str = "unknown", base: RunConfig | None = None) -> dict[str, Any]:
     """The catalog document published to PUT /v1/experiments/catalog."""
     cur = current_values(base)
     params: list[dict[str, Any]] = []
-    for s in PARAM_SPECS:
+    for s in active_specs():
         entry: dict[str, Any] = {
             "name": s.name, "type": s.type, "current": cur[s.name],
             "description": s.description,
@@ -252,7 +481,7 @@ def build_catalog(engine_ref: str = "unknown", base: RunConfig | None = None) ->
         "base_preset": BASE_PRESET,
         "data_window": dict(DATA_WINDOW),
         "params": params,
-        "not_backtestable": list(NOT_BACKTESTABLE),
+        "not_backtestable": list(not_backtestable()),
         "fidelity": fidelity(),
     }
     doc["catalog_version"] = catalog_version(doc)
@@ -348,6 +577,9 @@ def validate_overrides(
         if spec is None:
             errors.append(f"{name}: not in the catalog")
             continue
+        if name not in cur:
+            errors.append(f"{name}: not modelled by this engine's production entry path")
+            continue
         err = _check_value(spec, v)
         if err:
             errors.append(f"{name}: {err}")
@@ -361,13 +593,23 @@ def validate_overrides(
 
 def build_run_config(
     overrides: dict[str, Any] | None, start: date, end: date, name: str,
+    ambiguity_mode: str | None = None,
 ) -> RunConfig:
     """production() over [start, end] with the validated overrides applied.
 
     ``overrides`` are raw (JSON) values; they are re-validated here so nothing reaches
     the engine without passing the catalog. ``None``/{} → the baseline.
+    ``ambiguity_mode`` (contract v1.5) sets StrategyParams.ambiguity_mode; ``None`` keeps
+    the preset (the only option on an engine without the field).
     """
     base = production(name=name, start=start, end=end)
+    if ambiguity_mode is not None:
+        if ambiguity_mode not in AMBIGUITY_MODES:
+            raise ValueError(f"ambiguity_mode {ambiguity_mode!r} not in {AMBIGUITY_MODES}")
+        if "ambiguity_mode" not in {f.name for f in dataclasses.fields(base.params)}:
+            raise ValueError("this engine's StrategyParams has no ambiguity_mode")
+        base = dataclasses.replace(
+            base, params=dataclasses.replace(base.params, ambiguity_mode=ambiguity_mode))
     if not overrides:
         return base
     values, errors = validate_overrides(overrides, base)
