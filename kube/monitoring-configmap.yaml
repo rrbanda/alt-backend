@@ -1,0 +1,520 @@
+# Monitoring stack configuration (podman only): Prometheus (kube/prometheus.yaml) and
+# Alertmanager (kube/alertmanager.yaml) mount these keys read-only. deploy.yml renders
+# this ConfigMap (normalized) and recreates both pods when it changes.
+#
+#   prometheus.yml        scrape alt-agi:8090 (bearer: `monitoring` principal), orb-worker:9108,
+#                         api:8000, itself and alertmanager; every 30s
+#   alertmanager.yml      every alert (firing + resolved) → alt-agi
+#                         POST /v1/ops/alerts/webhook (bearer: `monitoring` principal)
+#   monitoring.rules.yml  Watchdog (dead-man's switch) + ScrapeTargetDown
+#   orb-worker.rules.yml  converted from kube/k8s/components/monitoring/orb-alerts.yaml
+#   alt-agi.rules.yml     VENDORED verbatim from rrbanda/alt-agi deploy/alerts/alt-agi.rules.yml
+#                         (commit db28e25, sha256 a19994384c35126ac12b8a76e2e4deb1d6c105dce4864b57e9ebc18d6fc150a5).
+#                         Do not edit here: copy the new upstream file and update the pinned
+#                         sha256 in tests/test_deploy_config.py (ALT_AGI_RULES_SHA256).
+#
+# Validated with promtool/amtool from the pinned images (see ops/DEPLOYMENT.md, Monitoring).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: altoguarda-monitoring-config
+data:
+  prometheus.yml: |
+    # Prometheus server config (podman pod kube/prometheus.yaml). Rendered into the
+    # altoguarda-monitoring-config ConfigMap by ansible/deploy.yml; mounted read-only.
+    global:
+      scrape_interval: 30s
+      scrape_timeout: 10s
+      evaluation_interval: 30s
+      external_labels:
+        stack: altoguarda-paper
+
+    rule_files:
+      - /etc/prometheus/config/alt-agi.rules.yml
+      - /etc/prometheus/config/orb-worker.rules.yml
+      - /etc/prometheus/config/monitoring.rules.yml
+
+    alerting:
+      alertmanagers:
+        - static_configs:
+            - targets: ["alertmanager:9093"]
+
+    scrape_configs:
+      # alt-agi /metrics needs read scope (ALT_AGI_METRICS_PUBLIC=false): the `monitoring`
+      # principal's token, mounted from podman secret altoguarda-monitoring-env.
+      - job_name: alt-agi
+        metrics_path: /metrics
+        authorization:
+          type: Bearer
+          credentials_file: /etc/prometheus/secrets/monitoring-token
+        static_configs:
+          - targets: ["alt-agi:8090"]
+
+      # orb_* trading + liveness metrics (the worker serves its own registry on :9108).
+      - job_name: orb-worker
+        static_configs:
+          - targets: ["orb-worker:9108"]
+
+      # http_* request metrics (anonymous /metrics, reachable on the pod network only).
+      - job_name: api
+        static_configs:
+          - targets: ["api:8000"]
+
+      - job_name: prometheus
+        static_configs:
+          - targets: ["127.0.0.1:9090"]
+
+      - job_name: alertmanager
+        static_configs:
+          - targets: ["alertmanager:9093"]
+  alertmanager.yml: |
+    # Alertmanager config (podman pod kube/alertmanager.yaml). Every alert, firing and
+    # resolved, goes to alt-agi, which stores it and serves it to the UI
+    # (GET /v1/ops/alerts). Authenticated as the `monitoring` principal.
+    route:
+      receiver: alt-agi
+      group_by: [alertname]
+      group_wait: 30s
+      group_interval: 5m
+      repeat_interval: 4h
+      routes:
+        # Dead-man's switch: Watchdog always fires. Re-sent every ~5 min so alt-agi can
+        # report "monitoring down" when receipts stop (Prometheus or Alertmanager dead).
+        - receiver: alt-agi
+          matchers: ['alertname="Watchdog"']
+          group_wait: 0s
+          group_interval: 1m
+          repeat_interval: 5m
+
+    receivers:
+      - name: alt-agi
+        webhook_configs:
+          - url: http://alt-agi:8090/v1/ops/alerts/webhook
+            send_resolved: true
+            max_alerts: 0
+            timeout: 10s
+            http_config:
+              authorization:
+                type: Bearer
+                credentials_file: /etc/alertmanager/secrets/monitoring-token
+  monitoring.rules.yml: |
+    # Monitoring-stack rules (this repo). See kube/monitoring-configmap.yaml.
+    groups:
+      - name: altoguarda.monitoring
+        rules:
+          # Dead-man's switch: always firing. alt-agi tracks its receipts and reports
+          # "monitoring down" when none arrived for >10 min.
+          - alert: Watchdog
+            expr: vector(1)
+            labels:
+              severity: none
+            annotations:
+              summary: "Alerting pipeline heartbeat (always firing)"
+              description: "Prometheus → Alertmanager → alt-agi is working. Its absence means monitoring is down."
+
+          - alert: ScrapeTargetDown
+            expr: up == 0
+            for: 5m
+            labels:
+              severity: warning
+            annotations:
+              summary: "Prometheus cannot scrape {{ $labels.job }} ({{ $labels.instance }})"
+              description: "The target is down, unreachable on intelligence-bridge, or rejecting the monitoring token."
+  orb-worker.rules.yml: |
+    # ALT-ORB-01 worker/api alert rules as a plain Prometheus rule file.
+    # Converted from kube/k8s/components/monitoring/orb-alerts.yaml (PrometheusRule
+    # spec.groups) minus group orb.backup, whose kube_cronjob_*/kube_job_* metrics exist
+    # only on Kubernetes (on Podman db-maintenance posts backup failures to the webhook).
+    # tests/test_deploy_config.py fails if this drifts from the source.
+    groups:
+    - name: orb.worker
+      interval: 30s
+      rules:
+      - alert: ORBWorkerDown
+        expr: absent(orb_worker_heartbeat_timestamp_seconds)
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: orb-worker is not exporting metrics
+          description: 'No orb_worker_heartbeat metric for 5m: the worker is down, crash-looping or not scraped.'
+      - alert: ORBWorkerStale
+        expr: time() - orb_worker_heartbeat_timestamp_seconds > 180
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: orb-worker heartbeat is stale
+          description: Heartbeat {{ $value | humanizeDuration }} old. During a session this means reconciliation
+            stopped and positions may be unmonitored.
+      - alert: ORBWorkerNotHoldingLock
+        expr: orb_worker_lock_held == 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: orb-worker is waiting for the single-instance lock
+          description: 'A worker has been waiting 5m for the advisory lock: another worker holds it (duplicate
+            deployment?) or a dead session still does.'
+      - alert: ORBPositionsOpenOutsideSession
+        expr: orb_positions_open > 0 and on() orb_market_session_active == 0
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: '{{ $value }} position(s) open after the session ended'
+          description: EOD liquidation did not flatten. Check orb_positions in the DB and the broker; close
+            manually if needed.
+      - alert: ORBSessionError
+        expr: increase(orb_session_errors_total[1h]) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: A trading session crashed
+          description: run_session raised. Check orb-worker logs for session_error.
+      - alert: ORBReconcileErrorSpike
+        expr: rate(orb_reconcile_errors_total[10m]) * 60 > 5
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: Reconciliation errors > 5/min
+          description: reconcile_position is failing repeatedly; broker or DB connectivity may be degraded.
+      - alert: ORBOrderFailureRate
+        expr: rate(orb_orders_failed_total[5m]) > 0.5
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: Order submission failures > 0.5/s
+          description: Alpaca is rejecting or timing out orders.
+      - alert: ORBDailyLossLimit
+        expr: orb_session_realized_pnl_usd < -500
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: Session realized P&L below -$500
+          description: Realized P&L {{ $value }} USD. The kill switch should already have halted new entries.
+      - alert: ORBIntelligenceDegraded
+        expr: sum(increase(orb_intel_fetch_failures_total[15m])) > 5 and on() orb_market_session_active ==
+          1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: alt-agi requests failing during the session
+          description: The worker fails open (trades without intelligence). Check the alt-agi pod.
+    - name: orb.api
+      interval: 60s
+      rules:
+      - alert: ORBAPIHighErrorRate
+        expr: 'rate(http_requests_total{status=~"5.."}[5m])
+
+          / rate(http_requests_total[5m]) > 0.05
+
+          '
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: API 5xx error rate > 5%
+          description: 'High server error rate on the API service. Live dashboard endpoints may be returning
+            errors to clients.
+
+            '
+      - alert: ORBAPIHighLatency
+        expr: "histogram_quantile(0.99,\n  rate(http_request_duration_seconds_bucket{handler=\"/api/v1/live/positions\"\
+          }[5m])\n) > 3\n"
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: P99 latency on /live/positions > 3s
+          description: 'Alpaca API proxy endpoint is slow. May indicate Alpaca rate limiting or connectivity
+            issues. Check Alpaca API status.
+
+            '
+  alt-agi.rules.yml: |
+    # Prometheus alerting rules for alt-agi.
+    # Load via `rule_files: [deploy/alerts/alt-agi.rules.yml]`; see docs/deployment/monitoring.md.
+    # Validate with: promtool check rules deploy/alerts/alt-agi.rules.yml
+    #
+    # Metric sources (all on GET /metrics):
+    #   altagi_expected_record_missing / _late / altagi_record_age_seconds   (freshness monitor, every 60s)
+    #   altagi_trading_session_today, altagi_freshness_last_evaluation_timestamp_seconds
+    #   altagi_pipeline_enabled, altagi_pipeline_consecutive_errors, altagi_pipeline_job_consecutive_failures
+    #   altagi_db_table_rows, altagi_db_row_threshold
+    #   altagi_db_file_size_bytes, altagi_db_volume_size_bytes, altagi_db_volume_free_bytes
+    #   altagi_purge_last_success_timestamp_seconds, altagi_purge_runs_total{outcome}
+    #   altagi_kill_switch_halted
+    #   altagi_backup_configured, altagi_backup_last_success_timestamp_seconds,
+    #   altagi_backup_last_scheduled_timestamp_seconds
+    #   altagi_provider_requests_total{provider,outcome}
+    #
+    # Freshness gauges are only ever 1 on NYSE trading days past the ET deadline, so
+    # weekends and holidays never page. Record-missing alerts additionally require the
+    # pipeline to be enabled (in shadow/disabled mode nothing is expected).
+
+    groups:
+      - name: alt-agi-pipeline
+        rules:
+          - alert: AltAgiPipelineErrorStreak
+            expr: altagi_pipeline_consecutive_errors >= 3
+            for: 1m
+            labels:
+              severity: critical
+            annotations:
+              summary: "alt-agi snapshot skill chain failed {{ $value }} times in a row"
+              description: "Regime/catalyst/ranking runs are erroring or tripping the circuit breaker. See GET /v1/pipeline/runs."
+
+          - alert: AltAgiPipelineJobFailing
+            # Premarket hooks retry every poll (30s): 6 consecutive failures ≈ 3 minutes.
+            expr: altagi_pipeline_job_consecutive_failures >= 6
+            for: 1m
+            labels:
+              severity: warning
+            annotations:
+              summary: "alt-agi pipeline job {{ $labels.task }} keeps failing"
+              description: "{{ $value }} consecutive failures since the last success. Check provider errors and logs."
+
+          - alert: AltAgiFreshnessMonitorStale
+            expr: time() - altagi_freshness_last_evaluation_timestamp_seconds > 300
+            for: 5m
+            labels:
+              severity: warning
+            annotations:
+              summary: "alt-agi freshness monitor has not run for 5 minutes"
+              description: "Missing-record alerts cannot fire while the monitor is stale."
+
+      - name: alt-agi-premarket-freshness
+        rules:
+          - alert: AltAgiPremarketScanMissing
+            expr: >
+              altagi_expected_record_missing{type="premarket_scan"} == 1
+              and on(instance) altagi_trading_session_today == 1
+              and on(instance) altagi_pipeline_enabled == 1
+            for: 1m
+            labels:
+              severity: critical
+            annotations:
+              summary: "No premarket scan by 09:28 ET"
+              description: "The ORB worker falls back to the ADV universe. Check TradingView provider errors and GET /v1/ops/freshness."
+
+          - alert: AltAgiLateRescanMissing
+            expr: >
+              altagi_expected_record_missing{type="premarket_rescan_late"} == 1
+              and on(instance) altagi_trading_session_today == 1
+              and on(instance) altagi_pipeline_enabled == 1
+            for: 1m
+            labels:
+              severity: warning
+            annotations:
+              summary: "No late (09:15+) premarket re-scan by 09:28 ET"
+
+          - alert: AltAgiPremarketRegimeMissing
+            expr: >
+              altagi_expected_record_missing{type="premarket_regime"} == 1
+              and on(instance) altagi_trading_session_today == 1
+              and on(instance) altagi_pipeline_enabled == 1
+            for: 1m
+            labels:
+              severity: critical
+            annotations:
+              summary: "No premarket market regime by 08:55 ET"
+              description: "The worker reads the regime at session start (~08:55 ET). Check Yahoo provider errors."
+
+          - alert: AltAgiEventCalendarMissing
+            expr: >
+              altagi_expected_record_missing{type="event_calendar"} == 1
+              and on(instance) altagi_trading_session_today == 1
+              and on(instance) altagi_pipeline_enabled == 1
+            for: 1m
+            labels:
+              severity: warning
+            annotations:
+              summary: "No EventCalendar by 09:00 ET"
+
+          - alert: AltAgiRankingMissingAfterSnapshot
+            expr: >
+              altagi_expected_record_missing{type="ranking"} == 1
+              and on(instance) altagi_pipeline_enabled == 1
+            for: 1m
+            labels:
+              severity: critical
+            annotations:
+              summary: "CandidateRanking missing >5 min after a CANDIDATES snapshot"
+              description: "See GET /v1/ops/freshness (rankings[]) and GET /v1/pipeline/runs."
+
+          - alert: AltAgiSessionRankingMissing
+            # Fires even when no CANDIDATES snapshot was imported (the per-snapshot rule above
+            # cannot: without a snapshot the ranking check is NOT_EXPECTED).
+            expr: >
+              altagi_expected_record_missing{type="ranking_session"} == 1
+              and on(instance) altagi_trading_session_today == 1
+              and on(instance) altagi_pipeline_enabled == 1
+            for: 1m
+            labels:
+              severity: critical
+            annotations:
+              summary: "No CandidateRanking for the session by 09:45 ET"
+              description: "The 09:35–10:00 CANDIDATES import or the skill chain has not produced a ranking. Check GET /v1/ops/freshness, GET /v1/pipeline/runs, ALT_AGI_BACKEND_BASE_URL and alt-backend's intelligence-export API."
+
+          - alert: AltAgiPremarketRecordDegraded
+            expr: >
+              altagi_expected_record_late{type=~"premarket_scan|premarket_regime|event_calendar|eligibility"} == 1
+              and on(instance) altagi_trading_session_today == 1
+              and on(instance) altagi_pipeline_enabled == 1
+            for: 5m
+            labels:
+              severity: info
+            annotations:
+              summary: "{{ $labels.type }} arrived late or only as INSUFFICIENT_DATA"
+
+      - name: alt-agi-providers
+        rules:
+          - alert: AltAgiProviderDown
+            # Errors and no successes for an hour (adapters cache failures for 1–15 min, so
+            # a down provider produces a few errors per hour, not one per poll).
+            expr: >
+              sum by (provider, instance) (increase(altagi_provider_requests_total{outcome="error"}[1h])) > 0
+              unless sum by (provider, instance) (increase(altagi_provider_requests_total{outcome="ok"}[1h])) > 0
+            for: 15m
+            labels:
+              severity: warning
+            annotations:
+              summary: "Public data provider {{ $labels.provider }} failing for 1h"
+
+      - name: alt-agi-storage-risk
+        rules:
+          - alert: AltAgiDbRowThreshold
+            expr: altagi_db_table_rows > on(instance) group_left() altagi_db_row_threshold
+            for: 10m
+            labels:
+              severity: warning
+            annotations:
+              summary: "DuckDB table {{ $labels.table }} above ALT_AGI_DB_ALERT_ROW_THRESHOLD"
+              description: "Preview a purge with POST /v1/db/purge?dry_run=true."
+
+          - alert: AltAgiDbVolumeNearlyFull
+            # DuckDB file + WAL above 80% of the volume (ALT_AGI_DB_VOLUME_SIZE_BYTES, else the
+            # filesystem total), or under 10% of the volume free (backups share the volume).
+            expr: >
+              altagi_db_file_size_bytes > 0.8 * altagi_db_volume_size_bytes
+              or on(instance)
+              altagi_db_volume_free_bytes < 0.1 * altagi_db_volume_size_bytes
+            for: 15m
+            labels:
+              severity: warning
+            annotations:
+              summary: "alt-agi DuckDB volume nearly full (file > 80% of volume or < 10% free)"
+              description: "Check GET /v1/db/stats and the scheduled purge (log 'purge: scheduled purge'); lower *_RETENTION_DAYS or grow the volume."
+
+          - alert: AltAgiPurgeFailing
+            expr: increase(altagi_purge_runs_total{outcome=~"error|skipped_no_backup"}[1d]) > 0
+            for: 0m
+            labels:
+              severity: warning
+            annotations:
+              summary: "alt-agi scheduled retention purge failed or was skipped (no backup today)"
+              description: "Check logs for 'purge: scheduled purge failed|skipped' and the 16:30 ET backup; preview with POST /v1/db/purge?dry_run=true."
+
+          - alert: AltAgiKillSwitchHalted
+            expr: altagi_kill_switch_halted == 1
+            for: 0m
+            labels:
+              severity: critical
+            annotations:
+              summary: "alt-agi kill switch is HALTED — strategy engines must not enter positions"
+              description: "Reinstate with POST /v1/risk/reinstate (admin) once the cause is resolved. History: GET /v1/risk/halt-events."
+
+          - alert: AltAgiBackupStale
+            # Older than 26h AND the most recent scheduled slot (trading days only) has no
+            # backup after it — weekends and holidays do not fire.
+            expr: >
+              (time() - altagi_backup_last_success_timestamp_seconds) > 26 * 3600
+              and on(instance)
+              altagi_backup_last_success_timestamp_seconds < altagi_backup_last_scheduled_timestamp_seconds
+            for: 30m
+            labels:
+              severity: warning
+            annotations:
+              summary: "alt-agi DuckDB backup older than 26h and the last scheduled backup did not complete"
+              description: "Run POST /v1/db/backup (admin) and check logs for 'backup: scheduled backup failed'."
+
+          - alert: AltAgiBackupNeverCompleted
+            expr: altagi_backup_configured == 1 unless on(instance) altagi_backup_last_success_timestamp_seconds
+            for: 26h
+            labels:
+              severity: warning
+            annotations:
+              summary: "Scheduled backups are enabled but no completed backup exists"
+
+      # Agent tier — advisory, OFF the order path, but mandated ON in every deployment.
+      # None of these affect trading; they keep the tier observable and its value measurable.
+      # Gauges come from the agent loop (every AGENT_POLL_INTERVAL_SECONDS, default 60s).
+      - name: alt-agi-agent-tier
+        rules:
+          - alert: AltAgiAgentScheduledRunMissing
+            # 1 only on NYSE trading days, 30 min after the entry's AGENT_SCHEDULE slot.
+            expr: altagi_agent_scheduled_run_missing == 1
+            for: 5m
+            labels:
+              severity: warning
+            annotations:
+              summary: "Scheduled agent run {{ $labels.skill }} has not started today"
+              description: "Check GET /v1/agent/status (gateway, schedule, budget) and the alt-agi logs. The tier is mandated ON."
+
+          - alert: AltAgiAgentScheduledRunFailed
+            expr: altagi_agent_scheduled_run_failed == 1
+            for: 1m
+            labels:
+              severity: warning
+            annotations:
+              summary: "Today's scheduled agent run {{ $labels.skill }} did not finish verified"
+              description: "Inspect GET /v1/agent/runs?skill={{ $labels.skill }} — status, error and grounding_problems."
+
+          - alert: AltAgiAgentGatewayDown
+            expr: altagi_agent_gateway_up == 0
+            for: 15m
+            labels:
+              severity: critical
+            annotations:
+              summary: "Agent gateway unreachable for 15 minutes"
+              description: "GET {AGENT_URL}/v1/models has not answered 2xx. alt-agi itself stays healthy; agent runs cannot start. See GET /v1/agent/status?refresh=true."
+
+          - alert: AltAgiAgentBudgetExhausted
+            expr: altagi_agent_budget_exhausted == 1
+            for: 1m
+            labels:
+              severity: warning
+            annotations:
+              summary: "Agent daily token budget exhausted"
+              description: "The remaining budget (altagi_agent_budget_remaining_tokens) cannot fit one more run; scheduled runs are skipped (recorded with the reason) until the next ET day. Review per-run usage (runtime.over_token_cap) before raising ALT_AGI_AGENT_DAILY_TOKEN_BUDGET."
+
+          - alert: AltAgiAgentFindingsUnreviewed
+            expr: altagi_agent_findings_oldest_open_age_seconds > 7 * 86400
+            for: 1h
+            labels:
+              severity: warning
+            annotations:
+              summary: "Agent findings unreviewed for more than 7 days"
+              description: "Value cannot be demonstrated without reviews. GET /v1/agent/findings?status=open, then POST /v1/agent/findings/{id}/review (admin)."
+
+          - alert: AltAgiAgentEscalationsNotFiled
+            expr: altagi_agent_escalations_oldest_pending_age_seconds > 86400
+            for: 30m
+            labels:
+              severity: warning
+            annotations:
+              summary: "Auto-escalated agent defects not filed as GitHub issues for more than 24h"
+              description: "altagi_agent_escalations_pending defects are eligible but no issue was recorded. The host-side scripts/file_agent_issues.py (gh CLI, issue-filer token) is not running or failing — without it defects are never confirmed and the value verdict cannot move."
+
+          - alert: AltAgiAgentNoValueYet
+            expr: altagi_agent_value_verdict{verdict="NO_VALUE_YET"} == 1
+            for: 1d
+            labels:
+              severity: info
+            annotations:
+              summary: "Agent tier has shown no automatically confirmed value after the assessment window"
+              description: "GET /v1/agent/value → verdict. Fewer than ALT_AGI_AGENT_VALUE_MIN_CONFIRMED confirmed defects / improved experiments, or verified-run rate < 80%. Owner decision: consider ALT_AGI_AGENT_REQUIRED=false (never changed automatically)."

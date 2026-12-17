@@ -18,6 +18,9 @@ that changed. How to deploy:
 | `agi-configmap.yaml` | Non-sensitive env for alt-agi (incl. agent tier: `ALT_AGI_AGENT_URL=http://hermes:8642`) |
 | `hermes.yaml` | Hermes agent gateway pod + `hermes-data` PVC (alt-agi agent tier; bridge network only, no host port). Placeholder: `HERMES_IMAGE_PLACEHOLDER` |
 | `hermes-configmap.yaml` | Hermes profile, mounted read-only as `/opt/data/config.yaml` (copy of alt-agi `agent-profiles/hermes/altagi/config.yaml`) |
+| `prometheus.yaml` | Prometheus pod + `prometheus-data` PVC (podman only): scrapes alt-agi, orb-worker, api every 30s; 15d retention; UI on `127.0.0.1:18854`. Placeholder: `PROMETHEUS_IMAGE_PLACEHOLDER` |
+| `alertmanager.yaml` | Alertmanager pod + `alertmanager-data` PVC (podman only, no host port): every alert → alt-agi `POST /v1/ops/alerts/webhook`. Placeholder: `ALERTMANAGER_IMAGE_PLACEHOLDER` |
+| `monitoring-configmap.yaml` | `prometheus.yml`, `alertmanager.yml`, rule files (alt-agi rules vendored verbatim, worker rules converted from `k8s/components/monitoring/orb-alerts.yaml`, Watchdog) |
 | `maintenance.yaml` | `db-maintenance` pod: nightly `pg_dump` to the host backup dir (14-day rotation), weekly `orb_archive_old_sessions(90)`. Placeholder: `BACKUP_DIR_PLACEHOLDER`. Replaces the old CronJob, which `podman kube play` cannot run. |
 | `alerts/` | Alert rules |
 
@@ -65,6 +68,7 @@ secret `alt-agi-token-<name>` and gives alt-agi only their SHA-256 digests
 | `alt-agi-token-alt-ui` | `alt-ui` / read | alt-ui — configure by hand (browser-exposed, so read-only) |
 | `alt-agi-token-hermes` | `hermes` / write | hermes pod `ALT_AGI_HERMES_TOKEN` (alt-agi MCP server) |
 | `alt-agi-token-operator` | `operator` / admin | humans only (purge, quarantine, checkpoint); never injected into a pod |
+| `alt-agi-token-monitoring` | `monitoring` / write (confined by alt-agi to the alert webhook) | prometheus + alertmanager pods (file from `altoguarda-monitoring-env`) |
 
 **Retrieve a token** for alt-ui, Hermes or operator use. Do this on the host and put it
 straight into your own config or clipboard; never paste it into tickets or chat.

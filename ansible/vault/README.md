@@ -7,7 +7,7 @@ Ansible Vault encrypted secrets for the altoguarda trading stack.
 Encrypted with AES256 (`ansible-vault`, vault ID: default).  
 Safe to commit — the vault password is stored separately.
 
-Contains the 7 base secrets required for ORB deployment (plus the 10 scoped alt-agi
+Contains the 7 base secrets required for ORB deployment (plus the 11 scoped alt-agi
 tokens described below):
 
 | Ansible variable | Podman secret registered |
@@ -42,6 +42,7 @@ changing anything, if any is missing or is not a URL-safe token matching
 | `vault_alt_agi_token_issue_filer` | `issue-filer` (environments `paper`) | write | host file `~/.config/alt-agi/issue-filer.env` (`ALT_AGI_ISSUE_FILER_TOKEN`) — launchd issue filer, not a pod | `alt-agi-token-issue-filer` |
 | `vault_alt_agi_token_experiment_runner` | `experiment-runner` | write | host file `~/.config/alt-backend/experiment-runner.env` (`ALT_AGI_EXPERIMENT_RUNNER_TOKEN`) — launchd backtest runner | `alt-agi-token-experiment-runner` |
 | `vault_alt_agi_token_experiment_promoter` | `experiment-promoter` | write | host file `~/.config/alt-backend/experiment-runner.env` (`ALT_AGI_EXPERIMENT_PROMOTER_TOKEN`) — launchd promoter | `alt-agi-token-experiment-promoter` |
+| `vault_alt_agi_token_monitoring` | `monitoring` (environments `paper`) | write — alt-agi confines it to the alert webhook (+ read for `/metrics`) | prometheus + alertmanager pods, mounted as a file from pod secret `altoguarda-monitoring-env` | `alt-agi-token-monitoring` |
 
 alt-agi itself receives only the SHA-256 digests (`ALT_AGI_API_TOKENS`, built by
 `templates/kube-secrets.yml.j2`) plus `ALT_AGI_DETERMINISTIC_PRODUCERS=pipeline`.
@@ -69,6 +70,17 @@ vault_alt_agi_token_experiment_runner: "<generated>"
 vault_alt_agi_token_experiment_promoter: "<generated>"
 ```
 
+**Monitoring principal.** Prometheus scrapes alt-agi `/metrics` (read scope; alt-agi runs
+with `ALT_AGI_METRICS_PUBLIC=false`) and Alertmanager posts every alert to alt-agi
+`POST /v1/ops/alerts/webhook`, both with `monitoring` (scopes `["write"]`, environments
+`["paper"]`). alt-agi confines this role principal to the alert endpoints; until the
+alt-agi release that does so is deployed it is an ordinary paper-scoped write principal.
+Add it once (the preflight refuses to deploy without it):
+
+```
+vault_alt_agi_token_monitoring: "<generated>"
+```
+
 To add a new principal, generate a value (`python3 -c 'import secrets;
 print(secrets.token_urlsafe(32))'`), add it with `ansible-vault edit`, and add it to
 `ansible/vars/agi_tokens.yml` and `templates/kube-secrets.yml.j2`.
@@ -86,7 +98,7 @@ and rewritten only when their content changes.
 
 | Ansible variable | Used for |
 |---|---|
-| `vault_alert_webhook_url` | Critical-event webhook (Slack-compatible JSON): session crash, lost worker lock, stale reconciliation, failed backup/retention. Unset or empty disables it. Delivered only in `altoguarda-worker-env`, so changing it recreates orb-worker and db-maintenance, never the database. |
+| `vault_alert_webhook_url` | Critical-event webhook (Slack-compatible JSON): session crash, lost worker lock, stale reconciliation, failed backup/retention. Unset or empty disables it. **Set it to `http://alt-agi:8090/v1/ops/alerts/worker`** so these events land in alt-agi next to the Prometheus alerts (UI: `GET /v1/ops/alerts`); both senders reach alt-agi on `intelligence-bridge`. The worker and db-maintenance send no `Authorization` header (`app/alerting.py`), so alt-agi must accept this endpoint without a bearer token from the pod network (or the worker needs a code change to send its `ALT_AGI_API_TOKEN`). Delivered only in `altoguarda-worker-env`, so changing it recreates orb-worker and db-maintenance, never the database. On Kubernetes the same value is the AlertmanagerConfig receiver. |
 | `vault_backup_s3_*` | Off-host backup upload (see `ops/DEPLOYMENT.md`). Unset disables it. |
 
 ### Hermes (agent tier) credentials

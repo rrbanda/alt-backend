@@ -19,6 +19,10 @@ Conversion:
   PVC, ConfigMap → copied.
 kube/maintenance.yaml is podman-only; Kubernetes uses the CronJobs in
 kube/k8s/base/cronjobs.yaml instead.
+kube/prometheus.yaml, kube/alertmanager.yaml and kube/monitoring-configmap.yaml are
+podman-only: Kubernetes uses the Prometheus Operator (kube/k8s/components/monitoring,
+`-e enable_monitoring=true`), which owns its own Prometheus/Alertmanager. Converting the
+podman pods would run a second, unmanaged monitoring stack.
 
 Usage:  python scripts/gen_k8s.py          # write
         python scripts/gen_k8s.py --check  # exit 1 if generated.yaml is stale

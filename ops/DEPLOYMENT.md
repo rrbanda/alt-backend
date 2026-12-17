@@ -43,7 +43,9 @@ operator    ──► ansible-playbook ansible/deploy.yml -e paper_image=…@sha
      --vault-password-file ~/.altoguarda-vault-pass \
      -e paper_image=ghcr.io/rrbanda/alt-backend-paper@sha256:<digest> \
      -e agi_image=ghcr.io/rrbanda/alt-agi@sha256:<digest> \
-     -e hermes_image=docker.io/nousresearch/hermes-agent@sha256:<digest>
+     -e hermes_image=docker.io/nousresearch/hermes-agent@sha256:<digest> \
+     -e prometheus_image=docker.io/prom/prometheus@sha256:<digest> \
+     -e alertmanager_image=docker.io/prom/alertmanager@sha256:<digest>
    ```
    Before a real run, `--check` shows the plan without changing anything.
 
@@ -66,7 +68,7 @@ operator    ──► ansible-playbook ansible/deploy.yml -e paper_image=…@sha
 - **Fails before it changes anything.** These run first, and any failure leaves the
   running stack untouched:
   - the market-hours guard (`scripts/deploy_window_guard.py`);
-  - pinned-digest checks for the paper, alt-agi and hermes images;
+  - pinned-digest checks for the paper, alt-agi, hermes, prometheus and alertmanager images;
   - **signed provenance**: the paper image must be attested by this repo's
     `paper-release-signer.yml` on `main` (`gh attestation verify`);
   - the vault token checks, the Hermes credential checks (names only are printed),
@@ -88,7 +90,7 @@ operator    ──► ansible-playbook ansible/deploy.yml -e paper_image=…@sha
   data comparison, so unchanged values are not rewritten. Pod secrets are rendered in
   memory, never written to disk.
 - **Data is never removed.** `altoguarda-paper-data` (PostgreSQL), `alt-agi-data`
-  (DuckDB) and `hermes-data` (Hermes state) are kept. Housekeeping removes only dangling anonymous (64-hex) volumes,
+  (DuckDB), `hermes-data` (Hermes state), `prometheus-data` and `alertmanager-data` are kept. Housekeeping removes only dangling anonymous (64-hex) volumes,
   never other volumes on the host.
 
 | Option | Effect |
@@ -141,7 +143,7 @@ To test a backup without touching production, restore it into a throwaway
 
 ## What runs
 
-Seven pods are started with `podman kube play` from `kube/*.yaml`:
+Nine pods are started with `podman kube play` from `kube/*.yaml`:
 
 | Pod | Image | Port |
 |---|---|---|
@@ -152,9 +154,12 @@ Seven pods are started with `podman kube play` from `kube/*.yaml`:
 | `alt-agi` | alt-agi image (volume `alt-agi-data`) | 8090 |
 | `db-maintenance` | `postgres:16-alpine`: nightly backup, weekly retention | — |
 | `hermes` | `nousresearch/hermes-agent` (volume `hermes-data`): agent tier | internal 8642 only |
+| `prometheus` | `prom/prometheus` (volume `prometheus-data`): scrape + alert rules | 127.0.0.1:18854 (UI) |
+| `alertmanager` | `prom/alertmanager` (volume `alertmanager-data`): routes alerts to alt-agi | internal 9093 only |
 
 Networks: `altoguarda-paper` (db, api, worker, reader, db-maintenance) and
-`intelligence-bridge` (alt-agi, hermes and the service pods). Rendered per-pod manifests live in
+`intelligence-bridge` (alt-agi, hermes, prometheus, alertmanager, db-maintenance and the
+service pods). Rendered per-pod manifests live in
 `~/.altoguarda/deploy/` (mode 0700); they are how the play detects changes.
 
 ### Agent tier (Hermes)
@@ -240,21 +245,83 @@ version that has tags. Per-platform manifests are not attested.
     `read:packages`); they become the `ghcr-pull` Secret.
   - Provenance checks use a temporary credential built from the operator's `gh`
     login, deleted after use.
-- **Monitoring** (optional; needs the Prometheus Operator): `-e enable_monitoring=true`
+- **Monitoring** (optional; needs the Prometheus Operator; the Podman monitoring pods
+  are not converted): `-e enable_monitoring=true`
   adds ServiceMonitors for orb-worker (`:9108`) and api, the alert rules and an
   AlertmanagerConfig that posts to `vault_alert_webhook_url`.
 - **Single worker:** the orb-worker also holds a Postgres advisory lock. A second
   worker (rollout overlap, stuck pod) waits instead of trading, and a worker that
   loses the lock stops trading and exits.
 
-## Alerting
+## Alerting and monitoring (Podman)
 
-- **Without Prometheus:** set `vault_alert_webhook_url` (Slack-compatible). The worker
-  posts critical events: session crash, lost worker lock, stale reconciliation. The
-  db-maintenance pod / backup job posts failed backups and failed retention runs.
-- **With Prometheus:** scrape orb-worker on `:9108` (Podman host: `127.0.0.1:18852`)
-  and api on `:8000`. The rules live in
-  `kube/k8s/components/monitoring/orb-alerts.yaml`.
+Everything runs in containers; nothing depends on the Mac host. Alerts end up in alt-agi,
+which stores them and serves them to the UI dashboard (`GET /v1/ops/alerts`, active +
+history; alt-agi PR "ops alerts"). Until an alt-agi build with those endpoints is
+deployed, Alertmanager's deliveries fail with 404 and it keeps retrying (visible in
+`alertmanager_notifications_failed_total`); nothing else is affected.
+
+```
+orb-worker:9108 ─┐
+api:8000 ────────┼─ scrape 30s ─► prometheus ─► alertmanager ─► alt-agi POST /v1/ops/alerts/webhook
+alt-agi:8090 ────┘  (bearer: monitoring)        (bearer: monitoring, firing + resolved)
+orb-worker, db-maintenance critical events ───────────────────► alt-agi POST /v1/ops/alerts/worker
+```
+
+- **Pods** (`kube/prometheus.yaml`, `kube/alertmanager.yaml`, config in
+  `kube/monitoring-configmap.yaml`): official images pinned by digest, one container
+  each, non-root, read-only root fs, exec `wget` liveness probes (busybox `wget` ships in
+  both images; no curl). Both join `intelligence-bridge` only. Prometheus keeps 15 days
+  (capped at 1.5 GB) on `prometheus-data`; its read-only UI/API is on `127.0.0.1:18854`
+  (no lifecycle/admin API). Alertmanager has no host port (its API is unauthenticated
+  and reachable only on the bridge) and runs single-instance (gossip off).
+- **Rules:** `alt-agi.rules.yml` (24 rules, vendored verbatim from alt-agi
+  `deploy/alerts/alt-agi.rules.yml`, sha256 pinned in `tests/test_deploy_config.py`, which
+  also compares it with a sibling alt-agi checkout), `orb-worker.rules.yml` (the
+  `orb.worker` + `orb.api` groups of `kube/k8s/components/monitoring/orb-alerts.yaml`;
+  `orb.backup` needs kube-state-metrics and is Kubernetes-only, on Podman db-maintenance
+  posts failed backups to the webhook and every deploy asserts a backup within 26 h),
+  and `monitoring.rules.yml` (`Watchdog`, `ScrapeTargetDown`).
+- **Credentials:** the `monitoring` alt-agi principal (`vault_alt_agi_token_monitoring`,
+  scopes `["write"]`, environments `["paper"]`, confined by alt-agi to the alert
+  webhook). alt-agi gets only its digest; the plaintext is in pod secret
+  `altoguarda-monitoring-env`, mounted as a file into both pods (podman materialises it
+  as a volume of the same name inside the VM; it is refreshed on every recreate).
+- **Routing:** `group_by: [alertname]`, `repeat_interval: 4h`, resolved notifications on.
+- **Dead-man's switch:** `Watchdog` always fires and is re-sent every ~5 min. alt-agi
+  tracks its receipts and reports "monitoring down" through its API when none arrived for
+  more than 10 minutes, so a dead Prometheus or Alertmanager is noticed.
+- **Worker events:** set `vault_alert_webhook_url` to
+  `http://alt-agi:8090/v1/ops/alerts/worker` (Slack-compatible JSON from orb-worker and
+  db-maintenance; db-maintenance joins `intelligence-bridge` for this). Neither sends an
+  `Authorization` header (`app/alerting.py` has no header option), so alt-agi must accept
+  that endpoint unauthenticated from the pod network, or the worker needs a code change to
+  send its `ALT_AGI_API_TOKEN`. Changing the value recreates orb-worker and db-maintenance
+  (deploy outside market hours).
+- **Images** (resolved 2026-12-17 from Docker Hub with
+  `skopeo inspect --raw docker://docker.io/prom/<name>:<tag> | shasum -a 256`, multi-arch
+  index digests, no pull):
+  - Prometheus v3.17.0: `docker.io/prom/prometheus@sha256:a6f2ddb4d32d78318cb4b13444db5bc15121785be19b74599ae1067a9a20761c`
+  - Alertmanager v0.35.1: `docker.io/prom/alertmanager@sha256:4e3d029e69c7f61dd53a2b31a3dc427a2b81736cffca185c0854075e07969e36`
+
+  Third-party images: not attested; the digest pin is the control.
+- **Validate config changes** with the tools in the pinned images, e.g.
+  `promtool check rules` / `amtool check-config` (`tests/test_deploy_config.py` runs
+  promtool when it is installed).
+- **Footprint:** requests 120m CPU / 320 MiB, limits 1.5 CPU / 1.25 GiB; disk ≤ ~1.5 GB
+  (`prometheus-data`, 2 Gi claim) + a few MB (`alertmanager-data`).
+
+Check it after a deploy:
+
+```bash
+podman exec prometheus-prometheus wget -qO- 'http://127.0.0.1:9090/api/v1/targets?state=active' \
+  | python3 -c 'import json,sys; [print(t["labels"]["job"], t["health"], t["lastError"]) for t in json.load(sys.stdin)["data"]["activeTargets"]]'
+podman exec alertmanager-alertmanager wget -qO- http://127.0.0.1:9093/metrics \
+  | grep 'alertmanager_notifications.*webhook'
+```
+
+**Kubernetes:** the Prometheus Operator component (`-e enable_monitoring=true`, below)
+replaces these pods; `scripts/gen_k8s.py` does not convert them.
 
 ## Off-host backups
 
@@ -329,6 +396,7 @@ You should see the tier configured, the gateway reachable, and the schedule list
 | `ghcr.io/rrbanda/alt-backend-reader` | `build-reader.yml` (every push to main) | alt-backend-reader |
 | `ghcr.io/rrbanda/alt-agi` | alt-agi repo CI | alt-agi |
 | `docker.io/nousresearch/hermes-agent` | Nous Research (third party; pinned by digest, not attested) | hermes |
+| `docker.io/prom/prometheus`, `docker.io/prom/alertmanager` | Prometheus project (third party; pinned by digest, not attested) | prometheus, alertmanager |
 
 `compose.dev.yaml` starts a disposable PostgreSQL for local development and
 integration tests. It is not a deploy path.
