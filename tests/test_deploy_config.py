@@ -673,3 +673,14 @@ def test_hermes_profile_tool_allowlist_matches_alt_agi_mcp_tools():
     }
     assert "connect_timeout" not in cm["data"]["config.yaml"]
     assert profile["_config_version"] == 59   # Hermes v1.0.5 (hermes_image pin)
+
+
+def test_hermes_profile_exposes_only_altagi_tools_and_no_local_shell():
+    """Live check on the pinned v1.0.5 image: only an explicit api_server allowlist stops
+    Hermes from falling back to native toolsets; terminal backend must not be `local`."""
+    cm = next(d for d in yaml.safe_load_all((ROOT / "kube" / "hermes-configmap.yaml").read_text()) if d)
+    profile = yaml.safe_load(cm["data"]["config.yaml"])
+    assert profile["platform_toolsets"] == {"api_server": ["altagi"]}
+    assert profile["terminal"]["backend"] != "local"
+    disabled = set(profile["agent"]["disabled_toolsets"])
+    assert {"terminal", "code_execution", "file", "browser", "web", "skills", "vision", "todo"} <= disabled
