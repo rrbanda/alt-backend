@@ -355,13 +355,19 @@ def _worker_health_status() -> str | None:
 
 
 async def _health_heartbeat(path: Path = HEALTH_FILE) -> None:
-    """Refresh the liveness file while the worker loop is responsive."""
+    """Refresh the liveness file and heartbeat metric while the worker loop is responsive."""
+    from app.alerting import notify  # noqa: PLC0415
+    from app.metrics import orb_worker_heartbeat  # noqa: PLC0415
+
     while True:
         status = _worker_health_status()
         if status is None:
             logger.error("health_stale — periodic reconciliation has not run for >%ds",
                          RECON_STALE_SECONDS)
+            await notify("health_stale", f"reconciliation has not run for >{RECON_STALE_SECONDS}s "
+                         "during a session; positions may be unmonitored")
         else:
+            orb_worker_heartbeat.set(datetime.now(UTC).timestamp())
             try:
                 path.write_text(f"{datetime.now(UTC).isoformat()} {status}\n")
             except OSError as exc:
@@ -447,7 +453,11 @@ async def main() -> None:
         logger.error("ORB_NOT_AUTHORIZED — check ALTOGUARDA_PAPER_AUTONOMOUS_APPROVED")
         return
 
+    from app.alerting import notify  # noqa: PLC0415
+    from app.metrics import orb_worker_lock_held  # noqa: PLC0415
+
     lock_conn = await _acquire_worker_lock()
+    orb_worker_lock_held.set(1)
     _heartbeat = asyncio.create_task(_health_heartbeat(), name="orb-health-heartbeat")
     trading = asyncio.create_task(_main_loop(), name="orb-main-loop")
     watchdog = asyncio.create_task(_watch_worker_lock(lock_conn), name="orb-worker-lock")
@@ -460,9 +470,13 @@ async def main() -> None:
                 "orchestrator restarts this worker behind the lock"
             )
             await asyncio.gather(trading, return_exceptions=True)
+            orb_worker_lock_held.set(0)
+            await notify("worker_lock_lost", "single-instance lock lost; trading stopped, "
+                         "worker exiting for restart")
             watchdog.result()  # raises WorkerLockLost → non-zero exit
         trading.result()
     finally:
+        orb_worker_lock_held.set(0)
         _heartbeat.cancel()
         watchdog.cancel()
         trading.cancel()
@@ -550,10 +564,18 @@ async def _main_loop() -> None:
                 await _sleep_until(prep_time)
                 continue
 
+            from app.alerting import notify  # noqa: PLC0415
+            from app.metrics import orb_market_session_active, orb_session_errors  # noqa: PLC0415
+
+            orb_market_session_active.set(1)
             try:
                 await run_session(today)
-            except Exception:
+            except Exception as exc:
                 logger.exception("session_error date=%s", today)
+                orb_session_errors.inc()
+                await notify("session_error", f"trading session crashed: {exc!r}", date=today)
+            finally:
+                orb_market_session_active.set(0)
 
             # After session complete, sleep until next day's pre-market
             try:
@@ -566,8 +588,24 @@ async def _main_loop() -> None:
             await _sleep_until(wakeup)
 
 
+def _start_metrics_server() -> None:
+    """Serve this process's Prometheus registry. The orb_* metrics live in the worker
+    process; the api's /metrics endpoint is a different process and never saw them."""
+    port = int(getattr(settings, "ALTOGUARDA_ORB_METRICS_PORT", 0) or 0)
+    if port <= 0:
+        return
+    try:
+        from prometheus_client import start_http_server  # noqa: PLC0415
+
+        start_http_server(port, addr="0.0.0.0")  # noqa: S104 — pod network only
+        logger.info("metrics_server_started port=%d", port)
+    except Exception as exc:  # metrics must never stop trading
+        logger.warning("metrics_server_failed port=%d err=%r", port, exc)
+
+
 def run() -> None:
     """Process entrypoint (container `orb-worker` role and `python -m app.orb_worker`)."""
+    _start_metrics_server()
     _run_with_sigterm()
 
 

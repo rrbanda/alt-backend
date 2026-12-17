@@ -54,6 +54,29 @@ try:
         buckets=[0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0],
     )
 
+    # Worker liveness and safety (scraped from the worker's own /metrics endpoint)
+    orb_worker_heartbeat = Gauge(
+        "orb_worker_heartbeat_timestamp_seconds",
+        "Unix time of the last healthy worker heartbeat (refreshed every 30 s, day and night)",
+    )
+    orb_worker_lock_held = Gauge(
+        "orb_worker_lock_held",
+        "1 while this worker holds the single-instance advisory lock",
+    )
+    orb_market_session_active = Gauge(
+        "orb_market_session_active",
+        "1 from pre-market prep until EOD liquidation completes; 0 otherwise",
+    )
+    orb_session_errors = Counter(
+        "orb_session_errors_total",
+        "Trading sessions that ended with an unhandled exception",
+    )
+    orb_intel_fetch_failures = Counter(
+        "orb_intel_fetch_failures_total",
+        "alt-agi requests that failed (the worker fails open and trades without them)",
+        ["endpoint"],
+    )
+
     METRICS_AVAILABLE = True
 
 except ImportError:
@@ -67,12 +90,18 @@ except ImportError:
         def inc(self, *_: object, **__: object) -> None: ...
         def set(self, *_: object, **__: object) -> None: ...
         def observe(self, *_: object, **__: object) -> None: ...
+        def dec(self, *_: object, **__: object) -> None: ...
 
     orb_orders_submitted = _Noop()  # type: ignore[assignment]
     orb_fills = _Noop()  # type: ignore[assignment]
     orb_orders_failed = _Noop()  # type: ignore[assignment]
     orb_reconcile_errors = _Noop()  # type: ignore[assignment]
     orb_positions_open = _Noop()  # type: ignore[assignment]
+    orb_worker_heartbeat = _Noop()  # type: ignore[assignment]
+    orb_worker_lock_held = _Noop()  # type: ignore[assignment]
+    orb_market_session_active = _Noop()  # type: ignore[assignment]
+    orb_session_errors = _Noop()  # type: ignore[assignment]
+    orb_intel_fetch_failures = _Noop()  # type: ignore[assignment]
     orb_session_pnl = _Noop()  # type: ignore[assignment]
     orb_candidates = _Noop()  # type: ignore[assignment]
     orb_entry_latency = _Noop()  # type: ignore[assignment]

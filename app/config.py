@@ -165,6 +165,10 @@ class Settings(BaseSettings):
     # Missing/stale/malformed/non-deterministic record → no exclusions. A newer record can
     # lift a HALTED exclusion (entry gate only; dropped names are not re-added).
     ALTOGUARDA_ORB_ELIGIBILITY_EXCLUSIONS: bool = True
+    # Observability: the worker serves Prometheus metrics on this port (0 = off), and
+    # critical events go to this webhook (Slack-compatible JSON; empty = off).
+    ALTOGUARDA_ORB_METRICS_PORT: int = 9108
+    ALTOGUARDA_ALERT_WEBHOOK_URL: str = ""
     # Comma-separated alt-agi reason codes (alt_agi/pipeline/event_risk.py BLOCKING_REASONS ⊇
     # these). PRICE_BELOW_MIN is omitted: the worker's own $5 price floor already applies.
     ALTOGUARDA_ORB_ELIGIBILITY_HARD_REASONS: str = "HALTED,SPLIT_WITHIN_2_SESSIONS,ILLIQUID"

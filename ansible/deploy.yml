@@ -369,6 +369,17 @@
       delay: 3
       check_mode: false
 
+    - name: Wait for orb-worker metrics (Prometheus scrape target)
+      ansible.builtin.uri:
+        url: http://127.0.0.1:18852/metrics
+        return_content: true
+        timeout: 10
+      register: worker_metrics
+      until: "'orb_worker_heartbeat_timestamp_seconds' in (worker_metrics.content | default(''))"
+      retries: 30
+      delay: 4
+      check_mode: false
+
     # ── 5. db-maintenance (nightly backup, weekly retention) ─────────────────
     - name: Recreate db-maintenance
       ansible.builtin.command:

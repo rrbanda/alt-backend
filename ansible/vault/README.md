@@ -57,6 +57,13 @@ The 6 `altoguarda-*-env` secrets (db-env, api-env, worker-env, reader-env,
 pgpassword-env, agi-runtime-env) are rendered from the vault by `deploy.yml` in memory
 and rewritten only when their content changes.
 
+### Optional
+
+| Ansible variable | Used for |
+|---|---|
+| `vault_alert_webhook_url` | Critical-event webhook (Slack-compatible JSON): session crash, lost worker lock, stale reconciliation, failed backup/retention. Unset or empty disables it. Delivered only in `altoguarda-worker-env`, so changing it recreates orb-worker and db-maintenance, never the database. |
+| `vault_backup_s3_*` | Off-host backup upload (see `ops/DEPLOYMENT.md`). Unset disables it. |
+
 ## Vault password
 
 The vault password is stored in `~/.altoguarda-vault-pass` on each Mac.

@@ -1,16 +1,17 @@
 ---
-# ALT-ORB-01 Prometheus alert rules
-# Requires: kube-prometheus-stack or Prometheus Operator in the cluster.
-# Scrape config must include the /metrics endpoint on the api service (port 18849).
+# ALT-ORB-01 Prometheus alert rules (Prometheus Operator / kube-prometheus-stack).
 #
-# Alert routing recommendation:
-#   CRITICAL → PagerDuty (immediate call)
-#   WARNING  → Slack #trading-alerts channel
+# Scrape targets:
+#   orb-worker  :9108/metrics  — orb_* trading + liveness metrics (the worker serves its own
+#                                registry; the api never sees worker metrics)
+#   api         :8000/metrics  — http_* request metrics
+#   kube-state-metrics         — backup CronJob status (kube_cronjob_*, kube_job_*)
+#
+# Routing: CRITICAL → page, WARNING → chat. See kube/k8s/base/alertmanager-config.yaml.
 apiVersion: monitoring.coreos.com/v1
 kind: PrometheusRule
 metadata:
   name: alt-orb-alerts
-  namespace: altoguarda
   labels:
     app: alt-backend
     role: alert-rules
@@ -19,77 +20,95 @@ spec:
     - name: orb.worker
       interval: 30s
       rules:
-
-        # ── Worker liveness ─────────────────────────────────────────────────
-        - alert: ORBWorkerSilent
-          expr: |
-            (
-              time() - orb_session_last_active_at > 90
-              and hour() >= 9 and hour() < 16
-              and day_of_week() >= 1 and day_of_week() <= 5
-            )
-          for: 2m
-          labels:
-            severity: critical
-          annotations:
-            summary: "orb-worker heartbeat stale > 90s during market hours"
-            description: >
-              The orb-worker has not updated last_active_at in the last 90 seconds.
-              During market hours this means positions are not being monitored.
-              Check: podman logs orb-worker-orb-worker
-
-        # ── Reconciliation health ────────────────────────────────────────────
-        - alert: ORBReconcileErrorSpike
-          expr: |
-            rate(orb_reconcile_errors_total[10m]) * 60 > 5
+        # ── Liveness (heartbeat refreshes every 30 s, day and night) ─────────
+        - alert: ORBWorkerDown
+          expr: absent(orb_worker_heartbeat_timestamp_seconds)
           for: 5m
-          labels:
-            severity: warning
+          labels: {severity: critical}
           annotations:
-            summary: "orb reconciliation errors > 5/min for 5 minutes"
-            description: >
-              High reconciliation error rate. Positions may not have active stops.
-              Likely cause: Alpaca API issues or DB connectivity problems.
+            summary: "orb-worker is not exporting metrics"
+            description: "No orb_worker_heartbeat metric for 5m: the worker is down, crash-looping or not scraped."
 
-        # ── Stale open positions ─────────────────────────────────────────────
-        - alert: ORBPositionsOpenAfterClose
-          expr: |
-            orb_positions_open > 0
-            and hour() >= 16 and minute() >= 30
-          for: 10m
-          labels:
-            severity: critical
-          annotations:
-            summary: "Open positions detected after 4:30 PM ET"
-            description: >
-              orb_positions_open={{ $value }} after market close. EOD liquidation
-              may have failed. Manual intervention required to close positions.
-
-        # ── Order submission failures ────────────────────────────────────────
-        - alert: ORBOrderFailureRate
-          expr: |
-            rate(orb_orders_failed_total[5m]) > 0.5
+        - alert: ORBWorkerStale
+          expr: time() - orb_worker_heartbeat_timestamp_seconds > 180
           for: 2m
-          labels:
-            severity: warning
+          labels: {severity: critical}
           annotations:
-            summary: "orb order submission failures > 0.5/min"
-            description: >
-              Orders failing at high rate. Check Alpaca API status and
-              rate limit headers. Reason labels: {{ $labels.reason }}
+            summary: "orb-worker heartbeat is stale"
+            description: "Heartbeat {{ $value | humanizeDuration }} old. During a session this means reconciliation stopped and positions may be unmonitored."
 
-        # ── Session P&L risk ─────────────────────────────────────────────────
+        - alert: ORBWorkerNotHoldingLock
+          expr: orb_worker_lock_held == 0
+          for: 5m
+          labels: {severity: critical}
+          annotations:
+            summary: "orb-worker is waiting for the single-instance lock"
+            description: "A worker has been waiting 5m for the advisory lock: another worker holds it (duplicate deployment?) or a dead session still does."
+
+        # ── Session safety ───────────────────────────────────────────────────
+        - alert: ORBPositionsOpenOutsideSession
+          expr: orb_positions_open > 0 and on() orb_market_session_active == 0
+          for: 10m
+          labels: {severity: critical}
+          annotations:
+            summary: "{{ $value }} position(s) open after the session ended"
+            description: "EOD liquidation did not flatten. Check orb_positions in the DB and the broker; close manually if needed."
+
+        - alert: ORBSessionError
+          expr: increase(orb_session_errors_total[1h]) > 0
+          labels: {severity: critical}
+          annotations:
+            summary: "A trading session crashed"
+            description: "run_session raised. Check orb-worker logs for session_error."
+
+        - alert: ORBReconcileErrorSpike
+          expr: rate(orb_reconcile_errors_total[10m]) * 60 > 5
+          for: 5m
+          labels: {severity: warning}
+          annotations:
+            summary: "Reconciliation errors > 5/min"
+            description: "reconcile_position is failing repeatedly; broker or DB connectivity may be degraded."
+
+        - alert: ORBOrderFailureRate
+          expr: rate(orb_orders_failed_total[5m]) > 0.5
+          for: 2m
+          labels: {severity: warning}
+          annotations:
+            summary: "Order submission failures > 0.5/s"
+            description: "Alpaca is rejecting or timing out orders."
+
         - alert: ORBDailyLossLimit
-          expr: |
-            orb_session_realized_pnl_usd < -500
+          expr: orb_session_realized_pnl_usd < -500
           for: 1m
-          labels:
-            severity: warning
+          labels: {severity: warning}
           annotations:
             summary: "Session realized P&L below -$500"
-            description: >
-              Realized P&L = ${{ $value }}. Strategy may be experiencing
-              adverse market conditions. Review position sizing.
+            description: "Realized P&L {{ $value }} USD. The kill switch should already have halted new entries."
+
+        - alert: ORBIntelligenceDegraded
+          expr: sum(increase(orb_intel_fetch_failures_total[15m])) > 5 and on() orb_market_session_active == 1
+          for: 10m
+          labels: {severity: warning}
+          annotations:
+            summary: "alt-agi requests failing during the session"
+            description: "The worker fails open (trades without intelligence). Check the alt-agi pod."
+
+    - name: orb.backup
+      interval: 5m
+      rules:
+        - alert: ORBBackupStale
+          expr: time() - kube_cronjob_status_last_successful_time{cronjob="orb-db-backup"} > 93600
+          labels: {severity: critical}
+          annotations:
+            summary: "No successful database backup in 26h"
+            description: "The orb-db-backup CronJob has not succeeded for over a day."
+
+        - alert: ORBBackupJobFailed
+          expr: kube_job_status_failed{job_name=~"orb-db-backup-.*"} > 0
+          labels: {severity: critical}
+          annotations:
+            summary: "Database backup job failed"
+            description: "Job {{ $labels.job_name }} failed. Check its logs."
 
     - name: orb.api
       interval: 60s

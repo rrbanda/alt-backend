@@ -133,6 +133,11 @@ spec:
     image: PAPER_IMAGE_PLACEHOLDER
     command: ["python", "-IB", "/ops/runtime.py"]
     args: ["orb-worker"]
+    ports:
+    - name: metrics          # Prometheus: orb_* trading + liveness metrics
+      containerPort: 9108
+      hostPort: 18852
+      hostIP: "127.0.0.1"
     envFrom:
     - configMapRef:
         name: altoguarda-paper-config

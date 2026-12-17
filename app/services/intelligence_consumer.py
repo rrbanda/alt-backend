@@ -318,10 +318,17 @@ class IntelligenceConsumer:
     async def _get(self, path: str, params: dict | None = None) -> Any:
         url = f"{self._base}{path}"
         timeout = float(getattr(settings, "ALT_AGI_REQUEST_TIMEOUT_SECONDS", 5.0) or 5.0)
-        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
-            resp = await client.get(url, headers=self._headers(), params=params or {})
-            resp.raise_for_status()
-            return resp.json()
+        try:
+            async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
+                resp = await client.get(url, headers=self._headers(), params=params or {})
+                resp.raise_for_status()
+                return resp.json()
+        except Exception:
+            # Callers fail open (trade without intelligence); make the degradation visible.
+            from app.metrics import orb_intel_fetch_failures  # noqa: PLC0415
+
+            orb_intel_fetch_failures.labels(endpoint=path).inc()
+            raise
 
     async def fetch_candidate_ranking(
         self,

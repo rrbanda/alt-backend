@@ -21,7 +21,7 @@ from sqlalchemy import text
 from app.database import async_session_factory as _sessions
 from app.execution.base import Executor
 from app.execution.intents import ExitIntent, ORBPositionState, ORBSessionState
-from app.metrics import orb_reconcile_errors, orb_session_pnl
+from app.metrics import orb_positions_open, orb_reconcile_errors, orb_session_pnl
 from app.orb_cleanup import _cancel_residual_order
 from app.orb_fills import (
     _accumulate_fill_data,
@@ -503,6 +503,10 @@ async def _periodic_reconciliation(
                         )
                 except Exception as exc:
                     logger.debug("heartbeat_write_failed err=%s", exc)
+            # Absolute count (inc/dec alone drifts to 0 after a worker restart).
+            orb_positions_open.set(
+                sum(1 for p in sess.active_positions.values() if not p.is_terminal())
+            )
             for pid in active_pids:
                 try:
                     await reconcile_position(pid, executor, session=sess)
