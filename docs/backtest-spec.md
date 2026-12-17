@@ -270,7 +270,7 @@ class StrategyParams:
     rvol_min: Decimal = Decimal("1.0")
     top_n: int = 20
     universe_mode: str = "full"            # "full" | "production_approx" (§8 V8)
-    include_etf_floor: bool = False        # production adds SPY/QQQ with rvol forced to 1.0
+    include_etf_floor: bool = False        # production appends SPY/QQQ (RVOL-exempt, real RVOL)
     exclude_etfs: bool = False
     # direction
     allow_long: bool = True
@@ -367,29 +367,38 @@ active from OR finalization until the entry cutoff.
   `bar.open` term models gapping through the stop.
 - Shorts mirror: trigger on `low <= or_low − tick`, fill `min(or_low, bar.open)` − slippage.
 
-**Mode `production_confirm_limit`:** reproduces `orb_entry._confirm_and_enter` +
-`orb_signal._fetch_and_classify_quote` + `_calculate_bracket_pricing` at 1-minute resolution.
-1. Breakout trigger: first bar (after finalization) with `high > or_high` — production fires on
-   a trade above OR high (`is_breakout`). Long only in production.
-2. Confirmation: production sleeps `confirm_seconds` (60) then reads the ask. Model the ask at
-   confirmation as the **close of the bar that contains trigger_time + 60 s** (i.e. the next
-   bar's close). If that price `<= or_high` ⇒ rejected `CANDLE_CLOSE_REJECTED`; the symbol can
-   trigger again on a later fresh crossing (production re-arms only via a new stream crossing:
-   require a bar with `close <= or_high` before a new trigger).
-3. If `rs_filter`: reject when
-   `(price/prior_close − 1) < (spy_price/spy_prior_close − 1) − rs_tolerance`, where `spy_price`
-   is SPY's close of the same bar. (Matches `_check_relative_strength`.)
-4. `entry_limit = alt_orb.entry_limit_price(or_high, atr)` (None ⇒ reject `NO_ENTRY_LIMIT`).
-   `stop = stop per stop_mode`. Size with `entry_limit` as worst entry (production does this).
-5. If confirmation price `> entry_limit` ⇒ **retest/chase**: submitted limit =
-   `price + (entry_limit − or_high)`, TTL = `retest_ttl_seconds`. Else submitted limit =
-   `entry_limit`, TTL = `entry_ttl_seconds`.
-6. Limit fill: first bar within the TTL (starting the bar after submission) with
-   `low <= submitted_limit` fills at `min(submitted_limit, bar.open)`. No entry slippage on
-   limit fills (but see §6 for adverse-selection note). Unfilled at TTL ⇒ canceled; allow one
-   re-arm as above.
-7. ETF floor (`include_etf_floor`): SPY/QQQ always appended with rvol 1.0, entered with a
-   market order at the confirmation price + slippage.
+**Mode `production_confirm_limit`:** implemented in `backtest/live_entry.py` (state machine)
+and `engine._run_day_production` (concurrent book + live sizing); every rule cites its live
+source there and is pinned by `tests/backtest/test_live_parity.py` /
+`tests/backtest/test_live_entry.py`. Decisions at bar-start `T` use only bars with `ts < T`.
+1. Ranking (`universe.build_candidates`): like `orb_or_collection._compute_ranked_candidates`,
+   bearish/doji ORs keep their top-N slot (rejected at entry, `BEARISH_OR_DOJI`); names failing
+   `is_range_valid` (`range_filter`) or without a tradable `entry_limit_price` are dropped
+   before ranking.
+2. Crossing (`orb_stream` detector): armed (last price `<= or_high`) and `high > or_high`, or
+   not armed with `low <= or_high` and `close > or_high`. Not armed with the close back
+   `<= or_high` but `high > or_high` is intra-bar ambiguous: counted, treated as no crossing.
+   Re-armed after every bar whose close `<= or_high`. Crossings are ignored while a
+   confirmation is pending or an entry is working/filled, and after the entry cutoff.
+3. Confirmation (`_confirm_and_enter`, 60 s): price = **close of bar b+1** (the bar holding
+   trigger + 60 s; conservative = latest instant), decision at the start of bar b+2.
+   `<= or_high` ⇒ `CANDLE_CLOSE_REJECTED`. Counted ambiguous when b+1's open and close lie on
+   different sides of `or_high`.
+4. If `rs_filter`: reject when `(price/prior_close − 1) < (spy/spy_prior_close − 1) −
+   rs_tolerance` (SPY close of bar b+1; SPY prior close = last daily close < d). Fails open on
+   missing data like live.
+5. `_check_entry_preconditions` (live function), then sizing at
+   `max(submitted, _worst_entry_price(...))` = `entry_limit` for stocks, `last + (entry_limit −
+   or_high)` floor for ETF market orders, on the concurrent book (open risk, gross/symbol
+   notional, reserved cash, mark-to-market equity), then `compute_entry_size` (live function:
+   one regime haircut = min(SPY<SMA200, VIXY stress) floored at 0.5), min quantity,
+   max open positions.
+6. Order: limit at `entry_limit` — never chases. TTL `entry_ttl_seconds` (60) or
+   `retest_ttl_seconds` (600) when the confirmation price `> entry_limit`. Fills in the first
+   bar `>= T` and `< T + TTL` with `low <= limit`, at `min(limit, open)`. ETF floor: market
+   order at the next bar open + entry slippage. A zero-fill cancel re-arms once (2 attempts).
+7. Exits: OTO stop at `stop_at_or_low(or_low)`; EOD at close − 15 min (no target, no
+   breakeven, per RULE_MANIFEST).
 
 Common entry gates (both modes): position not already taken for the symbol today; entry
 time `<` close − `entry_cutoff_min_before_close`; outside `dead_zone` if set (evaluate on the
@@ -656,7 +665,8 @@ again if it exists.
 - Survivorship coverage as measured in §3.2.
 - No order-book, queue, halt, LULD, short-borrow, or market-impact modelling.
 - Production entry is approximated at 1-minute resolution (the live system confirms on a
-  single IEX ask 60 s after an IEX trade crosses the OR high).
+  single last trade 60 s after a trade crosses the OR high); intra-bar ambiguous crossings
+  and confirmations are counted in `entry_diagnostics.json`.
 - Production's live universe comes from a TradingView pre-market scan that cannot be
   reproduced historically (V13 is an approximation).
 - Past performance does not establish future edge; published intraday edges tend to decay.

@@ -9,6 +9,8 @@ Allowed production imports (spec §4.2 — read-only, no DB / network at import)
   app.research.alt_orb.RULE_MANIFEST
   app.research.orb_portfolio.{RISK_PER_TRADE, MAX_PORTFOLIO_RISK,
       MAX_SYMBOL_NOTIONAL, LIQUIDITY_CAP_PCT, COST_RESERVE_PER_SHARE}
+  app.orb_entry._MIN_QUANTITY (and, in the engine, the pure compute_entry_size)
+  app.config.Settings field default ALTOGUARDA_ORB_MAX_OPEN_POSITIONS (code default, not env)
 """
 
 from __future__ import annotations
@@ -70,7 +72,7 @@ class StrategyParams:
     rvol_min: Decimal = Decimal("1.0")
     top_n: int = 20
     universe_mode: str = "full"          # "full" | "production_approx"
-    include_etf_floor: bool = False      # production adds SPY/QQQ with rvol forced to 1.0
+    include_etf_floor: bool = False      # production appends SPY/QQQ (RVOL-exempt, real RVOL)
     exclude_etfs: bool = False
 
     # ── direction ────────────────────────────────────────────────────────────
@@ -80,6 +82,10 @@ class StrategyParams:
     # ── entry ────────────────────────────────────────────────────────────────
     entry_mode: str = "stop_at_or"       # "stop_at_or" | "production_confirm_limit"
     confirm_seconds: int = 60            # production only
+    # production only: intra-bar ambiguity resolution for crossings and confirmations,
+    # "conservative" (ambiguous = no crossing / close decides) | "optimistic"
+    # (ambiguous = crossing at the level / confirmation passes). See backtest/live_entry.py.
+    ambiguity_mode: str = "conservative"
     entry_ttl_seconds: int = 60          # production only
     retest_ttl_seconds: int = 600        # production only
     rs_filter: bool = False              # production relative-strength vs SPY
@@ -104,10 +110,12 @@ class StrategyParams:
     cost_reserve_per_share: Decimal = Decimal("0") # production: 0.01
     daily_loss_limit_usd: Decimal | None = None
     min_quantity: int = 1                  # production: 5
+    max_open_positions: int | None = None  # production: ALTOGUARDA_ORB_MAX_OPEN_POSITIONS
 
     # ── regime filters ──────────────────────────────────────────────────────
     macro_blackout: bool = False           # skip FOMC/CPI/NFP release days
     bear_regime_reduction: bool = False    # SPY < SMA200 → half position size
+    vix_stress_reduction: bool = False     # VIXY daily move > 5% → half size (min'd w/ bear)
 
     # ── data ─────────────────────────────────────────────────────────────────
     feed: str = "sip"
@@ -163,6 +171,8 @@ def production(
     Hard rule: do not retype numbers here — always read them from the source.
     """
     # Deferred import — no DB / network at module import time (spec §1.2)
+    from app import orb_entry  # noqa: PLC0415
+    from app.config import Settings  # noqa: PLC0415
     from app.research import alt_orb, orb_portfolio  # noqa: PLC0415
 
     rm = alt_orb.RULE_MANIFEST
@@ -181,10 +191,14 @@ def production(
         allow_short=(rm["direction"][0] != "long_only"),
         # entry
         entry_mode="production_confirm_limit",
-        confirm_seconds=60,
+        confirm_seconds=int(rm["candle_confirm_seconds"][0]),
         entry_ttl_seconds=int(rm["entry_ttl_seconds"][0]),
         retest_ttl_seconds=int(rm["entry_retest_ttl_seconds"][0]),
         rs_filter=True,
+        # TODO(live-parity): read a module-level _RS_TOLERANCE once it is lifted into
+        # app/orb_entry.py with a pure helper (see backtest/live_entry.relative_weakness).
+        # _RS_TOLERANCE is a local constant inside orb_entry._check_relative_strength;
+        # tests/backtest/test_live_parity.py pins this value against the live coroutine.
         rs_tolerance=Decimal("0.005"),
         range_filter=True,
         entry_cutoff_min_before_close=int(rm["entry_cutoff_min_before_close"][0]),
@@ -205,9 +219,13 @@ def production(
         max_symbol_notional_pct=orb_portfolio.MAX_SYMBOL_NOTIONAL,
         liquidity_cap_pct=orb_portfolio.LIQUIDITY_CAP_PCT,
         cost_reserve_per_share=orb_portfolio.COST_RESERVE_PER_SHARE,
-        min_quantity=5,
+        min_quantity=orb_entry._MIN_QUANTITY,
+        max_open_positions=int(
+            Settings.model_fields["ALTOGUARDA_ORB_MAX_OPEN_POSITIONS"].default
+        ),
         macro_blackout=True,
         bear_regime_reduction=True,
+        vix_stress_reduction=True,
         feed="sip",
     )
     return RunConfig(

@@ -19,6 +19,7 @@ from typing import Any, Literal
 logger = logging.getLogger(__name__)
 
 RVOL_LOOKBACK = 14
+_ETF_FLOOR = ("SPY", "QQQ")  # same set as app.orb_universe.ETF_FLOOR_SYMBOLS
 
 
 @dataclass
@@ -34,6 +35,10 @@ class Candidate:
     or_close: Decimal
     or_volume: int
     prior_close: Decimal
+    # production_confirm_limit only: live keeps bearish/doji ORs in the ranked top 20 and
+    # rejects them at entry (BEARISH_OR_DOJI); ETF-floor names get a market order.
+    is_bullish: bool = True
+    is_etf_floor: bool = False
 
 
 def split_factor(row: Any) -> Decimal:
@@ -141,7 +146,23 @@ def build_candidates(
             today_or[sym] = all_op5[key]
 
     # Build candidates
+    from app.research.alt_orb import entry_limit_price, is_range_valid  # noqa: PLC0415
     from app.research.alt_orb import rvol as compute_rvol  # noqa: PLC0415
+
+    # Live ranking (app/orb_or_collection.py:_compute_ranked_candidates) keeps bearish /
+    # doji ORs in the top 20 (rejected later at entry) and drops, BEFORE ranking, names
+    # failing is_range_valid or without a tradable entry limit above OR_high.
+    live_ranking = params.entry_mode == "production_confirm_limit"
+
+    def _live_filters_ok(or_high: Decimal, or_low: Decimal, atr: Decimal) -> bool:
+        if params.range_filter and not is_range_valid(or_high, or_low, atr=atr)[0]:
+            return False
+        if live_ranking:
+            try:
+                return entry_limit_price(or_high, atr) is not None
+            except ValueError:
+                return False
+        return True
 
     scored: list[tuple[Decimal, str, dict]] = []  # type: ignore[type-arg]
 
@@ -163,14 +184,17 @@ def build_candidates(
         assert or_low is not None and or_close is not None
 
         # Direction filter
-        if or_close == or_open:
-            continue  # doji — skip
-
-        side: Literal["long", "short"] = "long" if or_close > or_open else "short"
-        if side == "long" and not params.allow_long:
-            continue
-        if side == "short" and not params.allow_short:
-            continue
+        side: Literal["long", "short"]
+        if live_ranking:
+            side = "long"  # long-only live; bearish/doji rejected at entry, not here
+        else:
+            if or_close == or_open:
+                continue  # doji — skip
+            side = "long" if or_close > or_open else "short"
+            if side == "long" and not params.allow_long:
+                continue
+            if side == "short" and not params.allow_short:
+                continue
 
         # Price filter on the UNADJUSTED open: bars are split-adjusted, so scale by
         # raw/adjusted prior close (the future split factor; exact except on a split day).
@@ -192,6 +216,8 @@ def build_candidates(
         rv = compute_rvol(or_volume, baseline_vols)
         if rv is None or rv < params.rvol_min:
             continue
+        if not _live_filters_ok(or_high, or_low, pf["atr14"]):
+            continue
 
         scored.append((rv, sym, {
             "or_open": or_open,
@@ -205,28 +231,48 @@ def build_candidates(
             "rvol": rv,
         }))
 
-    # Sort: rvol desc, then symbol asc (deterministic)
-    scored.sort(key=lambda x: (-float(x[0]), x[1]))
-
-    # ETF floor: append SPY/QQQ with rvol=1.0 if configured and not already in list
+    # ETF floor (live: app/orb_scan.py _add_etf_floor_to_universe appends SPY/QQQ to the
+    # universe only when absent; app/orb_or_collection.py _compute_ranked_candidates then
+    # exempts them from the RVOL threshold but still requires an OR snapshot, an IEX
+    # baseline (real RVOL, ranked by it), a valid range and a tradable entry limit).
+    # A name that qualified on merit is NOT a floor name — live flags only appended ones.
     if params.include_etf_floor:
         present_syms = {s for _, s, _ in scored}
-        for etf in ("SPY", "QQQ"):
-            if etf not in present_syms and etf in pf_lookup:
-                or_data = today_or.get(etf)
-                if or_data:
-                    pf = pf_lookup[etf]
-                    scored.append((Decimal("1.0"), etf, {
-                        "or_open": Decimal(or_data["open"]) if or_data["open"] else Decimal("0"),
-                        "or_high": Decimal(or_data["high"]) if or_data["high"] else Decimal("0"),
-                        "or_low": Decimal(or_data["low"]) if or_data["low"] else Decimal("0"),
-                        "or_close": Decimal(or_data["close"]) if or_data["close"] else Decimal("0"),
-                        "or_volume": int(or_data["volume"]),
-                        "atr14": pf["atr14"],
-                        "prior_close": pf["prior_close"],
-                        "side": "long",
-                        "rvol": Decimal("1.0"),
-                    }))
+        for etf in _ETF_FLOOR:
+            if etf in present_syms or etf not in pf_lookup or not has_full_baseline:
+                continue
+            or_data = today_or.get(etf)
+            if or_data is None or not all(
+                or_data[k] for k in ("open", "high", "low", "close")
+            ):
+                continue  # live: no OR snapshot -> never a candidate
+            pf = pf_lookup[etf]
+            e_open, e_high = Decimal(or_data["open"]), Decimal(or_data["high"])
+            e_low, e_close = Decimal(or_data["low"]), Decimal(or_data["close"])
+            e_volume = int(or_data["volume"])
+            e_rv = compute_rvol(e_volume, [
+                all_op5[(bd, etf)]["volume"] if (bd, etf) in all_op5 else None
+                for bd in baseline_dates
+            ])
+            if e_rv is None:
+                continue  # live: NO_IEX_BASELINE
+            if not _live_filters_ok(e_high, e_low, pf["atr14"]):
+                continue
+            scored.append((e_rv, etf, {
+                "or_open": e_open,
+                "or_high": e_high,
+                "or_low": e_low,
+                "or_close": e_close,
+                "or_volume": e_volume,
+                "atr14": pf["atr14"],
+                "prior_close": pf["prior_close"],
+                "side": "long",
+                "rvol": e_rv,
+                "is_etf_floor": True,
+            }))
+
+    # Sort: rvol desc, then symbol asc (deterministic) — floor names rank by real RVOL
+    scored.sort(key=lambda x: (-float(x[0]), x[1]))
 
     top = scored[:params.top_n]
 
@@ -244,6 +290,8 @@ def build_candidates(
             or_close=data["or_close"],
             or_volume=data["or_volume"],
             prior_close=data["prior_close"],
+            is_bullish=data["or_close"] > data["or_open"],
+            is_etf_floor=bool(data.get("is_etf_floor", False)),
         ))
 
     return candidates
