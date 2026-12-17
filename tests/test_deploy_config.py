@@ -410,3 +410,19 @@ def test_alt_agi_liveness_probe_does_not_need_curl():
     cmd = probe["exec"]["command"]
     assert cmd[0] == "python" and "urllib.request" in cmd[-1] and "/health" in cmd[-1]
     assert probe["timeoutSeconds"] >= 5
+
+
+def test_no_pod_uses_httpget_probes():
+    """podman kube play runs httpGet probes as `curl` inside the container. Our images do
+    not reliably ship curl (alt-agi and the reader do not), which made pods restart every
+    ~2.5 min — every probe must be an exec using the image's own interpreter."""
+    offenders = []
+    for path in sorted((ROOT / "kube").glob("*.yaml")):
+        for doc in yaml.safe_load_all(path.read_text()):
+            if not doc or doc.get("kind") != "Pod":
+                continue
+            for c in doc["spec"].get("containers", []):
+                for probe in ("livenessProbe", "readinessProbe", "startupProbe"):
+                    if "httpGet" in (c.get(probe) or {}):
+                        offenders.append(f"{path.name}:{c['name']}:{probe}")
+    assert offenders == []
