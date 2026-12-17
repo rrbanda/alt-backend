@@ -14,7 +14,7 @@ from app.execution.base import Executor
 from app.execution.intents import ORBSessionState
 from app.orb_monitor import _eod_exit_one_position
 from app.orb_or_collection import _fetch_intel_tiers_at_freeze
-from app.orb_utilities import ORDER_TERMINAL_STATUSES, _et, _wait_until
+from app.orb_utilities import ORDER_TERMINAL_STATUSES, _et, _wait_until, classify_exit
 from app.research import alt_orb
 
 logger = __import__("structlog").get_logger(__name__)
@@ -378,10 +378,20 @@ async def _publish_trade_outcome(
             rows = (
                 (
                     await db.execute(
-                        text("""SELECT symbol, realized_pnl_usd, actual_quantity,
-                               actual_avg_entry, actual_stop_price, close_reason
-                        FROM orb_positions
-                        WHERE session_id=:sid AND state='CLOSED'"""),
+                        # orb_positions has no close_reason column: the exit reason comes
+                        # from the sell commands the position has (same rule as the
+                        # session counters). 0-share closes (unfilled entries) are no trade.
+                        text("""SELECT p.symbol, p.realized_pnl_usd, p.actual_quantity,
+                               p.actual_avg_entry, p.actual_stop_price,
+                               (SELECT array_agg(DISTINCT c.command_type)
+                                  FROM orb_commands c
+                                 WHERE c.position_id = p.id
+                                   AND c.command_type IN
+                                       ('STOP', 'EXIT', 'EMERGENCY_EXIT', 'TARGET')
+                               ) AS sell_types
+                        FROM orb_positions p
+                        WHERE p.session_id=:sid AND p.state='CLOSED'
+                          AND p.actual_quantity > 0"""),
                         {"sid": sess.session_id},
                     )
                 )
@@ -390,6 +400,8 @@ async def _publish_trade_outcome(
             )
 
         if not rows:
+            logger.info("trade_outcome_nothing_to_publish session=%s (no filled, closed positions)",
+                        session_date)
             return
 
         closed_trades = []
@@ -400,7 +412,7 @@ async def _publish_trade_outcome(
                 "quantity": int(r["actual_quantity"] or 0),
                 "avg_entry": float(r["actual_avg_entry"] or 0),
                 "stop_price": float(r["actual_stop_price"] or 0),
-                "close_reason": r.get("close_reason", ""),
+                "close_reason": classify_exit({t: 1 for t in (r.get("sell_types") or [])}),
                 "costs_known": True,
             })
 
@@ -472,12 +484,16 @@ async def _publish_trade_outcome(
             logger.info("trade_outcome_already_published session=%s snap=%s",
                         session_date, snap_id)
         else:
-            logger.warning(
+            # alt-agi refused the snapshot (e.g. 422): the debrief will have no trade
+            # results for this session — loud, but never fatal for the worker.
+            logger.error(
                 "trade_outcome_publish_failed status=%d body=%s",
                 resp.status_code, resp.text[:200],
             )
     except Exception as exc:
-        logger.debug("trade_outcome_publish_error err=%s — non-fatal", exc)
+        # Was DEBUG: a broken query (selecting a non-existent column) failed silently on
+        # every session and no TRADE_OUTCOME ever reached alt-agi.
+        logger.error("trade_outcome_publish_error err=%s — non-fatal", exc, exc_info=True)
 
 
 async def _session_post_cleanup(session_date: date, session: ORBSessionState | None = None) -> None:
