@@ -99,6 +99,9 @@
           # trading hosts are refused before any request. Host file only — no pod gets these.
           ALPACA_KEY_ID: "{{ vault_alpaca_key_id }}"
           ALPACA_SECRET_KEY: "{{ vault_alpaca_secret_key }}"
+          # Nightly drift monitor: read the live session with the SELECT-only reader role
+          # through the db pod's loopback port (kube/db.yaml hostPort 18855).
+          ALTOGUARDA_DRIFT_DATABASE_URL: "postgresql://alt_paper_reader:{{ vault_reader_db_password | urlencode }}@127.0.0.1:18855/observer"
       - path: "{{ lookup('env', 'HOME') }}/.config/alt-agi/issue-filer.env"
         env:
           ALT_AGI_ISSUE_FILER_TOKEN: "{{ vault_alt_agi_token_issue_filer }}"
