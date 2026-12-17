@@ -71,14 +71,26 @@ def test_vwap_filter_removed_from_manifest():
     assert "vwap_filter" not in RULE_MANIFEST
 
 
-def test_dead_zone_start_in_manifest():
-    assert "dead_zone_start_et" in RULE_MANIFEST
-    assert RULE_MANIFEST["dead_zone_start_et"][0] == "10:00"
+def test_no_entry_dead_zone_in_manifest_or_backtest():
+    """Live removed the 10:00-10:30 blackout (20f0ada); the manifest and the backtest
+    production preset must not reintroduce it, or backtests validate a different strategy."""
+    from datetime import date
+
+    from backtest.config import production
+
+    assert "dead_zone_start_et" not in RULE_MANIFEST
+    assert "dead_zone_end_et" not in RULE_MANIFEST
+    assert production("t", date(2020, 1, 2), date(2020, 1, 3)).params.dead_zone is None
 
 
-def test_dead_zone_end_in_manifest():
-    assert "dead_zone_end_et" in RULE_MANIFEST
-    assert RULE_MANIFEST["dead_zone_end_et"][0] == "10:30"
+def test_breakeven_rule_is_manifest_governed_and_matches_backtest():
+    from datetime import date
+
+    from backtest.config import production
+
+    be = RULE_MANIFEST["breakeven_at_r"][0]
+    prod = production("t", date(2020, 1, 2), date(2020, 1, 3)).params
+    assert prod.breakeven_at_r == (None if be is None else D(str(be)))
 
 
 # ── VWAP analytics (compute_vwap_or still used for observability) ───────────

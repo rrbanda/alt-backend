@@ -15,6 +15,7 @@ from app.execution.intents import ORBSessionState
 from app.orb_monitor import _eod_exit_one_position
 from app.orb_or_collection import _fetch_intel_tiers_at_freeze
 from app.orb_utilities import ORDER_TERMINAL_STATUSES, _et, _wait_until
+from app.research import alt_orb
 
 logger = __import__("structlog").get_logger(__name__)
 
@@ -257,8 +258,9 @@ async def _session_eod_phase(
 ) -> None:
     """Intraday rescan, entry window, EOD liquidation, task teardown."""
     sess = session if session is not None else _sess()
-    entry_cutoff = session_close - timedelta(minutes=30)
-    eod_liq_start = session_close - timedelta(minutes=15)
+    # Single source of truth: RULE_MANIFEST (also read by the backtest preset).
+    entry_cutoff = session_close - alt_orb._ENTRY_CUTOFF_DELTA
+    eod_liq_start = session_close - alt_orb.EOD_LIQUIDATION_DELTA
 
     # Intraday rescan at 10:30 AM ET — refresh intelligence tiers for late breakouts.
     # Zarattini (2024) finds ORB candidates emerge throughout the first 90 minutes.

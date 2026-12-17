@@ -190,11 +190,13 @@ def production(
         entry_cutoff_min_before_close=int(rm["entry_cutoff_min_before_close"][0]),
         # exits — live system uses OR-low stop (orb_or_collection.py:94 → stop_at_or_low)
         # and NO profit target: RULE_MANIFEST["exit_rule"] = "stop_or_eod" (hold to EOD).
-        # dead_zone blocks 10:00–10:30 ET, the lowest-win-rate ORB window (RULE_MANIFEST).
+        # No entry dead zone (removed from live 2026-12-01); breakeven per RULE_MANIFEST.
         stop_mode="or_low",
         profit_target_r=None,  # RULE_MANIFEST["exit_rule"] == "stop_or_eod"
-        breakeven_at_r=None,
-        dead_zone=(rm["dead_zone_start_et"][0], rm["dead_zone_end_et"][0]),
+        breakeven_at_r=(
+            None if rm["breakeven_at_r"][0] is None else Decimal(str(rm["breakeven_at_r"][0]))
+        ),
+        dead_zone=None,
         eod_exit_min_before_close=int(rm["eod_liquidation_min_before_close"][0]),
         # sizing — read from orb_portfolio module constants
         risk_per_trade=orb_portfolio.RISK_PER_TRADE,

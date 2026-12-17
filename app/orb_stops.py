@@ -62,6 +62,7 @@ def _should_move_to_breakeven(
     avg_entry: Decimal,
     actual_stop: Decimal,
     bid: Decimal,
+    at_r: Decimal = Decimal("1"),
 ) -> tuple[bool, Decimal, Decimal]:
     """Return (should_move, risk_per_share, one_r_target) for breakeven stop logic.
 
@@ -74,7 +75,7 @@ def _should_move_to_breakeven(
     if actual_stop >= avg_entry:
         return False, Decimal("0"), Decimal("0")  # already at breakeven
     risk_per_share = avg_entry - actual_stop
-    one_r_target = avg_entry + risk_per_share
+    one_r_target = avg_entry + risk_per_share * at_r
     return bid >= one_r_target, risk_per_share, one_r_target
 
 
@@ -855,6 +856,11 @@ async def _check_and_move_breakeven(
     would leave a live stop holding the shares the EOD market exit needs.
     """
     sess = session if session is not None else _sess()
+    from app.research import alt_orb  # noqa: PLC0415
+
+    _be_r = alt_orb.RULE_MANIFEST["breakeven_at_r"][0]
+    if _be_r is None:
+        return  # disabled by RULE_MANIFEST (matches the validated backtest)
     _ap = sess.active_positions.get(position_id)
     if _ap is not None and getattr(_ap, "eod_exit_attempted", False):
         return
@@ -895,7 +901,7 @@ async def _check_and_move_breakeven(
             return
 
         should_move, risk_per_share, one_r_target = _should_move_to_breakeven(
-            avg_entry, actual_stop, bid
+            avg_entry, actual_stop, bid, Decimal(str(_be_r))
         )
         if not should_move:
             return  # not yet at 1R profit or already at breakeven

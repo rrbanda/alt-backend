@@ -47,6 +47,8 @@ RULE_MANIFEST: dict[str, tuple[Any, ...]] = {
     ),
     "candidate_count": (20, PUBLISHED_RULE),
     "direction": ("long_only", ALT_ADAPTATION, "original paper includes shorts"),
+    # NOT the live stop: live stops at the OR low (stop_at_or_low, see "stop_rule" note in
+    # exit_rule). Kept only for the backtest's stop_mode="atr_fraction" research variant.
     "stop_atr_multiple": (Decimal("0.10"), ALT_ADAPTATION),
     "entry_chase_d_multiple": (Decimal("0.25"), ALT_ADAPTATION),
     "d_atr_fraction": (Decimal("0.10"), ALT_ADAPTATION),
@@ -175,12 +177,17 @@ RULE_MANIFEST: dict[str, tuple[Any, ...]] = {
     # vwap_filter removed: entry_limit = OR_high + 0.025*ATR always exceeds OR VWAP proxy for
     # bullish ORs — the check was mathematically always False (dead code). The 60s confirmation
     # already ensures price remains above OR_high (above VWAP) at entry.
-    "dead_zone_start_et": (
-        "10:00",
+    # No 10:00-10:30 entry dead zone: removed from live on 2026-12-01 (20f0ada) — no
+    # supporting evidence; Zarattini et al. (2024) find none in the 09:35-15:30 window.
+    # Entries run from OR finalization to entry_cutoff_min_before_close.
+    "breakeven_at_r": (
+        None,
         ALT_ADAPTATION,
-        "10AM dead zone start — lowest ORB win rate window",
+        "Move the stop to entry once profit reaches this many R; None = disabled. Disabled "
+        "to match the validated backtest (production preset breakeven_at_r=None). Enable "
+        "only on backtest evidence (experiment runner); the original OR-low stop bounds "
+        "the loss either way.",
     ),
-    "dead_zone_end_et": ("10:30", ALT_ADAPTATION, "10AM dead zone end"),
     # ── Sector rotation filter (ALT_ADAPTATION) ──────────────────────────────
     # Block individual stock entries when their sector ETF is below its 5-day SMA.
     # Rationale: ORB breakouts in stocks within weak sectors have significantly lower
@@ -206,7 +213,10 @@ RULE_MANIFEST: dict[str, tuple[Any, ...]] = {
 # Opening range window: [OR_START, OR_END)
 _OR_START = time(9, 30, 0)
 _OR_END = time(9, 35, 0)
-_ENTRY_CUTOFF_DELTA = timedelta(minutes=30)
+_ENTRY_CUTOFF_DELTA = timedelta(minutes=int(RULE_MANIFEST["entry_cutoff_min_before_close"][0]))
+EOD_LIQUIDATION_DELTA = timedelta(
+    minutes=int(RULE_MANIFEST["eod_liquidation_min_before_close"][0])
+)
 _EOD_LIQUIDATION_DELTA = timedelta(minutes=15)
 
 

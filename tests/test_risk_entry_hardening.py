@@ -582,3 +582,37 @@ async def test_prior_session_row_flat_by_fills_is_closed_and_released():
     sql = _sql(db)
     assert any("THEN 'CANCELED' ELSE 'CLOSED'" in q for q in sql)
     assert any("orb_reservations" in q and "RELEASED" in q for q in sql)
+
+
+# ── Strategy rules: live follows RULE_MANIFEST (same source as the backtest) ─────────
+
+
+async def test_breakeven_disabled_by_manifest_never_touches_the_stop(monkeypatch):
+    from app import orb_stops
+    from app.research import alt_orb
+
+    monkeypatch.setitem(alt_orb.RULE_MANIFEST, "breakeven_at_r",
+                        (None,) + alt_orb.RULE_MANIFEST["breakeven_at_r"][1:])
+    executor = AsyncMock()
+    factory, db = _db_factory()
+    with patch.object(orb_stops, "_sessions", factory):
+        await orb_stops._check_and_move_breakeven("p1", executor, session=_sess(_pos()))
+    db.execute.assert_not_awaited()
+    executor.replace_stop.assert_not_awaited()
+
+
+def test_breakeven_threshold_scales_with_configured_r():
+    from app.orb_stops import _should_move_to_breakeven
+
+    move, risk, target = _should_move_to_breakeven(
+        Decimal("100"), Decimal("98"), Decimal("103"), Decimal("1.5"))
+    assert (move, risk, target) == (True, Decimal("2"), Decimal("103.0"))
+
+
+def test_eod_times_come_from_the_manifest():
+    from app.research import alt_orb
+
+    src = inspect.getsource(orb_eod)
+    assert "timedelta(minutes=30)" not in src and "timedelta(minutes=15)" not in src
+    assert alt_orb._ENTRY_CUTOFF_DELTA == timedelta(
+        minutes=alt_orb.RULE_MANIFEST["entry_cutoff_min_before_close"][0])
