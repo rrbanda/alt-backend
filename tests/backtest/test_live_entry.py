@@ -469,3 +469,146 @@ def test_production_day_passes_ambiguity_mode_to_entry_model() -> None:
     to, ko, _ = _run_day(_cfg(ambiguity_mode="optimistic"), [_engine_cand(sym, 1)], bars)
     assert tc == [] and kc.confirm_ambiguous_resolved_true == 0
     assert len(to) == 1 and ko.confirm_ambiguous_resolved_true == 1
+
+
+# ---------------------------------------------------------------------------
+# Contract v1.6 brackets on the production path: fill_mode, 09:35:30 arming (amb),
+# daily-loss flatten (modelled; its intra-bar mark bracketed by exit_order), agi_sizing
+# ---------------------------------------------------------------------------
+
+
+def test_limit_entry_touch_fills_through_does_not() -> None:
+    bars = [flat(9, 35), bar(9, 36, "49.90", "50.10", "49.90", "50.02"),
+            bar(9, 37, "50.02", "50.04", "50.00", "50.03"),
+            bar(9, 38, "50.10", "50.20", "50.05", "50.15"),   # low == limit: a touch
+            bar(9, 39, "50.15", "50.20", "50.10", "50.15")]
+    touch, thru = Recorder(), Recorder()
+    touch.run(bars)
+    k = thru.run(bars, fill_mode="through")
+    assert touch.fills[0].fill_price == LIMIT
+    assert thru.fills == [] and k.ttl_expired == 1
+
+
+def test_first_bar_crossing_is_an_ambiguity_of_the_0935_30_arming() -> None:
+    """A crossing inside the 09:35 bar may precede the 09:35:30 arming: optimistic counts
+    it, conservative starts the detector at 09:36 from the 09:35 close."""
+    bars = [bar(9, 35, "49.90", "50.10", "49.90", "50.05"),
+            bar(9, 36, "50.05", "50.10", "50.04", "50.06"),
+            bar(9, 37, "50.06", "50.10", "50.04", "50.06"),
+            bar(9, 38, "50.06", "50.10", "50.04", "50.06")]
+    cons, opt = Recorder(), Recorder()
+    kc = cons.run(bars)
+    ko = opt.run(bars, ambiguity_mode="optimistic")
+    assert kc.crossings == 0 and cons.orders == []
+    assert ko.crossings == 1 and opt.orders[0][0] == et(9, 37)
+    # a dip back below OR_high re-arms the conservative detector from 09:36 on
+    rearm = [bar(9, 35, "49.90", "50.10", "49.90", "49.95"),
+             bar(9, 36, "49.95", "50.10", "49.94", "50.06"),
+             bar(9, 37, "50.06", "50.10", "50.04", "50.06"),
+             bar(9, 38, "50.06", "50.10", "50.04", "50.06")]
+    cons2 = Recorder()
+    assert cons2.run(rearm).crossings == 1 and cons2.orders[0][0] == et(9, 38)
+
+
+def _loss_day(*syms: str) -> list[dict[str, Any]]:
+    """Breakout fill at 50.04 (09:38), a 10:00 wick down to 49.10 closing at 49.90, then
+    flat at 49.90 until a 15:45 rally to 51.00."""
+    out: list[dict[str, Any]] = []
+    for s in syms:
+        out += [flat(9, 35, sym=s), bar(9, 36, "49.90", "50.10", "49.90", "50.02", s),
+                bar(9, 37, "50.02", "50.04", "50.00", "50.03", s),
+                bar(9, 38, "50.04", "50.20", "50.01", "50.15", s)]
+        out += [flat(9, 39 + i, "50.10", s) for i in range(21)]
+        out += [bar(10, 0, "50.00", "50.00", "49.10", "49.90", s)]
+        out += [flat(10, 1 + i, "49.90", s) for i in range(10)]
+        out += [bar(15, 45, "51.00", "51.00", "51.00", "51.00", s)]
+    return out
+
+
+def _late_retest(sym: str) -> list[dict[str, Any]]:
+    """Signals at 09:55, rests a retest limit from 09:57, pulls back to it at 10:03."""
+    out = [flat(9, 35 + i, sym=sym) for i in range(20)]
+    out += [bar(9, 55, "49.90", "50.60", "49.90", "50.50", sym),
+            bar(9, 56, "50.50", "50.80", "50.40", "50.70", sym)]
+    out += [flat(9, 57 + i, "50.70", sym) for i in range(6)]
+    out += [bar(10, 3, "50.30", "50.30", "49.95", "50.00", sym)]
+    out += [bar(15, 45, "51.00", "51.00", "51.00", "51.00", sym)]
+    return out
+
+
+def test_production_preset_daily_loss_limit_is_the_live_setting() -> None:
+    from app.config import Settings  # noqa: PLC0415
+    live = str(Settings.model_fields["ALTOGUARDA_ORB_MAX_DAILY_LOSS_USD"].default)
+    expected = None if live.upper() == "NONE" else abs(Decimal(live))
+    assert production().params.daily_loss_limit_usd == expected
+
+
+def test_daily_loss_flatten_at_bar_low_mark_stop_first() -> None:
+    """Two 199-share positions: at the 10:00 low (49.10) the session P&L is about -$374 <=
+    -$300 -> breach at the 10:01 boundary: both sold at the 10:01 open, the resting CCC
+    retest order is cancelled before its 10:03 fill, nothing trades afterwards."""
+    cfg = _cfg(daily_loss_limit_usd=Decimal("300"))
+    cands = [_engine_cand("AAA", 1), _engine_cand("BBB", 2), _engine_cand("CCC", 3)]
+    trades, _, rejects = _run_day(cfg, cands, _loss_day("AAA", "BBB") + _late_retest("CCC"))
+    assert [t.symbol for t in trades] == ["AAA", "BBB"]
+    for t in trades:
+        assert t.exit_reason == "DAILY_LOSS_FLATTEN" and t.exit_price == "49.90"
+        assert t.exit_time.startswith("2024-03-05T15:01")
+    assert ("CCC", "DAILY_LOSS_FLATTEN_CANCELLED") in {(s, r) for s, _, r in rejects}
+
+
+def test_daily_loss_flatten_not_triggered_at_bar_high_mark_target_first() -> None:
+    cfg = _cfg(daily_loss_limit_usd=Decimal("300"), exit_order="target_first")
+    cands = [_engine_cand("AAA", 1), _engine_cand("BBB", 2), _engine_cand("CCC", 3)]
+    trades, _, _ = _run_day(cfg, cands, _loss_day("AAA", "BBB") + _late_retest("CCC"))
+    assert [t.symbol for t in trades] == ["AAA", "BBB", "CCC"]
+    assert {t.exit_reason for t in trades} == {"EOD"}
+
+
+def test_daily_loss_breach_blocks_later_entries() -> None:
+    """A realized loss past the limit: the later signal is refused like live's gate."""
+    cfg = _cfg(daily_loss_limit_usd=Decimal("150"))
+    stop_out = [flat(9, 35, sym="AAA"), bar(9, 36, "49.90", "50.10", "49.90", "50.02", "AAA"),
+                bar(9, 37, "50.02", "50.04", "50.00", "50.03", "AAA"),
+                bar(9, 38, "50.04", "50.20", "50.01", "50.15", "AAA"),
+                bar(9, 39, "50.00", "50.00", "48.90", "48.95", "AAA")]  # stopped at 49.00
+    trades, _, rejects = _run_day(cfg, [_engine_cand("AAA", 1), _engine_cand("CCC", 2)],
+                                  stop_out + _late_retest("CCC"))
+    assert [t.symbol for t in trades] == ["AAA"] and trades[0].exit_reason == "STOP"
+    assert ("CCC", "DAILY_LOSS_LIMIT_REACHED") in {(s, r) for s, _, r in rejects}
+
+
+def test_no_limit_means_no_flatten() -> None:
+    cfg = _cfg(daily_loss_limit_usd=None)
+    trades, _, _ = _run_day(cfg, [_engine_cand("AAA", 1), _engine_cand("BBB", 2)],
+                            _loss_day("AAA", "BBB"))
+    assert {t.exit_reason for t in trades} == {"EOD"}
+
+
+def test_agi_sizing_max_haircut_uses_live_compute_entry_size() -> None:
+    from app.orb_entry import compute_entry_size  # noqa: PLC0415
+    base, _, _ = _run_day(_cfg(), [_engine_cand("AAA", 1)], _breakout_day("AAA"))
+    cut, _, _ = _run_day(_cfg(agi_sizing="max_haircut"), [_engine_cand("AAA", 1)],
+                         _breakout_day("AAA"))
+    q = base[0].qty
+    es = compute_entry_size(
+        base_qty=q, base_planned_risk=(LIMIT - OR_LOW) * q, risk_budget=None,
+        gate_active=True, intel_tier="unranked", spy_below_sma200=False, vix_stress=False,
+        agi_direction_multiplier=0.5, agi_tail_multiplier=0.5, predicted_return_pct=None,
+        intel_model_tier="deterministic", open_positions=0, max_open_positions=20,
+    )
+    assert cut[0].qty == es.quantity == q // 2
+    with pytest.raises(ValueError, match="agi_sizing"):
+        _run_day(_cfg(agi_sizing="half"), [_engine_cand("AAA", 1)], _breakout_day("AAA"))
+
+
+def test_production_day_fill_mode_reaches_entry_and_target() -> None:
+    sym = "AAA"
+    bars = [flat(9, 35, sym=sym), bar(9, 36, "49.90", "50.10", "49.90", "50.02", sym),
+            bar(9, 37, "50.02", "50.04", "50.00", "50.03", sym),
+            bar(9, 38, "50.10", "50.20", "50.05", "50.15", sym),   # touches the limit
+            bar(9, 39, "50.15", "50.20", "50.10", "50.15", sym),
+            bar(15, 45, "51.00", "51.00", "51.00", "51.00", sym)]
+    touch, _, _ = _run_day(_cfg(), [_engine_cand(sym, 1)], bars)
+    thru, _, _ = _run_day(_cfg(fill_mode="through"), [_engine_cand(sym, 1)], bars)
+    assert len(touch) == 1 and thru == []

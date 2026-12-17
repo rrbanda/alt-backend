@@ -16,7 +16,7 @@ import pytest
 
 from backtest import experiment_runner as er
 from backtest.config import StrategyParams
-from backtest.experiment_catalog import build_catalog
+from backtest.experiment_catalog import Corner, build_catalog
 
 ET = er.ET
 NIGHT = datetime(2026, 12, 16, 20, 5, tzinfo=ET)  # Wednesday evening
@@ -265,6 +265,10 @@ class FakeEngine:
         return days
 
 
+def _v15_corners(modes: tuple[str, ...]) -> tuple[Corner, ...]:
+    return tuple(Corner(m, (("ambiguity_mode", m),)) for m in modes)
+
+
 def _deps(engine: Any, now: datetime | list[datetime] = NIGHT, ref: str = SHA,
           digest: str | None = "d1", ref_fn: Any = None,
           edigest: str = EDIGEST, modes: tuple[str, ...] = ()) -> er.RunnerDeps:
@@ -275,7 +279,7 @@ def _deps(engine: Any, now: datetime | list[datetime] = NIGHT, ref: str = SHA,
         minute_symbols=lambda d: {"AAA"},
         now=lambda: clock[0], engine_ref=ref_fn or (lambda: ref), data_digest=lambda: digest,
         engine_digest=lambda data: edigest, is_trading_day=lambda d: d.weekday() < 5,
-        ambiguity_modes=lambda: modes,
+        corners=lambda ov: _v15_corners(modes),
     )
 
     def pinned(claim: er.Claim, runs_dir: Path, deadline: datetime) -> dict[str, Any]:
@@ -725,7 +729,7 @@ def test_unsupported_engine_posts_arms_only(tmp_path: Path,
     monkeypatch.setattr(er, "engine_features", lambda: ec.LEGACY_ENGINE)
     fake, eng = FakeAltAgi(_claim_payload()), FakeEngine()
     deps = er.RunnerDeps(**{**_deps(eng).__dict__,
-                            "ambiguity_modes": lambda: ec.engine_features().ambiguity_modes})
+                            "corners": lambda ov: ec.corner_set(ov)})
     assert er.run_once(fake.client(), runs_dir=tmp_path, deadline=er.next_deadline(NIGHT),
                        deps=deps) == 0
     body = fake.posted("runner-result")[0]
@@ -739,9 +743,9 @@ def test_unsupported_engine_posts_arms_only(tmp_path: Path,
 def test_default_modes_follow_engine_detection(monkeypatch: pytest.MonkeyPatch) -> None:
     from backtest import experiment_catalog as ec
     monkeypatch.setattr(er, "engine_features", lambda: ec.LIVE_ENTRY_ENGINE)
-    assert er.RunnerDeps().ambiguity_modes() == MODES
+    assert [c.name for c in er.RunnerDeps().corners({"rvol_min": 2.0})] == list(MODES)
     monkeypatch.setattr(er, "engine_features", lambda: ec.LEGACY_ENGINE)
-    assert er.RunnerDeps().ambiguity_modes() == ()
+    assert er.RunnerDeps().corners({"rvol_min": 2.0}) == ()
 
 
 def test_baseline_cache_key_per_mode() -> None:
@@ -826,6 +830,106 @@ def test_execute_claim_rejects_inconsistent_modes(tmp_path: Path) -> None:
         er.execute_claim(claim, runs_dir=tmp_path, deadline=er.next_deadline(NIGHT),
                          deps=deps, catalog_version="v")
     part["modes"] = {"conservative": arms}
-    with pytest.raises(ValueError, match="exactly"):
+    with pytest.raises(ValueError, match="2..16 corners"):
         er.execute_claim(claim, runs_dir=tmp_path, deadline=er.next_deadline(NIGHT),
                          deps=deps, catalog_version="v")
+
+
+# ---------------------------------------------------------------------------
+# Contract v1.6: fidelity bracket corners
+# ---------------------------------------------------------------------------
+
+PESS = "amb=conservative|fill=through|exit=stop_first|agi=max_haircut"
+OPT = "amb=optimistic|fill=touch|exit=target_first|agi=off"
+PESS_TF = "amb=conservative|fill=through|exit=target_first|agi=max_haircut"
+
+
+def _v16_deps(eng: Any, **kw: Any) -> er.RunnerDeps:
+    from backtest import experiment_catalog as ec  # noqa: PLC0415
+    deps = _deps(eng, **kw)
+    deps.corners = lambda ov: ec.corner_set(ov, ec.BRACKETED_ENGINE)
+    return deps
+
+
+def test_v16_entry_param_runs_two_extreme_corners(tmp_path: Path) -> None:
+    fake, eng = FakeAltAgi(_claim_payload()), FakeEngine()
+    dl = er.next_deadline(NIGHT)
+    assert er.run_once(fake.client(), runs_dir=tmp_path, deadline=dl,
+                       deps=_v16_deps(eng)) == 0
+    body = fake.posted("runner-result")[0]
+    assert set(body["modes"]) == {PESS, OPT}
+    assert body["arms"] == body["modes"][PESS]  # back-compat: all-pessimistic corner
+    got = [(r.name, r.params.ambiguity_mode, r.params.fill_mode, r.params.exit_order,
+            r.params.agi_sizing) for r in eng.runs]
+    assert got == [
+        ("experiment-baseline", "conservative", "through", "stop_first", "max_haircut"),
+        ("experiment-variant", "conservative", "through", "stop_first", "max_haircut"),
+        ("experiment-baseline", "optimistic", "touch", "target_first", "off"),
+        ("experiment-variant", "optimistic", "touch", "target_first", "off")]
+    pess_cfg = er.build_run_config(None, date(2022, 1, 3), date(2022, 1, 7),
+                                   "experiment-baseline",
+                                   corner=er.corner_set({"rvol_min": 2.0},
+                                                        _bracketed())[0])
+    assert body["baseline_digest"] == er.baseline_digest(pess_cfg)
+    assert any("fidelity bracket corners" in n for n in body["notes"])
+    assert len(list((tmp_path / "baselines").iterdir())) == 2  # one cache per corner
+
+
+def _bracketed() -> Any:
+    from backtest import experiment_catalog as ec  # noqa: PLC0415
+    return ec.BRACKETED_ENGINE
+
+
+def test_v16_exit_param_adds_target_first_corner_and_caches_per_corner(
+        tmp_path: Path) -> None:
+    eng, dl = FakeEngine(), er.next_deadline(NIGHT)
+    first = FakeAltAgi(_claim_payload({"breakeven_at_r": "1.0"}))
+    assert er.run_once(first.client(), runs_dir=tmp_path, deadline=dl,
+                       deps=_v16_deps(eng)) == 0
+    assert set(first.posted("runner-result")[0]["modes"]) == {PESS, OPT, PESS_TF}
+    assert len(eng.runs) == 6
+    # an entry-param claim reuses the two shared baseline corners
+    second = FakeAltAgi(_claim_payload({"top_n": 10}))
+    assert er.run_once(second.client(), runs_dir=tmp_path, deadline=dl,
+                       deps=_v16_deps(eng)) == 0
+    assert [r.name for r in eng.runs[6:]] == ["experiment-variant", "experiment-variant"]
+    assert len(list((tmp_path / "baselines").iterdir())) == 3
+
+
+def test_v16_upfront_estimate_refuses_a_claim_that_cannot_fit(tmp_path: Path) -> None:
+    """3 corners x 2 arms x 5 days at 400 s/arm-day = 3.7 h > the 1 h left: refused
+    before any engine run (the measured rate is persisted under runs_dir)."""
+    (tmp_path / er.RATE_FILE).write_text(json.dumps({"seconds_per_arm_day": 400.0}))
+    clock = [datetime(2026, 12, 17, 6, 0, tzinfo=ET)]
+    fake, eng = FakeAltAgi(_claim_payload({"breakeven_at_r": "1.0"})), FakeEngine()
+    deadline = er.next_deadline(clock[0], is_trading_day=WEEKDAY)
+    assert er.run_once(fake.client(), runs_dir=tmp_path, deadline=deadline,
+                       deps=_v16_deps(eng, now=clock)) == 1
+    err = fake.posted("runner-failure")[0]["error"]
+    assert err.startswith("DeadlineExceeded") and "estimated finish" in err
+    assert "6 runs x 5 days" in err and eng.runs == []
+
+
+def test_arm_day_rate_is_measured_and_persisted(tmp_path: Path) -> None:
+    clock = [datetime(2026, 12, 17, 1, 0, tzinfo=ET)]
+    eng = FakeEngine(clock=clock, tick=timedelta(seconds=30))
+    fake = FakeAltAgi(_claim_payload())
+    assert er.run_once(fake.client(), runs_dir=tmp_path,
+                       deadline=er.next_deadline(clock[0], is_trading_day=WEEKDAY),
+                       deps=_v16_deps(eng, now=clock)) == 0
+    rate = er.ArmDayRate.load(tmp_path)
+    assert rate.seconds_per_arm_day == pytest.approx(30.0)
+    assert rate.estimate_seconds(750, 4) == pytest.approx(750 * 4 * 30 * er.PROJECTION_SAFETY)
+
+
+def test_check_modes_v16_shapes() -> None:
+    arms = {"baseline": {"x": 1}, "variant": {"x": 2}}
+    er.check_modes({"arms": arms, "modes": {PESS: arms, OPT: {"baseline": {}}}})
+    with pytest.raises(ValueError, match=f"modes.{PESS}"):
+        er.check_modes({"arms": arms, "modes": {OPT: arms, PESS: {"b": 1}}})
+    with pytest.raises(ValueError, match="all-pessimistic corner"):
+        er.check_modes({"arms": arms, "modes": {OPT: arms, PESS_TF: arms}})
+    with pytest.raises(ValueError, match="invalid corner names"):
+        er.check_modes({"arms": arms, "modes": {PESS: arms, "bad name!": arms}})
+    with pytest.raises(ValueError, match="2..16"):
+        er.check_modes({"arms": arms, "modes": {PESS: arms}})

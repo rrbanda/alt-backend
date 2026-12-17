@@ -224,9 +224,10 @@ def test_run_arm_request_computes_arms(tmp_path: Path, monkeypatch: pytest.Monke
     assert set(er.PART_KEYS) <= set(out)
     assert len(out["arms"]["baseline"]["full"]["daily"]) == 5
     # the experiment-arm subprocess detects its own engine's ambiguity support (v1.5)
-    from backtest.experiment_catalog import engine_features  # noqa: PLC0415
-    if engine_features().ambiguity_modes:
-        assert set(out["modes"]) == {"conservative", "optimistic"}
-        assert out["modes"]["conservative"] == out["arms"]
+    from backtest.experiment_catalog import corner_set  # noqa: PLC0415
+    corners = corner_set({"rvol_min": 2.0})
+    if corners:
+        assert set(out["modes"]) == {c.name for c in corners}
+        assert out["modes"][corners[0].name] == out["arms"]
     else:
         assert "modes" not in out

@@ -177,6 +177,23 @@ missing token, or the engine checkout is not clean at origin/main).
   conservative. Older engines (e.g. a replication pinned before #54) post `arms` only
   and alt-agi marks the verdict provisional. The catalog `fidelity` block is derived
   from the engine (`experiment_catalog.engine_features()`).
+- **Fidelity bracket corners (contract v1.6)**: on an engine with `fill_mode`,
+  `exit_order` and `agi_sizing` every arm runs at the corners of
+  `experiment_catalog.corner_set` and `modes` is keyed by corner name:
+  `amb=conservative|fill=through|exit=stop_first|agi=max_haircut` (all-pessimistic; top-level
+  `arms` mirror it), `amb=optimistic|fill=touch|exit=target_first|agi=off`
+  (all-optimistic), plus `amb=conservative|fill=through|exit=target_first|agi=max_haircut`
+  when an override touches `profit_target_r`, `breakeven_at_r` or
+  `eod_exit_min_before_close`. The baseline cache is keyed per corner (shared across
+  experiments). The production preset models the live daily-loss limit
+  (`ALTOGUARDA_ORB_MAX_DAILY_LOSS_USD` default) exactly: entry block + flatten.
+- **Runtime budget**: measured 6.2 s per arm-day (one engine run over one trading day,
+  production preset, nice 19, 2022 sample). A 3-year window (~756 trading days):
+  2 corners = 2.6 h with cached baselines / 5.2 h cold; 3 corners (exit params) = 3.9 h /
+  7.8 h — all inside 20:05 → 07:00 (10.9 h, x1.1 safety). The measured rate is persisted
+  in `<runs>/arm-day-rate.json` (override: `EXPERIMENT_SECONDS_PER_ARM_DAY`); a claim
+  whose estimate (`runs x days x rate x 1.1`) passes the deadline is refused before any
+  engine run, and the per-day projection still aborts a running claim that falls behind.
 - **Outage-safe results**: a result is persisted as
   `<runs>/<id>/<phase>/runner-result.pending.json` before posting; if alt-agi is
   unreachable, times out or answers 5xx / 408 / 429 it stays pending and is re-posted

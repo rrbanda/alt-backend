@@ -29,8 +29,10 @@ Bar model (no look-ahead: a decision at bar-start time T uses only bars with ts 
   the close is the last trade). Not armed with low <= OR_high < high but close <= OR_high is
   *ambiguous* (the rise may precede the dip): counted, and resolved by ``ambiguity_mode``
   (below). After every
-  bar the detector is armed iff close <= OR_high. Initial state at the 09:35 bar: armed iff
-  its open <= OR_high (proxy for the 09:35:00-09:35:30 trades that set ``prev`` live).
+  bar the detector is armed iff close <= OR_high. Initial state at the 09:35 bar (live arms
+  at 09:35:30, mid-bar) depends on ``ambiguity_mode``: optimistic = armed iff its open <=
+  OR_high and crossings in the whole bar count; conservative = no crossing in the 09:35
+  bar counts and the detector starts at 09:36, armed iff the 09:35 close <= OR_high.
 * The trigger time inside bar b is unknown, so the confirmation instant (trigger + 60 s)
   falls somewhere in bar b+1. Conservative choice: confirm on the *last* trade of bar b+1
   (its close; bar b's close when b+1 has no trades) and decide at T = b+2 start. The
@@ -58,6 +60,8 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
+
+from backtest.fills import buy_limit_fills, check_fill_mode
 
 ONE_MIN = timedelta(minutes=1)
 AMBIGUITY_MODES = ("conservative", "optimistic")
@@ -301,6 +305,7 @@ class DayContext:
     confirm_seconds: int = 60
     ambiguity_mode: str = "conservative"   # see module docstring
     market_slippage: Callable[[Decimal], Decimal] = lambda p: Decimal("0")
+    fill_mode: str = "touch"               # backtest.fills.FILL_MODES (limit orders only)
 
 
 Sizer = Callable[[EntryCandidate, datetime, Decimal, Decimal], SizingDecision]
@@ -331,6 +336,7 @@ def simulate_entries(
         raise ValueError("bar model supports confirm_seconds=60 only (1-minute bars)")
     if ctx.ambiguity_mode not in AMBIGUITY_MODES:
         raise ValueError(f"ambiguity_mode must be one of {AMBIGUITY_MODES}")
+    check_fill_mode(ctx.fill_mode)
     counters = DayCounters()
     states: list[_SymState] = []
     for ec in cands:
@@ -369,7 +375,7 @@ def simulate_entries(
                 fill: Decimal | None = None
                 if s.order["order_type"] == "market":
                     fill = o + ctx.market_slippage(o)
-                elif lo <= s.order["limit"]:
+                elif buy_limit_fills(lo, s.order["limit"], ctx.fill_mode):
                     fill = min(s.order["limit"], o)
                 if fill is not None:
                     counters.fills += 1
@@ -384,6 +390,17 @@ def simulate_entries(
                         sizing_info=s.order["sizing_info"],
                     ))
                     s.order = {}
+            # OR finalization (live: 09:35:30). The 09:35 bar mixes trades before and after
+            # the arming instant, so whether a crossing in it counts is an intra-bar
+            # ambiguity like any other: conservative = no crossing in the 09:35 bar can be
+            # attributed to 09:35:30-09:36:00, the detector starts at 09:36 armed iff the
+            # 09:35 close <= OR_high (the last trade before 09:36, exactly live's state
+            # then unless it already fired); optimistic = armed from the 09:35 open and
+            # every crossing in the bar counts (also those before 09:35:30).
+            if t == ctx.first_bar and s.armed is None \
+                    and ctx.ambiguity_mode == "conservative":
+                s.armed = c <= s.cand.or_high
+                continue
             # crossing detector runs on every trade after finalization (orb_stream.py:322)
             armed = (o <= s.cand.or_high) if s.armed is None else s.armed
             crossed, ambiguous = bar_crossing(armed, h, lo, c, s.cand.or_high,

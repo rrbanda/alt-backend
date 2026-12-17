@@ -122,7 +122,7 @@ PARAM_SPECS: tuple[ParamSpec, ...] = (
         "breakeven_at_r", "enum",
         "Move the stop to entry once price reaches this R (none = never; live "
         "RULE_MANIFEST breakeven_at_r, checked by the monitor on the bid; the backtest "
-        "triggers on the 1-min bar high).",
+        "resolves the trigger from 1-min bars, see fidelity).",
         choices=_BE_CHOICES, choice_values=_dec_choices(_BE_CHOICES),
     ),
 )
@@ -139,6 +139,9 @@ SPECS_BY_NAME: dict[str, ParamSpec] = {s.name: s for s in PARAM_SPECS}
 # (dataclass fields + AST of the engine sources): no engine import, no data access.
 
 AMBIGUITY_MODES: tuple[str, ...] = ("conservative", "optimistic")  # contract v1.5
+FILL_MODES: tuple[str, ...] = ("touch", "through")                  # contract v1.6
+EXIT_ORDERS: tuple[str, ...] = ("stop_first", "target_first")       # contract v1.6
+AGI_SIZINGS: tuple[str, ...] = ("off", "max_haircut")               # see BRACKET_DIMS
 _BACKTEST_DIR = Path(__file__).resolve().parent
 
 
@@ -152,6 +155,9 @@ class EngineFeatures:
     live_entry: bool
     # the entry path production() uses applies StrategyParams.dead_zone
     dead_zone_modelled: bool
+    # contract v1.6: fill_mode / exit_order / agi_sizing brackets and the live daily-loss
+    # entry block + flatten are modelled on the production path
+    fidelity_brackets: bool = False
 
     @property
     def ambiguity_modes(self) -> tuple[str, ...]:
@@ -162,6 +168,7 @@ class EngineFeatures:
 LEGACY_ENGINE = EngineFeatures(ambiguity_mode=False, live_entry=False, dead_zone_modelled=True)
 LIVE_ENTRY_ENGINE = EngineFeatures(ambiguity_mode=True, live_entry=True,
                                    dead_zone_modelled=False)
+BRACKETED_ENGINE = dataclasses.replace(LIVE_ENTRY_ENGINE, fidelity_brackets=True)
 
 
 def _parse(path: Path) -> ast.Module | None:
@@ -235,8 +242,18 @@ def detect_engine_features(backtest_dir: Path = _BACKTEST_DIR) -> EngineFeatures
         dead_zone = _reads_name(prod_day, "dead_zone") or _reads_name(live, "dead_zone")
     else:
         dead_zone = _reads_name(engine, "dead_zone")
+    bracket_fields = {"fill_mode", "exit_order", "agi_sizing", "daily_loss_limit_usd"}
+    brackets = (
+        ambiguity
+        and bracket_fields <= fields
+        and all(_reads_name(prod_day, n) for n in bracket_fields)
+        and set(FILL_MODES) <= set(_literal_tuple(_parse(backtest_dir / "fills.py"),
+                                                  "FILL_MODES"))
+        and set(EXIT_ORDERS) <= set(_literal_tuple(_parse(backtest_dir / "fills.py"),
+                                                   "EXIT_ORDERS"))
+    )
     return EngineFeatures(ambiguity_mode=ambiguity, live_entry=live_entry,
-                          dead_zone_modelled=dead_zone)
+                          dead_zone_modelled=dead_zone, fidelity_brackets=brackets)
 
 
 @functools.lru_cache(maxsize=1)
@@ -254,6 +271,83 @@ def active_specs(features: EngineFeatures | None = None) -> tuple[ParamSpec, ...
     ignores would give identical arms → a false NO_EFFECT)."""
     f = features or engine_features()
     return tuple(s for s in PARAM_SPECS if s.name != "dead_zone" or f.dead_zone_modelled)
+
+
+# ---------------------------------------------------------------------------
+# Fidelity bracket corners (contract v1.6)
+# ---------------------------------------------------------------------------
+#
+# Each bracket dimension is an engine-vs-live unknown that 1-minute bars cannot resolve but
+# that has a known pessimistic and optimistic reading. alt-agi accepts a verdict only when
+# it agrees at every posted corner. Dimensions, (label, StrategyParams field, pessimistic,
+# optimistic):
+#   amb  ambiguity_mode  conservative / optimistic — crossing and 60 s confirmation inside
+#        one bar, incl. which 09:35-bar crossings fall after the 09:35:30 arming
+#        (backtest/live_entry.py)
+#   fill fill_mode       through / touch — resting limits (entry limit, profit target) fill
+#        only when price trades >= 1 tick through vs whenever the bar touches them
+#   exit exit_order      stop_first / target_first — adverse vs favourable extreme first
+#        inside a bar: stop vs target, breakeven trigger vs stop, and the daily-loss mark
+#        (bar low vs bar high) (backtest/fills.py, engine._run_day_production)
+#   agi  agi_sizing      max_haircut / off — live active_paper alt-agi sizing factors at
+#        their floor vs inactive (no historical alt-agi records)
+# Corner set (exact; bounded runtime instead of all 16 combinations):
+#   1. all-pessimistic  "amb=conservative|fill=through|exit=stop_first|agi=max_haircut"
+#      (top-level ``arms`` mirror this corner, back-compat)
+#   2. all-optimistic   "amb=optimistic|fill=touch|exit=target_first|agi=off"
+#   3. only when an override touches an exit parameter (EXIT_PARAMS), the other
+#      exit_order with every other dimension pessimistic:
+#                       "amb=conservative|fill=through|exit=target_first|agi=max_haircut"
+#      (exit_order=stop_first with the rest pessimistic is corner 1)
+# The extremes bracket each unknown one way at a time; mixed per-bar truths and the 12
+# mixed combinations are not enumerated (documented limitation, same as v1.5).
+
+BRACKET_DIMS: tuple[tuple[str, str, str, str], ...] = (
+    ("amb", "ambiguity_mode", "conservative", "optimistic"),
+    ("fill", "fill_mode", "through", "touch"),
+    ("exit", "exit_order", "stop_first", "target_first"),
+    ("agi", "agi_sizing", "max_haircut", "off"),
+)
+EXIT_PARAMS: frozenset[str] = frozenset(
+    {"profit_target_r", "breakeven_at_r", "eod_exit_min_before_close"})
+_DIM_VALUES: dict[str, tuple[str, ...]] = {
+    "ambiguity_mode": AMBIGUITY_MODES, "fill_mode": FILL_MODES,
+    "exit_order": EXIT_ORDERS, "agi_sizing": AGI_SIZINGS,
+}
+
+
+@dataclass(frozen=True)
+class Corner:
+    """One run setting of the bracket dimensions; ``settings`` = StrategyParams values."""
+    name: str
+    settings: tuple[tuple[str, str], ...]
+
+
+def _corner(values: dict[str, str]) -> Corner:
+    name = "|".join(f"{lab}={values[fld]}" for lab, fld, _, _ in BRACKET_DIMS)
+    return Corner(name, tuple((fld, values[fld]) for _, fld, _, _ in BRACKET_DIMS))
+
+
+PESSIMISTIC_CORNER = _corner({fld: p for _, fld, p, _ in BRACKET_DIMS})
+OPTIMISTIC_CORNER = _corner({fld: o for _, fld, _, o in BRACKET_DIMS})
+
+
+def corner_set(overrides: Any = None, features: EngineFeatures | None = None,
+               ) -> tuple[Corner, ...]:
+    """The corners every arm of a claim runs at; the first is the reference (``arms``).
+    v1.6 engine: see the block comment above. v1.5 engine (ambiguity only): the two
+    ambiguity modes, named "conservative" / "optimistic". Older: () = one plain run."""
+    f = features or engine_features()
+    if f.fidelity_brackets:
+        pess = {fld: p for _, fld, p, _ in BRACKET_DIMS}
+        opt = {fld: o for _, fld, _, o in BRACKET_DIMS}
+        out = [pess, opt]
+        if isinstance(overrides, dict) and EXIT_PARAMS & set(overrides):
+            out.append({**pess, "exit_order": "target_first"})
+        return tuple(_corner(v) for v in out)
+    if f.ambiguity_mode:
+        return tuple(Corner(m, (("ambiguity_mode", m),)) for m in AMBIGUITY_MODES)
+    return ()
 
 
 # ---------------------------------------------------------------------------
@@ -317,6 +411,29 @@ _NB_LIVE_ENTRY: tuple[str, ...] = (
     "(see fidelity gaps)",
     "daily_loss_limit_usd: no flatten model (see fidelity gaps)",
 )
+_NB_LIVE_ENTRY_BRACKETED: tuple[str, ...] = _NB_LIVE_ENTRY[:-2] + (
+    "regime haircut alt-agi direction / tail factors and the 85% heavy-deployment "
+    "haircut (orb_entry.compute_entry_size, active_paper): no historical alt-agi records; "
+    "bracketed by agi_sizing off / max_haircut, not tunable",
+    "daily_loss_limit_usd: modelled like live in production() (Settings "
+    "ALTOGUARDA_ORB_MAX_DAILY_LOSS_USD default; realized gross + unrealized P&L at every "
+    "bar boundary, breach blocks entries, cancels resting orders and sells every position "
+    "at the next bar open); a dollar risk policy, not a tunable rule",
+)
+_NB_BRACKETS: tuple[str, ...] = (
+    "fidelity brackets (contract v1.6): every arm runs at the all-pessimistic corner "
+    "amb=conservative|fill=through|exit=stop_first|agi=max_haircut and the all-optimistic "
+    "corner amb=optimistic|fill=touch|exit=target_first|agi=off; experiments overriding "
+    "profit_target_r, breakeven_at_r or eod_exit_min_before_close also run "
+    "amb=conservative|fill=through|exit=target_first|agi=max_haircut. alt-agi accepts a "
+    "verdict only when every corner agrees. Bracketed this way: intra-bar entry "
+    "ambiguity and the 09:35:30 arming instant (amb), touch vs through limit fills "
+    "(fill), stop/target/breakeven/daily-loss-mark order inside a bar (exit), alt-agi "
+    "active_paper sizing (agi). Mixed combinations are not enumerated",
+    "accepted limitation — partial limit fills: not modelled; a fill in 'through' mode "
+    "means price traded past the limit, and size is capped at 1% of the opening-range "
+    "volume, while R per trade does not depend on the filled quantity",
+)
 _NB_NO_DEAD_ZONE = (
     "dead_zone: the live-parity entry path has no dead-zone gate (live removed it "
     "2026-12-01), so a dead_zone override would not change the variant"
@@ -334,10 +451,16 @@ _NB_AMBIGUITY: tuple[str, ...] = (
 
 def not_backtestable(features: EngineFeatures | None = None) -> tuple[str, ...]:
     f = features or engine_features()
-    out = _NB_COMMON + (_NB_LIVE_ENTRY if f.live_entry else _NB_LEGACY)
+    if f.live_entry:
+        out = _NB_COMMON + (_NB_LIVE_ENTRY_BRACKETED if f.fidelity_brackets
+                            else _NB_LIVE_ENTRY)
+    else:
+        out = _NB_COMMON + _NB_LEGACY
     if not f.dead_zone_modelled:
         out += (_NB_NO_DEAD_ZONE,)
-    if f.ambiguity_mode:
+    if f.fidelity_brackets:
+        out += _NB_BRACKETS + _NB_AMBIGUITY[1:]
+    elif f.ambiguity_mode:
         out += _NB_AMBIGUITY
     return out
 
@@ -407,17 +530,87 @@ _GAPS_COMMON: tuple[str, ...] = (
 )
 
 
-def fidelity_gaps(features: EngineFeatures | None = None) -> tuple[str, ...]:
+# v1.6 engine (fidelity brackets). Every difference above is now either bracketed (see
+# BRACKET_DIMS: limit fills, 09:35:30 arming, exit intra-bar order, alt-agi sizing) or
+# modelled (daily loss limit). What remains, and the parameters whose PAIRED comparison
+# it can bias (strict: a gap that could bias it blocks the parameter):
+#
+# * universe_selection — no historical premarket TradingView scan (live freezes the top-N
+#   out of ~30 premarket names, the backtest out of the full prefiltered universe), SIP
+#   instead of IEX RVOL, no max_names_per_sector cap, ETF floor ranked differently. These
+#   decide WHICH names are candidates. rvol_min / top_n / min_open_price change the
+#   candidate set itself, and the names they add or drop are drawn from a different
+#   population than live's (e.g. top_n 10 vs 20 differ in ranks 11-20 of the full
+#   universe, not of the premarket list), so the measured delta is the delta on the wrong
+#   marginal names -> blocks those three. Exit / timing parameters act on the same
+#   candidate set in both arms; the population changes which trades the effect is averaged
+#   over (external validity), not the pairing, so they are not blocked by it.
+#
+# * account_scale — live sizes from the paper account's equity (or its capital ceiling),
+#   the backtest from a simulated $100k compounding equity; the live limits that are in
+#   absolute dollars / shares (the -$500 daily loss limit, now modelled, binds after about
+#   two full-risk stops at $100k and 0.25% risk; the 5-share minimum; the 1%-of-OR-volume
+#   share cap) therefore bind at different points than live. Every parameter that changes
+#   which trades are open or when they exit changes the dollar path the loss limit acts on,
+#   so the error enters every paired comparison -> affects "all". The live equity is a
+#   broker runtime value, not a code constant, so the engine can neither model nor bracket
+#   it; closing this gap needs the runner to size at the live account equity (pinned per
+#   experiment, non-compounding) — see the PR / ops notes.
+#
+# * 09:35:30 OR finalization -> bracketed by amb (not a gap). alt-agi active_paper sizing
+#   -> bracketed by agi (it would otherwise affect "all": it changes quantities and so the
+#   dollar loss limit, the 5-share minimum and the portfolio-risk / notional caps).
+
+_GAPS_BRACKETED: tuple[tuple[str, str, Any], ...] = (
+    ("universe_selection",
+     "universe: no historical TradingView premarket scan (live ranks ~30 premarket names, "
+     "the backtest the full prefiltered universe), SIP instead of the live IEX RVOL, no "
+     "max_names_per_sector cap, ETF floor ranked differently — selection overrides "
+     "(rvol_min, top_n, min_open_price) add or drop names from a different population "
+     "than live, so their paired delta is measured on the wrong marginal names",
+     ("rvol_min", "top_n", "min_open_price")),
+    ("account_scale",
+     "account scale: live sizes from the paper account equity, the backtest from a "
+     "simulated $100k compounding equity; the absolute-dollar/share live limits (the "
+     "modelled -$500 daily loss limit, which binds after ~2 full-risk stops, the 5-share "
+     "minimum, the 1%-of-OR-volume share cap) bind at different points, and every "
+     "parameter changes the dollar path they act on. Not modellable from code (broker "
+     "runtime value); needs the runner to size at the pinned live equity",
+     "all"),
+)
+
+
+def _legacy_gap_dicts(texts: tuple[str, ...]) -> list[dict[str, Any]]:
+    """Pre-v1.6 engines: every gap is unbracketed and treated as affecting all params."""
+    return [{"id": f"gap-{i + 1}", "description": t, "affects": "all"}
+            for i, t in enumerate(texts)]
+
+
+def fidelity_gaps(features: EngineFeatures | None = None) -> list[dict[str, Any]]:
+    """Unbracketed engine-vs-live gaps, contract v1.6 shape {id, description, affects}."""
     f = features or engine_features()
     if not f.live_entry:
-        return _GAPS_LEGACY + _GAPS_COMMON
-    return (_GAPS_LIVE_ENTRY + (() if f.ambiguity_mode else (_GAP_NO_AMBIGUITY,))
+        return _legacy_gap_dicts(_GAPS_LEGACY + _GAPS_COMMON)
+    if not f.fidelity_brackets:
+        return _legacy_gap_dicts(
+            _GAPS_LIVE_ENTRY + (() if f.ambiguity_mode else (_GAP_NO_AMBIGUITY,))
             + _GAPS_COMMON)
+    active = {s.name for s in active_specs(f)}
+    out: list[dict[str, Any]] = []
+    for gid, text, affects in _GAPS_BRACKETED:
+        aff: Any = affects if affects == "all" else [n for n in affects if n in active]
+        out.append({"id": gid, "description": text, "affects": aff})
+    return out
 
 
 def fidelity(features: EngineFeatures | None = None) -> dict[str, Any]:
-    gaps = list(fidelity_gaps(features))
+    gaps = fidelity_gaps(features)
     return {"status": "partial" if gaps else "matched", "gaps": gaps}
+
+
+def param_fidelity_ok(name: str, fid: dict[str, Any]) -> bool:
+    """v1.6: True iff no unbracketed gap affects the parameter."""
+    return not any(g["affects"] == "all" or name in g["affects"] for g in fid["gaps"])
 
 # ---------------------------------------------------------------------------
 # Value conversion
@@ -461,11 +654,12 @@ def current_values(base: RunConfig | None = None) -> dict[str, Any]:
 def build_catalog(engine_ref: str = "unknown", base: RunConfig | None = None) -> dict[str, Any]:
     """The catalog document published to PUT /v1/experiments/catalog."""
     cur = current_values(base)
+    fid = fidelity()
     params: list[dict[str, Any]] = []
     for s in active_specs():
         entry: dict[str, Any] = {
             "name": s.name, "type": s.type, "current": cur[s.name],
-            "description": s.description,
+            "description": s.description, "fidelity_ok": param_fidelity_ok(s.name, fid),
         }
         if s.min is not None:
             entry["min"] = s.min
@@ -482,7 +676,7 @@ def build_catalog(engine_ref: str = "unknown", base: RunConfig | None = None) ->
         "data_window": dict(DATA_WINDOW),
         "params": params,
         "not_backtestable": list(not_backtestable()),
-        "fidelity": fidelity(),
+        "fidelity": fid,
     }
     doc["catalog_version"] = catalog_version(doc)
     doc["engine_ref"] = engine_ref
@@ -593,7 +787,7 @@ def validate_overrides(
 
 def build_run_config(
     overrides: dict[str, Any] | None, start: date, end: date, name: str,
-    ambiguity_mode: str | None = None,
+    ambiguity_mode: str | None = None, corner: Corner | None = None,
 ) -> RunConfig:
     """production() over [start, end] with the validated overrides applied.
 
@@ -610,6 +804,15 @@ def build_run_config(
             raise ValueError("this engine's StrategyParams has no ambiguity_mode")
         base = dataclasses.replace(
             base, params=dataclasses.replace(base.params, ambiguity_mode=ambiguity_mode))
+    if corner is not None:
+        fields = {f.name for f in dataclasses.fields(base.params)}
+        settings: dict[str, Any] = dict(corner.settings)
+        for fld, val in settings.items():
+            if fld not in _DIM_VALUES or val not in _DIM_VALUES[fld]:
+                raise ValueError(f"corner {corner.name!r}: invalid {fld}={val!r}")
+            if fld not in fields:
+                raise ValueError(f"this engine's StrategyParams has no {fld}")
+        base = dataclasses.replace(base, params=dataclasses.replace(base.params, **settings))
     if not overrides:
         return base
     values, errors = validate_overrides(overrides, base)

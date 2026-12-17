@@ -13,11 +13,14 @@ backtest/engine_digest.py) pins the code + environment + data that produce the n
 alt-agi compares it across primary and replication, and the baseline cache is keyed by
 (engine_digest, baseline_digest, window). The runner never decides a verdict; alt-agi
 computes p-values, deltas and verdicts.
-Contract v1.5: when the engine has ``ambiguity_mode`` (feature-detected, see
-experiment_catalog.engine_features) every arm runs under conservative AND optimistic and
-the result carries ``modes``; top-level ``arms`` = conservative. The baseline cache key
-includes the mode, and a finish-time projection (WorkBudget) aborts early when the
-roughly doubled work cannot finish before the deadline.
+Contract v1.5/v1.6: every arm runs at each fidelity-bracket corner of
+``experiment_catalog.corner_set`` (feature-detected from the engine: v1.6 corners
+"amb=…|fill=…|exit=…|agi=…", 2 or 3 per claim; v1.5 engines the two ambiguity modes) and
+the result carries ``modes`` keyed by corner name; top-level ``arms`` = the first
+(all-pessimistic / conservative) corner. The baseline cache key includes the corner. An
+up-front estimate (measured seconds per arm-day x days x runs, ``ArmDayRate``) refuses a
+claim that cannot fit before the deadline, and a finish-time projection (WorkBudget)
+aborts early when a running claim falls behind.
 Results are BAR_MODELED. Never writes BACKTEST_DATA_DIR; runs go under
 BACKTEST_RUNS_DIR (default backtest_runs/experiments/).
 """
@@ -49,8 +52,11 @@ from backtest.config import RunConfig, config_hash
 from backtest.engine_digest import data_digest as compute_data_digest
 from backtest.engine_digest import engine_digest as compute_engine_digest
 from backtest.experiment_catalog import (
+    PESSIMISTIC_CORNER,
+    Corner,
     build_catalog,
     build_run_config,
+    corner_set,
     engine_features,
     validate_overrides,
 )
@@ -349,17 +355,19 @@ def baseline_digest(cfg: RunConfig) -> str:
 
 
 def baseline_cache_key(cfg: RunConfig, engine_digest: str,
-                       ambiguity_mode: str | None = None) -> str:
-    """Contract v1.4: (engine_digest, baseline_digest, window) + v1.5 ambiguity_mode. The
-    engine digest already covers the code, environment and data manifest; engine_ref is
-    deliberately absent so an unrelated commit on main does not invalidate the cache.
-    The mode is keyed explicitly (not only through baseline_digest); ``None`` (engine
-    without ambiguity_mode) keeps the v1.4 key."""
+                       ambiguity_mode: str | None = None, corner: str | None = None) -> str:
+    """Contract v1.4: (engine_digest, baseline_digest, window) + v1.5 ambiguity_mode /
+    v1.6 corner name. The engine digest already covers the code, environment and data
+    manifest; engine_ref is deliberately absent so an unrelated commit on main does not
+    invalidate the cache. The mode / corner is keyed explicitly (not only through
+    baseline_digest); neither (engine without brackets) keeps the v1.4 key."""
     key: dict[str, Any] = {"engine_digest": engine_digest,
                            "baseline_digest": baseline_digest(cfg),
                            "start": cfg.start.isoformat(), "end": cfg.end.isoformat()}
     if ambiguity_mode is not None:
         key["ambiguity_mode"] = ambiguity_mode
+    if corner is not None:
+        key["corner"] = corner
     blob = json.dumps(key, sort_keys=True)
     return hashlib.sha256(blob.encode()).hexdigest()
 
@@ -546,6 +554,49 @@ class WorkBudget:
                 f"{d}); aborted early")
 
 
+RATE_FILE = "arm-day-rate.json"
+RATE_ENV = "EXPERIMENT_SECONDS_PER_ARM_DAY"  # seed / override for the up-front estimate
+
+
+@dataclass
+class ArmDayRate:
+    """Measured wall-clock seconds per simulated arm-day (one engine run over one trading
+    day), persisted under runs_dir so the next claim can be estimated BEFORE it starts:
+    ``days x runs x seconds_per_arm_day x PROJECTION_SAFETY`` where runs = corners
+    (variants) + uncached baselines. Updated after every completed claim (mean of the old
+    value and the new measurement); ``EXPERIMENT_SECONDS_PER_ARM_DAY`` overrides it."""
+    seconds_per_arm_day: float | None = None
+
+    @classmethod
+    def load(cls, runs_dir: Path) -> ArmDayRate:
+        env = os.environ.get(RATE_ENV, "").strip()
+        if env:
+            try:
+                return cls(max(0.0, float(env)))
+            except ValueError:
+                logger.warning("%s=%r is not a number; ignored", RATE_ENV, env)
+        try:
+            raw = json.loads((runs_dir / RATE_FILE).read_text())
+            return cls(float(raw["seconds_per_arm_day"]))
+        except (OSError, ValueError, KeyError, TypeError):
+            return cls()
+
+    def estimate_seconds(self, days: int, runs: int) -> float | None:
+        if self.seconds_per_arm_day is None:
+            return None
+        return days * runs * self.seconds_per_arm_day * PROJECTION_SAFETY
+
+    def record(self, budget: WorkBudget, runs_dir: Path) -> None:
+        units = budget.completed_runs * len(budget.days)
+        if budget.started is None or units < PROJECTION_MIN_DAYS:
+            return
+        measured = max(0.0, (budget.now() - budget.started).total_seconds() / units)
+        old = self.seconds_per_arm_day
+        self.seconds_per_arm_day = measured if old is None else (old + measured) / 2
+        _write_json(runs_dir / RATE_FILE, {"seconds_per_arm_day": self.seconds_per_arm_day,
+                                           "last_measured": measured, "label": LABEL})
+
+
 def run_arm(config: RunConfig, out_dir: Path, *, engine: Engine, base_candidates: CandidateFn,
             deadline: datetime, now: Callable[[], datetime],
             minute_symbols: Callable[[date], set[str] | None] | None,
@@ -592,9 +643,10 @@ class RunnerDeps:
     pinned_arms: Callable[[Claim, Path, datetime], dict[str, Any]] = \
         lambda claim, runs_dir, deadline: run_pinned_arms(claim, runs_dir, deadline)
     is_trading_day: Callable[[date], bool] = _is_trading_day
-    # contract v1.5: modes every arm runs under; () = engine without ambiguity_mode
-    ambiguity_modes: Callable[[], tuple[str, ...]] = \
-        lambda: engine_features().ambiguity_modes
+    # contract v1.5/v1.6: the corners every arm of a claim runs at (from its overrides);
+    # () = engine without brackets (one plain run, result provisional at alt-agi)
+    corners: Callable[[Any], tuple[Corner, ...]] = \
+        lambda overrides: corner_set(overrides, engine_features())
 
 
 def _window_days(start: date, end: date, is_trading_day: Callable[[date], bool]) -> list[date]:
@@ -606,6 +658,13 @@ def _window_days(start: date, end: date, is_trading_day: Callable[[date], bool])
     return out
 
 
+def _v15_mode(c: Corner | None) -> str | None:
+    """v1.5 corner ("conservative"/"optimistic", ambiguity only) → its mode; else None."""
+    if c is not None and len(c.settings) == 1 and c.settings[0][0] == "ambiguity_mode":
+        return c.settings[0][1]
+    return None
+
+
 def compute_arms(claim: Claim, *, runs_dir: Path, deadline: datetime,
                  deps: RunnerDeps, catalog_version: str,
                  require_clean: bool = True) -> dict[str, Any]:
@@ -613,9 +672,9 @@ def compute_arms(claim: Claim, *, runs_dir: Path, deadline: datetime,
     metrics: the code-dependent part of the runner-result body. Runs in-process for
     primaries and inside the pinned worktree (``experiment-arm``) for replications.
 
-    Contract v1.5: on an engine with ``ambiguity_mode`` both arms run under every mode
-    (conservative, optimistic) and the part carries ``modes``; top-level ``arms`` and the
-    config hashes / baseline_digest are the conservative reading. Without it only
+    Contract v1.5/v1.6: both arms run at every corner of ``deps.corners(overrides)`` and
+    the part carries ``modes`` keyed by corner name; top-level ``arms`` and the config
+    hashes / baseline_digest are the first (all-pessimistic) corner. Without brackets only
     ``arms`` is produced (alt-agi marks the verdict provisional)."""
     if claim.catalog_version and claim.catalog_version != catalog_version:
         raise ValueError(f"catalog_version mismatch: claim {claim.catalog_version[:12]} vs "
@@ -623,14 +682,26 @@ def compute_arms(claim: Claim, *, runs_dir: Path, deadline: datetime,
     _, errors = validate_overrides(claim.overrides)
     if errors:
         raise ValueError("overrides rejected by runner catalog: " + "; ".join(errors))
-    modes: tuple[str, ...] = tuple(deps.ambiguity_modes())
-    if modes and modes[0] != "conservative":
-        raise ValueError(f"ambiguity modes {modes} must start with conservative")
-    run_modes: list[str | None] = list(modes) if modes else [None]
-    cfgs = {m: (build_run_config(None, claim.start, claim.end, "experiment-baseline", m),
+    corners: tuple[Corner, ...] = tuple(deps.corners(claim.overrides))
+    if len(corners) == 1:
+        raise ValueError("a bracketed run needs >= 2 corners (contract v1.6)")
+    if corners and _v15_mode(corners[0]) not in (None, "conservative"):
+        raise ValueError(f"v1.5 corners {[c.name for c in corners]} must start with "
+                         "conservative")
+    run_corners: list[Corner | None] = list(corners) if corners else [None]
+
+    def _cfgs(c: Corner | None) -> tuple[RunConfig, RunConfig]:
+        mode = _v15_mode(c)
+        corner = None if c is None or mode is not None else c
+        return (build_run_config(None, claim.start, claim.end, "experiment-baseline", mode,
+                                 corner),
                 build_run_config(claim.overrides, claim.start, claim.end,
-                                 "experiment-variant", m))
-            for m in run_modes}
+                                 "experiment-variant", mode, corner))
+
+    def _key_name(c: Corner | None) -> str:
+        return "plain" if c is None else c.name
+
+    cfgs = {_key_name(c): _cfgs(c) for c in run_corners}
     ref = deps.engine_ref()
     if require_clean and not _SHA40.match(ref):
         raise UncleanCheckout(f"engine_ref {ref!r} is not a clean 40-hex git sha")
@@ -640,38 +711,54 @@ def compute_arms(claim: Claim, *, runs_dir: Path, deadline: datetime,
         raise ValueError(f"engine_digest {edigest!r} is not 64 hex")
     notes: list[str] = []
 
-    # baseline (cached by engine_digest + baseline_digest + window + mode)
+    # baseline (cached by engine_digest + baseline_digest + window + corner)
     cacheable = digest is not None and bool(_SHA40.match(ref))
     if not cacheable:
         notes.append("baseline not cached (no data manifest or unpinned engine)")
-    keys = {m: baseline_cache_key(cfgs[m][0], edigest, m) for m in run_modes}
-    cached = {m: cacheable and (runs_dir / "baselines" / keys[m][:24] / "days.json").exists()
-              for m in run_modes}
-    budget = WorkBudget(
-        deadline=deadline, now=deps.now,
-        days=_window_days(claim.start, claim.end, deps.is_trading_day),
-        runs=sum(1 for m in run_modes if not cached[m]) + len(run_modes))
+    keys: dict[str, str] = {}
+    for c in run_corners:
+        mode = _v15_mode(c)
+        keys[_key_name(c)] = baseline_cache_key(
+            cfgs[_key_name(c)][0], edigest, mode,
+            None if c is None or mode is not None else c.name)
+    cached = {k: cacheable and (runs_dir / "baselines" / keys[k][:24] / "days.json").exists()
+              for k in keys}
+    days = _window_days(claim.start, claim.end, deps.is_trading_day)
+    runs = sum(1 for k in keys if not cached[k]) + len(keys)
+    rate = ArmDayRate.load(runs_dir)
+    est = rate.estimate_seconds(len(days), runs)
+    if est is not None:
+        finish = deps.now() + timedelta(seconds=est)
+        notes.append(f"estimate: {runs} engine runs x {len(days)} days at "
+                     f"{rate.seconds_per_arm_day:.2f} s/arm-day = {est / 3600:.2f} h")
+        if finish > deadline:
+            raise DeadlineExceeded(
+                f"estimated finish {finish.isoformat()} ({runs} runs x {len(days)} days x "
+                f"{rate.seconds_per_arm_day:.2f} s x {PROJECTION_SAFETY}) is after the "
+                f"deadline {deadline.isoformat()}; not started")
+    budget = WorkBudget(deadline=deadline, now=deps.now, days=days, runs=runs)
 
     def run(cfg: RunConfig, out: Path) -> tuple[list[Any], ArmStats]:
         return run_arm(cfg, out, engine=deps.engine, base_candidates=deps.base_candidates,
                        deadline=deadline, now=deps.now, minute_symbols=deps.minute_symbols,
                        is_trading_day=deps.is_trading_day, budget=budget)
 
-    arms_by_mode: dict[str | None, dict[str, Any]] = {}
-    for m in run_modes:
-        base_cfg, var_cfg = cfgs[m]
-        tag = "" if m is None else f" [{m}]"
-        sfx = "" if m is None else f"-{m}"
-        bdir = runs_dir / "baselines" / keys[m][:24]
+    arms_by_corner: dict[str, dict[str, Any]] = {}
+    for c in run_corners:
+        k = _key_name(c)
+        base_cfg, var_cfg = cfgs[k]
+        tag = "" if c is None else f" [{c.name}]"
+        sfx = "" if c is None else "-" + (_v15_mode(c) or keys[k][:12])
+        bdir = runs_dir / "baselines" / keys[k][:24]
         cache_file = bdir / "days.json"
-        if cached[m]:
+        if cached[k]:
             base_days = _load_days(json.loads(cache_file.read_text()))
             base_stats = ArmStats(cache_hit=True)
             meta = (json.loads((bdir / "meta.json").read_text())
                     if (bdir / "meta.json").exists() else {})
             base_stats.candidates = int(meta.get("candidates", 0))
             base_stats.missing_minute_bars = int(meta.get("missing_minute_bars", 0))
-            notes.append(f"baseline cache hit {keys[m][:12]}{tag}")
+            notes.append(f"baseline cache hit {keys[k][:12]}{tag}")
         else:
             base_days, base_stats = run(
                 base_cfg, bdir if cacheable
@@ -681,7 +768,8 @@ def compute_arms(claim: Claim, *, runs_dir: Path, deadline: datetime,
                     "config_hash": config_hash(base_cfg), "start": claim.start.isoformat(),
                     "end": claim.end.isoformat(), "engine_digest": edigest,
                     "baseline_digest": baseline_digest(base_cfg), "engine_ref": ref,
-                    "data_manifest": digest, "ambiguity_mode": m,
+                    "data_manifest": digest, "ambiguity_mode": _v15_mode(c),
+                    "corner": None if c is None else c.name,
                     "candidates": base_stats.candidates,
                     "missing_minute_bars": base_stats.missing_minute_bars, "label": LABEL})
                 _write_json(cache_file, _dump_days(base_days))
@@ -692,8 +780,9 @@ def compute_arms(claim: Claim, *, runs_dir: Path, deadline: datetime,
             if st.missing_minute_bars:
                 notes.append(f"{name}{tag}: {st.missing_minute_bars}/{st.candidates} "
                              "candidates had no cached minute bars (recorded as NO_TRIGGER)")
-        arms_by_mode[m] = {"baseline": arm_metrics(base_days, claim, deps.is_trading_day),
-                           "variant": arm_metrics(var_days, claim, deps.is_trading_day)}
+        arms_by_corner[k] = {"baseline": arm_metrics(base_days, claim, deps.is_trading_day),
+                             "variant": arm_metrics(var_days, claim, deps.is_trading_day)}
+    rate.record(budget, runs_dir)
 
     feats = engine_features()
     if feats.live_entry:
@@ -704,14 +793,19 @@ def compute_arms(claim: Claim, *, runs_dir: Path, deadline: datetime,
                      "boundary; rs/range filters, sector cap, VIX/alt-agi regime, macro "
                      "blackout and SPY<SMA200 haircut are not modelled (see catalog "
                      "not_backtestable)")
-    if modes:
-        notes.append("ambiguity modes: every arm ran under " + " and ".join(modes)
-                     + "; top-level arms = conservative")
+    if corners and all(_v15_mode(c) for c in corners):
+        notes.append("ambiguity modes: every arm ran under "
+                     + " and ".join(c.name for c in corners) + "; top-level arms = "
+                     + corners[0].name)
+    elif corners:
+        notes.append("fidelity bracket corners: every arm ran at "
+                     + ", ".join(c.name for c in corners) + "; top-level arms = "
+                     + corners[0].name)
     else:
         notes.append("ambiguity robustness unavailable: engine has no ambiguity_mode, only "
                      "arms posted")
     notes.append("data: Alpaca SIP bars (live RVOL is IEX)")
-    first = run_modes[0]
+    first = _key_name(run_corners[0])
     base_cfg, var_cfg = cfgs[first]
     part: dict[str, Any] = {
         "engine_ref": ref,
@@ -720,30 +814,43 @@ def compute_arms(claim: Claim, *, runs_dir: Path, deadline: datetime,
         "baseline_config_hash": config_hash(base_cfg),
         "variant_config_hash": config_hash(var_cfg),
         "baseline_digest": baseline_digest(base_cfg),
-        "arms": arms_by_mode[first],
+        "arms": arms_by_corner[first],
         "notes": notes,
     }
-    if modes:
-        part["modes"] = {m: arms_by_mode[m] for m in modes}
+    if corners:
+        part["modes"] = {c.name: arms_by_corner[c.name] for c in corners}
     return part
 
 
 PART_KEYS = ("engine_ref", "engine_digest", "catalog_version", "baseline_config_hash",
              "variant_config_hash", "baseline_digest", "arms", "notes")
-OPTIONAL_PART_KEYS = ("modes",)  # v1.5; absent from engines without ambiguity_mode
+OPTIONAL_PART_KEYS = ("modes",)  # v1.5/v1.6; absent from engines without brackets
+MAX_CORNERS = 16
+_CORNER_NAME = re.compile(r"^[A-Za-z0-9_.:=|,+-]{1,120}$")  # alt-agi RunnerResult
 
 
 def check_modes(part: dict[str, Any]) -> None:
-    """v1.5 shape: ``modes`` = {conservative, optimistic} arms, top-level arms equal to
-    modes.conservative (alt-agi rejects anything else)."""
+    """``modes`` shape alt-agi accepts: v1.5 exactly {conservative, optimistic} with
+    arms == modes.conservative; v1.6 2..16 corners with valid names and arms == the first
+    (all-pessimistic) corner."""
     modes = part.get("modes")
     if modes is None:
         return
     from backtest.experiment_catalog import AMBIGUITY_MODES  # noqa: PLC0415
-    if not isinstance(modes, dict) or set(modes) != set(AMBIGUITY_MODES):
-        raise ValueError(f"modes must have exactly {list(AMBIGUITY_MODES)}")
-    if modes["conservative"] != part["arms"]:
-        raise ValueError("arms must equal modes.conservative")
+    if not isinstance(modes, dict) or not 2 <= len(modes) <= MAX_CORNERS:
+        raise ValueError(f"modes must have 2..{MAX_CORNERS} corners")
+    bad = [n for n in modes if not isinstance(n, str) or not _CORNER_NAME.match(n)]
+    if bad:
+        raise ValueError(f"invalid corner names {bad[:3]}")
+    v15 = set(modes) & set(AMBIGUITY_MODES)
+    if v15 and set(modes) != set(AMBIGUITY_MODES):
+        raise ValueError(f"v1.5 modes must have exactly {list(AMBIGUITY_MODES)}")
+    # the reference corner by name (JSON round-trips may reorder keys)
+    ref = "conservative" if v15 else PESSIMISTIC_CORNER.name
+    if ref not in modes:
+        raise ValueError(f"modes must include the all-pessimistic corner {ref}")
+    if modes[ref] != part["arms"]:
+        raise ValueError(f"arms must equal modes.{ref}")
 
 
 def execute_claim(claim: Claim, *, runs_dir: Path, deadline: datetime,

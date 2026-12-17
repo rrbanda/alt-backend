@@ -11,6 +11,7 @@ import pytest
 import backtest.experiment_catalog as ec
 from backtest.config import StrategyParams, production
 from backtest.experiment_catalog import (
+    BRACKETED_ENGINE,
     LEGACY_ENGINE,
     LIVE_ENTRY_ENGINE,
     PARAM_SPECS,
@@ -234,8 +235,11 @@ def test_plan_edits_fails_safe() -> None:
 
 def test_fidelity_legacy_engine_lists_entry_gaps() -> None:
     cat = build_catalog()
-    gaps = fidelity_gaps(LEGACY_ENGINE)
-    assert cat["fidelity"] == {"status": "partial", "gaps": list(gaps)}
+    gaps = [g["description"] for g in fidelity_gaps(LEGACY_ENGINE)]
+    assert cat["fidelity"] == {"status": "partial", "gaps": fidelity_gaps(LEGACY_ENGINE)}
+    # pre-v1.6 engines: nothing is bracketed, every gap blocks every parameter
+    assert all(g["affects"] == "all" for g in cat["fidelity"]["gaps"])
+    assert not any(p["fidelity_ok"] for p in cat["params"])
     for kw in ("retest", "rs_filter", "2026-2027", "sma200", "entry_limit", "ETF floor",
                "daily loss", "exit intra-bar", "universe", "alt-agi sizing"):
         assert any(kw in g for g in gaps), kw
@@ -245,9 +249,9 @@ def test_fidelity_live_entry_engine_drops_closed_gaps(monkeypatch: pytest.Monkey
     legacy = build_catalog()
     _pin(monkeypatch, LIVE_ENTRY_ENGINE)
     cat = build_catalog()
-    gaps = cat["fidelity"]["gaps"]
+    assert cat["fidelity"]["gaps"] == fidelity_gaps(LIVE_ENTRY_ENGINE)
+    gaps = [g["description"] for g in cat["fidelity"]["gaps"]]
     assert cat["fidelity"]["status"] == "partial"  # biasing gaps remain
-    assert gaps == list(fidelity_gaps(LIVE_ENTRY_ENGINE))
     # the six gaps the live-parity entry path closed are gone
     for closed in ("bar open on a gap through", "not applied by the engine", "2026-2027",
                    "no sma200 column", "sizes from OR_high", "backtest sizes at OR_high"):
@@ -267,12 +271,13 @@ def test_fidelity_live_entry_without_ambiguity_mode(monkeypatch: pytest.MonkeyPa
     f = dataclasses.replace(LIVE_ENTRY_ENGINE, ambiguity_mode=False)
     _pin(monkeypatch, f)
     assert f.ambiguity_modes == ()
-    assert any("no ambiguity_mode" in g for g in build_catalog()["fidelity"]["gaps"])
+    assert any("no ambiguity_mode" in g["description"]
+               for g in build_catalog()["fidelity"]["gaps"])
     assert LIVE_ENTRY_ENGINE.ambiguity_modes == ("conservative", "optimistic")
 
 
 def test_fidelity_matched_only_without_gaps(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(ec, "fidelity_gaps", lambda features=None: ())
+    monkeypatch.setattr(ec, "fidelity_gaps", lambda features=None: [])
     assert build_catalog()["fidelity"] == {"status": "matched", "gaps": []}
 
 
@@ -317,7 +322,7 @@ def test_detect_engine_features_on_this_tree() -> None:
     f = ec.detect_engine_features()
     assert f.ambiguity_mode == ("ambiguity_mode" in fields)
     if (REPO / "backtest" / "live_entry.py").exists():
-        assert f == LIVE_ENTRY_ENGINE
+        assert f == BRACKETED_ENGINE
 
 
 def test_build_run_config_sets_ambiguity_mode() -> None:
@@ -376,3 +381,88 @@ def test_time_range_publishes_bounds_and_validates_from_them() -> None:
     assert "at most 120" in validate_overrides({"dead_zone": ["09:35", "11:36"]})[1][0]
     assert "15:55" in validate_overrides({"dead_zone": ["15:00", "15:56"]})[1][0]
     assert "09:35" in validate_overrides({"dead_zone": ["09:34", "10:00"]})[1][0]
+
+
+# ---------------------------------------------------------------------------
+# Contract v1.6: bracket corners + per-parameter fidelity
+# ---------------------------------------------------------------------------
+
+PESS = "amb=conservative|fill=through|exit=stop_first|agi=max_haircut"
+OPT = "amb=optimistic|fill=touch|exit=target_first|agi=off"
+PESS_TF = "amb=conservative|fill=through|exit=target_first|agi=max_haircut"
+
+
+def test_corner_set_v16_exact() -> None:
+    f = BRACKETED_ENGINE
+    for ov in ({"rvol_min": 2.0}, {"top_n": 10}, {"min_open_price": 10.0},
+               {"entry_cutoff_min_before_close": 60}):
+        assert [c.name for c in ec.corner_set(ov, f)] == [PESS, OPT]
+    for ov in ({"profit_target_r": "2.0"}, {"breakeven_at_r": "1.0"},
+               {"eod_exit_min_before_close": 20}, {"rvol_min": 2.0, "breakeven_at_r": "1.0"}):
+        assert [c.name for c in ec.corner_set(ov, f)] == [PESS, OPT, PESS_TF]
+    c = ec.corner_set({"breakeven_at_r": "1.0"}, f)[2]
+    assert dict(c.settings) == {"ambiguity_mode": "conservative", "fill_mode": "through",
+                                "exit_order": "target_first", "agi_sizing": "max_haircut"}
+    # older engines: v1.5 modes / nothing
+    assert [c.name for c in ec.corner_set({"top_n": 10}, LIVE_ENTRY_ENGINE)] == [
+        "conservative", "optimistic"]
+    assert ec.corner_set({"top_n": 10}, LEGACY_ENGINE) == ()
+
+
+def test_build_run_config_applies_corner() -> None:
+    c = ec.corner_set({"breakeven_at_r": "1.0"}, BRACKETED_ENGINE)[1]
+    cfg = build_run_config({"breakeven_at_r": "1.0"}, date(2022, 1, 3), date(2022, 1, 7),
+                           "v", corner=c)
+    p = cfg.params
+    assert (p.ambiguity_mode, p.fill_mode, p.exit_order, p.agi_sizing) == (
+        "optimistic", "touch", "target_first", "off")
+    assert p.breakeven_at_r == Decimal("1.0")
+    with pytest.raises(ValueError, match="invalid fill_mode"):
+        build_run_config(None, date(2022, 1, 3), date(2022, 1, 7), "b",
+                         corner=ec.Corner("x", (("fill_mode", "queue"),)))
+
+
+def test_fidelity_bracketed_engine_per_parameter(monkeypatch: pytest.MonkeyPatch) -> None:
+    _pin(monkeypatch, BRACKETED_ENGINE)
+    cat = build_catalog()
+    fid = cat["fidelity"]
+    assert fid["status"] == "partial"
+    by_id = {g["id"]: g for g in fid["gaps"]}
+    assert set(by_id) == {"universe_selection", "account_scale"}
+    assert by_id["universe_selection"]["affects"] == ["rvol_min", "top_n", "min_open_price"]
+    assert by_id["account_scale"]["affects"] == "all"
+    # the bracketed / modelled differences are no longer gaps
+    text = " ".join(g["description"] for g in fid["gaps"])
+    for gone in ("queue position", "09:35:30", "exit intra-bar", "alt-agi sizing"):
+        assert gone not in text, gone
+    assert all(len(g["description"]) <= 1000 for g in fid["gaps"])
+    # account_scale affects all -> no parameter is fidelity_ok yet
+    assert {p["name"]: p["fidelity_ok"] for p in cat["params"]} == {
+        p["name"]: False for p in cat["params"]}
+    nb = " ".join(cat["not_backtestable"])
+    assert PESS in nb and OPT in nb and PESS_TF in nb
+    assert "daily_loss_limit_usd: modelled like live" in nb
+    assert "no flatten model" not in nb
+
+
+def test_fidelity_ok_without_the_account_scale_gap(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Once account scale is modelled, exactly the non-selection params are fidelity_ok."""
+    _pin(monkeypatch, BRACKETED_ENGINE)
+    monkeypatch.setattr(ec, "_GAPS_BRACKETED",
+                        tuple(g for g in ec._GAPS_BRACKETED if g[0] != "account_scale"))
+    ok = {p["name"]: p["fidelity_ok"] for p in build_catalog()["params"]}
+    assert ok == {"rvol_min": False, "top_n": False, "min_open_price": False,
+                  "entry_cutoff_min_before_close": True, "eod_exit_min_before_close": True,
+                  "profit_target_r": True, "breakeven_at_r": True}
+
+
+def test_detect_bracketed_engine_needs_engine_support(tmp_path: Path) -> None:
+    root = _write_engine(tmp_path, live=True, modes=True, dead_zone=False)
+    assert ec.detect_engine_features(root).fidelity_brackets is False
+    (root / "engine.py").write_text(
+        (root / "engine.py").read_text()
+        + "    a, b, c, e = params.fill_mode, params.exit_order, params.agi_sizing, "
+          "params.daily_loss_limit_usd\n")
+    (root / "fills.py").write_text("FILL_MODES = ('touch', 'through')\n"
+                                   "EXIT_ORDERS = ('stop_first', 'target_first')\n")
+    assert ec.detect_engine_features(root) == BRACKETED_ENGINE

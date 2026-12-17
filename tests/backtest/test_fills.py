@@ -6,7 +6,15 @@ from __future__ import annotations
 
 from decimal import Decimal
 
-from backtest.fills import try_exit, try_stop_entry
+import pytest
+
+from backtest.fills import (
+    buy_limit_fills,
+    sell_limit_fills,
+    try_exit,
+    try_limit_entry,
+    try_stop_entry,
+)
 
 
 def _bar(ts: str, o: str, h: str, lo: str, c: str, sym: str = "X") -> dict:
@@ -252,3 +260,121 @@ def test_short_stop_exit():
     )
     # Same-bar: entry_bar high=51.50 >= stop=51.00 → hits in entry bar
     assert xf.exit_reason == "STOP"
+
+
+# ---------------------------------------------------------------------------
+# Contract v1.6 brackets: fill_mode (touch | through) and exit_order
+# (stop_first | target_first). Entry 100.00, stop 99.00 (1R = 1.00).
+# ---------------------------------------------------------------------------
+
+
+_E = "2024-01-02T14:40:00+00:00"  # entry bar
+_ENTRY_BAR = _bar(_E, "100.00", "100.05", "99.95", "100.00")
+
+
+def _x(bars: list[dict], *, target: str | None = None, be: str | None = None,
+       entry_bar: dict | None = None, **kw: object):
+    return try_exit(
+        bars=bars, side="long", entry_bar_ts=_E, entry_bar=entry_bar or _ENTRY_BAR,
+        entry_price=Decimal("100.00"), stop=Decimal("99.00"),
+        target=Decimal(target) if target else None,
+        breakeven_at_r=Decimal(be) if be else None,
+        eod_ts="2024-01-02T20:45:00+00:00", eod_exit_at_close=False,
+        slippage_ticks_exit=0, **kw)
+
+
+def _b(m: int, o: str, h: str, lo: str, c: str) -> dict:
+    return _bar(f"2024-01-02T14:{41 + m:02d}:00+00:00", o, h, lo, c)
+
+
+def test_limit_fill_predicates_touch_vs_through():
+    lim = Decimal("50.05")
+    assert buy_limit_fills(Decimal("50.05"), lim) and buy_limit_fills(Decimal("50.05"), lim,
+                                                                       "touch")
+    assert not buy_limit_fills(Decimal("50.05"), lim, "through")
+    assert buy_limit_fills(Decimal("50.04"), lim, "through")
+    assert sell_limit_fills(Decimal("102.00"), Decimal("102.00"))
+    assert not sell_limit_fills(Decimal("102.00"), Decimal("102.00"), "through")
+    assert sell_limit_fills(Decimal("102.01"), Decimal("102.00"), "through")
+    # sub-dollar tick
+    assert buy_limit_fills(Decimal("0.4999"), Decimal("0.5000"), "through")
+    assert not buy_limit_fills(Decimal("0.5000"), Decimal("0.5000"), "through")
+
+
+def test_limit_entry_touch_vs_through():
+    bars = [_bar("2024-01-02T14:36:00+00:00", "50.20", "50.30", "50.05", "50.10"),
+            _bar("2024-01-02T14:37:00+00:00", "50.10", "50.12", "50.04", "50.06")]
+    touch = try_limit_entry(bars, "long", Decimal("50.05"), "2024-01-02T14:46:00+00:00")
+    thru = try_limit_entry(bars, "long", Decimal("50.05"), "2024-01-02T14:46:00+00:00",
+                           fill_mode="through")
+    assert touch.bar_ts == "2024-01-02T14:36:00+00:00" and touch.price == Decimal("50.05")
+    assert thru.bar_ts == "2024-01-02T14:37:00+00:00" and thru.price == Decimal("50.05")
+
+
+def test_target_touch_fills_only_in_touch_mode():
+    bars = [_b(0, "100.50", "102.00", "100.40", "101.50"),   # high == target
+            _b(1, "101.50", "102.01", "101.40", "101.90")]   # one tick through
+    assert _x(bars, target="102.00").exit_ts == bars[0]["ts"]
+    xf = _x(bars, target="102.00", fill_mode="through")
+    assert (xf.exit_reason, xf.exit_ts, xf.exit_price) == ("TARGET", bars[1]["ts"],
+                                                          Decimal("102.00"))
+
+
+def test_stop_and_target_same_bar_follow_exit_order():
+    bars = [_b(0, "100.50", "102.50", "98.90", "100.00")]
+    sf = _x(bars, target="102.00")
+    tf = _x(bars, target="102.00", exit_order="target_first")
+    assert (sf.exit_reason, sf.exit_price, sf.same_bar_ambiguity) == ("STOP", Decimal("99.00"),
+                                                                      True)
+    assert (tf.exit_reason, tf.exit_price, tf.same_bar_ambiguity) == ("TARGET",
+                                                                      Decimal("102.00"), True)
+
+
+def test_breakeven_vs_original_stop_same_bar():
+    """High reaches the 1R trigger (101.00) and low the original stop in one bar:
+    stop_first -> -1R at the stop; target_first -> trigger first, stopped at entry."""
+    bars = [_b(0, "100.20", "101.20", "98.80", "99.50")]
+    sf = _x(bars, be="1.0")
+    tf = _x(bars, be="1.0", exit_order="target_first")
+    assert (sf.exit_reason, sf.exit_price) == ("STOP", Decimal("99.00"))
+    assert (tf.exit_reason, tf.exit_price) == ("STOP", Decimal("100.00"))
+    assert sf.same_bar_ambiguity and tf.same_bar_ambiguity
+
+
+def test_breakeven_trigger_reading_per_exit_order():
+    """A wick above the 1R trigger that closes below it, then a dip below entry:
+    target_first arms breakeven on the wick and is stopped at entry on the dip;
+    stop_first needs a close at/above the trigger, so the original stop stays."""
+    bars = [_b(0, "100.20", "101.20", "100.10", "100.60"),    # wick to 101.20, close 100.60
+            _b(1, "100.60", "100.70", "99.50", "99.80"),      # dip below entry
+            _b(2, "99.80", "99.90", "98.90", "99.00")]        # original stop
+    tf = _x(bars, be="1.0", exit_order="target_first")
+    sf = _x(bars, be="1.0")
+    assert (tf.exit_ts, tf.exit_price) == (bars[1]["ts"], Decimal("100.00"))
+    assert (sf.exit_ts, sf.exit_price) == (bars[2]["ts"], Decimal("99.00"))
+    # a CLOSE at/above the trigger arms breakeven in stop_first from the next bar
+    closes = [_b(0, "100.20", "101.20", "100.10", "101.05"),
+              _b(1, "101.00", "101.10", "99.50", "99.80")]
+    sf2 = _x(closes, be="1.0")
+    assert (sf2.exit_ts, sf2.exit_price) == (closes[1]["ts"], Decimal("100.00"))
+
+
+def test_target_in_entry_bar_only_when_target_first():
+    eb = _bar(_E, "100.00", "102.10", "99.95", "101.00")
+    later = [_b(0, "101.00", "101.20", "98.50", "99.00")]
+    assert _x(later, target="102.00", entry_bar=eb).exit_reason == "STOP"
+    xf = _x(later, target="102.00", entry_bar=eb, exit_order="target_first")
+    assert (xf.exit_reason, xf.exit_ts, xf.exit_price) == ("TARGET", _E, Decimal("102.00"))
+
+
+def test_defaults_are_touch_and_stop_first():
+    bars = [_b(0, "100.50", "102.50", "98.90", "100.00")]
+    assert _x(bars, target="102.00") == _x(bars, target="102.00", fill_mode="touch",
+                                           exit_order="stop_first")
+
+
+def test_invalid_bracket_values_rejected():
+    with pytest.raises(ValueError, match="fill_mode"):
+        _x([], fill_mode="queue")
+    with pytest.raises(ValueError, match="exit_order"):
+        _x([], exit_order="random")
