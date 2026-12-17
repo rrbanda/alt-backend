@@ -240,12 +240,13 @@ def test_converge_is_idempotent_by_construction():
         if img:
             assert img.get("force") is False, t["name"]      # pull only if missing
         assert "ignore_errors" not in t, t["name"]
-    plays = [t for t in tasks if "kube play" in str(t.get("ansible.builtin.command", ""))]
+    plays = [t for t in tasks if "kube-play.j2" in str(t.get("ansible.builtin.command", ""))]
     assert {t["name"] for t in plays} == {
-        "Recreate alt-agi pod", "Recreate db pod", "Recreate service pods"}
+        "Recreate alt-agi", "Recreate db",
+        "Recreate api (runs migrations in its setup-db init container)",
+        "Recreate orb-worker and alt-backend-reader", "Recreate db-maintenance"}
     for t in plays:
-        assert str(t["when"]).startswith("recreate_"), t["name"]
-        assert "--replace" in t["ansible.builtin.command"]["cmd"]
+        assert "in recreate" in str(t["when"]), t["name"]   # only when the plan says so
     # pod secrets rendered in memory, never written to disk
     assert not any("ansible.builtin.template" in t for t in tasks)   # no template module
     render = _task(doc, "Render pod secrets from the vault")
@@ -253,19 +254,89 @@ def test_converge_is_idempotent_by_construction():
     assert "from_yaml_all" in render["ansible.builtin.set_fact"]["pod_secret_docs"]
 
 
-def test_recreate_decisions_cover_files_secrets_and_liveness():
+def test_rendering_is_normalized_and_per_pod():
+    """Comment/format edits must not restart pods; one pod's change must not restart another."""
     doc = _play("deploy.yml")
-    agi_db = _task(doc, "Decide which pod groups to recreate (cont.)")["ansible.builtin.set_fact"]
-    svc = _task(doc, "Decide which pod groups to recreate (services follow a db restart)")[
-        "ansible.builtin.set_fact"]
-    agi, db, services = agi_db["recreate_agi"], agi_db["recreate_db"], svc["recreate_services"]
-    assert "file_changed.agi" in agi and "'alt-agi' not in running" in agi
-    assert "group_secrets.agi" in agi
-    assert "file_changed.db" in db and "'db' not in running" in db
-    assert "recreate_db" in services and "file_changed.services" in services
-    gs = doc["vars"]["group_secrets"]
-    rendered = {d["metadata"]["name"] for d in _render(_vault())}
-    assert set(gs["agi"]) | set(gs["db"]) | set(gs["services"]) == rendered
+    for name in ("Render configmaps", "Render pod manifests"):
+        assert "to_nice_yaml" in _task(doc, name)["ansible.builtin.copy"]["content"], name
+    build = _task(doc, "Build per-pod specs")["ansible.builtin.set_fact"]["pod_specs"]
+    assert "from_yaml_all" in build and "d.kind == 'Pod'" in build
+    units = {u["name"]: u for u in doc["vars"]["units"]}
+    assert units["services"]["split"] is True
+    assert set(units) == {"alt-agi", "db", "services", "db-maintenance"}
+    svc_text = (ROOT / "kube" / "services.yaml").read_text()
+    svc_pods = [d["metadata"]["name"] for d in yaml.safe_load_all(svc_text)
+                if d and d.get("kind") == "Pod"]
+    assert sorted(svc_pods) == sorted(doc["vars"]["db_clients"])
+
+
+def test_kube_play_template_renders_one_pod():
+    env = jinja2.Environment(loader=jinja2.FileSystemLoader(str(ANSIBLE / "templates")))
+    specs = [{"name": "api", "configmap": "configmap.yaml", "networks": ["a", "b"], "docs": []},
+             {"name": "db-maintenance", "configmap": "", "networks": ["a"], "docs": []}]
+    t = env.get_template("kube-play.j2")
+    assert t.render(pod_specs=specs, pod="api", state_dir="/s").strip() == (
+        "podman kube play --replace /s/api.yaml --configmap /s/configmap.yaml"
+        " --network a --network b")
+    assert t.render(pod_specs=specs, pod="db-maintenance", state_dir="/s").strip() == (
+        "podman kube play --replace /s/db-maintenance.yaml --network a")
+
+
+def test_recreate_decision_covers_files_configmaps_secrets_liveness_and_db_clients():
+    doc = _play("deploy.yml")
+    decide = _task(doc, "Decide which pods to recreate")["ansible.builtin.set_fact"]["recreate"]
+    for needle in ("changed_files", "changed_cms", "changed_secrets", "not in running_now",
+                   "regex_findall('altoguarda-[a-z]+(?:-[a-z]+)*-env')", "db_clients",
+                   "force_recreate"):
+        assert needle in decide, needle
+    # the secretKeyRef regex finds every pod secret the manifests reference
+    manifests = ("agi.yaml", "db.yaml", "services.yaml", "maintenance.yaml")
+    text = "".join((ROOT / "kube" / f).read_text() for f in manifests)
+    refs = set(re.findall(r"altoguarda-[a-z]+(?:-[a-z]+)*-env", text))
+    assert refs == {d["metadata"]["name"] for d in _render(_vault())}
+
+
+def test_backup_precedes_db_change_and_migrations():
+    doc = _play("deploy.yml")
+    names = [t["name"] for t in doc["tasks"]]
+    b = names.index("Pre-deploy database backup")
+    assert b < names.index("Recreate db")
+    assert b < names.index("Recreate api (runs migrations in its setup-db init container)")
+    t = doc["tasks"][b]
+    assert "'db' in recreate or 'api' in recreate" in t["when"]
+    assert "pg_restore --list" in t["ansible.builtin.shell"]["cmd"]      # dump is verified
+    assert "Assert a database backup succeeded within the last 26 hours" in names
+
+
+def test_maintenance_pod_backs_up_and_runs_retention():
+    pod = next(d for d in yaml.safe_load_all((ROOT / "kube" / "maintenance.yaml").read_text())
+               if d and d.get("kind") == "Pod")
+    script = pod["spec"]["containers"][0]["command"][-1]
+    assert "pg_dump -Fc" in script and "pg_restore --list" in script and "LAST_SUCCESS" in script
+    assert "orb_archive_old_sessions($RETENTION_DAYS)" in script
+    assert pod["spec"]["volumes"][0]["hostPath"]["path"] == "BACKUP_DIR_PLACEHOLDER"
+    assert not (ROOT / "kube" / "orb-retention-cronjob.yaml").exists()   # unsupported kind
+
+
+def test_provenance_verified_in_preflight():
+    doc = _play("deploy.yml")
+    t = _task(doc, "Verify paper image provenance (signed by paper-release-signer on main)")
+    assert t in doc["pre_tasks"]
+    argv = t["ansible.builtin.command"]["argv"]
+    assert argv[:3] == ["gh", "attestation", "verify"] and "--signer-workflow" in argv
+    assert doc["vars"]["provenance_signer"].endswith("/.github/workflows/paper-release-signer.yml")
+
+
+def test_stack_restarts_after_reboot():
+    names = [t["name"] for t in _play("deploy.yml")["tasks"]]
+    for n in ("Enable podman-restart.service in the Podman VM (macOS)",
+              "Enable podman-restart.service (Linux host)",
+              "Start the Podman VM at login (macOS LaunchAgent)"):
+        assert n in names, n
+    for f in ("agi.yaml", "db.yaml", "services.yaml", "maintenance.yaml"):
+        for d in yaml.safe_load_all((ROOT / "kube" / f).read_text()):
+            if d and d.get("kind") == "Pod":
+                assert d["spec"]["restartPolicy"] == "Always", (f, d["metadata"]["name"])
 
 
 def test_volume_cleanup_never_touches_named_volumes():
@@ -289,6 +360,7 @@ def test_down_is_guarded_and_keeps_data():
     down = _play("down.yml")
     assert down["tasks"][0]["name"].startswith("Refuse to stop the stack during market hours")
     assert set(down["vars"]["stack_pods"]) == set(_play("deploy.yml")["vars"]["stack_pods"])
+    assert "db-maintenance" in down["vars"]["stack_pods"]
 
 
 # ── market-hours guard ──────────────────────────────────────────────────────

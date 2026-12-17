@@ -17,7 +17,11 @@
 #   -e reader_image=ghcr.io/rrbanda/alt-backend-reader@sha256:<digest>  (default :latest)
 #   -e force_market_hours=true   deploy inside 07:30-16:15 ET (restarts orb-worker!)
 #   -e force_recreate=true       recreate every pod even if nothing changed
+#   -e verify_provenance=false   skip the signed-provenance check (needs `gh`; avoid)
 #   --check --diff               show what would change, change nothing
+#
+# Rollback: re-run with the previous digests from ~/.altoguarda/deploy/history.log.
+# A pre-deploy database dump is taken whenever db or service pods are recreated.
 #
 # A remote/prod host: add it to ansible/inventory.ini under [mac] (or a new group)
 # with ansible_connection=ssh; the play runs the same tasks there.
@@ -30,20 +34,28 @@
     repo_dir: "{{ playbook_dir }}/.."
     kube_dir: "{{ repo_dir }}/kube"
     state_dir: "{{ lookup('env', 'HOME') }}/.altoguarda/deploy"
+    backup_dir: "{{ lookup('env', 'HOME') }}/.altoguarda/backups"
+    pre_deploy_backups_kept: 10
+    launch_agent_path: "{{ lookup('env', 'HOME') }}/Library/LaunchAgents/com.altoguarda.podman-machine.plist"
+    verify_provenance: true
+    provenance_repo: rrbanda/alt-backend
+    provenance_signer: rrbanda/alt-backend/.github/workflows/paper-release-signer.yml
     paper_image: ""
     agi_image: ""
     reader_image: "ghcr.io/rrbanda/alt-backend-reader:latest"
     force_market_hours: false
     force_recreate: false
     digest_re: '^[a-z0-9.-]+(:[0-9]+)?/[a-z0-9._/-]+@sha256:[0-9a-f]{64}$'
-    stack_pods: [alt-agi, db, api, orb-worker, alt-backend-reader]
-    service_pods: [api, orb-worker, alt-backend-reader]
-    # pod group → pod secrets it consumes (secretKeyRef names in kube/*.yaml)
-    group_secrets:
-      agi: [altoguarda-agi-runtime-env]
-      db: [altoguarda-db-env]
-      services: [altoguarda-db-env, altoguarda-api-env, altoguarda-worker-env,
-                 altoguarda-reader-env, altoguarda-pgpassword-env]
+    stack_pods: [alt-agi, db, api, orb-worker, alt-backend-reader, db-maintenance]
+    # Deploy units: kube source → rendered per-pod file(s). `split` sources hold several
+    # Pods; each becomes its own file so it can be recreated alone.
+    units:
+      - { name: alt-agi,        src: agi.yaml,         configmap: agi-configmap.yaml, networks: [intelligence-bridge] }
+      - { name: db,             src: db.yaml,          configmap: configmap.yaml,     networks: [altoguarda-paper] }
+      - { name: services,       src: services.yaml,    configmap: configmap.yaml,     networks: [altoguarda-paper, intelligence-bridge], split: true }
+      - { name: db-maintenance, src: maintenance.yaml, configmap: "",                 networks: [altoguarda-paper] }
+    # Pods holding DB connections: recreated whenever db is.
+    db_clients: [api, orb-worker, alt-backend-reader]
 
   vars_files:
     - vault/secrets.yml   # AES256 encrypted — the single source of credentials
@@ -69,6 +81,15 @@
           -e agi_image=ghcr.io/rrbanda/alt-agi@sha256:<digest> (or a localhost/ image for agi).
           Latest paper digest: gh api 'users/rrbanda/packages/container/alt-backend-paper/versions?per_page=1' --jq '.[0].name'
         quiet: true
+
+    # Only images built and signed by this repo's release workflow on main are deployable.
+    - name: Verify paper image provenance (signed by paper-release-signer on main)
+      ansible.builtin.command:
+        argv: [gh, attestation, verify, "oci://{{ paper_image }}",
+               --repo, "{{ provenance_repo }}", --signer-workflow, "{{ provenance_signer }}"]
+      changed_when: false
+      check_mode: false
+      when: verify_provenance | bool
 
     - name: Assert scoped alt-agi tokens are defined in the vault
       ansible.builtin.include_tasks: tasks/assert_agi_tokens.yml
@@ -176,74 +197,101 @@
       ansible.builtin.set_fact:
         changed_secrets: "{{ pod_secrets.results | selectattr('changed') | map(attribute='item.metadata.name') | list }}"
 
-    # ── 3. Rendered manifests (stable paths → change detection) ───────────────
-    - name: Ensure state directory
+    # ── 3. Rendered manifests: one normalized file per pod (change detection) ──
+    - name: Ensure state and backup directories
       ansible.builtin.file:
-        path: "{{ state_dir }}"
+        path: "{{ item }}"
         state: directory
         mode: "0700"
+      loop: ["{{ state_dir }}", "{{ backup_dir }}"]
 
-    - name: Render manifests and configmaps
+    # Normalized (parsed + re-dumped) so comment or formatting edits in kube/*.yaml
+    # never trigger a restart — only semantic changes do.
+    - name: Render configmaps
       ansible.builtin.copy:
-        dest: "{{ state_dir }}/{{ item.dest }}"
-        content: "{{ lookup('file', kube_dir + '/' + item.src) | replace('AGI_IMAGE_PLACEHOLDER', agi_image)
-                     | replace('PAPER_IMAGE_PLACEHOLDER', paper_image)
-                     | replace('READER_IMAGE_PLACEHOLDER', reader_image) }}\n"
+        dest: "{{ state_dir }}/{{ item }}"
+        content: "{{ lookup('file', kube_dir + '/' + item) | from_yaml_all | select
+                     | map('to_nice_yaml', indent=2, sort_keys=true, width=100000) | join('---\n') }}"
         mode: "0600"
-      loop:
-        - { key: agi,      src: agi.yaml,           dest: agi.yaml }
-        - { key: agi_cm,   src: agi-configmap.yaml, dest: agi-configmap.yaml }
-        - { key: db,       src: db.yaml,            dest: db.yaml }
-        - { key: cm,       src: configmap.yaml,     dest: configmap.yaml }
-        - { key: services, src: services.yaml,      dest: services.yaml }
+      loop: "{{ units | map(attribute='configmap') | select | unique | list }}"
+      register: cm_render
+
+    # Each pod gets its own file, so changing one pod (e.g. the reader's probe) never
+    # restarts another (e.g. orb-worker). Multi-pod sources are split per Pod document.
+    - name: Build per-pod specs
+      ansible.builtin.set_fact:
+        pod_specs: >-
+          {%- set out = [] -%}
+          {%- for u in units -%}
+          {%-   set docs = lookup('file', kube_dir + '/' + u.src)
+                  | replace('AGI_IMAGE_PLACEHOLDER', agi_image)
+                  | replace('PAPER_IMAGE_PLACEHOLDER', paper_image)
+                  | replace('READER_IMAGE_PLACEHOLDER', reader_image)
+                  | replace('BACKUP_DIR_PLACEHOLDER', backup_dir)
+                  | from_yaml_all | select | list -%}
+          {%-   if u.split | default(false) -%}
+          {%-     for d in docs if d.kind == 'Pod' -%}
+          {%-       set _ = out.append({'name': d.metadata.name, 'docs': [d],
+                                        'configmap': u.configmap, 'networks': u.networks}) -%}
+          {%-     endfor -%}
+          {%-   else -%}
+          {%-     set _ = out.append({'name': u.name, 'docs': docs,
+                                      'configmap': u.configmap, 'networks': u.networks}) -%}
+          {%-   endif -%}
+          {%- endfor -%}
+          {{ out }}
+
+    - name: Render pod manifests
+      ansible.builtin.copy:
+        dest: "{{ state_dir }}/{{ item.name }}.yaml"
+        content: "{{ item.docs | map('to_nice_yaml', indent=2, sort_keys=true, width=100000) | join('---\n') }}"
+        mode: "0600"
+      loop: "{{ pod_specs }}"
       loop_control:
-        label: "{{ item.dest }}"
-      register: rendered
+        label: "{{ item.name }}.yaml"
+      register: pod_render
 
     - name: Current pods
       containers.podman.podman_pod_info:
       register: pod_info
       check_mode: false
 
-    - name: Decide which pod groups to recreate
+    # A pod is recreated when its manifest, its configmap, or any pod secret it
+    # references (secretKeyRef names, read from the spec itself) changed, or it is
+    # not running. A db restart also recreates the pods holding DB connections.
+    - name: Decide which pods to recreate
       ansible.builtin.set_fact:
-        file_changed: "{{ dict(rendered.results | map(attribute='item.key') | zip(rendered.results | map(attribute='changed'))) }}"
         running: "{{ pod_info.pods | selectattr('State', 'equalto', 'Running') | map(attribute='Name') | list }}"
-
-    - name: Decide which pod groups to recreate (cont.)
-      ansible.builtin.set_fact:
-        recreate_agi: >-
-          {{ force_recreate | bool or file_changed.agi or file_changed.agi_cm
-             or (group_secrets.agi | intersect(changed_secrets) | length > 0)
-             or 'alt-agi' not in running }}
-        recreate_db: >-
-          {{ force_recreate | bool or file_changed.db or file_changed.cm
-             or (group_secrets.db | intersect(changed_secrets) | length > 0)
-             or 'db' not in running }}
-
-    - name: Decide which pod groups to recreate (services follow a db restart)
-      ansible.builtin.set_fact:
-        recreate_services: >-
-          {{ force_recreate | bool or recreate_db | bool or file_changed.services or file_changed.cm
-             or (group_secrets.services | intersect(changed_secrets) | length > 0)
-             or (service_pods | difference(running) | length > 0) }}
+        recreate: >-
+          {%- set changed_files = pod_render.results | selectattr('changed') | map(attribute='item.name') | list -%}
+          {%- set changed_cms = cm_render.results | selectattr('changed') | map(attribute='item') | list -%}
+          {%- set running_now = pod_info.pods | selectattr('State', 'equalto', 'Running') | map(attribute='Name') | list -%}
+          {%- set out = [] -%}
+          {%- for p in pod_specs -%}
+          {%-   set refs = p.docs | to_json | regex_findall('altoguarda-[a-z]+(?:-[a-z]+)*-env') | unique -%}
+          {%-   if force_recreate | bool or p.name in changed_files
+                   or (p.configmap and p.configmap in changed_cms)
+                   or (refs | intersect(changed_secrets) | length > 0)
+                   or p.name not in running_now -%}
+          {%-     set _ = out.append(p.name) -%}
+          {%-   endif -%}
+          {%- endfor -%}
+          {%- if 'db' in out -%}
+          {%-   for p in db_clients if p not in out -%}{%- set _ = out.append(p) -%}{%- endfor -%}
+          {%- endif -%}
+          {{ out }}
 
     - name: Plan
       ansible.builtin.debug:
         msg:
-          - "recreate alt-agi:   {{ recreate_agi }}"
-          - "recreate db:        {{ recreate_db }}"
-          - "recreate services:  {{ recreate_services }}"
-          - "changed secrets:    {{ changed_secrets | join(', ') or 'none' }}"
+          - "recreate:        {{ recreate | join(', ') or 'nothing — already converged' }}"
+          - "changed secrets: {{ changed_secrets | join(', ') or 'none' }}"
 
-    # ── 4. alt-agi ───────────────────────────────────────────────────────────
-    - name: Recreate alt-agi pod
+    # ── 4. Converge pods in dependency order ─────────────────────────────────
+    - name: Recreate alt-agi
       ansible.builtin.command:
-        cmd: >
-          podman kube play --replace {{ state_dir }}/agi.yaml
-          --configmap {{ state_dir }}/agi-configmap.yaml
-          --network intelligence-bridge
-      when: recreate_agi | bool
+        cmd: "{{ lookup('ansible.builtin.template', 'templates/kube-play.j2', template_vars={'pod': 'alt-agi'}) | trim }}"
+      when: "'alt-agi' in recreate"
 
     - name: Wait for alt-agi health
       ansible.builtin.uri:
@@ -256,14 +304,26 @@
       delay: 3
       check_mode: false
 
-    # ── 5. PostgreSQL ────────────────────────────────────────────────────────
-    - name: Recreate db pod
-      ansible.builtin.command:
+    # api's setup-db init container runs migrations: never change the db or migrate
+    # without a restorable dump taken moments before.
+    - name: Pre-deploy database backup
+      ansible.builtin.shell:
         cmd: >
-          podman kube play --replace {{ state_dir }}/db.yaml
-          --configmap {{ state_dir }}/configmap.yaml
-          --network altoguarda-paper
-      when: recreate_db | bool
+          set -euo pipefail;
+          f="{{ backup_dir }}/pre-deploy-$(date -u +%Y%m%dT%H%M%SZ).dump";
+          podman exec db-db sh -c 'PGPASSWORD="$POSTGRES_PASSWORD" pg_dump -Fc --no-owner -h 127.0.0.1 -U postgres observer' > "$f.partial";
+          podman run --rm -v "{{ backup_dir }}:/b:ro" docker.io/library/postgres:16-alpine
+          pg_restore --list "/b/$(basename "$f").partial" > /dev/null;
+          mv "$f.partial" "$f"; echo "$f";
+          ls -1t "{{ backup_dir }}"/pre-deploy-*.dump | tail -n +{{ pre_deploy_backups_kept | int + 1 }} | xargs -r rm -f
+        executable: /bin/bash
+      register: pre_deploy_backup
+      when: ('db' in recreate or 'api' in recreate) and 'db' in running
+
+    - name: Recreate db
+      ansible.builtin.command:
+        cmd: "{{ lookup('ansible.builtin.template', 'templates/kube-play.j2', template_vars={'pod': 'db'}) | trim }}"
+      when: "'db' in recreate"
 
     - name: Wait for PostgreSQL
       containers.podman.podman_container_exec:
@@ -276,15 +336,10 @@
       changed_when: false
       check_mode: false
 
-    # ── 6. api + orb-worker + reader ─────────────────────────────────────────
-    - name: Recreate service pods
+    - name: Recreate api (runs migrations in its setup-db init container)
       ansible.builtin.command:
-        cmd: >
-          podman kube play --replace {{ state_dir }}/services.yaml
-          --configmap {{ state_dir }}/configmap.yaml
-          --network altoguarda-paper
-          --network intelligence-bridge
-      when: recreate_services | bool
+        cmd: "{{ lookup('ansible.builtin.template', 'templates/kube-play.j2', template_vars={'pod': 'api'}) | trim }}"
+      when: "'api' in recreate"
 
     - name: Wait for API health
       ansible.builtin.uri:
@@ -297,6 +352,12 @@
       delay: 3
       check_mode: false
 
+    - name: Recreate orb-worker and alt-backend-reader
+      ansible.builtin.command:
+        cmd: "{{ lookup('ansible.builtin.template', 'templates/kube-play.j2', template_vars={'pod': item}) | trim }}"
+      loop: [orb-worker, alt-backend-reader]
+      when: item in recreate
+
     - name: Wait for reader health
       ansible.builtin.uri:
         url: http://127.0.0.1:18851/health
@@ -308,7 +369,86 @@
       delay: 3
       check_mode: false
 
-    # ── 7. Housekeeping: only dangling, anonymous (64-hex) volumes ────────────
+    # ── 5. db-maintenance (nightly backup, weekly retention) ─────────────────
+    - name: Recreate db-maintenance
+      ansible.builtin.command:
+        cmd: "{{ lookup('ansible.builtin.template', 'templates/kube-play.j2', template_vars={'pod': 'db-maintenance'}) | trim }}"
+      when: "'db-maintenance' in recreate"
+
+    - name: Assert a database backup succeeded within the last 26 hours
+      ansible.builtin.shell:
+        cmd: test $(( $(date +%s) - $(cat "{{ backup_dir }}/LAST_SUCCESS" 2>/dev/null || echo 0) )) -lt 93600
+        executable: /bin/bash
+      register: backup_fresh
+      until: backup_fresh.rc == 0
+      retries: 20
+      delay: 6
+      changed_when: false
+      when: not ansible_check_mode
+
+    # ── 8. Survive reboots: start the stack again without an operator ─────────
+    - name: Detect host OS
+      ansible.builtin.command:
+        cmd: uname -s
+      register: host_os
+      changed_when: false
+      check_mode: false
+
+    # Pods use restartPolicy Always; podman-restart.service starts them at boot.
+    - name: podman-restart.service state in the Podman VM (macOS)
+      ansible.builtin.command:
+        cmd: podman machine ssh -- systemctl is-enabled podman-restart.service
+      register: podman_restart_state
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      when: host_os.stdout == 'Darwin'
+
+    - name: Enable podman-restart.service in the Podman VM (macOS)
+      ansible.builtin.command:
+        cmd: podman machine ssh -- sudo systemctl enable podman-restart.service
+      when: host_os.stdout == 'Darwin' and podman_restart_state.stdout | trim != 'enabled'
+
+    - name: Enable podman-restart.service (Linux host)
+      ansible.builtin.systemd:
+        name: podman-restart.service
+        enabled: true
+      become: true
+      when: host_os.stdout == 'Linux'
+
+    - name: Start the Podman VM at login (macOS LaunchAgent)
+      ansible.builtin.copy:
+        dest: "{{ launch_agent_path }}"
+        mode: "0644"
+        content: |
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>Label</key><string>com.altoguarda.podman-machine</string>
+            <key>ProgramArguments</key>
+            <array>
+              <string>/bin/sh</string>
+              <string>{{ playbook_dir | realpath }}/ensure_podman_running.sh</string>
+            </array>
+            <key>EnvironmentVariables</key>
+            <dict><key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string></dict>
+            <key>RunAtLoad</key><true/>
+            <key>StandardOutPath</key><string>{{ lookup('env', 'HOME') }}/.altoguarda/podman-machine.log</string>
+            <key>StandardErrorPath</key><string>{{ lookup('env', 'HOME') }}/.altoguarda/podman-machine.log</string>
+          </dict>
+          </plist>
+      register: launch_agent
+      when: host_os.stdout == 'Darwin'
+
+    - name: Load the LaunchAgent
+      ansible.builtin.command:
+        cmd: launchctl bootstrap gui/{{ lookup('pipe', 'id -u') }} {{ launch_agent_path }}
+      register: la_load
+      failed_when: la_load.rc != 0 and 'already' not in (la_load.stderr | lower) and la_load.rc != 5
+      when: host_os.stdout == 'Darwin' and launch_agent is changed
+
+    # ── 9. Housekeeping: only dangling, anonymous (64-hex) volumes ────────────
     # Never other volumes: the host may run unrelated projects.
     - name: Find dangling anonymous volumes
       ansible.builtin.command:
@@ -323,7 +463,7 @@
         state: absent
       loop: "{{ dangling.stdout_lines | select('match', '^[0-9a-f]{64}$') | list }}"
 
-    # ── 8. Verify ────────────────────────────────────────────────────────────
+    # ── 10. Verify ───────────────────────────────────────────────────────────
     - name: Final pod state
       containers.podman.podman_pod_info:
       register: final_pods
@@ -335,6 +475,7 @@
         fail_msg: "Pod '{{ item }}' is not running"
         quiet: true
       loop: "{{ stack_pods }}"
+      when: not ansible_check_mode
 
     - name: Running images
       ansible.builtin.command:
@@ -351,6 +492,7 @@
           - running_images.stdout is search('alt-agi-alt-agi ' + (agi_image | regex_escape))
         fail_msg: "A pod is not running the pinned image:\n{{ running_images.stdout }}"
         quiet: true
+      when: not ansible_check_mode
 
     - name: Schema version
       ansible.builtin.command:
@@ -360,6 +502,19 @@
       changed_when: false
       check_mode: false
 
+    - name: Record the deploy (only when something changed) — rollback reference
+      ansible.builtin.lineinfile:
+        path: "{{ state_dir }}/history.log"
+        create: true
+        mode: "0600"
+        line: >-
+          {{ lookup('pipe', 'date -u +%Y-%m-%dT%H:%M:%SZ') }}
+          paper={{ paper_image }} agi={{ agi_image }} reader={{ reader_image }}
+          schema={{ schema.stdout | default('?') }}
+          recreated={{ recreate | join(',') }}
+          backup={{ pre_deploy_backup.stdout | default('none') }}
+      when: recreate | length > 0
+
     - name: Summary
       ansible.builtin.debug:
         msg:
@@ -367,4 +522,5 @@
           - "alt-agi:  {{ agi_image }}"
           - "reader:   {{ reader_image }}"
           - "schema:   {{ schema.stdout | default('?') }}"
-          - "recreated: alt-agi={{ recreate_agi }} db={{ recreate_db }} services={{ recreate_services }}"
+          - "recreated: {{ recreate | join(', ') or 'nothing' }}"
+          - "pre-deploy backup: {{ pre_deploy_backup.stdout | default('not needed') }}"

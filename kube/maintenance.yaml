@@ -1,0 +1,92 @@
+# db-maintenance pod — nightly PostgreSQL backup + weekly ORB retention.
+#
+# Replaces kube/orb-retention-cronjob.yaml: `podman kube play` does not support CronJob,
+# so the schedule runs in this long-lived pod instead. Deployed by ansible/deploy.yml.
+#
+# Schedule (UTC; the trading session ends ~21:05 UTC):
+#   daily  22:30  pg_dump -Fc observer → /backups/observer-<UTC timestamp>.dump
+#                 keep BACKUP_KEEP_DAYS days; /backups/LAST_SUCCESS records the last good run
+#   Sunday 22:30  after the backup: SELECT * FROM orb_archive_old_sessions(RETENTION_DAYS)
+# On start it takes a backup immediately if none succeeded in the last 24 h.
+#
+# /backups is a host directory (BACKUP_DIR_PLACEHOLDER, ~/.altoguarda/backups by
+# default), so backups survive a Podman VM reset. Restore: see ops/DEPLOYMENT.md.
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: db-maintenance
+  labels:
+    app: alt-backend
+    role: maintenance
+spec:
+  restartPolicy: Always
+  containers:
+    - name: maintenance
+      image: docker.io/library/postgres:16-alpine
+      command:
+        - sh
+        - -c
+        - |
+          set -u
+          log() { echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) db-maintenance $*"; }
+          backup() {
+            ts=$(date -u +%Y%m%dT%H%M%SZ)
+            out="/backups/observer-$ts.dump"
+            if pg_dump -Fc --no-owner "$DATABASE_URL" -f "$out.partial" \
+               && pg_restore --list "$out.partial" >/dev/null; then
+              mv "$out.partial" "$out"
+              date -u +%s > /backups/LAST_SUCCESS
+              log "backup ok $out ($(du -h "$out" | cut -f1))"
+              find /backups -maxdepth 1 -name 'observer-*.dump' -mtime +"$BACKUP_KEEP_DAYS" -print -delete \
+                | sed 's/^/pruned /'
+            else
+              rm -f "$out.partial"
+              log "BACKUP FAILED"
+              return 1
+            fi
+          }
+          retention() {
+            log "retention: archiving sessions older than $RETENTION_DAYS days"
+            psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -XAt \
+              -c "SELECT * FROM orb_archive_old_sessions($RETENTION_DAYS);" \
+              -c "SELECT * FROM orb_retention_summary;" || log "RETENTION FAILED"
+          }
+          until pg_isready -d "$DATABASE_URL" -q; do sleep 5; done
+          last=$(cat /backups/LAST_SUCCESS 2>/dev/null || echo 0)
+          if [ $(( $(date -u +%s) - last )) -gt 86400 ]; then backup || true; fi
+          while true; do
+            now=$(date -u +%s)
+            next=$(date -u -d "$(date -u +%Y-%m-%d) 22:30:00" +%s)
+            [ "$next" -le "$now" ] && next=$((next + 86400))
+            log "next run at $(date -u -d "@$next" +%Y-%m-%dT%H:%M:%SZ)"
+            sleep $((next - now))
+            backup && [ "$(date -u +%u)" = "7" ] && retention
+          done
+      env:
+        - name: DATABASE_URL
+          valueFrom:
+            secretKeyRef:
+              name: altoguarda-db-env
+              key: POSTGRES_URL
+        - name: BACKUP_KEEP_DAYS
+          value: "14"
+        - name: RETENTION_DAYS
+          value: "90"
+      volumeMounts:
+        - name: backups
+          mountPath: /backups
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: [ALL]
+          add: [DAC_OVERRIDE, CHOWN, FOWNER]
+      resources:
+        limits:
+          cpu: 500m
+          memory: 256Mi
+  volumes:
+    - name: backups
+      hostPath:
+        path: BACKUP_DIR_PLACEHOLDER
+        type: DirectoryOrCreate

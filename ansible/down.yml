@@ -19,7 +19,7 @@
     state_dir: "{{ lookup('env', 'HOME') }}/.altoguarda/deploy"
     force_market_hours: false
     # Service pods first (they depend on db / alt-agi).
-    stack_pods: [alt-backend-reader, orb-worker, api, db, alt-agi]
+    stack_pods: [db-maintenance, alt-backend-reader, orb-worker, api, db, alt-agi]
 
   tasks:
     - name: Refuse to stop the stack during market hours (07:30-16:15 ET weekdays)

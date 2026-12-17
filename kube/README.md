@@ -1,8 +1,9 @@
 # kube/ — pod manifests for the paper trading stack
 
 These are Kubernetes-compatible manifests that `podman kube play` runs. They are deployed
-**only** by `ansible/deploy.yml`, which renders the image placeholders, stores the
-pod secrets and recreates only the pods that changed. How to deploy:
+**only** by `ansible/deploy.yml`, which renders the image placeholders, splits them
+into one normalized file per pod, stores the pod secrets and recreates only the pods
+that changed. How to deploy:
 [`ops/DEPLOYMENT.md`](../ops/DEPLOYMENT.md).
 
 | File | Purpose |
@@ -13,7 +14,7 @@ pod secrets and recreates only the pods that changed. How to deploy:
 | `configmap.yaml` | Non-sensitive env for db/api/worker/reader |
 | `agi-configmap.yaml` | Non-sensitive env for alt-agi |
 | `services-live.yaml` | Live-worker manifest. Not deployed: live execution is permanently disabled |
-| `orb-retention-cronjob.yaml` | Weekly DB retention spec. `podman kube play` does not support `CronJob`, so it is **not** applied. Run `SELECT orb_archive_old_sessions(90)` by hand or schedule it on the host. |
+| `maintenance.yaml` | `db-maintenance` pod: nightly `pg_dump` to the host backup dir (14-day rotation), weekly `orb_archive_old_sessions(90)`. Placeholder: `BACKUP_DIR_PLACEHOLDER`. Replaces the old CronJob, which `podman kube play` cannot run. |
 | `alerts/` | Alert rules |
 
 Pod secrets (`altoguarda-*-env`) come from `ansible/templates/kube-secrets.yml.j2`,

@@ -29,8 +29,22 @@ Versioning follows [Semantic Versioning](https://semver.org/).
   `ansible/setup.yml`, `kube/secrets.yaml.example`, the CI deploy workflow
   `.github/workflows/mac-deploy.yml` and its runner doc. CI builds images; an operator
   deploys them.
-- The DB retention `CronJob` is no longer "applied". `podman kube play` does not support
-  `CronJob`, and the old task hid that failure with `ignore_errors`.
+- Retention and backups now run in a `db-maintenance` pod (`kube/maintenance.yaml`):
+  - a nightly verified `pg_dump` to `~/.altoguarda/backups` with 14-day rotation;
+  - weekly `orb_archive_old_sessions(90)`.
+  The old `CronJob` was never applied: `podman kube play` does not support it, and
+  `ignore_errors` hid the failure.
+- Production hardening:
+  - signed-provenance check of the paper image in preflight;
+  - a verified pre-deploy `pg_dump` before any db or api recreate;
+  - a gate that the last backup is under 26 hours old;
+  - one normalized rendered file per pod, so comment edits and other pods' changes
+    don't cause restarts;
+  - `podman-restart.service` enabled and a macOS LaunchAgent added, so the stack
+    starts after a reboot;
+  - a deploy history log for rollback.
+- Deleted the stale plaintext `kube/secrets.yaml` (gitignored, never committed;
+  every value is in the vault).
 
 ### Added
 

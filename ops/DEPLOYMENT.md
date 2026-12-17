@@ -41,13 +41,30 @@ operator    ──► ansible-playbook ansible/deploy.yml -e paper_image=…@sha
 ## What `deploy.yml` guarantees
 
 - **Idempotent.** It converges the stack. Re-running with the same inputs reports
-  `changed=0` and restarts nothing. A pod group is recreated only when its rendered
-  manifest, configmap or secrets changed, or it is not running. A db restart also
-  recreates the service pods.
-- **Fails before it changes anything.** These run first: the market-hours guard
-  (`scripts/deploy_window_guard.py`), pinned-digest checks for the paper and alt-agi
-  images, the vault token checks, the image pulls, and the alt-agi volume permission
-  check. Any failure leaves the running stack untouched.
+  `changed=0` and restarts nothing.
+  - **What triggers a recreate:** a pod is recreated only when its manifest, its
+    configmap, or a pod secret it references changed, or when it isn't running. The
+    secret references are read from the pod's own `secretKeyRef`s.
+  - **Per-pod:** each pod has its own rendered file, so changing the reader never
+    restarts orb-worker.
+  - **Normalized:** manifests are compared after parsing, so editing a comment never
+    restarts anything.
+  - **DB restarts:** recreating db also recreates the pods holding DB connections.
+- **Fails before it changes anything.** These run first, and any failure leaves the
+  running stack untouched:
+  - the market-hours guard (`scripts/deploy_window_guard.py`);
+  - pinned-digest checks for the paper and alt-agi images;
+  - **signed provenance**: the paper image must be attested by this repo's
+    `paper-release-signer.yml` on `main` (`gh attestation verify`);
+  - the vault token checks, the image pulls, and the alt-agi volume permission check.
+- **Backed up before migrations.** When db or api is about to be recreated (api's
+  `setup-db` runs migrations), the play first takes a verified `pg_dump` to
+  `~/.altoguarda/backups/pre-deploy-*.dump`. The last 10 are kept.
+- **Survives reboots.** It enables `podman-restart.service` (inside the Podman VM on
+  macOS), so the pods (`restartPolicy: Always`) start at boot. On macOS it also
+  installs a LaunchAgent that starts the Podman VM at login.
+- **Recorded.** Every deploy that changed something appends its digests to
+  `~/.altoguarda/deploy/history.log`. That file is the rollback reference.
 - **Pinned images.** `paper_image` and `agi_image` must be `…@sha256:<digest>` (a
   `localhost/…` image is also accepted for agi). At the end it asserts the pods run
   exactly those images.
@@ -64,17 +81,52 @@ operator    ──► ansible-playbook ansible/deploy.yml -e paper_image=…@sha
 | `-e reader_image=…@sha256:…` | Pin the reader (default `alt-backend-reader:latest`) |
 | `-e force_market_hours=true` | Deploy inside 07:30–16:15 ET. **Restarts orb-worker mid-session.** |
 | `-e force_recreate=true` | Recreate every pod even if nothing changed |
+| `-e verify_provenance=false` | Skip the signed-provenance check (needs `gh`; avoid) |
 | `--check` | Show the plan; change nothing |
 
 Stop the stack: `ansible-playbook -i ansible/inventory.ini ansible/down.yml`. This
 removes the pods and keeps the data volumes, images and secrets; `deploy.yml` brings
 the stack back as it was.
 
+**Rollback:** re-run `deploy.yml` with the previous digests from
+`~/.altoguarda/deploy/history.log`. If a migration has to be undone as well, restore
+the matching `pre-deploy-*.dump` (see below) before deploying the older image.
+
+---
+
+## Backups and restore
+
+- **Scheduled:** the `db-maintenance` pod runs every night at 22:30 UTC, after the
+  session. It writes `pg_dump -Fc` to `~/.altoguarda/backups/observer-<UTC>.dump`,
+  checks the dump with `pg_restore --list`, keeps 14 days, and records the time in
+  `LAST_SUCCESS`. On Sundays it also runs `orb_archive_old_sessions(90)` after the
+  backup.
+- **Before deploys:** `pre-deploy-*.dump` files, taken by `deploy.yml` before any
+  db or api recreate.
+- **Gate:** every deploy fails unless a backup succeeded within the last 26 hours.
+
+The backups live on the host (`~/.altoguarda/backups`), so they survive a Podman VM
+reset. Copy them off the machine for disaster recovery (Time Machine covers `~`).
+
+Restore into the running database (stop writers first):
+
+```bash
+ansible-playbook -i ansible/inventory.ini ansible/down.yml        # keeps volumes
+# start only the db (deploy.yml would also start writers), or use a scratch copy:
+podman kube play ~/.altoguarda/deploy/db.yaml --configmap ~/.altoguarda/deploy/configmap.yaml --network altoguarda-paper
+podman exec -i db-db sh -c 'PGPASSWORD="$POSTGRES_PASSWORD" pg_restore -h 127.0.0.1 -U postgres \
+  -d observer --clean --if-exists --no-owner' < ~/.altoguarda/backups/<file>.dump
+ansible-playbook -i ansible/inventory.ini ansible/deploy.yml ... # same digests as before
+```
+
+To test a backup without touching production, restore it into a throwaway
+`postgres:16-alpine` container and compare `alembic_version` and table counts.
+
 ---
 
 ## What runs
 
-Five pods are started with `podman kube play` from `kube/*.yaml`:
+Six pods are started with `podman kube play` from `kube/*.yaml`:
 
 | Pod | Image | Port |
 |---|---|---|
@@ -83,10 +135,11 @@ Five pods are started with `podman kube play` from `kube/*.yaml`:
 | `orb-worker` | paper image, `CMD orb-worker` | — |
 | `alt-backend-reader` | `alt-backend-reader` | 18851 |
 | `alt-agi` | alt-agi image (volume `alt-agi-data`) | 8090 |
+| `db-maintenance` | `postgres:16-alpine`: nightly backup, weekly retention | — |
 
-Networks: `altoguarda-paper` (db, api, worker, reader) and `intelligence-bridge`
-(to alt-agi). Rendered manifests live in `~/.altoguarda/deploy/` (mode 0700); they
-are how the play detects changes.
+Networks: `altoguarda-paper` (db, api, worker, reader, db-maintenance) and
+`intelligence-bridge` (to alt-agi). Rendered per-pod manifests live in
+`~/.altoguarda/deploy/` (mode 0700); they are how the play detects changes.
 
 Live execution is permanently disabled: `ALTOGUARDA_LIVE_EXECUTION_ENABLED=true`
 raises `ValueError` at config load.
@@ -97,9 +150,14 @@ raises `ValueError` at config load.
 
 On macOS: install Podman (`podman machine init && podman machine start`),
 `ansible` with the `containers.podman` collection (`ansible-galaxy collection
-install containers.podman`), and `gh`. Then place the vault password in
-`~/.altoguarda-vault-pass` (mode 0600). The playbook creates the networks, podman
-secrets and volumes itself.
+install containers.podman`), and `gh` (logged in, for provenance checks). Then
+place the vault password in `~/.altoguarda-vault-pass` (mode 0600). The playbook
+creates the networks, podman secrets, volumes, backup directory and boot settings
+itself.
+
+The LaunchAgent starts the Podman VM at **login**. For unattended recovery after a
+power loss, enable automatic login for this user (System Settings → Users & Groups)
+and "Start up automatically after a power failure" (System Settings → Energy).
 
 **Another host (prod):** add it to `ansible/inventory.ini` with
 `ansible_connection=ssh` and run the same playbook. Nothing in it is specific to
