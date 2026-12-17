@@ -4,10 +4,14 @@
 # launchd runs that installed copy, never a script in a working copy).
 #   0. refresh a DEDICATED runner worktree pinned to origin/main (never a working copy)
 #      and refuse to continue unless it is clean and HEAD == origin/main
-#   1. run at most one queued alt-agi experiment (backtest, nice'd, aborts at 07:00 ET)
-#   2. open / sync promotion PRs for PROMOTABLE experiments (never merges)
-#   3. optionally run alt-agi's scripts/file_agent_issues.py
-# Steps 1-3 each run even if the previous one failed; the exit code is the worst step's.
+#   1. re-post results persisted while alt-agi was unreachable
+#   2. forward claims (contract v1.7): re-test merged promotions on the sessions traded
+#      since the merge (bars into FORWARD_DATA_DIR, never backtest_data/); short windows
+#   3. run at most one queued alt-agi experiment (backtest, nice'd, aborts at 07:00 ET)
+#   4. open / sync promotion PRs for PROMOTABLE experiments (never merges)
+#   5. open / sync REVERT PRs for REVERSAL_PROPOSED experiments (never merges)
+#   6. optionally run alt-agi's scripts/file_agent_issues.py
+# Steps 1-6 each run even if the previous one failed; the exit code is the worst step's.
 # The live-hours gate or step 0 failing aborts everything (exit 2).
 # Secrets come from ENV_FILE (chmod 600), never from this script or the plist.
 set -u
@@ -74,12 +78,21 @@ export BACKTEST_DATA_DIR BACKTEST_RUNS_DIR
 [ -d "$BACKTEST_DATA_DIR" ] || die "BACKTEST_DATA_DIR $BACKTEST_DATA_DIR missing"
 
 cd "$RUNNER_DIR" || die "cd $RUNNER_DIR failed"
+# Forward bars live in their own cache (never under BACKTEST_DATA_DIR); downloading them
+# needs ALPACA_KEY_ID / ALPACA_SECRET_KEY (market data only) in ENV_FILE — without them
+# the runner simply does not claim forward windows.
+: "${FORWARD_DATA_DIR:=$HOME/.altoguarda/forward_data}"
+export FORWARD_DATA_DIR
+
 rc=0
-"$PY" -m backtest.cli experiments --once --deadline-et 07:00 || rc=$?
-"$PY" -m backtest.cli experiments-promote --repo-dir "$RUNNER_DIR" \
-  || { s=$?; [ "$s" -gt "$rc" ] && rc=$s; }
+worst() { s=$1; [ "$s" -gt "$rc" ] && rc=$s; }
+"$PY" -m backtest.cli experiments --repost-only || worst $?
+"$PY" -m backtest.cli experiments --phases forward --deadline-et 07:00 || worst $?
+"$PY" -m backtest.cli experiments --once --deadline-et 07:00 || worst $?
+"$PY" -m backtest.cli experiments-promote --repo-dir "$RUNNER_DIR" || worst $?
+"$PY" -m backtest.cli experiments-revert --repo-dir "$RUNNER_DIR" || worst $?
 if [ -n "${ALT_AGI_FILE_AGENT_ISSUES:-}" ] && [ -f "$ALT_AGI_FILE_AGENT_ISSUES" ]; then
   "$UV" run --project "$(dirname "$(dirname "$ALT_AGI_FILE_AGENT_ISSUES")")" \
-    python "$ALT_AGI_FILE_AGENT_ISSUES" || { s=$?; [ "$s" -gt "$rc" ] && rc=$s; }
+    python "$ALT_AGI_FILE_AGENT_ISSUES" || worst $?
 fi
 exit "$rc"

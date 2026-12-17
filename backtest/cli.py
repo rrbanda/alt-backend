@@ -502,6 +502,17 @@ def _build_parser() -> argparse.ArgumentParser:
     ep.add_argument("--print-catalog", action="store_true",
                     help="Print the parameter catalog and exit")
     ep.add_argument("--no-nice", action="store_true", help="Do not lower CPU priority")
+    ep.add_argument("--phases", default=None, metavar="P[,P]",
+                    help="Claim only these phases (primary,replication,forward; default: "
+                         "all this runner can run)")
+    ep.add_argument("--repost-only", action="store_true",
+                    help="Only re-post results persisted while alt-agi was unreachable")
+
+    fd = sub.add_parser("forward-download",
+                        help="(internal) download forward-window bars into FORWARD_DATA_DIR")
+    fd.add_argument("--start", required=True, type=_parse_date)
+    fd.add_argument("--end", required=True, type=_parse_date)
+    fd.add_argument("--out", required=True, type=Path)
 
     ap = sub.add_parser("experiment-arm",
                         help="(internal) run both arms of a replication in a pinned worktree")
@@ -512,6 +523,12 @@ def _build_parser() -> argparse.ArgumentParser:
                         help="Open PRs for PROMOTABLE experiments; sync PR state")
     pp.add_argument("--github-repo", default="rrbanda/alt-backend")
     pp.add_argument("--repo-dir", default=None,
+                    help="Local alt-backend clone used for the temporary worktree")
+
+    rp = sub.add_parser("experiments-revert",
+                        help="Open REVERT PRs for REVERSAL_PROPOSED experiments; sync state")
+    rp.add_argument("--github-repo", default="rrbanda/alt-backend")
+    rp.add_argument("--repo-dir", default=None,
                     help="Local alt-backend clone used for the temporary worktree")
 
     # Stage 3+ placeholders
@@ -802,14 +819,36 @@ def cmd_experiments(args: argparse.Namespace) -> int:
         logger.error("%s is not set", er.TOKEN_ENV)
         return 2
     client = er.AltAgiClient(url, token)
+    if args.repost_only:
+        try:
+            n = er.repost_pending(client, runs_dir, now)
+        except Exception as exc:  # noqa: BLE001 — alt-agi unreachable: retried next run
+            logger.error("re-post failed (results stay pending): %s", exc)
+            return 1
+        finally:
+            client.close()
+        logger.info("re-posted %d pending result(s)", n)
+        return 0
+    phases = None
+    if args.phases:
+        asked = [p.strip() for p in args.phases.split(",") if p.strip()]
+        unknown = [p for p in asked if p not in er.PHASES]
+        if unknown or not asked:
+            logger.error("--phases: unknown %s (known: %s)", unknown, list(er.PHASES))
+            client.close()
+            return 2
+        phases = er.claim_phases(asked)
     try:
         worst = 0
         while True:
-            rc = er.run_once(client, runs_dir=runs_dir, deadline=deadline, deps=deps)
+            rc = er.run_once(client, runs_dir=runs_dir, deadline=deadline, deps=deps,
+                             phases=phases)
             if rc == er.RC_IDLE:
                 return worst
             worst = max(worst, rc)
-            if args.once or rc == 2 or deps.now() >= deadline:
+            # a failed claim stops the loop: alt-agi would hand the same window straight
+            # back (attempts are for transient trouble, retried on the next night)
+            if args.once or rc in (1, 2) or deps.now() >= deadline:
                 return worst
     finally:
         client.close()
@@ -833,6 +872,50 @@ def cmd_experiments_promote(args: argparse.Namespace) -> int:
         client.close()
 
 
+def cmd_experiments_revert(args: argparse.Namespace) -> int:
+    from backtest import experiment_runner as er  # noqa: PLC0415
+    from backtest.experiment_promoter import TOKEN_ENV, Promoter  # noqa: PLC0415
+
+    token = os.environ.get(TOKEN_ENV, "")
+    if not token:
+        logger.error("%s is not set", TOKEN_ENV)
+        return 2
+    url = os.environ.get("ALT_AGI_API_URL", "http://localhost:8090")
+    client = er.AltAgiClient(url, token)
+    try:
+        promoter = Promoter(client=client, github_repo=args.github_repo,
+                            repo_dir=Path(args.repo_dir) if args.repo_dir else er.REPO_ROOT)
+        return promoter.run_reversals()
+    finally:
+        client.close()
+
+
+def cmd_forward_download(args: argparse.Namespace) -> int:
+    """Child process of the experiment runner: BACKTEST_DATA_DIR is the forward root."""
+    import json  # noqa: PLC0415
+
+    from backtest.forward_data import ForwardDataError, download_forward  # noqa: PLC0415
+
+    research = os.environ.get("FORWARD_RESEARCH_DATA_DIR", "").strip()
+    result: dict[str, object]
+    try:
+        from backtest.alpaca_data import AlpacaClient  # noqa: PLC0415
+        client = AlpacaClient()
+        try:
+            result = download_forward(args.start, args.end, client=client,
+                                      research_root=Path(research) if research else None)
+        finally:
+            client.close()
+    except ForwardDataError as exc:
+        result = {"ok": False, "error": f"ForwardDataError: {exc}"}
+    except Exception as exc:  # noqa: BLE001 — always report to the parent runner
+        # e.g. KeyError for missing ALPACA_* credentials (names the variable only)
+        result = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_text(json.dumps(result, indent=2))
+    return 0 if result.get("ok") else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
@@ -853,6 +936,10 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_experiments(args)
     if args.command == "experiments-promote":
         return cmd_experiments_promote(args)
+    if args.command == "experiments-revert":
+        return cmd_experiments_revert(args)
+    if args.command == "forward-download":
+        return cmd_forward_download(args)
     if args.command == "experiment-arm":
         from backtest.experiment_runner import run_arm_request  # noqa: PLC0415
         return run_arm_request(args.request, args.out)

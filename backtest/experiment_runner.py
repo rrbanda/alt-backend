@@ -21,6 +21,15 @@ the result carries ``modes`` keyed by corner name; top-level ``arms`` = the firs
 up-front estimate (measured seconds per arm-day x days x runs, ``ArmDayRate``) refuses a
 claim that cannot fit before the deadline, and a finish-time projection (WorkBudget)
 aborts early when a running claim falls behind.
+Contract v1.7 forward confirmation: the claim body lists the phases this runner can run
+(``{"phases": ["primary", "replication", "forward"]}``; "forward" only with market-data
+credentials). A forward claim re-tests a merged promotion on the sessions traded since
+the merge: bars for that window are downloaded into FORWARD_DATA_DIR
+(backtest/forward_data.py, same downloader / manifest / fingerprinting, never
+backtest_data/), then baseline (the old values) vs variant (the promoted values) run at
+every required corner with the CURRENT engine (this clean origin/main checkout) in a
+child process bound to the forward cache, sized at the experiment's pinned equity (pinned
+at the first forward claim when absent), and the result is posted with phase "forward".
 Results are BAR_MODELED. Never writes BACKTEST_DATA_DIR; runs go under
 BACKTEST_RUNS_DIR (default backtest_runs/experiments/).
 """
@@ -35,7 +44,7 @@ import os
 import re
 import subprocess
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from datetime import time as dtime
@@ -58,6 +67,7 @@ from backtest.experiment_catalog import (
     build_run_config,
     corner_set,
     engine_features,
+    forward_arm_overrides,
     validate_overrides,
 )
 from backtest.experiment_metrics import (  # noqa: F401 — re-exported
@@ -77,7 +87,9 @@ QUIET_END = dtime(16, 15)
 REPO_ROOT = Path(__file__).resolve().parents[1]
 RC_IDLE = 3  # run_once: nothing queued (204); the CLI exits 0
 MIN_RUN_MINUTES = 30  # refuse to start with less time than this before the deadline
-PHASES = ("primary", "replication")
+PHASES = ("primary", "replication", "forward")
+# what runners before v1.7 asked for (alt-agi's default when the claim has no body)
+LEGACY_PHASES = ("primary", "replication")
 SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
 
 Engine = Callable[..., list[Any]]
@@ -180,8 +192,22 @@ class AltAgiClient:
     def put_catalog(self, catalog: dict[str, Any]) -> None:
         self._req("PUT", "/v1/experiments/catalog", catalog)
 
-    def claim(self) -> dict[str, Any] | None:
-        resp = self._req("POST", "/v1/experiments/claim", {})
+    def claim(self, phases: Sequence[str] | None = None) -> dict[str, Any] | None:
+        """POST /claim with ``{"phases": [...]}`` (contract v1.7) — alt-agi hands out only
+        claims of a listed phase. An alt-agi that does not know "forward" answers 422; the
+        claim is then retried without it (a forward-only request claims nothing)."""
+        body: dict[str, Any] = {"phases": list(phases)} if phases else {}
+        try:
+            resp = self._req("POST", "/v1/experiments/claim", body)
+        except AltAgiHTTPError as exc:
+            if exc.status != 422 or not phases or "forward" not in phases:
+                raise
+            rest = [p for p in phases if p != "forward"]
+            logger.warning("alt-agi refused the forward phase (HTTP 422); %s", 
+                           f"retrying with {rest}" if rest else "no forward claims")
+            if not rest:
+                return None
+            resp = self._req("POST", "/v1/experiments/claim", {"phases": rest})
         if resp.status_code == 204 or not resp.content:
             return None
         data: dict[str, Any] = resp.json()
@@ -207,6 +233,20 @@ class AltAgiClient:
         self._req("POST", f"/v1/experiments/{_p(experiment_id)}/promotion-status",
                   {"pr_url": pr_url, "state": state})
 
+    # contract v1.7: forward-confirmation reversals
+    def get_reversals(self) -> list[dict[str, Any]]:
+        data = self._req("GET", "/v1/experiments/reversals").json()
+        items: list[dict[str, Any]] = data.get("items", []) if isinstance(data, dict) else []
+        return items
+
+    def post_reversal_pr(self, experiment_id: str, pr_url: str) -> None:
+        self._req("POST", f"/v1/experiments/{_p(experiment_id)}/reversal-pr",
+                  {"pr_url": pr_url})
+
+    def post_reversal_status(self, experiment_id: str, pr_url: str, state: str) -> None:
+        self._req("POST", f"/v1/experiments/{_p(experiment_id)}/reversal-status",
+                  {"pr_url": pr_url, "state": state})
+
 
 # ---------------------------------------------------------------------------
 # Claim parsing
@@ -229,6 +269,9 @@ class Claim:
     # execute_claim before any engine run — compute_arms refuses a claim without it)
     account_equity: Decimal | None = None
     equity_note: str = ""
+    # contract v1.7 forward runs: the old (pre-promotion) values the baseline restores;
+    # ``overrides`` then holds the promoted values. None for primary / replication.
+    baseline_overrides: dict[str, Any] | None = None
 
     @property
     def expires_at(self) -> datetime | None:
@@ -286,6 +329,16 @@ def parse_claim(payload: dict[str, Any]) -> Claim:
     overrides = variant.get("overrides") if isinstance(variant, dict) else None
     if not isinstance(overrides, dict):
         raise ClaimError("claim has no variant.overrides")
+    baseline_overrides: dict[str, Any] | None = None
+    if phase == "forward":
+        # v1.7: baseline = the old values, variant = the promoted values (alt-agi never
+        # hands out a forward claim without an old value for every promoted parameter)
+        base = payload.get("baseline")
+        baseline_overrides = base.get("overrides") if isinstance(base, dict) else None
+        if (not isinstance(baseline_overrides, dict) or not overrides
+                or set(baseline_overrides) != set(overrides)):
+            raise ClaimError("forward claim needs baseline.overrides (old values) for exactly "
+                             "the promoted parameters")
     plan = exp.get("evaluation_plan") or {}
     window = payload.get("window") or plan.get("window") or {}
     if not window.get("start") or not window.get("end"):
@@ -310,8 +363,14 @@ def parse_claim(payload: dict[str, Any]) -> Claim:
         catalog_version=(payload.get("catalog_version")
                          or (variant.get("catalog_version") if isinstance(variant, dict)
                              else None)),
-        raw=payload,
+        raw=payload, baseline_overrides=baseline_overrides,
     )
+
+
+def phase_dir(claim: Claim) -> str:
+    """Per-claim work directory name: the phase, or ``forward-<window end>`` (a promoted
+    experiment gets a forward claim every few weeks; each keeps its own results)."""
+    return f"forward-{claim.end.isoformat()}" if claim.phase == "forward" else claim.phase
 
 
 # ---------------------------------------------------------------------------
@@ -599,20 +658,27 @@ def resolve_account_equity(claim: Claim, *, pin_dir: Path, now: datetime,
                            is_trading_day: Callable[[date], bool],
                            fetch: Callable[[], tuple[Decimal, str]]) -> tuple[Decimal, str]:
     """The equity this experiment is sized at: its pin when one exists (every phase), else
-    — primary only — the live equity now, pinned before any engine run. A replication or
-    forward run without a pin fails closed (never a silent $100k fallback)."""
+    — primary, or a v1.7 forward run — the live equity now, pinned before any engine run.
+    A replication without a pin fails closed (never a silent $100k fallback): it must be
+    sized exactly like its primary.
+
+    Forward runs reuse the experiment's pin when this runner pinned one at the primary;
+    otherwise (primary ran elsewhere / before equity pinning) the live equity is pinned at
+    the FIRST forward claim and every later forward window of that experiment reuses it,
+    so successive forward results stay comparable. Both arms of a run always share it."""
     pin = load_equity_pin(pin_dir, claim.experiment_id)
     if pin is not None:
         eq = Decimal(str(pin["equity"]))
         return eq, (f"account equity {eq} pinned {pin.get('pinned_at')} (live as_of "
                     f"{pin.get('as_of')}, {pin.get('source')}); compounding off")
-    if claim.phase != "primary":
+    if claim.phase == "replication":
         raise EquityPinMissing(
             f"no equity pinned for {claim.experiment_id} (its primary ran elsewhere or "
             f"before equity pinning); the {claim.phase} cannot be sized like the primary")
     eq, as_of = fetch()
     rec = {"experiment_id": claim.experiment_id, "equity": str(eq), "as_of": as_of,
-           "source": f"api {EQUITY_PATH}", "pinned_at": now.isoformat(), "label": LABEL}
+           "source": f"api {EQUITY_PATH}", "pinned_at": now.isoformat(), "label": LABEL,
+           "pinned_by_phase": claim.phase}
     _write_json(_pin_path(pin_dir, claim.experiment_id), rec)
     return eq, (f"account equity {eq} pinned {rec['pinned_at']} (live as_of {as_of}, "
                 f"{rec['source']}); compounding off")
@@ -808,6 +874,13 @@ class RunnerDeps:
     fetch_equity: Callable[[datetime, Callable[[date], bool]], tuple[Decimal, str]] = \
         fetch_live_equity
     equity_pin_dir: Callable[[], Path] = lambda: _default_pin_dir()
+    # contract v1.7 forward runs: separate bar cache, its download and the arms (both in
+    # child processes bound to that cache; see backtest/forward_data.py)
+    forward_data_dir: Callable[[], Path] = lambda: _default_forward_dir()
+    forward_download: Callable[[Claim, Path, datetime], dict[str, Any]] = \
+        lambda claim, fdir, deadline: run_forward_download(claim, fdir, deadline)
+    forward_arms: Callable[[Claim, Path, datetime, Path], dict[str, Any]] = \
+        lambda claim, runs_dir, deadline, fdir: run_forward_arms(claim, runs_dir, deadline, fdir)
 
 
 def _window_days(start: date, end: date, is_trading_day: Callable[[date], bool]) -> list[date]:
@@ -840,9 +913,20 @@ def compute_arms(claim: Claim, *, runs_dir: Path, deadline: datetime,
     if claim.catalog_version and claim.catalog_version != catalog_version:
         raise ValueError(f"catalog_version mismatch: claim {claim.catalog_version[:12]} vs "
                          f"runner {catalog_version[:12]}")
-    _, errors = validate_overrides(claim.overrides)
-    if errors:
-        raise ValueError("overrides rejected by runner catalog: " + "; ".join(errors))
+    base_ov: dict[str, Any] | None
+    var_ov: dict[str, Any] | None
+    if claim.phase == "forward":
+        # v1.7: the current preset already holds the promoted values; each arm overrides
+        # only what differs from it (baseline: the old values)
+        base_ov, var_ov, errors = forward_arm_overrides(claim.baseline_overrides,
+                                                        claim.overrides)
+        if errors:
+            raise ValueError("forward values rejected by runner catalog: " + "; ".join(errors))
+    else:
+        base_ov, var_ov = None, claim.overrides
+        _, errors = validate_overrides(claim.overrides)
+        if errors:
+            raise ValueError("overrides rejected by runner catalog: " + "; ".join(errors))
     corners: tuple[Corner, ...] = tuple(deps.corners(claim.overrides))
     if len(corners) == 1:
         raise ValueError("a bracketed run needs >= 2 corners (contract v1.6)")
@@ -859,9 +943,9 @@ def compute_arms(claim: Claim, *, runs_dir: Path, deadline: datetime,
     def _cfgs(c: Corner | None) -> tuple[RunConfig, RunConfig]:
         mode = _v15_mode(c)
         corner = None if c is None or mode is not None else c
-        return (build_run_config(None, claim.start, claim.end, "experiment-baseline", mode,
+        return (build_run_config(base_ov, claim.start, claim.end, "experiment-baseline", mode,
                                  corner, account_equity=equity),
-                build_run_config(claim.overrides, claim.start, claim.end,
+                build_run_config(var_ov, claim.start, claim.end,
                                  "experiment-variant", mode, corner, account_equity=equity))
 
     def _key_name(c: Corner | None) -> str:
@@ -936,7 +1020,7 @@ def compute_arms(claim: Claim, *, runs_dir: Path, deadline: datetime,
         else:
             base_days, base_stats = run(
                 base_cfg, bdir if cacheable
-                else runs_dir / claim.experiment_id / claim.phase / f"baseline{sfx}")
+                else runs_dir / claim.experiment_id / phase_dir(claim) / f"baseline{sfx}")
             if cacheable:
                 _write_json(bdir / "meta.json", {
                     "config_hash": config_hash(base_cfg), "start": claim.start.isoformat(),
@@ -949,7 +1033,7 @@ def compute_arms(claim: Claim, *, runs_dir: Path, deadline: datetime,
                 _write_json(cache_file, _dump_days(base_days))
 
         var_days, var_stats = run(
-            var_cfg, runs_dir / claim.experiment_id / claim.phase / f"variant{sfx}")
+            var_cfg, runs_dir / claim.experiment_id / phase_dir(claim) / f"variant{sfx}")
         for name, st in (("baseline", base_stats), ("variant", var_stats)):
             if st.missing_minute_bars:
                 notes.append(f"{name}{tag}: {st.missing_minute_bars}/{st.candidates} "
@@ -979,6 +1063,13 @@ def compute_arms(claim: Claim, *, runs_dir: Path, deadline: datetime,
         notes.append("ambiguity robustness unavailable: engine has no ambiguity_mode, only "
                      "arms posted")
     notes.append("data: Alpaca SIP bars (live RVOL is IEX)")
+    if claim.phase == "forward":
+        old_v = json.dumps(claim.baseline_overrides, sort_keys=True)
+        new_v = json.dumps(claim.overrides, sort_keys=True)
+        notes.append(f"forward: baseline = old values {old_v}, variant = promoted values {new_v}"
+                     f" on the current preset (arm overrides: baseline "
+                     f"{json.dumps(base_ov, sort_keys=True)}, variant "
+                     f"{json.dumps(var_ov, sort_keys=True)})")
     notes.append(claim.equity_note or f"account equity {equity}; compounding off")
     first = _key_name(run_corners[0])
     base_cfg, var_cfg = cfgs[first]
@@ -1047,6 +1138,8 @@ def execute_claim(claim: Claim, *, runs_dir: Path, deadline: datetime,
         claim = dataclasses.replace(claim, account_equity=eq, equity_note=note)
     if claim.phase == "replication" and require_clean:
         part = deps.pinned_arms(claim, runs_dir, deadline)
+    elif claim.phase == "forward":
+        part = _forward_part(claim, runs_dir, deadline, deps)
     else:
         part = compute_arms(claim, runs_dir=runs_dir, deadline=deadline, deps=deps,
                             catalog_version=catalog_version, require_clean=require_clean)
@@ -1062,6 +1155,115 @@ def execute_claim(claim: Claim, *, runs_dir: Path, deadline: datetime,
         "experiment_id": claim.experiment_id, "phase": claim.phase,
         "claim_expires_at": expires.isoformat(), "body": body})
     return body
+
+
+# ---------------------------------------------------------------------------
+# Forward confirmation (contract v1.7): new bars, current engine, old vs promoted values
+# ---------------------------------------------------------------------------
+
+
+class ForwardDataUnavailable(ReasonedFailure):
+    """The forward bar cache could not be prepared (download failed / incomplete)."""
+    reason = "forward_data_unavailable"
+
+
+FORWARD_CREDENTIAL_ENVS = ("ALPACA_KEY_ID", "ALPACA_SECRET_KEY")
+
+
+def _default_forward_dir() -> Path:
+    from backtest.forward_data import default_forward_dir  # noqa: PLC0415
+    return default_forward_dir()
+
+
+def forward_capable() -> bool:
+    """True when this runner can download forward bars (market-data credentials set). A
+    runner that cannot must not list "forward" in its claim (it would burn attempts)."""
+    return all(os.environ.get(k, "").strip() for k in FORWARD_CREDENTIAL_ENVS)
+
+
+def _research_root() -> Path:
+    from backtest.cache import DATA_ROOT  # noqa: PLC0415
+    return DATA_ROOT
+
+
+def _forward_part(claim: Claim, runs_dir: Path, deadline: datetime,
+                  deps: RunnerDeps) -> dict[str, Any]:
+    from backtest.forward_data import ForwardDataError, ensure_separate  # noqa: PLC0415
+    fdir = deps.forward_data_dir()
+    try:
+        ensure_separate(fdir, _research_root())
+        info = deps.forward_download(claim, fdir, deadline)
+    except ForwardDataError as exc:
+        raise ForwardDataUnavailable(str(exc), window_end=claim.end.isoformat()) from exc
+    if not info.get("ok"):
+        raise ForwardDataUnavailable(str(info.get("error") or "forward download failed"),
+                                     window_end=claim.end.isoformat())
+    part = deps.forward_arms(claim, runs_dir, deadline, fdir)
+    notes = list(part.get("notes") or [])
+    notes.append(f"forward window {claim.start}..{claim.end}: bars from FORWARD_DATA_DIR "
+                 f"(data digest {str(info.get('data_digest'))[:16]}), never backtest_data/; "
+                 "current engine (clean origin/main)")
+    notes.append("forward universe: asset list seeded from the research cache (symbols "
+                 "listed since are absent); candidates built by the same point-in-time code")
+    part["notes"] = notes
+    return part
+
+
+def _child_budget(deadline: datetime) -> float:
+    return max(60.0, (deadline - datetime.now(deadline.tzinfo)).total_seconds() + 120)
+
+
+def run_forward_download(claim: Claim, fdir: Path, deadline: datetime, *,
+                         python: str | None = None) -> dict[str, Any]:
+    """``python -m backtest.cli forward-download`` with BACKTEST_DATA_DIR = the forward
+    root (the downloader binds its paths at import, so it must be a fresh process)."""
+    import sys  # noqa: PLC0415
+    work = fdir / ".runs"
+    work.mkdir(parents=True, exist_ok=True)
+    out = work / f"download-{claim.experiment_id}-{claim.end.isoformat()}.json"
+    out.unlink(missing_ok=True)
+    env = {**os.environ, "BACKTEST_DATA_DIR": str(fdir.resolve()),
+           "FORWARD_RESEARCH_DATA_DIR": str(_research_root().resolve())}
+    cmd = [python or sys.executable, "-m", "backtest.cli", "forward-download",
+           "--start", claim.start.isoformat(), "--end", claim.end.isoformat(),
+           "--out", str(out)]
+    try:
+        proc = subprocess.run(cmd, cwd=REPO_ROOT, env=env, timeout=_child_budget(deadline),
+                              check=False)
+    except subprocess.TimeoutExpired as exc:
+        raise DeadlineExceeded("forward download exceeded the deadline") from exc
+    result: dict[str, Any] = json.loads(out.read_text()) if out.exists() else {}
+    if proc.returncode != 0 or not result.get("ok"):
+        return {"ok": False, "error": str(result.get("error") or f"rc={proc.returncode}")[:1500]}
+    return result
+
+
+def run_forward_arms(claim: Claim, runs_dir: Path, deadline: datetime, fdir: Path, *,
+                     python: str | None = None) -> dict[str, Any]:
+    """Both arms with the CURRENT engine (this clean origin/main checkout) over the
+    forward cache: ``python -m backtest.cli experiment-arm`` in REPO_ROOT with
+    BACKTEST_DATA_DIR = the forward root (engine_digest then covers the forward data)."""
+    import sys  # noqa: PLC0415
+    sha = pinned_engine_ref()
+    work = runs_dir / claim.experiment_id / phase_dir(claim)
+    work.mkdir(parents=True, exist_ok=True)
+    req, out = work / ARM_REQUEST, work / ARM_RESULT
+    out.unlink(missing_ok=True)
+    _write_json(req, _claim_request(claim, runs_dir, deadline, sha))
+    env = {**os.environ, "PYTHONPATH": str(REPO_ROOT), "BACKTEST_DATA_DIR": str(fdir.resolve()),
+           "BACKTEST_RUNS_DIR": str(runs_dir.resolve())}
+    cmd = [python or sys.executable, "-m", "backtest.cli", "experiment-arm",
+           "--request", str(req.resolve()), "--out", str(out.resolve())]
+    try:
+        proc = subprocess.run(cmd, cwd=REPO_ROOT, env=env, timeout=_child_budget(deadline),
+                              check=False)
+    except subprocess.TimeoutExpired as exc:
+        raise DeadlineExceeded("forward arm run exceeded the deadline") from exc
+    result: dict[str, Any] = json.loads(out.read_text()) if out.exists() else {}
+    if proc.returncode != 0 or not result.get("ok"):
+        raise RuntimeError(f"forward arm run failed (rc={proc.returncode}): "
+                           f"{str(result.get('error'))[:1500]}")
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -1191,7 +1393,8 @@ def _claim_request(claim: Claim, runs_dir: Path, deadline: datetime, sha: str) -
             "runs_dir": str(runs_dir.resolve()), "engine_ref": sha,
             "account_equity": (None if claim.account_equity is None
                                else str(claim.account_equity)),
-            "equity_note": claim.equity_note}
+            "equity_note": claim.equity_note,
+            "baseline_overrides": claim.baseline_overrides}
 
 
 def run_pinned_arms(claim: Claim, runs_dir: Path, deadline: datetime, *,
@@ -1204,7 +1407,7 @@ def run_pinned_arms(claim: Claim, runs_dir: Path, deadline: datetime, *,
     pin = claim_pin(claim)
     tree = ensure_pinned_worktree(pin.engine_ref, repo=repo, state_dir=state_dir)
     prune_pinned_worktrees(repo=repo, state_dir=state_dir, keep=frozenset({pin.engine_ref}))
-    work = runs_dir / claim.experiment_id / claim.phase
+    work = runs_dir / claim.experiment_id / phase_dir(claim)
     work.mkdir(parents=True, exist_ok=True)
     req, out = work / ARM_REQUEST, work / ARM_RESULT
     out.unlink(missing_ok=True)
@@ -1212,7 +1415,7 @@ def run_pinned_arms(claim: Claim, runs_dir: Path, deadline: datetime, *,
     from backtest.cache import DATA_ROOT  # noqa: PLC0415
     env = {**os.environ, "PYTHONPATH": str(tree), "BACKTEST_DATA_DIR": str(DATA_ROOT.resolve()),
            "BACKTEST_RUNS_DIR": str(runs_dir.resolve())}
-    budget = max(60.0, (deadline - datetime.now(deadline.tzinfo)).total_seconds() + 120)
+    budget = _child_budget(deadline)
     cmd = [python or sys.executable, "-m", "backtest.cli", "experiment-arm",
            "--request", str(req.resolve()), "--out", str(out.resolve())]
     try:
@@ -1255,7 +1458,10 @@ def run_arm_request(request: Path, out: Path, deps: RunnerDeps | None = None) ->
                       catalog_version=req.get("catalog_version"),
                       account_equity=(Decimal(str(req["account_equity"]))
                                       if req.get("account_equity") else None),
-                      equity_note=str(req.get("equity_note") or ""))
+                      equity_note=str(req.get("equity_note") or ""),
+                      baseline_overrides=(dict(req["baseline_overrides"])
+                                          if req.get("baseline_overrides") is not None
+                                          else None))
         deps = dataclasses.replace(deps or RunnerDeps(), engine_ref=lambda: sha)
         part = compute_arms(claim, runs_dir=Path(req["runs_dir"]),
                             deadline=datetime.fromisoformat(req["deadline"]), deps=deps,
@@ -1280,7 +1486,7 @@ EXPIRED = "runner-result.expired.json"
 
 
 def result_path(runs_dir: Path, claim: Claim, name: str) -> Path:
-    return runs_dir / claim.experiment_id / claim.phase / name
+    return runs_dir / claim.experiment_id / phase_dir(claim) / name
 
 
 def post_persisted(client: AltAgiClient, pending: Path) -> None:
@@ -1333,9 +1539,25 @@ def repost_pending(client: AltAgiClient, runs_dir: Path, now: datetime) -> int:
     return posted
 
 
+def claim_phases(requested: Sequence[str] | None = None,
+                 capable: Callable[[], bool] = forward_capable) -> list[str]:
+    """Phases this runner lists in its claim (v1.7): every phase it implements, minus
+    "forward" when it cannot download forward bars (no market-data credentials)."""
+    phases = [p for p in (requested or PHASES) if p in PHASES]
+    if "forward" in phases and not capable():
+        logger.warning("forward runs need %s; not claiming forward windows",
+                       "/".join(FORWARD_CREDENTIAL_ENVS))
+        phases.remove("forward")
+    return phases
+
+
 def run_once(client: AltAgiClient, *, runs_dir: Path, deadline: datetime,
-             deps: RunnerDeps | None = None) -> int:
+             deps: RunnerDeps | None = None,
+             phases: Sequence[str] | None = None) -> int:
     """Re-post persisted results, publish catalog, claim one experiment and run it.
+
+    ``phases``: the claim body's phases (v1.7; default every phase this runner can run,
+    see ``claim_phases``). Nothing claimable for them → RC_IDLE.
 
     Returns 0 experiment run and posted, 1 the claimed experiment failed (reported) or
     alt-agi became unreachable, 2 refused (live hours, < MIN_RUN_MINUTES before the
@@ -1361,15 +1583,22 @@ def run_once(client: AltAgiClient, *, runs_dir: Path, deadline: datetime,
     except (httpx.TransportError, AltAgiHTTPError) as exc:
         logger.error("alt-agi unreachable with pending results; not claiming: %s", exc)
         return 2
+    wanted = list(phases) if phases is not None else claim_phases()
+    if not wanted:
+        logger.info("no claimable phases")
+        return RC_IDLE
     catalog = build_catalog(engine_ref=ref)
     client.put_catalog(catalog)
-    payload = client.claim()
+    payload = client.claim(wanted)
     if payload is None:
-        logger.info("no queued experiments")
+        logger.info("nothing to claim for phases %s", wanted)
         return RC_IDLE
     exp_id, claim_id = claim_ids(payload)
     try:
         claim = parse_claim(payload)
+        if claim.phase not in wanted:
+            raise ClaimError(f"alt-agi handed out a {claim.phase} claim; this runner asked "
+                             f"for {wanted}")
         logger.info("claimed %s phase=%s window=%s..%s overrides=%s", claim.experiment_id,
                     claim.phase, claim.start, claim.end, sorted(claim.overrides))
         execute_claim(claim, runs_dir=runs_dir, deadline=deadline, deps=deps,
