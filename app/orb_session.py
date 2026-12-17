@@ -815,7 +815,7 @@ async def _build_fresh_universe(
     # observe-only — exclusions above are the only eligibility enforcement.
     start_event_risk_log(
         session_date, "freeze_0925",
-        [u.get("symbol") for u in universe] + sorted(sess.eligibility_dropped), session=sess,
+        [str(u["symbol"]) for u in universe if u.get("symbol")] + sorted(sess.eligibility_dropped), session=sess,
     )
 
     return universe, symbols_with_baseline, baseline
@@ -1022,7 +1022,7 @@ async def _session_or_collection_branch(
     # Event-risk recording for the frozen candidates (background, observe-only)
     start_event_risk_log(
         session_date, "candidate_freeze",
-        [c.get("symbol") for c in sess.candidates if isinstance(c, dict)], session=sess,
+        [str(c["symbol"]) for c in sess.candidates if isinstance(c, dict) and c.get("symbol")], session=sess,
     )
     finalized_at = _brk_ctx.finalized_at  # for return value and logging
     # (do NOT call stream.finalize_opening_range again — already done above)

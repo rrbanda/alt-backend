@@ -160,8 +160,10 @@ def summarize_event_calendar(resp: object, session_date: str) -> dict[str, Any]:
 def symbol_event_risk(snapshot: dict[str, Any] | None, symbol: str) -> dict[str, Any]:
     """Per-symbol view: eligibility entry (or NOT_ASSESSED / unavailable) + session flags."""
     snap = snapshot if isinstance(snapshot, dict) else {}
-    elig = snap.get("eligibility") if isinstance(snap.get("eligibility"), dict) else {}
-    cal = snap.get("event_calendar") if isinstance(snap.get("event_calendar"), dict) else {}
+    elig_raw = snap.get("eligibility")
+    cal_raw = snap.get("event_calendar")
+    elig: dict[str, Any] = elig_raw if isinstance(elig_raw, dict) else {}
+    cal: dict[str, Any] = cal_raw if isinstance(cal_raw, dict) else {}
     sym = symbol.upper()
     if elig.get("status") == "OK":
         entry = (elig.get("symbols") or {}).get(sym) or {"status": NOT_ASSESSED}
@@ -204,7 +206,15 @@ def _summarize(resp: object, fn: Any, session_date: str) -> dict[str, Any]:
         status = "NOT_CONFIGURED" if resp.reason == "NOT_CONFIGURED" else (
             "TIMEOUT" if resp.reason == "TIMEOUT" else "UNAVAILABLE")
         return {"status": status, "detail": resp.reason}
-    return fn(resp, session_date)
+    out = fn(resp, session_date)
+    return out if isinstance(out, dict) else {"status": "MALFORMED"}
+
+
+async def _log_event_risk_bg(
+    session_date: date, stage: str, symbols: list[str], sess: ORBSessionState
+) -> None:
+    """Background wrapper: background_tasks holds Task[None]; the snapshot is discarded."""
+    await log_event_risk(session_date, stage, symbols, session=sess)
 
 
 async def log_event_risk(
@@ -317,12 +327,12 @@ def start_event_risk_log(
     stage: str,
     symbols: list[str],
     session: ORBSessionState | None = None,
-) -> asyncio.Task[Any] | None:
+) -> asyncio.Task[None] | None:
     """Fire-and-forget log_event_risk in sess.background_tasks. Never raises."""
     try:
         sess = session if session is not None else _sess()
         task = asyncio.create_task(
-            log_event_risk(session_date, stage, list(symbols), session=sess),
+            _log_event_risk_bg(session_date, stage, list(symbols), sess),
             name=f"orb-event-risk-{stage}",
         )
         sess.background_tasks.add(task)

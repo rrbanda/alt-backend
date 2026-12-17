@@ -676,7 +676,10 @@ class IntelligenceConsumer:
             raise ValueError(f"unsupported market-data record: {kind!r}")
         if not self.api_configured:
             raise RuntimeError("ALT_AGI_API_URL not configured")
-        return await self._get(f"/v1/market-data/{kind}", {"session_date": session_date})
+        body = await self._get(f"/v1/market-data/{kind}", {"session_date": session_date})
+        if not isinstance(body, dict):
+            raise ValueError(f"malformed {kind} response: {type(body).__name__}")
+        return body
 
 async def record_attribution(
     db_session: AsyncSession,
