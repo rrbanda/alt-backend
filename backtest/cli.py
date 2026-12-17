@@ -10,11 +10,14 @@ Usage:
     python -m backtest.cli download-premarket --start 2024-01-02 --end 2024-12-31
     python -m backtest.cli variants --start 2024-01-02 --end 2024-12-31 \
         --variants baseline,worker_current --slippage-per-share 0.01
+    python -m backtest.cli experiments --once [--deadline-et 07:00] [--dry-run ...]
+    python -m backtest.cli experiments-promote
 """
 
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import logging
 import os
 import sys
@@ -477,6 +480,34 @@ def _build_parser() -> argparse.ArgumentParser:
                     help="Directory caching alt-agi responses per day (default: run dir)")
     vp.add_argument("--name", default=None, help="Run name (default: variants-<start>-<end>)")
 
+    # experiments (alt-agi experiment loop runner)
+    ep = sub.add_parser("experiments", help="Claim and run alt-agi experiments (nightly)")
+    ep.add_argument("--once", action="store_true", help="Run at most one experiment")
+    ep.add_argument("--deadline-et", default="07:00", metavar="HH:MM",
+                    help="Hard deadline (ET): abort a running arm and report failure")
+    ep.add_argument("--max-hours", type=float, default=None,
+                    help="Also abort after this many hours")
+    ep.add_argument("--dry-run", action="store_true",
+                    help="No alt-agi calls: run --override/--start/--end locally, print JSON")
+    ep.add_argument("--override", action="append", default=[], metavar="NAME=VALUE",
+                    help="Dry run: catalog override (VALUE parsed as JSON, else string)")
+    ep.add_argument("--start", type=_parse_date, default=None, metavar="YYYY-MM-DD")
+    ep.add_argument("--end", type=_parse_date, default=None, metavar="YYYY-MM-DD")
+    ep.add_argument("--print-catalog", action="store_true",
+                    help="Print the parameter catalog and exit")
+    ep.add_argument("--no-nice", action="store_true", help="Do not lower CPU priority")
+
+    ap = sub.add_parser("experiment-arm",
+                        help="(internal) run both arms of a replication in a pinned worktree")
+    ap.add_argument("--request", required=True, type=Path)
+    ap.add_argument("--out", required=True, type=Path)
+
+    pp = sub.add_parser("experiments-promote",
+                        help="Open PRs for PROMOTABLE experiments; sync PR state")
+    pp.add_argument("--github-repo", default="rrbanda/alt-backend")
+    pp.add_argument("--repo-dir", default=None,
+                    help="Local alt-backend clone used for the temporary worktree")
+
     # Stage 3+ placeholders
     for cmd in ("ablation", "holdout"):
         p = sub.add_parser(cmd, help=f"[Stage 3] {cmd}")
@@ -690,6 +721,107 @@ def cmd_variants(args: argparse.Namespace) -> int:
     return 0
 
 
+def _experiments_runs_dir() -> Path:
+    return Path(os.environ.get("BACKTEST_RUNS_DIR", "backtest_runs/experiments"))
+
+
+def _parse_override(raw: str) -> tuple[str, object]:
+    import json  # noqa: PLC0415
+    name, sep, value = raw.partition("=")
+    if not sep or not name:
+        raise SystemExit(f"--override must be NAME=VALUE, got {raw!r}")
+    try:
+        return name, json.loads(value)
+    except json.JSONDecodeError:
+        return name, value
+
+
+def cmd_experiments(args: argparse.Namespace) -> int:
+    import json  # noqa: PLC0415
+
+    from backtest import experiment_runner as er  # noqa: PLC0415
+    from backtest.experiment_catalog import build_catalog  # noqa: PLC0415
+
+    if args.print_catalog:
+        print(json.dumps(build_catalog(engine_ref=er.describe_ref()), indent=2))
+        return 0
+    deps = er.RunnerDeps()
+    now = deps.now()
+    if er.in_quiet_hours(now, deps.is_trading_day):
+        logger.error("refusing to run during 07:30-16:15 ET on a NYSE trading day")
+        return 2
+    if not args.no_nice:
+        try:
+            os.nice(19)
+        except OSError:
+            pass
+    try:
+        deadline = er.next_deadline(now, args.deadline_et, args.max_hours,
+                                    deps.is_trading_day)
+    except ValueError as exc:
+        logger.error("--deadline-et: %s", exc)
+        return 2
+    if er.too_close_to_deadline(now, deadline):
+        logger.error("refusing to start: less than %d minutes before the deadline %s",
+                     er.MIN_RUN_MINUTES, deadline.isoformat())
+        return 2
+    runs_dir = _experiments_runs_dir()
+    logger.info("experiments: runs_dir=%s deadline=%s", runs_dir, deadline.isoformat())
+
+    if args.dry_run:
+        if not (args.start and args.end and args.override):
+            logger.error("--dry-run needs --start, --end and at least one --override")
+            return 2
+        overrides = dict(_parse_override(o) for o in args.override)
+        ise, oss = er.split_dates(args.start, args.end)
+        claim = er.Claim(experiment_id="dry-run", claim_id="dry-run", phase="primary",
+                         start=args.start, end=args.end, in_sample_end=ise, oos_start=oss,
+                         overrides=overrides, catalog_version=None)
+        deps = dataclasses.replace(deps, engine_ref=er.describe_ref)  # local only
+        catalog = build_catalog(engine_ref=deps.engine_ref())
+        body = er.execute_claim(claim, runs_dir=runs_dir, deadline=deadline, deps=deps,
+                                catalog_version=catalog["catalog_version"],
+                                require_clean=False)
+        print(json.dumps(body, indent=2))
+        return 0
+
+    url = os.environ.get("ALT_AGI_API_URL", "http://localhost:8090")
+    token = os.environ.get(er.TOKEN_ENV, "")
+    if not token:
+        logger.error("%s is not set", er.TOKEN_ENV)
+        return 2
+    client = er.AltAgiClient(url, token)
+    try:
+        worst = 0
+        while True:
+            rc = er.run_once(client, runs_dir=runs_dir, deadline=deadline, deps=deps)
+            if rc == er.RC_IDLE:
+                return worst
+            worst = max(worst, rc)
+            if args.once or rc == 2 or deps.now() >= deadline:
+                return worst
+    finally:
+        client.close()
+
+
+def cmd_experiments_promote(args: argparse.Namespace) -> int:
+    from backtest import experiment_runner as er  # noqa: PLC0415
+    from backtest.experiment_promoter import TOKEN_ENV, Promoter  # noqa: PLC0415
+
+    token = os.environ.get(TOKEN_ENV, "")
+    if not token:
+        logger.error("%s is not set", TOKEN_ENV)
+        return 2
+    url = os.environ.get("ALT_AGI_API_URL", "http://localhost:8090")
+    client = er.AltAgiClient(url, token)
+    try:
+        promoter = Promoter(client=client, github_repo=args.github_repo,
+                            repo_dir=Path(args.repo_dir) if args.repo_dir else er.REPO_ROOT)
+        return promoter.run_all()
+    finally:
+        client.close()
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
@@ -706,6 +838,13 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_download_premarket(args)
     if args.command == "variants":
         return cmd_variants(args)
+    if args.command == "experiments":
+        return cmd_experiments(args)
+    if args.command == "experiments-promote":
+        return cmd_experiments_promote(args)
+    if args.command == "experiment-arm":
+        from backtest.experiment_runner import run_arm_request  # noqa: PLC0415
+        return run_arm_request(args.request, args.out)
     if args.command in ("ablation", "holdout"):
         logger.error("'%s' is not yet implemented (stage 3)", args.command)
         return 1

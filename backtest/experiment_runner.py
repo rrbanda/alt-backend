@@ -1,0 +1,960 @@
+"""Experiment runner — the alt-backend side of the alt-agi experiment loop.
+
+Flow per invocation (contract /tmp/experiment-loop-contract.md v1 + v1.1):
+  publish catalog → claim (204 → nothing to do) → baseline + variant backtests over the
+  claimed window (primary or replication) → per-arm metrics for full / in-sample /
+  out-of-sample → POST runner-result. Any exception or the hard deadline → POST
+  runner-failure (alt-agi requeues by attempts).
+
+The engine must be a clean checkout at origin/main (ops/experiment-nightly.sh keeps a
+dedicated worktree; ``pinned_engine_ref`` re-checks before anything is claimed) and
+``engine_ref`` is its full 40-hex sha (provenance only). ``engine_digest`` (contract v1.4,
+backtest/engine_digest.py) pins the code + environment + data that produce the numbers;
+alt-agi compares it across primary and replication, and the baseline cache is keyed by
+(engine_digest, baseline_digest, window). The runner never decides a verdict; alt-agi
+computes p-values, deltas and verdicts.
+Results are BAR_MODELED. Never writes BACKTEST_DATA_DIR; runs go under
+BACKTEST_RUNS_DIR (default backtest_runs/experiments/).
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import hashlib
+import json
+import logging
+import os
+import re
+import subprocess
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta
+from datetime import time as dtime
+from decimal import Decimal
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from urllib.parse import quote
+from zoneinfo import ZoneInfo
+
+import httpx
+
+from backtest.config import RunConfig, config_hash
+from backtest.engine_digest import data_digest as compute_data_digest
+from backtest.engine_digest import engine_digest as compute_engine_digest
+from backtest.experiment_catalog import build_catalog, build_run_config, validate_overrides
+from backtest.experiment_metrics import (  # noqa: F401 — re-exported
+    PROFIT_FACTOR_CAP,
+    arm_metrics,
+    daily_series,
+    segment_metrics,
+)
+
+logger = logging.getLogger(__name__)
+
+ET = ZoneInfo("America/New_York")
+LABEL = "BAR_MODELED"
+TOKEN_ENV = "ALT_AGI_EXPERIMENT_RUNNER_TOKEN"
+QUIET_START = dtime(7, 30)
+QUIET_END = dtime(16, 15)
+REPO_ROOT = Path(__file__).resolve().parents[1]
+RC_IDLE = 3  # run_once: nothing queued (204); the CLI exits 0
+MIN_RUN_MINUTES = 30  # refuse to start with less time than this before the deadline
+PHASES = ("primary", "replication")
+SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
+
+Engine = Callable[..., list[Any]]
+CandidateFn = Callable[[date, Any], list[Any]]
+
+
+class DeadlineExceeded(Exception):
+    """The run hit its hard deadline (default 07:00 ET) and was aborted."""
+
+
+class ClaimError(Exception):
+    """The claim response could not be interpreted."""
+
+
+class AltAgiHTTPError(RuntimeError):
+    """alt-agi answered with an HTTP error status (it is reachable)."""
+
+    def __init__(self, message: str, status: int) -> None:
+        super().__init__(message)
+        self.status = status
+
+    @property
+    def definitive(self) -> bool:
+        """A 4xx other than 408/429: alt-agi rejected the request itself. 5xx, 408 and
+        429 are transient — retry later, never drop the result."""
+        return 400 <= self.status < 500 and self.status not in (408, 429)
+
+
+def is_transient(exc: BaseException) -> bool:
+    """Network error, timeout, 5xx, 408 or 429 → keep the result pending and re-post."""
+    if isinstance(exc, httpx.TransportError):
+        return True
+    return isinstance(exc, AltAgiHTTPError) and not exc.definitive
+
+
+def _p(experiment_id: str) -> str:
+    """URL path segment for an experiment id (ids are never trusted raw)."""
+    return quote(str(experiment_id), safe="")
+
+
+# ---------------------------------------------------------------------------
+# alt-agi client
+# ---------------------------------------------------------------------------
+
+
+class AltAgiClient:
+    """Thin HTTP client. The token is held only in the Authorization header and is
+    never logged or included in error messages."""
+
+    def __init__(self, base_url: str, token: str, *, timeout: float = 30.0,
+                 transport: httpx.BaseTransport | None = None) -> None:
+        if not token:
+            raise ValueError("missing alt-agi token")
+        self._http = httpx.Client(
+            base_url=base_url.rstrip("/"), timeout=timeout, transport=transport,
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+    def close(self) -> None:
+        self._http.close()
+
+    def _req(self, method: str, path: str, body: Any = None) -> httpx.Response:
+        resp = self._http.request(method, path, json=body)
+        if resp.status_code >= 400:
+            raise AltAgiHTTPError(
+                f"alt-agi {method} {path} → HTTP {resp.status_code}: {resp.text[:500]}",
+                resp.status_code)
+        return resp
+
+    def put_catalog(self, catalog: dict[str, Any]) -> None:
+        self._req("PUT", "/v1/experiments/catalog", catalog)
+
+    def claim(self) -> dict[str, Any] | None:
+        resp = self._req("POST", "/v1/experiments/claim", {})
+        if resp.status_code == 204 or not resp.content:
+            return None
+        data: dict[str, Any] = resp.json()
+        return data
+
+    def post_result(self, experiment_id: str, body: dict[str, Any]) -> None:
+        self._req("POST", f"/v1/experiments/{_p(experiment_id)}/runner-result", body)
+
+    def post_failure(self, experiment_id: str, claim_id: str, error: str) -> None:
+        self._req("POST", f"/v1/experiments/{_p(experiment_id)}/runner-failure",
+                  {"claim_id": claim_id, "error": error[:2000]})
+
+    def get_promotions(self) -> list[dict[str, Any]]:
+        data = self._req("GET", "/v1/experiments/promotions").json()
+        items: list[dict[str, Any]] = data.get("items", []) if isinstance(data, dict) else []
+        return items
+
+    def post_promotion_pr(self, experiment_id: str, pr_url: str) -> None:
+        self._req("POST", f"/v1/experiments/{_p(experiment_id)}/promotion-pr",
+                  {"pr_url": pr_url})
+
+    def post_promotion_status(self, experiment_id: str, pr_url: str, state: str) -> None:
+        self._req("POST", f"/v1/experiments/{_p(experiment_id)}/promotion-status",
+                  {"pr_url": pr_url, "state": state})
+
+
+# ---------------------------------------------------------------------------
+# Claim parsing
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class Claim:
+    experiment_id: str
+    claim_id: str
+    phase: str
+    start: date
+    end: date
+    in_sample_end: date
+    oos_start: date
+    overrides: dict[str, Any]
+    catalog_version: str | None
+    raw: dict[str, Any] = field(default_factory=dict, repr=False)
+
+    @property
+    def expires_at(self) -> datetime | None:
+        v = self.raw.get("claim_expires_at")
+        try:
+            dt = datetime.fromisoformat(str(v).replace("Z", "+00:00")) if v else None
+        except ValueError:
+            return None
+        return dt if dt is None or dt.tzinfo else None
+
+
+def _d(v: Any, what: str) -> date:
+    try:
+        return date.fromisoformat(str(v)[:10])
+    except (TypeError, ValueError) as exc:
+        raise ClaimError(f"bad {what}: {v!r}") from exc
+
+
+def split_dates(start: date, end: date, in_sample_frac: float = 0.7) -> tuple[date, date]:
+    """(in_sample_end, oos_start) = first 70% / last 30% of NYSE trading days."""
+    from backtest.calendar import trading_days  # noqa: PLC0415
+    days = trading_days(start, end)
+    if len(days) < 2:
+        raise ClaimError(f"window {start}..{end} has fewer than 2 trading days")
+    # int() (floor) exactly like alt-agi's split, so both sides agree on the boundary
+    k = min(max(1, int(len(days) * in_sample_frac)), len(days) - 1)
+    return days[k - 1], days[k]
+
+
+def claim_ids(payload: Any) -> tuple[str | None, str | None]:
+    """(experiment_id, claim_id) from a claim payload — the ONE extractor used by both
+    parse_claim and the failure path. Values are raw (validated by parse_claim)."""
+    if not isinstance(payload, dict):
+        return None, None
+    exp: dict[str, Any] = (payload["experiment"] if isinstance(payload.get("experiment"), dict)
+                           else payload)
+    exp_id = exp.get("experiment_id") or exp.get("id") or payload.get("experiment_id")
+    claim_id = payload.get("claim_id") or exp.get("claim_id")
+    return (str(exp_id) if exp_id else None), (str(claim_id) if claim_id else None)
+
+
+def parse_claim(payload: dict[str, Any]) -> Claim:
+    """Accept the v1.1 claim shape; fall back to experiment.evaluation_plan (v1)."""
+    exp_id, claim_id = claim_ids(payload)
+    if not exp_id or not claim_id:
+        raise ClaimError("claim has no experiment_id / claim_id")
+    if not SAFE_ID.match(exp_id):
+        raise ClaimError(f"experiment_id {exp_id[:40]!r} is not path-safe")
+    exp: dict[str, Any] = (payload["experiment"] if isinstance(payload.get("experiment"), dict)
+                           else payload)
+    phase = str(payload.get("phase") or exp.get("phase") or "primary")
+    if phase not in PHASES:
+        raise ClaimError(f"unknown phase {phase[:40]!r}")
+    variant = payload.get("variant") or exp.get("variant") or {}
+    overrides = variant.get("overrides") if isinstance(variant, dict) else None
+    if not isinstance(overrides, dict):
+        raise ClaimError("claim has no variant.overrides")
+    plan = exp.get("evaluation_plan") or {}
+    window = payload.get("window") or plan.get("window") or {}
+    if not window.get("start") or not window.get("end"):
+        raise ClaimError("claim has no window start/end")
+    start, end = _d(window["start"], "window.start"), _d(window["end"], "window.end")
+    if end < start:
+        raise ClaimError("window end before start")
+    if window.get("in_sample_end") and window.get("out_of_sample_start"):
+        ise = _d(window["in_sample_end"], "in_sample_end")
+        oss = _d(window["out_of_sample_start"], "out_of_sample_start")
+    elif window.get("split_date") or plan.get("split_date"):
+        oss = _d(window.get("split_date") or plan.get("split_date"), "split_date")
+        ise = oss - timedelta(days=1)
+    else:
+        ise, oss = split_dates(start, end)
+    if not (start <= ise < oss <= end):
+        raise ClaimError(f"bad split {ise}/{oss} for window {start}..{end}")
+    return Claim(
+        experiment_id=str(exp_id), claim_id=str(claim_id),
+        phase=phase,
+        start=start, end=end, in_sample_end=ise, oos_start=oss, overrides=overrides,
+        catalog_version=(payload.get("catalog_version")
+                         or (variant.get("catalog_version") if isinstance(variant, dict)
+                             else None)),
+        raw=payload,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Metrics
+# ---------------------------------------------------------------------------
+
+
+# ---------------------------------------------------------------------------
+# Provenance: engine ref, data digest, baseline cache
+# ---------------------------------------------------------------------------
+
+
+_SHA40 = re.compile(r"^[0-9a-f]{40}$")
+_SHA64 = re.compile(r"^[0-9a-f]{64}$")
+
+
+class UncleanCheckout(Exception):
+    """The engine checkout is not a clean tree at origin/main — refuse to benchmark."""
+
+
+def _git(repo: Path, *args: str) -> str:
+    return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True,
+                          text=True, timeout=30).stdout
+
+
+def pinned_engine_ref(repo: Path = REPO_ROOT) -> str:
+    """Full 40-hex sha of a CLEAN checkout whose HEAD is origin/main; else raise.
+
+    Defense in depth behind ops/experiment-nightly.sh (which prepares the dedicated
+    runner worktree): results must be reproducible from the reported sha alone, so a
+    working copy with local changes, untracked files or a non-main HEAD never runs.
+    """
+    try:
+        head = _git(repo, "rev-parse", "HEAD").strip()
+        main = _git(repo, "rev-parse", "refs/remotes/origin/main").strip()
+        dirty = _git(repo, "status", "--porcelain").strip()
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise UncleanCheckout(f"cannot inspect git checkout {repo}: {exc}") from exc
+    problems = []
+    if dirty:
+        problems.append(f"{len(dirty.splitlines())} uncommitted/untracked paths")
+    if head != main:
+        problems.append(f"HEAD {head[:12]} != origin/main {main[:12]}")
+    if not _SHA40.match(head):
+        problems.append(f"HEAD {head!r} is not a 40-hex sha")
+    if problems:
+        raise UncleanCheckout(f"{repo}: " + "; ".join(problems)
+                              + " (run via ops/experiment-nightly.sh)")
+    return head
+
+
+def describe_ref(repo: Path = REPO_ROOT) -> str:
+    """Informational ref for local-only output (--print-catalog / --dry-run): never
+    posted to alt-agi."""
+    try:
+        sha = _git(repo, "rev-parse", "HEAD").strip()
+        dirty = _git(repo, "status", "--porcelain").strip()
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+    return f"{sha}-dirty" if dirty else sha
+
+
+def data_manifest_digest(data_root: Path | None = None) -> str | None:
+    """Data digest of BACKTEST_DATA_DIR (manifest + per-file fingerprint; None when there
+    is no manifest → no caching). See backtest.engine_digest.data_digest."""
+    return compute_data_digest(data_root)
+
+
+def baseline_digest(cfg: RunConfig) -> str:
+    """sha256 of the baseline's effective StrategyParams (contract v1.3), independent of
+    the run window / name so primary and replication share it."""
+    blob = json.dumps(dataclasses.asdict(cfg.params), sort_keys=True, default=str,
+                      separators=(",", ":"))
+    return hashlib.sha256(blob.encode()).hexdigest()
+
+
+def baseline_cache_key(cfg: RunConfig, engine_digest: str) -> str:
+    """Contract v1.4: (engine_digest, baseline_digest, window). The engine digest already
+    covers the code, environment and data manifest; engine_ref is deliberately absent so
+    an unrelated commit on main does not invalidate the cache."""
+    blob = json.dumps({"engine_digest": engine_digest, "baseline_digest": baseline_digest(cfg),
+                       "start": cfg.start.isoformat(), "end": cfg.end.isoformat()},
+                      sort_keys=True)
+    return hashlib.sha256(blob.encode()).hexdigest()
+
+
+_TRADE_KEYS = ("r_multiple", "net_pnl", "side", "commission", "fees", "slippage_cost")
+
+
+def _dump_days(days: list[Any]) -> list[dict[str, Any]]:
+    return [{"date": str(d.date), "equity_start": str(d.equity_start),
+             "equity_end": str(d.equity_end),
+             "trades": [{k: str(getattr(t, k)) for k in _TRADE_KEYS} for t in d.trades]}
+            for d in days]
+
+
+def _load_days(raw: list[dict[str, Any]]) -> list[Any]:
+    return [SimpleNamespace(date=d["date"], equity_start=Decimal(d["equity_start"]),
+                            equity_end=Decimal(d["equity_end"]),
+                            trades=[SimpleNamespace(**t) for t in d["trades"]])
+            for d in raw]
+
+
+def _write_json(path: Path, obj: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(obj, sort_keys=True))
+    os.replace(tmp, path)
+
+
+# ---------------------------------------------------------------------------
+# Scheduling guards
+# ---------------------------------------------------------------------------
+
+
+def _is_trading_day(d: date) -> bool:
+    from backtest.calendar import is_trading_day  # noqa: PLC0415
+    return is_trading_day(d)
+
+
+def in_quiet_hours(now: datetime, is_trading_day: Callable[[date], bool] = _is_trading_day,
+                   ) -> bool:
+    """True during 07:30–16:15 ET on NYSE trading days (the live worker's hours)."""
+    et = now.astimezone(ET)
+    return is_trading_day(et.date()) and QUIET_START <= et.time() < QUIET_END
+
+
+def parse_deadline_hhmm(hhmm: str) -> dtime:
+    """--deadline-et value; a deadline inside the live hours 07:30-16:15 is rejected."""
+    try:
+        h, m = (int(x) for x in hhmm.split(":"))
+        t = dtime(h, m)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"deadline {hhmm!r} is not HH:MM") from exc
+    if QUIET_START <= t < QUIET_END:
+        raise ValueError(f"deadline {hhmm} is inside the live hours 07:30-16:15 ET")
+    return t
+
+
+def next_quiet_start(now: datetime,
+                     is_trading_day: Callable[[date], bool] = _is_trading_day) -> datetime:
+    """The next 07:30 ET on a NYSE trading day at or after now."""
+    et = now.astimezone(ET)
+    d = et.date()
+    for _ in range(15):
+        start = datetime.combine(d, QUIET_START, tzinfo=ET)
+        if start >= et and is_trading_day(d):
+            return start
+        d += timedelta(days=1)
+    return datetime.combine(d, QUIET_START, tzinfo=ET)  # pragma: no cover
+
+
+def next_deadline(now: datetime, hhmm: str = "07:00", max_hours: float | None = None,
+                  is_trading_day: Callable[[date], bool] = _is_trading_day) -> datetime:
+    """min(next hhmm ET after now, next trading-day 07:30 ET, now + max_hours).
+
+    The live-hours cap matters for a start between the requested deadline and 07:30
+    (e.g. a launchd job fired on wake at 07:15): the next hhmm is tomorrow, the run
+    must still stop before today's session.
+    """
+    t = parse_deadline_hhmm(hhmm)
+    et = now.astimezone(ET)
+    dl = et.replace(hour=t.hour, minute=t.minute, second=0, microsecond=0)
+    if dl <= et:
+        dl += timedelta(days=1)
+    dl = min(dl, next_quiet_start(et, is_trading_day))
+    if max_hours is not None:
+        dl = min(dl, et + timedelta(hours=max_hours))
+    return dl
+
+
+def too_close_to_deadline(now: datetime, deadline: datetime) -> bool:
+    return deadline - now < timedelta(minutes=MIN_RUN_MINUTES)
+
+
+# ---------------------------------------------------------------------------
+# Running arms
+# ---------------------------------------------------------------------------
+
+
+def _default_engine(config: RunConfig, output_dir: Path,
+                    candidate_fn: CandidateFn | None = None) -> list[Any]:
+    from backtest.engine import run_backtest  # noqa: PLC0415
+    return run_backtest(config, output_dir, candidate_fn=candidate_fn)
+
+
+def _default_candidates(d: date, params: Any) -> list[Any]:
+    from backtest.universe import build_candidates  # noqa: PLC0415
+    return build_candidates(d, params)
+
+
+def _minute_symbols(d: date) -> set[str] | None:
+    from backtest.cache import DATA_ROOT  # noqa: PLC0415
+    path = DATA_ROOT / "minute" / str(d.year) / f"{d.isoformat()}.parquet"
+    if not path.exists():
+        return None
+    try:
+        import pyarrow.parquet as pq  # noqa: PLC0415
+        col = pq.read_table(path, columns=["symbol"]).column("symbol")
+        return {str(s) for s in col.to_pylist()}
+    except Exception:  # noqa: BLE001 — coverage is informational only
+        return None
+
+
+@dataclass
+class ArmStats:
+    candidates: int = 0
+    missing_minute_bars: int = 0
+    cache_hit: bool = False
+
+
+def run_arm(config: RunConfig, out_dir: Path, *, engine: Engine, base_candidates: CandidateFn,
+            deadline: datetime, now: Callable[[], datetime],
+            minute_symbols: Callable[[date], set[str] | None] | None,
+            is_trading_day: Callable[[date], bool] = _is_trading_day,
+            ) -> tuple[list[Any], ArmStats]:
+    stats = ArmStats()
+
+    def candidate_fn(d: date, params: Any) -> list[Any]:
+        t = now()
+        if t >= deadline:
+            raise DeadlineExceeded(f"deadline {deadline.isoformat()} reached at {d}")
+        if in_quiet_hours(t, is_trading_day):
+            raise DeadlineExceeded(f"live hours reached at {t.isoformat()} (sim day {d})")
+        cands = base_candidates(d, params)
+        stats.candidates += len(cands)
+        if minute_symbols is not None and cands:
+            syms = minute_symbols(d)
+            if syms is not None:
+                stats.missing_minute_bars += sum(1 for c in cands if c.symbol not in syms)
+        return cands
+
+    days = engine(config, out_dir, candidate_fn=candidate_fn)
+    if now() >= deadline:
+        raise DeadlineExceeded(f"deadline {deadline.isoformat()} reached")
+    return days, stats
+
+
+@dataclass
+class RunnerDeps:
+    engine: Engine = _default_engine
+    base_candidates: CandidateFn = _default_candidates
+    minute_symbols: Callable[[date], set[str] | None] | None = _minute_symbols
+    now: Callable[[], datetime] = lambda: datetime.now(ET)
+    engine_ref: Callable[[], str] = pinned_engine_ref
+    data_digest: Callable[[], str | None] = data_manifest_digest
+    engine_digest: Callable[[str | None], str] = compute_engine_digest
+    pinned_arms: Callable[[Claim, Path, datetime], dict[str, Any]] = \
+        lambda claim, runs_dir, deadline: run_pinned_arms(claim, runs_dir, deadline)
+    is_trading_day: Callable[[date], bool] = _is_trading_day
+
+
+def compute_arms(claim: Claim, *, runs_dir: Path, deadline: datetime,
+                 deps: RunnerDeps, catalog_version: str,
+                 require_clean: bool = True) -> dict[str, Any]:
+    """Validate the claim against THIS tree's catalog, run both arms and compute the
+    metrics: the code-dependent part of the runner-result body. Runs in-process for
+    primaries and inside the pinned worktree (``experiment-arm``) for replications."""
+    if claim.catalog_version and claim.catalog_version != catalog_version:
+        raise ValueError(f"catalog_version mismatch: claim {claim.catalog_version[:12]} vs "
+                         f"runner {catalog_version[:12]}")
+    _, errors = validate_overrides(claim.overrides)
+    if errors:
+        raise ValueError("overrides rejected by runner catalog: " + "; ".join(errors))
+    base_cfg = build_run_config(None, claim.start, claim.end, "experiment-baseline")
+    var_cfg = build_run_config(claim.overrides, claim.start, claim.end, "experiment-variant")
+    ref = deps.engine_ref()
+    if require_clean and not _SHA40.match(ref):
+        raise UncleanCheckout(f"engine_ref {ref!r} is not a clean 40-hex git sha")
+    digest = deps.data_digest()
+    edigest = deps.engine_digest(digest)
+    if not _SHA64.match(edigest):
+        raise ValueError(f"engine_digest {edigest!r} is not 64 hex")
+    notes: list[str] = []
+
+    # baseline (cached by engine_digest + baseline_digest + window)
+    cacheable = digest is not None and bool(_SHA40.match(ref))
+    key = baseline_cache_key(base_cfg, edigest)
+    bdir = runs_dir / "baselines" / key[:24]
+    cache_file = bdir / "days.json"
+    if cacheable and cache_file.exists():
+        base_days = _load_days(json.loads(cache_file.read_text()))
+        base_stats = ArmStats(cache_hit=True)
+        meta = json.loads((bdir / "meta.json").read_text()) if (bdir / "meta.json").exists() \
+            else {}
+        base_stats.candidates = int(meta.get("candidates", 0))
+        base_stats.missing_minute_bars = int(meta.get("missing_minute_bars", 0))
+        notes.append(f"baseline cache hit {key[:12]}")
+    else:
+        if not cacheable:
+            notes.append("baseline not cached (no data manifest or unpinned engine)")
+        base_days, base_stats = run_arm(
+            base_cfg, bdir if cacheable else runs_dir / claim.experiment_id / claim.phase
+            / "baseline", engine=deps.engine, base_candidates=deps.base_candidates,
+            deadline=deadline, now=deps.now, minute_symbols=deps.minute_symbols,
+            is_trading_day=deps.is_trading_day)
+        if cacheable:
+            _write_json(bdir / "meta.json", {
+                "config_hash": config_hash(base_cfg), "start": claim.start.isoformat(),
+                "end": claim.end.isoformat(), "engine_digest": edigest,
+                "baseline_digest": baseline_digest(base_cfg), "engine_ref": ref,
+                "data_manifest": digest,
+                "candidates": base_stats.candidates,
+                "missing_minute_bars": base_stats.missing_minute_bars, "label": LABEL})
+            _write_json(cache_file, _dump_days(base_days))
+
+    vdir = runs_dir / claim.experiment_id / claim.phase / "variant"
+    var_days, var_stats = run_arm(
+        var_cfg, vdir, engine=deps.engine, base_candidates=deps.base_candidates,
+        deadline=deadline, now=deps.now, minute_symbols=deps.minute_symbols,
+            is_trading_day=deps.is_trading_day)
+
+    for name, st in (("baseline", base_stats), ("variant", var_stats)):
+        if st.missing_minute_bars:
+            notes.append(f"{name}: {st.missing_minute_bars}/{st.candidates} candidates had no "
+                         "cached minute bars (recorded as NO_TRIGGER)")
+    notes.append("production_confirm_limit entries are modelled as stop entries at the OR "
+                 "boundary; rs/range filters, sector cap, VIX/alt-agi regime, macro blackout "
+                 "and SPY<SMA200 haircut are not modelled (see catalog not_backtestable)")
+    notes.append("data: Alpaca SIP bars (live RVOL is IEX)")
+    return {
+        "engine_ref": ref,
+        "engine_digest": edigest,
+        "catalog_version": catalog_version,
+        "baseline_config_hash": config_hash(base_cfg),
+        "variant_config_hash": config_hash(var_cfg),
+        "baseline_digest": baseline_digest(base_cfg),
+        "arms": {"baseline": arm_metrics(base_days, claim, deps.is_trading_day),
+                 "variant": arm_metrics(var_days, claim, deps.is_trading_day)},
+        "notes": notes,
+    }
+
+
+PART_KEYS = ("engine_ref", "engine_digest", "catalog_version", "baseline_config_hash",
+             "variant_config_hash", "baseline_digest", "arms", "notes")
+
+
+def execute_claim(claim: Claim, *, runs_dir: Path, deadline: datetime,
+                  deps: RunnerDeps, catalog_version: str,
+                  require_clean: bool = True) -> dict[str, Any]:
+    """Run both arms for a claim, persist and return the runner-result body.
+
+    Primaries run on this clean origin/main checkout; replications run in a worktree
+    pinned at the primary's engine_ref (``deps.pinned_arms``) so both phases use the
+    same engine code. ``require_clean=False`` is only for the local ``--dry-run``."""
+    t0 = time.monotonic()
+    if claim.phase == "replication" and require_clean:
+        part = deps.pinned_arms(claim, runs_dir, deadline)
+    else:
+        part = compute_arms(claim, runs_dir=runs_dir, deadline=deadline, deps=deps,
+                            catalog_version=catalog_version, require_clean=require_clean)
+    missing = [k for k in PART_KEYS if k not in part]
+    if missing:
+        raise ValueError(f"arm result missing {missing}")
+    body = {"claim_id": claim.claim_id, "phase": claim.phase,
+            **{k: part[k] for k in PART_KEYS},
+            "runtime_seconds": round(time.monotonic() - t0, 1), "label": LABEL}
+    expires = claim.expires_at or (deps.now() + timedelta(hours=CLAIM_TTL_HOURS))
+    _write_json(result_path(runs_dir, claim, PENDING), {
+        "experiment_id": claim.experiment_id, "phase": claim.phase,
+        "claim_expires_at": expires.isoformat(), "body": body})
+    return body
+
+
+# ---------------------------------------------------------------------------
+# Replications: run the primary's engine from a pinned worktree
+# ---------------------------------------------------------------------------
+
+STATE_DIR = Path(os.environ.get("EXPERIMENT_STATE_DIR",
+                                str(Path.home() / ".altoguarda" / "experiment-runner")))
+PINNED_MAX_AGE_DAYS = 30
+ARM_REQUEST = "arm-request.json"
+ARM_RESULT = "arm-result.json"
+
+
+class PinError(Exception):
+    """The replication's pinned engine cannot be used (missing, unknown, not on main)."""
+
+
+@dataclass(frozen=True)
+class Pin:
+    engine_ref: str
+    engine_digest: str | None
+    baseline_digest: str | None
+
+
+def claim_pin(claim: Claim) -> Pin:
+    """The primary's engine pin from a replication claim: ``pinned`` (alt-agi v1.4
+    claim) or ``experiment.evaluation_plan.primary_engine_*`` as a fallback."""
+    raw = claim.raw
+
+    def obj(v: Any) -> dict[str, Any]:
+        return v if isinstance(v, dict) else {}
+
+    pinned = obj(raw.get("pinned"))
+    plan = obj(obj(raw.get("experiment") or raw).get("evaluation_plan"))
+    ref = pinned.get("engine_ref") or plan.get("primary_engine_ref")
+    if not isinstance(ref, str) or not _SHA40.match(ref):
+        raise PinError(f"replication claim has no clean pinned engine_ref ({ref!r})")
+    return Pin(ref, pinned.get("engine_digest") or plan.get("primary_engine_digest"),
+               pinned.get("baseline_digest") or plan.get("baseline_digest"))
+
+
+def _is_ancestor_of_main(repo: Path, sha: str) -> bool:
+    try:
+        r = subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", sha,
+                            "refs/remotes/origin/main"], capture_output=True, text=True,
+                           timeout=60)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise PinError(f"cannot check ancestry of {sha[:12]}: {exc}") from exc
+    if r.returncode not in (0, 1):
+        raise PinError(f"unknown engine_ref {sha[:12]}: {r.stderr.strip()[:200]}")
+    return r.returncode == 0
+
+
+def _tree_at(tree: Path, sha: str) -> bool:
+    try:
+        return (_git(tree, "rev-parse", "HEAD").strip() == sha
+                and not _git(tree, "status", "--porcelain").strip())
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def ensure_pinned_worktree(sha: str, *, repo: Path = REPO_ROOT,
+                           state_dir: Path | None = None) -> Path:
+    """Create or reuse ``<state>/pinned/<sha>``: a clean detached worktree at ``sha``
+    that is an ancestor of origin/main. Raises PinError otherwise."""
+    if not _SHA40.match(sha):
+        raise PinError(f"engine_ref {sha!r} is not a 40-hex sha")
+    if not _is_ancestor_of_main(repo, sha):
+        raise PinError(f"engine_ref {sha[:12]} is not an ancestor of origin/main")
+    root = (state_dir or STATE_DIR) / "pinned"
+    tree = root / sha
+    try:
+        if (tree / ".git").exists():
+            if not _tree_at(tree, sha):
+                _git(tree, "checkout", "--quiet", "--force", "--detach", sha)
+                _git(tree, "clean", "-fdxq")
+        else:
+            root.mkdir(parents=True, exist_ok=True)
+            _git(repo, "worktree", "prune")
+            _git(repo, "worktree", "add", "--quiet", "--detach", str(tree), sha)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise PinError(f"cannot prepare pinned worktree for {sha[:12]}: {exc}") from exc
+    if not _tree_at(tree, sha):
+        raise PinError(f"pinned worktree {tree} is not clean at {sha[:12]}")
+    (root / f"{sha}.last-used").touch()
+    return tree
+
+
+def prune_pinned_worktrees(*, now: float | None = None, repo: Path = REPO_ROOT,
+                           state_dir: Path | None = None, keep: frozenset[str] = frozenset(),
+                           max_age_days: int = PINNED_MAX_AGE_DAYS) -> list[str]:
+    """Remove pinned worktrees not used for ``max_age_days``. Returns removed shas."""
+    root = (state_dir or STATE_DIR) / "pinned"
+    if not root.is_dir():
+        return []
+    cutoff = (now if now is not None else time.time()) - max_age_days * 86400
+    removed: list[str] = []
+    for tree in sorted(root.iterdir()):
+        sha = tree.name
+        if not (tree.is_dir() and _SHA40.match(sha)) or sha in keep:
+            continue
+        marker = root / f"{sha}.last-used"
+        last = (marker if marker.exists() else tree).stat().st_mtime
+        if last >= cutoff:
+            continue
+        try:
+            _git(repo, "worktree", "remove", "--force", str(tree))
+        except (OSError, subprocess.SubprocessError):
+            import shutil  # noqa: PLC0415
+            shutil.rmtree(tree, ignore_errors=True)
+            try:
+                _git(repo, "worktree", "prune")
+            except (OSError, subprocess.SubprocessError):
+                pass
+        marker.unlink(missing_ok=True)
+        removed.append(sha)
+        logger.info("pruned pinned worktree %s", sha[:12])
+    return removed
+
+
+def _claim_request(claim: Claim, runs_dir: Path, deadline: datetime, sha: str) -> dict[str, Any]:
+    return {"experiment_id": claim.experiment_id, "claim_id": claim.claim_id,
+            "phase": claim.phase, "start": claim.start.isoformat(),
+            "end": claim.end.isoformat(), "in_sample_end": claim.in_sample_end.isoformat(),
+            "oos_start": claim.oos_start.isoformat(), "overrides": claim.overrides,
+            "catalog_version": claim.catalog_version, "deadline": deadline.isoformat(),
+            "runs_dir": str(runs_dir.resolve()), "engine_ref": sha}
+
+
+def run_pinned_arms(claim: Claim, runs_dir: Path, deadline: datetime, *,
+                    repo: Path = REPO_ROOT, state_dir: Path | None = None,
+                    python: str | None = None) -> dict[str, Any]:
+    """Run both arms with the primary's engine: ``python -m backtest.cli experiment-arm``
+    inside ``<state>/pinned/<engine_ref>`` (that tree's code computes runs, metrics and
+    engine_digest). This process only prepares the tree and reads the JSON result."""
+    import sys  # noqa: PLC0415
+    pin = claim_pin(claim)
+    tree = ensure_pinned_worktree(pin.engine_ref, repo=repo, state_dir=state_dir)
+    prune_pinned_worktrees(repo=repo, state_dir=state_dir, keep=frozenset({pin.engine_ref}))
+    work = runs_dir / claim.experiment_id / claim.phase
+    work.mkdir(parents=True, exist_ok=True)
+    req, out = work / ARM_REQUEST, work / ARM_RESULT
+    out.unlink(missing_ok=True)
+    _write_json(req, _claim_request(claim, runs_dir, deadline, pin.engine_ref))
+    from backtest.cache import DATA_ROOT  # noqa: PLC0415
+    env = {**os.environ, "PYTHONPATH": str(tree), "BACKTEST_DATA_DIR": str(DATA_ROOT.resolve()),
+           "BACKTEST_RUNS_DIR": str(runs_dir.resolve())}
+    budget = max(60.0, (deadline - datetime.now(deadline.tzinfo)).total_seconds() + 120)
+    cmd = [python or sys.executable, "-m", "backtest.cli", "experiment-arm",
+           "--request", str(req.resolve()), "--out", str(out.resolve())]
+    try:
+        proc = subprocess.run(cmd, cwd=tree, env=env, timeout=budget, check=False)
+    except subprocess.TimeoutExpired as exc:
+        raise DeadlineExceeded(f"pinned arm run exceeded {budget:.0f}s") from exc
+    result: dict[str, Any] = json.loads(out.read_text()) if out.exists() else {}
+    if proc.returncode != 0 or not result.get("ok"):
+        raise RuntimeError(f"pinned engine {pin.engine_ref[:12]} arm run failed "
+                           f"(rc={proc.returncode}): {str(result.get('error'))[:1500]}")
+    notes = list(result.get("notes") or [])
+    notes.append(f"replication ran the primary's engine {pin.engine_ref} (pinned worktree)")
+    if pin.engine_digest and result.get("engine_digest") != pin.engine_digest:
+        notes.append("engine_digest differs from the primary's although the code is pinned "
+                     "(environment or data drift)")
+    if pin.baseline_digest and result.get("baseline_digest") != pin.baseline_digest:
+        notes.append("baseline_digest differs from the primary's")
+    result["notes"] = notes
+    return result
+
+
+def run_arm_request(request: Path, out: Path, deps: RunnerDeps | None = None) -> int:
+    """``experiment-arm`` entry point, executed inside a pinned worktree: verifies this
+    process imports the pinned tree's code at the requested sha, runs ``compute_arms``
+    and writes ``{"ok": true, ...part}`` or ``{"ok": false, "error"}`` to ``out``."""
+    try:
+        req = json.loads(request.read_text())
+        sha = str(req["engine_ref"])
+        if Path.cwd().resolve() != REPO_ROOT:
+            raise UncleanCheckout(f"imported backtest from {REPO_ROOT}, not the pinned tree "
+                                  f"{Path.cwd().resolve()}")
+        if not (_SHA40.match(sha) and _tree_at(REPO_ROOT, sha)):
+            raise UncleanCheckout(f"pinned tree {REPO_ROOT} is not clean at {sha[:12]}")
+        claim = Claim(experiment_id=str(req["experiment_id"]), claim_id=str(req["claim_id"]),
+                      phase=str(req["phase"]), start=_d(req["start"], "start"),
+                      end=_d(req["end"], "end"),
+                      in_sample_end=_d(req["in_sample_end"], "in_sample_end"),
+                      oos_start=_d(req["oos_start"], "oos_start"),
+                      overrides=dict(req["overrides"]),
+                      catalog_version=req.get("catalog_version"))
+        deps = dataclasses.replace(deps or RunnerDeps(), engine_ref=lambda: sha)
+        part = compute_arms(claim, runs_dir=Path(req["runs_dir"]),
+                            deadline=datetime.fromisoformat(req["deadline"]), deps=deps,
+                            catalog_version=build_catalog(engine_ref=sha)["catalog_version"])
+    except Exception as exc:  # noqa: BLE001 — reported to the parent runner
+        logger.exception("pinned arm run failed")
+        _write_json(out, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+        return 1
+    _write_json(out, {"ok": True, **part})
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Persisted results: post, and re-post after an alt-agi outage
+# ---------------------------------------------------------------------------
+
+CLAIM_TTL_HOURS = 24  # contract: claims expire after 24h (used if the claim omits it)
+PENDING = "runner-result.pending.json"
+POSTED = "runner-result.json"
+REJECTED = "runner-result.rejected.json"
+EXPIRED = "runner-result.expired.json"
+
+
+def result_path(runs_dir: Path, claim: Claim, name: str) -> Path:
+    return runs_dir / claim.experiment_id / claim.phase / name
+
+
+def post_persisted(client: AltAgiClient, pending: Path) -> None:
+    """POST one persisted result; on success rename it to runner-result.json, on a
+    definitive rejection (4xx other than 408/429) to .rejected.json. Transient errors
+    (network, timeout, 5xx, 408, 429) propagate and the file stays pending."""
+    env = json.loads(pending.read_text())
+    try:
+        client.post_result(str(env["experiment_id"]), env["body"])
+    except AltAgiHTTPError as exc:
+        if exc.definitive:
+            os.replace(pending, pending.with_name(REJECTED))
+        raise
+    os.replace(pending, pending.with_name(POSTED))
+
+
+def repost_pending(client: AltAgiClient, runs_dir: Path, now: datetime) -> int:
+    """Re-post results persisted while alt-agi was unreachable (unexpired claims only).
+
+    Returns how many were posted. Raises (httpx.TransportError, or AltAgiHTTPError with
+    a transient status) if alt-agi is still unreachable or overloaded — the caller must
+    not claim new work then.
+    """
+    posted = 0
+    for pending in sorted(runs_dir.glob(f"*/*/{PENDING}")):
+        try:
+            env = json.loads(pending.read_text())
+            exp_id, phase = str(env["experiment_id"]), str(env["phase"])
+            expires = datetime.fromisoformat(str(env["claim_expires_at"]))
+            if not (SAFE_ID.match(exp_id) and phase in PHASES and expires.tzinfo):
+                raise ValueError("bad pending envelope")
+        except (OSError, KeyError, TypeError, ValueError) as exc:
+            logger.error("unreadable pending result %s: %s", pending, exc)
+            os.replace(pending, pending.with_name(REJECTED))
+            continue
+        if expires <= now:
+            logger.warning("claim for %s/%s expired before its result was posted", exp_id,
+                           phase)
+            os.replace(pending, pending.with_name(EXPIRED))
+            continue
+        try:
+            post_persisted(client, pending)
+        except AltAgiHTTPError as exc:
+            if not exc.definitive:
+                raise
+            logger.error("persisted result for %s/%s rejected: %s", exp_id, phase, exc)
+            continue
+        logger.info("re-posted persisted result for %s/%s", exp_id, phase)
+        posted += 1
+    return posted
+
+
+def run_once(client: AltAgiClient, *, runs_dir: Path, deadline: datetime,
+             deps: RunnerDeps | None = None) -> int:
+    """Re-post persisted results, publish catalog, claim one experiment and run it.
+
+    Returns 0 experiment run and posted, 1 the claimed experiment failed (reported) or
+    alt-agi became unreachable, 2 refused (live hours, < MIN_RUN_MINUTES before the
+    deadline, the engine checkout is not clean at origin/main, or alt-agi unreachable
+    with results still pending), RC_IDLE nothing queued (204).
+    """
+    deps = deps or RunnerDeps()
+    now = deps.now()
+    if in_quiet_hours(now, deps.is_trading_day):
+        logger.error("refusing to run during 07:30-16:15 ET on a trading day")
+        return 2
+    if too_close_to_deadline(now, deadline):
+        logger.error("refusing to start: less than %d minutes before the deadline %s",
+                     MIN_RUN_MINUTES, deadline.isoformat())
+        return 2
+    try:
+        ref = deps.engine_ref()
+    except UncleanCheckout as exc:
+        logger.error("refusing to benchmark: %s", exc)
+        return 2
+    try:
+        repost_pending(client, runs_dir, now)
+    except (httpx.TransportError, AltAgiHTTPError) as exc:
+        logger.error("alt-agi unreachable with pending results; not claiming: %s", exc)
+        return 2
+    catalog = build_catalog(engine_ref=ref)
+    client.put_catalog(catalog)
+    payload = client.claim()
+    if payload is None:
+        logger.info("no queued experiments")
+        return RC_IDLE
+    exp_id, claim_id = claim_ids(payload)
+    try:
+        claim = parse_claim(payload)
+        logger.info("claimed %s phase=%s window=%s..%s overrides=%s", claim.experiment_id,
+                    claim.phase, claim.start, claim.end, sorted(claim.overrides))
+        execute_claim(claim, runs_dir=runs_dir, deadline=deadline, deps=deps,
+                      catalog_version=catalog["catalog_version"])
+    except Exception as exc:  # noqa: BLE001 — every failure is reported to alt-agi
+        logger.exception("experiment %s failed", exp_id)
+        _report_failure(client, exp_id, claim_id, f"{type(exc).__name__}: {exc}")
+        return 1
+    try:
+        post_persisted(client, result_path(runs_dir, claim, PENDING))
+    except Exception as exc:  # noqa: BLE001 — classified below
+        if is_transient(exc):
+            logger.error("alt-agi unavailable; result for %s kept pending for re-post: %s",
+                         claim.experiment_id, exc)
+            return 1
+        # definitive 4xx (file already renamed .rejected) or a local error → runner-failure
+        logger.exception("result for %s rejected", claim.experiment_id)
+        _report_failure(client, exp_id, claim_id, f"result rejected: {exc}")
+        return 1
+    logger.info("posted result for %s", claim.experiment_id)
+    return 0
+
+
+def _report_failure(client: AltAgiClient, exp_id: str | None, claim_id: str | None,
+                    error: str) -> None:
+    if not (exp_id and claim_id):
+        logger.error("claim without experiment_id/claim_id; cannot post runner-failure")
+        return
+    try:
+        client.post_failure(exp_id, claim_id, error)
+    except Exception:  # noqa: BLE001
+        logger.exception("could not post runner-failure for %s", exp_id)

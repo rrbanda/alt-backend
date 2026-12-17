@@ -733,13 +733,18 @@ def download_minute_extra(
     end: date,
     symbols_for_day: Callable[[date], list[str]],
     feed: str = "sip",
+    manifest: Manifest | None = None,
 ) -> int:
     """Add 1-min bars for symbols a variant selects but the RVOL top-40 cache lacks.
 
     ``symbols_for_day(d)`` returns the symbols needed on d (e.g. the reconstructed
     worker premarket universe). Only missing symbols are fetched; rows are merged into
-    minute/{year}/{date}.parquet. Returns the request count.
+    minute/{year}/{date}.parquet. Every rewritten day is recorded in the manifest under
+    ``minute_extra`` (the manifest is part of the experiment runner's data digest).
+    Returns the request count.
     """
+    if manifest is None:
+        manifest = Manifest(DATA_ROOT / "manifest.json")
     total_req = 0
     for d in trading_days(start, end):
         d_iso = d.isoformat()
@@ -752,12 +757,14 @@ def download_minute_extra(
         bar_start = datetime(d.year, d.month, d.day, 9, 30, tzinfo=ET).isoformat()
         bar_end = datetime(d.year, d.month, d.day, 16, 0, tzinfo=ET).isoformat()
         rows: list[dict] = []  # type: ignore[type-arg]
+        day_req = 0
         for i in range(0, len(need), BARS_BATCH):
             try:
                 bars = client.get_bars(need[i : i + BARS_BATCH], start=bar_start, end=bar_end,
                                        timeframe="1Min", feed=feed, adjustment="split",
                                        limit=10000)
                 total_req += 1
+                day_req += 1
             except Exception as exc:
                 logger.warning("minute-extra %s: batch %d failed: %s", d_iso, i, exc)
                 continue
@@ -774,6 +781,9 @@ def download_minute_extra(
             if existing is not None:
                 df = pd.concat([existing, df], ignore_index=True)
             write_parquet(df, path)
+            manifest.mark_complete("minute_extra", d_iso, requests=day_req, extra={
+                "symbols_added": sorted({str(r["symbol"]) for r in rows}),
+                "rows": len(df)})
         logger.info("minute-extra %s: +%d symbols", d_iso, len(need))
     return total_req
 

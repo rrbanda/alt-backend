@@ -106,9 +106,11 @@ class Manifest:
         entry = self._data.get(dataset, {}).get(key)
         return isinstance(entry, dict) and entry.get("status") == "complete"
 
-    def mark_complete(self, dataset: str, key: str, requests: int = 0) -> None:
-        """Record a successful download."""
+    def mark_complete(self, dataset: str, key: str, requests: int = 0,
+                      extra: dict[str, Any] | None = None) -> None:
+        """Record a successful download (``extra``: additional JSON fields)."""
         self._data.setdefault(dataset, {})[key] = {
+            **(extra or {}),
             "status": "complete",
             "requests": requests,
             "fetched_at": datetime.now(UTC).isoformat(),
