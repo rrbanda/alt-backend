@@ -409,9 +409,11 @@ if __name__ == "__main__":
 
         asyncio.run(supervise())
     elif role == "orb-worker":
-        from app.orb_worker import main as orb_main
+        # run() installs the SIGTERM handler: a bare asyncio.run() let SIGTERM kill the
+        # worker mid-session with no task cancellation or connection cleanup.
+        from app.orb_worker import run as orb_run
 
-        asyncio.run(orb_main())
+        orb_run()
     elif role == "executor":
         from read_boundary import serve
         from wake import run_worker

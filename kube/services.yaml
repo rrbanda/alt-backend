@@ -97,6 +97,10 @@ metadata:
     role: orb-worker
 spec:
   restartPolicy: Always
+  # SIGTERM → the worker cancels its tasks and closes broker/DB connections. Open
+  # positions stay protected by their broker-side OTO stops; a restart resumes via
+  # the F9 restore path. Allow time for that before SIGKILL.
+  terminationGracePeriodSeconds: 60
 
   initContainers:
 

@@ -369,6 +369,76 @@ async def _health_heartbeat(path: Path = HEALTH_FILE) -> None:
         await asyncio.sleep(HEALTH_INTERVAL_SECONDS)
 
 
+# ── Single-instance guarantee ─────────────────────────────────────────────────
+# Two orb-workers on one account would double every order. Orchestrators can start
+# a second one (Kubernetes rolling update, a stuck pod plus its replacement, a manual
+# run next to the deployed one), so the worker holds a Postgres session advisory lock
+# for its whole life. A second worker waits for the lock and never trades alongside.
+WORKER_LOCK_RETRY_SECONDS = 15
+WORKER_LOCK_WATCHDOG_SECONDS = 20
+
+
+class WorkerLockLost(RuntimeError):
+    """The lock connection died; Postgres released the lock, so stop trading now."""
+
+
+def _worker_lock_key() -> str:
+    return f"alt-orb-01:orb-worker:{settings.ALTOGUARDA_PAPER_ACCOUNT_ID or 'default'}"
+
+
+async def _acquire_worker_lock(engine: Any = None) -> Any:
+    """Block until this process holds the worker lock; return the holding connection.
+
+    The connection is kept checked out (never returned to the pool) for the life of
+    the process: the lock lives exactly as long as that Postgres session.
+    """
+    if engine is None:
+        from app.database import engine as _engine  # noqa: PLC0415
+
+        engine = _engine
+    key = _worker_lock_key()
+    while True:
+        conn = await engine.connect()
+        try:
+            got = (
+                await conn.execute(
+                    text("SELECT pg_try_advisory_lock(hashtextextended(:k, 0))"), {"k": key}
+                )
+            ).scalar()
+        except Exception:
+            await conn.close()
+            raise
+        if got:
+            logger.info("worker_lock_acquired key=%s", key)
+            return conn
+        await conn.close()
+        logger.warning(
+            "worker_lock_busy key=%s — another orb-worker is running; waiting %ss "
+            "(never trading concurrently)", key, WORKER_LOCK_RETRY_SECONDS,
+        )
+        await asyncio.sleep(WORKER_LOCK_RETRY_SECONDS)
+
+
+async def _watch_worker_lock(conn: Any) -> None:
+    """Return only by raising WorkerLockLost when the lock's session is gone."""
+    key = _worker_lock_key()
+    while True:
+        await asyncio.sleep(WORKER_LOCK_WATCHDOG_SECONDS)
+        try:
+            held = (
+                await conn.execute(
+                    text(
+                        "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' "
+                        "AND pid = pg_backend_pid() AND granted"
+                    )
+                )
+            ).scalar()
+        except Exception as exc:
+            raise WorkerLockLost(f"lock connection failed: {exc!r}") from exc
+        if not held:
+            raise WorkerLockLost(f"advisory lock {key} no longer held")
+
+
 async def main() -> None:
     """Main loop — runs every trading day, driven by Alpaca exchange calendar."""
     _configure_worker_logging()
@@ -377,11 +447,29 @@ async def main() -> None:
         logger.error("ORB_NOT_AUTHORIZED — check ALTOGUARDA_PAPER_AUTONOMOUS_APPROVED")
         return
 
+    lock_conn = await _acquire_worker_lock()
     _heartbeat = asyncio.create_task(_health_heartbeat(), name="orb-health-heartbeat")
+    trading = asyncio.create_task(_main_loop(), name="orb-main-loop")
+    watchdog = asyncio.create_task(_watch_worker_lock(lock_conn), name="orb-worker-lock")
     try:
-        await _main_loop()
+        done, _ = await asyncio.wait({trading, watchdog}, return_when=asyncio.FIRST_COMPLETED)
+        if watchdog in done:
+            trading.cancel()
+            logger.critical(
+                "worker_lock_lost — stopping trading immediately; exiting so the "
+                "orchestrator restarts this worker behind the lock"
+            )
+            await asyncio.gather(trading, return_exceptions=True)
+            watchdog.result()  # raises WorkerLockLost → non-zero exit
+        trading.result()
     finally:
         _heartbeat.cancel()
+        watchdog.cancel()
+        trading.cancel()
+        try:
+            await lock_conn.close()
+        except Exception as exc:  # connection already dead — lock is gone either way
+            logger.debug("worker_lock_close_failed err=%r", exc)
 
 
 async def _main_loop() -> None:
@@ -478,6 +566,11 @@ async def _main_loop() -> None:
             await _sleep_until(wakeup)
 
 
+def run() -> None:
+    """Process entrypoint (container `orb-worker` role and `python -m app.orb_worker`)."""
+    _run_with_sigterm()
+
+
 def _run_with_sigterm() -> None:
     """Run main() with a clean SIGTERM handler for Kubernetes graceful shutdown.
 
@@ -508,4 +601,4 @@ def _run_with_sigterm() -> None:
 
 
 if __name__ == "__main__":
-    _run_with_sigterm()
+    run()
