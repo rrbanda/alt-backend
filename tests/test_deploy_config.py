@@ -73,6 +73,7 @@ def _render(vault: dict[str, str]) -> list[dict]:
     )
     env.filters["hash"] = _ansible_hash
     env.filters["to_json"] = lambda v: json.dumps(v)
+    env.filters["b64encode"] = lambda v: __import__("base64").b64encode(str(v).encode()).decode()
     out = env.get_template("kube-secrets.yml.j2").render(**vault)
     return [d for d in yaml.safe_load_all(out) if d]
 
@@ -91,6 +92,7 @@ def test_template_renders_six_secrets_with_scoped_tokens():
         "altoguarda-db-env", "altoguarda-api-env", "altoguarda-worker-env",
         "altoguarda-reader-env", "altoguarda-pgpassword-env", "altoguarda-agi-runtime-env",
         "altoguarda-backup-env", "altoguarda-alerting",       # optional; empty by default
+        "ghcr-pull",                                          # k8s image pull secret
     }
     assert secrets["altoguarda-backup-env"]["BACKUP_S3_BUCKET"] == ""   # disabled by default
     for secret, var in (("altoguarda-worker-env", "orb_worker"), ("altoguarda-api-env", "api"),
@@ -300,7 +302,7 @@ def test_recreate_decision_covers_files_configmaps_secrets_liveness_and_db_clien
     rendered = {d["metadata"]["name"] for d in _render(_vault())}
     assert refs <= rendered
     # only the Kubernetes-only optional secrets are unreferenced by the podman pods
-    assert rendered - refs == {"altoguarda-backup-env", "altoguarda-alerting"}
+    assert rendered - refs == {"altoguarda-backup-env", "altoguarda-alerting", "ghcr-pull"}
 
 
 def test_backup_precedes_db_change_and_migrations():
