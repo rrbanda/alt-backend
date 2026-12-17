@@ -10,7 +10,7 @@ The test suite is split into two tiers with deliberately different requirements.
 
 ### Tier 1 — Unit tests (no external services)
 
-**Location:** `tests/surface/`, `tests/research/`, `tests/tickets/`
+**Location:** `tests/surface/`, `tests/research/`, `tests/platform/`, `tests/risk/`, `tests/book/`, `tests/plan/`, top-level `tests/test_*.py`
 
 **Runs in:** < 15 seconds on any developer machine. No database, no Alpaca, no Docker.
 
@@ -302,6 +302,6 @@ Coverage is measured over the 15 ORB trading modules. The threshold is 60% (meas
 python -m pytest -q --cov=app --cov-report=term-missing --cov-fail-under=60
 ```
 
-Legacy services (`standing_swing`, `momentum_risk`, etc.) are excluded from measurement via `pyproject.toml` omit patterns — they are not under active development and would otherwise drag the total below the threshold.
+A few legacy modules with no active tests (for example `app/standing_read_api.py`, `app/services/wealth_decisions.py`) are excluded from measurement via `pyproject.toml` omit patterns.
 
 When adding new ORB functionality, aim for 80%+ coverage on the new code. The CI will catch regressions below the 60% floor.

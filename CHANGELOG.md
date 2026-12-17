@@ -93,6 +93,20 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 - Deleted the stale plaintext `kube/secrets.yaml` (gitignored, never committed;
   every value is in the vault).
 
+### Removed
+
+**ALT-MOM-01 (inactive momentum strategy)**
+
+- Removed its workers, services, brokers, research modules, scripts, tests and docs,
+  plus the code only it reached (pilot, mechanical, SPY smoke, standing grant paths).
+- Removed the `/api/v1/trading/*`, `/api/v1/tickets*`, `/api/v1/controls/trading*`,
+  `/api/v1/controls/standing-paper*` and `/api/v1/paper-service/*` routes. The reader
+  (`app.standing_read_api`) keeps the intelligence export and health routes.
+- `ops/portable/runtime.py` keeps only the `api` and `orb-worker` roles.
+- Removed the `MOMENTUM_*`, `ALT_MOM_SCAN_ARCHIVE`, standing, validation and pilot
+  settings, and the `strategy-worker` compose service.
+- No schema change: tables, models and migrations are kept. See `STRATEGIES.md`.
+
 ### Added
 
 **Universe — alt-agi eligibility as hard exclusions (`RULE_MANIFEST["eligibility_hard_exclusions"]`)**

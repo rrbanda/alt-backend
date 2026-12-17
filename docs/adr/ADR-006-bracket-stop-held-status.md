@@ -34,8 +34,8 @@ This created a timing window:
 Additionally, `"pending_replace"` is the status assigned when an amendment (e.g., the breakeven stop replacement in `_replace_stop_at_breakeven`) is in flight. If `_check_and_move_breakeven` initiates a replacement and `_periodic_reconciliation` runs during that window, the same `has_active_stop=False` → new stop → 403 chain could fire.
 
 **Evidence the fix is correct:** Two other Alpaca services in this repository already handle `"held"`:
-- `app/validation_worker.py:275`: `all(k["status"] == "held" for k in kids)`
-- `app/research/momentum_bracket.py:110`: bracket legs explicitly created with `"held"` status
+- `app/validation_worker.py:275` (ALT-MOM-01, removed 2026-12-17): `all(k["status"] == "held" for k in kids)`
+- `app/research/momentum_bracket.py:110` (ALT-MOM-01, removed 2026-12-17): bracket legs explicitly created with `"held"` status
 
 ---
 

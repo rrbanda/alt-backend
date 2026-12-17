@@ -2,13 +2,9 @@
 
 Historical documentation for code and procedures that are no longer active in the current deployment.
 
-## alt-mom-01/
+## alt-mom-01/ (removed)
 
-Documentation for the **ALT-MOM-01** momentum breakout strategy.
-
-ALT-MOM-01 is not deployed. Its code is present in `app/momentum_worker.py` and related modules but all execution flags default to `False`. See `STRATEGIES.md` at the repo root for the full inventory.
-
-Includes: strategy specification, release procedures, operational runbooks for the momentum deployment, standing paper window, validation worker procedures.
+The ALT-MOM-01 documentation was removed with the ALT-MOM-01 code on 2026-12-17. It is in git history (`git show 604b43c:docs/archive/alt-mom-01/`). See `STRATEGIES.md`.
 
 ## operations/
 
