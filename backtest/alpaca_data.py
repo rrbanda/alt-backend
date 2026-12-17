@@ -28,6 +28,44 @@ import httpx
 PAPER_BASE = "https://paper-api.alpaca.markets"
 DATA_BASE = "https://data.alpaca.markets"
 
+# Hosts a market-data-only client may reach (forward confirmation runs hold the paper
+# key pair; they must never be able to reach a trading host).
+MARKET_DATA_HOSTS: frozenset[str] = frozenset({"data.alpaca.markets"})
+
+
+class MarketDataHostRefused(RuntimeError):
+    """A market-data-only client attempted a non market-data URL."""
+
+
+class MarketDataOnlyTransport(httpx.BaseTransport):
+    """httpx transport that only forwards HTTPS requests to ``MARKET_DATA_HOSTS``.
+
+    Anything else (paper-api / api.alpaca.markets trading hosts, plain http, other
+    hosts) raises ``MarketDataHostRefused`` BEFORE any bytes leave the process. The error
+    names only the method, scheme and host — never headers, so credentials can't leak.
+    """
+
+    def __init__(self, inner: httpx.BaseTransport | None = None) -> None:
+        self._inner = inner or httpx.HTTPTransport()
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        url = request.url
+        if url.scheme != "https" or url.host not in MARKET_DATA_HOSTS:
+            raise MarketDataHostRefused(
+                f"market-data-only client refused {request.method} "
+                f"{url.scheme}://{url.host} (allowed: https://"
+                f"{', https://'.join(sorted(MARKET_DATA_HOSTS))})")
+        return self._inner.handle_request(request)
+
+    def close(self) -> None:
+        self._inner.close()
+
+
+def market_data_client(**kwargs: Any) -> AlpacaClient:
+    """An AlpacaClient that can only reach the market-data host (forward runs)."""
+    inner = kwargs.pop("_transport", None)
+    return AlpacaClient(_transport=MarketDataOnlyTransport(inner), **kwargs)
+
 _SIP_MIN_AGE_SECONDS = 16 * 60   # 16 minutes
 _MAX_RETRIES = 5
 _BACKOFF_SEQUENCE = (1.0, 2.0, 4.0, 8.0, 16.0, 32.0)

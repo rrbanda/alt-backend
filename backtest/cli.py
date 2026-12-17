@@ -899,8 +899,9 @@ def cmd_forward_download(args: argparse.Namespace) -> int:
     research = os.environ.get("FORWARD_RESEARCH_DATA_DIR", "").strip()
     result: dict[str, object]
     try:
-        from backtest.alpaca_data import AlpacaClient  # noqa: PLC0415
-        client = AlpacaClient()
+        from backtest.alpaca_data import market_data_client  # noqa: PLC0415
+        # paper key pair, but the transport can only reach data.alpaca.markets
+        client = market_data_client()
         try:
             result = download_forward(args.start, args.end, client=client,
                                       research_root=Path(research) if research else None)
