@@ -793,6 +793,9 @@ def test_host_client_env_files_are_templated_private_and_unlogged():
             # forward-run market data (paper key pair; transport limited to the data host)
             "ALPACA_KEY_ID": vault["vault_alpaca_key_id"],
             "ALPACA_SECRET_KEY": vault["vault_alpaca_secret_key"],
+            # drift monitor: SELECT-only reader role via the db pod's loopback port
+            "ALTOGUARDA_DRIFT_DATABASE_URL":
+                f"postgresql://alt_paper_reader:{vault['vault_reader_db_password']}@127.0.0.1:18855/observer",
         },
         "/home/op/.config/alt-agi/issue-filer.env": {
             "ALT_AGI_ISSUE_FILER_TOKEN": _tok(vault, "issue-filer"),
@@ -1221,3 +1224,10 @@ def test_worker_alert_docs_are_current():
     dep = (ROOT / "ops" / "DEPLOYMENT.md").read_text()
     assert "Alertmanager API is unauthenticated" in dep
     assert "0a373c9" in dep and "0a373c9" in (ANSIBLE / "deploy.yml").read_text()
+
+def test_db_host_port_is_loopback_only():
+    """The drift monitor reaches Postgres from the host; the port must never bind publicly."""
+    docs = [d for d in yaml.safe_load_all((ROOT / "kube" / "db.yaml").read_text()) if d]
+    pod = next(d for d in docs if d.get("kind") == "Pod")
+    ports = [p for c in pod["spec"]["containers"] for p in c.get("ports", []) if "hostPort" in p]
+    assert ports == [{"containerPort": 5432, "hostPort": 18855, "hostIP": "127.0.0.1", "protocol": "TCP"}]

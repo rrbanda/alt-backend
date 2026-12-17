@@ -32,6 +32,10 @@ spec:
 
     ports:
     - containerPort: 5432
+      # Loopback only: the host-side nightly drift monitor reads the live session with the
+      # SELECT-only alt_paper_reader role (backtest/drift.py, read-only transactions).
+      hostPort: 18855
+      hostIP: 127.0.0.1
       protocol: TCP
 
     volumeMounts:
