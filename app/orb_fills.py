@@ -212,7 +212,7 @@ async def _cancel_residual_target(
                 continue
             try:
                 os = await executor.get_order_state_by_broker_id(broker_id)
-                if os and os.status not in ("filled", "canceled", "expired", "rejected"):
+                if os and os.status not in ORDER_TERMINAL_STATUSES:
                     cancelled = await executor.cancel_order(broker_id)
                     logger.info("residual_target_cancelled symbol=%s broker_id=%s ok=%s",
                                 sym, broker_id[:8], cancelled)
@@ -265,24 +265,25 @@ async def _process_position_close(
     if position_id in active_positions and not active_positions[position_id].is_terminal():
         active_positions[position_id].transition(ORBPositionState.CLOSED)
         was_first_close = True
-    if not was_first_close:
-        logger.debug("position_close_duplicate pos=%s — skipping P&L accumulation", position_id[:8])
-        return False
-    logger.info("position_closed symbol=%s qty=%d pnl=%s", sym, cum_buy_qty, pnl_gross)
-    orb_fills.labels(symbol=sym, fill_type="stop_or_target").inc()
-    orb_positions_open.dec()
+    # The position is flat: cancel any surviving stop/target on EVERY close path (also when
+    # this process does not track the position, e.g. after a restart). A live stop on a
+    # flat position opens a short when it triggers. Cancels are idempotent.
     stop_oid = pos_row.get("stop_order_id")
     if stop_oid:
         asyncio.create_task(
             _cancel_residual_order(stop_oid, sym, "stop", executor),
             name=f"cancel-residual-stop-{position_id[:8]}",
         )
-    # Cancel any open TARGET limit sell so it cannot execute against a future position
-    # (Alpaca OCA should handle this for bracket orders, but cancel explicitly as a safety net)
     asyncio.create_task(
         _cancel_residual_target(position_id, sym, executor),
         name=f"cancel-residual-target-{position_id[:8]}",
     )
+    if not was_first_close:
+        logger.debug("position_close_duplicate pos=%s — skipping P&L accumulation", position_id[:8])
+        return False
+    logger.info("position_closed symbol=%s qty=%d pnl=%s", sym, cum_buy_qty, pnl_gross)
+    orb_fills.labels(symbol=sym, fill_type="stop_or_target").inc()
+    orb_positions_open.dec()
     return True
 
 

@@ -20,12 +20,14 @@ from sqlalchemy import text
 from app.database import async_session_factory as _sessions
 from app.execution.base import Executor
 from app.execution.intents import (
+    ExitIntent,
     ORBPositionState,
     ORBSessionState,
     StopIntent,
 )
 from app.orb_risk import is_halted, mark_suspected_halt
 from app.orb_utilities import (
+    ORDER_TERMINAL_STATUSES,
     ORDER_WORKING_STATUSES,
     REJECT_HALTED,
     REJECT_INSUFFICIENT_QTY,
@@ -75,27 +77,39 @@ def _should_move_to_breakeven(
     return bid >= one_r_target, risk_per_share, one_r_target
 
 
-_DEAD_ORDER_STATUSES = ("canceled", "expired", "rejected")
+_DEAD_ORDER_STATUSES = ("canceled", "expired", "rejected", "done_for_day")
+# An id bound to any of these can never carry a new order: dead ones are refused by the
+# broker, and a filled/replaced one is "found" by the 422 duplicate check and treated as
+# a successful submit — silently placing nothing.
+_USED_ORDER_STATUSES = (*_DEAD_ORDER_STATUSES, "filled", "replaced")
 
 
-async def _usable_stop_client_id(position_id: str, qty: int, executor: Executor) -> str:
-    """Return a deterministic stop client_order_id that is not bound to a dead broker order.
+async def usable_client_id(base_key: str, executor: Executor, attempts: int = 20) -> str:
+    """Deterministic client_order_id for `base_key` that is not bound to a dead order.
 
-    Alpaca rejects reuse of a client_order_id, so re-placing a stop for the same quantity
-    after the previous one was canceled needs a fresh suffix. A live order under the base
-    ID is reused so retries stay idempotent.
+    Alpaca rejects reuse of a client_order_id: a re-submit under an id whose order is dead
+    fails forever, and one whose order is filled/replaced is "deduplicated" into a no-op.
+    So attempt n uses sha256(base_key[:n]); the first id that is unused or bound to a
+    still-WORKING order is returned. A working order keeps its id, so restarts and retries
+    stay idempotent (the broker deduplicates instead of placing a second order). Attempt 0
+    is sha256(base_key), i.e. ids issued before this helper existed are unchanged.
     """
     cid = ""
-    for n in range(10):
-        key = f"stop:{position_id}:{qty}" + (f":{n}" if n else "")
+    for n in range(attempts):
+        key = base_key + (f":{n}" if n else "")
         cid = hashlib.sha256(key.encode()).hexdigest()[:32]
         try:
             existing = await executor.get_order_state(cid)
         except Exception:
             return cid
-        if existing is None or existing.status not in _DEAD_ORDER_STATUSES:
+        if existing is None or existing.status not in _USED_ORDER_STATUSES:
             return cid
     return cid
+
+
+async def _usable_stop_client_id(position_id: str, qty: int, executor: Executor) -> str:
+    """Stop client_order_id for (position, qty) that is not bound to a dead order."""
+    return await usable_client_id(f"stop:{position_id}:{qty}", executor)
 
 
 async def _emergency_close(
@@ -116,7 +130,11 @@ async def _emergency_close(
     Routes through reconcile_position() after submission to verify closure.
     """
     sess = session if session is not None else _sess()
-    exit_cmd_id = hashlib.sha256(f"emergency:{position_id}:{qty}".encode()).hexdigest()[:32]
+    if position_id in sess.emergency_exhausted:
+        # Already failed its bounded retries this session (alerted). Re-entering from every
+        # reconcile cycle would hammer the broker and starve other positions' stops.
+        logger.error("emergency_close_skipped_exhausted sym=%s pid=%s", sym, position_id[:8])
+        return
 
     # Cancel bracket stop and target orders before the emergency sell.
     # If both the emergency sell and the OCA stop fire, the account ends up short.
@@ -136,24 +154,27 @@ async def _emergency_close(
                     {"pid": position_id},
                 )
             ).mappings().all()
+        to_cancel: list[tuple[str, str]] = []
         if _stop_oid:
-            _stop_oid = await resolve_live_order_id(executor, _stop_oid)
-            try:
-                await executor.cancel_order(_stop_oid)
-                logger.info("emergency_bracket_stop_cancelled sym=%s broker=%s", sym, _stop_oid[:8])
-            except Exception as _ce:
-                _any_cancel_failed = True
-                logger.warning("emergency_bracket_stop_cancel_failed sym=%s err=%s — double-sell risk elevated", sym, _ce)
+            to_cancel.append(("stop", await resolve_live_order_id(executor, _stop_oid)))
         for _tr in _target_rows:
             _p = _tr["payload"] if isinstance(_tr["payload"], dict) else json.loads(_tr["payload"] or "{}")
             _tbid = _p.get("broker_order_id") or _p.get("broker_id")
             if _tbid:
-                try:
-                    await executor.cancel_order(_tbid)
-                    logger.info("emergency_bracket_target_cancelled sym=%s broker=%s", sym, _tbid[:8])
-                except Exception as _ce:
-                    _any_cancel_failed = True
-                    logger.warning("emergency_bracket_target_cancel_failed sym=%s err=%s — double-sell risk elevated", sym, _ce)
+                to_cancel.append(("target", _tbid))
+        for kind, oid in to_cancel:
+            # cancel_order returns False on a 4xx (it does not raise), and a cancel request
+            # is not a cancel: a stop still pending_cancel holds the shares, so the close
+            # below would be refused. Confirm each one reaches a terminal state.
+            if not await _cancel_and_confirm(executor, oid):
+                _any_cancel_failed = True
+                logger.warning(
+                    "emergency_bracket_%s_cancel_unconfirmed sym=%s broker=%s — double-sell "
+                    "risk elevated; holdings re-checked before each close attempt",
+                    kind, sym, oid[:8],
+                )
+            else:
+                logger.info("emergency_bracket_%s_cancelled sym=%s broker=%s", kind, sym, oid[:8])
     except Exception as _exc:
         logger.debug("emergency_bracket_cancel_lookup_failed sym=%s err=%s", sym, _exc)
 
@@ -166,6 +187,7 @@ async def _emergency_close(
         await asyncio.sleep(_HALT_POLL_SECONDS)
         waited += _HALT_POLL_SECONDS
 
+    held_by_others = False
     for attempt in range(3):
         # When a bracket cancel failed the unfilled stop/target is still live at the broker.
         # Wait longer on the first attempt so the holdings re-check below catches it flat
@@ -184,12 +206,14 @@ async def _emergency_close(
                 return
             if _held < qty:
                 qty = _held
-                exit_cmd_id = hashlib.sha256(
-                    f"emergency:{position_id}:{qty}".encode()
-                ).hexdigest()[:32]
+            held_by_others = _held > qty
         except Exception as _exc:
             logger.debug("emergency_close_holding_check_failed sym=%s err=%s — proceeding", sym, _exc)
         try:
+            # One id for the DB row and the broker order: reconcile counts this sell's fills
+            # by the row id (a DELETE /positions close has no client id, so its fills were
+            # never counted and the position's remaining shares were overstated).
+            exit_cmd_id = await usable_client_id(f"emergency:{position_id}", executor)
             async with _sessions.begin() as db:
                 await db.execute(
                     text("""INSERT INTO orb_commands (id, position_id, command_type, payload, submitted_at)
@@ -214,7 +238,15 @@ async def _emergency_close(
                     ),
                     {"pid": position_id},
                 )
-            await executor.close_position(sym)
+            # Sell exactly min(held, qty) under the tracked id. The holding was re-checked
+            # just above and the stop/target cancels were confirmed terminal, so this cannot
+            # oversell; it also never sells unrelated shares of the same symbol.
+            if held_by_others:
+                logger.warning("emergency_close_partial_symbol sym=%s qty=%d — account holds "
+                               "more; selling only this position's shares", sym, qty)
+            await executor.submit_exit(
+                ExitIntent(symbol=sym, quantity=qty, client_order_id=exit_cmd_id)
+            )
             logger.warning("emergency_close_submitted symbol=%s attempt=%d", sym, attempt)
             asyncio.create_task(
                 reconcile_position(position_id, executor, session=sess),
@@ -223,6 +255,32 @@ async def _emergency_close(
             return
         except Exception as exc:
             logger.error("emergency_close_failed symbol=%s attempt=%d err=%s", sym, attempt, exc)
+    from app.alerting import notify  # noqa: PLC0415
+
+    sess.emergency_exhausted.add(position_id)
+    logger.critical(
+        "EMERGENCY_CLOSE_EXHAUSTED symbol=%s pid=%s qty=%d — position may be held without a "
+        "stop; MANUAL ACTION (not retried again this session)", sym, position_id[:8], qty,
+    )
+    await notify("emergency_close_failed", f"{sym}: emergency close failed 3 times; "
+                 "position may be unprotected — manual action", symbol=sym, qty=qty)
+
+
+async def _cancel_and_confirm(executor: Executor, broker_order_id: str, polls: int = 8) -> bool:
+    """Cancel an order and wait until the broker reports it terminal. True when terminal."""
+    try:
+        await executor.cancel_order(broker_order_id)
+    except Exception as exc:
+        logger.debug("cancel_request_failed broker=%s err=%s", broker_order_id[:8], exc)
+    for _ in range(polls):
+        try:
+            st = await executor.get_order_state_by_broker_id(broker_order_id)
+        except Exception:
+            st = None
+        if st is not None and st.status in ORDER_TERMINAL_STATUSES:
+            return True
+        await asyncio.sleep(1)
+    return False
 
 
 async def _submit_stop_and_persist(
@@ -440,7 +498,9 @@ async def _reissue_stop_after_cancel(
     if not actual_stop and pos_row.get("planned_stop_price"):
         actual_stop = Decimal(str(pos_row["planned_stop_price"]))
     if not actual_stop:
-        return
+        # The old stop is already cancelled: returning quietly would leave the shares
+        # unprotected. Raise so the caller falls back to an emergency close.
+        raise RuntimeError(f"no stop price for {sym} after stop cancel")
     new_stop_cid = await _usable_stop_client_id(position_id, remaining_shares, executor)
     async with _sessions.begin() as db:
         await db.execute(
@@ -485,6 +545,10 @@ async def _reissue_stop_after_cancel(
         )
 
 
+# Cancel outcomes that really free the shares ("replaced" does not: its replacement holds them).
+_CANCEL_DONE_STATUSES = frozenset({"canceled", "expired", "rejected", "done_for_day", "filled"})
+
+
 async def _fix_stop_coverage(
     position_id: str,
     sym: str,
@@ -492,6 +556,7 @@ async def _fix_stop_coverage(
     active_stop_broker_id: str,
     pos_row: Any,
     executor: Executor,
+    session: ORBSessionState | None = None,
 ) -> None:
     """Detect stop-quantity mismatch and re-issue the stop if it under-covers owned shares.
 
@@ -513,19 +578,58 @@ async def _fix_stop_coverage(
             remaining_shares,
         )
         await executor.cancel_order(active_stop_broker_id)
-        cancel_confirmed = False
+        cs_os = None
         for _ in range(5):
             await asyncio.sleep(1)
             cs_os = await executor.get_order_state_by_broker_id(active_stop_broker_id)
-            if cs_os is None or cs_os.status in ("canceled", "expired", "rejected", "filled"):
-                cancel_confirmed = True
+            if cs_os is not None and cs_os.status == "replaced":
+                # A breakeven replace raced the cancel: a live replacement stop holds the
+                # shares. Reissuing now would 403 (and used to market-sell a protected
+                # position); let the next reconcile re-evaluate the live stop.
+                logger.warning("stop_coverage_replaced_during_cancel symbol=%s — re-evaluating",
+                               sym)
+                asyncio.create_task(reconcile_position(position_id, executor, session=session))
+                return
+            if cs_os is not None and cs_os.status in _CANCEL_DONE_STATUSES:
                 break
-        if not cancel_confirmed:
-            logger.warning("stop_cancel_unconfirmed symbol=%s — skipping reissue", sym)
+        else:
+            logger.warning("stop_cancel_unconfirmed symbol=%s — skipping reissue (old stop "
+                           "still covers what it covered)", sym)
             return
-        await _reissue_stop_after_cancel(position_id, sym, remaining_shares, pos_row, executor)
     except Exception as exc:
         logger.warning("stop_coverage_check_failed symbol=%s err=%s", sym, exc)
+        return
+
+    # The old stop is gone. Never reuse the pre-cancel share count: the stop may have
+    # (partially) filled while we cancelled it, and a stop for shares already sold opens a
+    # short when it triggers. Subtract what it sold meanwhile and cap at the holding.
+    sold_during_cancel = max(0, (cs_os.filled_qty if cs_os else 0) - stop_os.filled_qty)
+    qty = remaining_shares - sold_during_cancel
+    try:
+        held = await executor.get_symbol_holding(sym)
+        if held is not None:
+            qty = min(qty, held)
+    except Exception as exc:
+        logger.warning("stop_coverage_holding_check_failed symbol=%s err=%s", sym, exc)
+    if qty <= 0:
+        logger.info("stop_coverage_flat symbol=%s — old stop sold the shares; no reissue", sym)
+        asyncio.create_task(reconcile_position(position_id, executor, session=session))
+        return
+    try:
+        await _reissue_stop_after_cancel(position_id, sym, qty, pos_row, executor)
+    except Exception as exc:
+        if classify_broker_rejection(exc) == REJECT_INSUFFICIENT_QTY:
+            # Another working stop still holds the shares (concurrent reissue): the
+            # position is covered — re-evaluate instead of selling it.
+            logger.warning("stop_reissue_qty_held symbol=%s qty=%d — another stop holds the "
+                           "shares; re-evaluating", sym, qty)
+            asyncio.create_task(reconcile_position(position_id, executor, session=session))
+            return
+        logger.error(
+            "stop_reissue_failed symbol=%s qty=%d err=%s — old stop already cancelled; "
+            "emergency close", sym, qty, exc,
+        )
+        await _emergency_close(position_id, sym, qty, executor, session=session)
 
 
 async def _update_active_position_quantity(
@@ -538,6 +642,7 @@ async def _update_active_position_quantity(
     remaining_shares: int,
     pos_row: Any,
     executor: Executor,
+    session: ORBSessionState | None = None,
 ) -> None:
     """Update position quantity and fix stop coverage when an active stop already exists.
 
@@ -564,6 +669,7 @@ async def _update_active_position_quantity(
         active_stop_broker_id=active_stop_broker_id,
         pos_row=pos_row,
         executor=executor,
+        session=session,
     )
 
 

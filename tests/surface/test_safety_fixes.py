@@ -262,20 +262,25 @@ async def test_emergency_close_does_not_sell_when_position_went_flat():
 
 @pytest.mark.asyncio
 async def test_emergency_close_uses_position_close_api():
-    """close_position is used instead of submit_exit so Alpaca resolves direction
-    atomically — a flat position at request time returns non-200 without opening a short."""
+    """Emergency close sends a sized sell under the EMERGENCY_EXIT row's client id, not
+    DELETE /positions: the DELETE order had no client id, so its fills were never counted
+    (overstating the position's remaining shares) and it sold unrelated shares of the
+    symbol. Oversell is prevented by confirming stop/target cancels terminal and sizing at
+    min(held, qty) from a holding re-check just before the sell; any short in a strategy
+    symbol is covered by the intraday sweep (long-only strategy)."""
     from app.orb_stops import _emergency_close
 
     executor = AsyncMock()
     executor.get_symbol_holding.return_value = 10
-    executor.close_position.return_value = True
+    executor.get_order_state.return_value = None
     factory, _ = _db_factory()
     with patch("app.orb_stops._sessions", factory), \
          patch("app.orb_stops.asyncio.sleep", new=AsyncMock()), \
          patch("app.orb_stops.reconcile_position", new=AsyncMock()):
         await _emergency_close("pos-1", "AAPL", 10, executor, session=_session())
-    executor.close_position.assert_called_once_with("AAPL")
-    executor.submit_exit.assert_not_called()
+    executor.close_position.assert_not_called()
+    intent = executor.submit_exit.await_args.args[0]
+    assert intent.symbol == "AAPL" and intent.quantity == 10
 
 
 @pytest.mark.asyncio
@@ -299,8 +304,12 @@ async def test_emergency_close_waits_longer_when_cancel_fails():
          patch("app.orb_stops.reconcile_position", new=AsyncMock()):
         await _emergency_close("pos-1", "AAPL", 10, executor, session=_session())
 
-    # First sleep after a failed cancel must be at least 5 seconds.
-    assert sleep_calls[0] >= 5, f"expected >=5s on first attempt, got {sleep_calls[0]}"
+    # The cancel is polled for confirmation first (1 s steps); because it never confirmed,
+    # the first close attempt then waits >= 5 s for the unfilled stop to settle.
+    polls = [x for x in sleep_calls[:8]]
+    assert polls == [1] * 8, sleep_calls
+    assert sleep_calls[8] >= 5, f"expected >=5s before the first close, got {sleep_calls[8]}"
+    executor.submit_exit.assert_awaited()          # tracked, sized sell
 
 
 # ── Stop client_order_id reuse ─────────────────────────────────────────────────

@@ -33,6 +33,11 @@ async def _cancel_residual_order(
     """
     try:
         await asyncio.sleep(1)  # give broker a moment after the closing fill settles
+        # After a breakeven replace the stored id can be the replaced (dead) order; cancel
+        # the live replacement, or a stop survives on a flat position and opens a short.
+        from app.orb_stops import resolve_live_order_id  # noqa: PLC0415
+
+        broker_order_id = await resolve_live_order_id(executor, broker_order_id)
         cancelled = await executor.cancel_order(broker_order_id)
         if cancelled:
             logger.info(
@@ -138,13 +143,14 @@ async def _submit_residual_exit(
 ) -> None:
     """Persist and submit a market EXIT command for a residual prior-session position.
 
-    Uses existing_exit (from a prior EOD attempt) as client_order_id when
-    available so Alpaca deduplicates the submission automatically.
+    Continues the position's exit id chain (same ids as the EOD exit): a still-live
+    prior exit is deduplicated by Alpaca, a dead one (e.g. rejected at EOD) gets the next
+    attempt id. Re-using a dead id made the residual close fail every day.
     """
-    exit_id = (
-        existing_exit
-        or hashlib.sha256(f"residual-close:{position_id}".encode()).hexdigest()[:32]
-    )
+    from app.orb_stops import usable_client_id  # noqa: PLC0415
+
+    del existing_exit  # superseded by the exit id chain
+    exit_id = await usable_client_id(f"exit:{position_id}", executor)
     try:
         async with _sessions.begin() as db:
             await db.execute(
@@ -245,6 +251,17 @@ async def _close_one_residual_position(p: Any, executor: Executor) -> None:
     except Exception as exc:
         logger.warning("residual_holding_check_failed symbol=%s err=%s — skipping", sym, exc)
         return
+    # Cap at what the position still owns per its own fills (bought - sold): the DB
+    # actual_quantity is shares bought, and after a partial exit min(bought, held) would
+    # sell unrelated shares of the same symbol.
+    from app.orb_monitor import strategy_remaining_shares  # noqa: PLC0415
+
+    remaining = await strategy_remaining_shares(position_id, executor)
+    if remaining is not None:
+        if remaining <= 0:
+            logger.info("residual_skip symbol=%s — position flat by its fills", sym)
+            return
+        qty = min(qty, remaining)
 
     # Step 4: submit market EXIT
     await _submit_residual_exit(position_id, sym, qty, session_date, existing_exit, executor)
@@ -324,6 +341,16 @@ async def _close_prior_session_residuals(executor: Executor, today: date) -> Non
                 qty = int(float(bp.get("qty", 0) or 0))
                 if qty == 0:
                     continue
+                if qty > 0 and not settings.ALTOGUARDA_ORB_ACCOUNT_DEDICATED:
+                    from app.alerting import notify  # noqa: PLC0415
+
+                    logger.critical(
+                        "orphan_long_not_sold symbol=%s qty=%d — shared account "
+                        "(ALTOGUARDA_ORB_ACCOUNT_DEDICATED=false); review manually", sym, qty,
+                    )
+                    await notify("orphan_long", f"{sym}: {qty} untracked shares in an ORB "
+                                 "symbol (shared account — not sold)", symbol=sym, qty=qty)
+                    continue
                 try:
                     if qty > 0:
                         # Long orphan — market sell
@@ -340,6 +367,10 @@ async def _close_prior_session_residuals(executor: Executor, today: date) -> Non
                         # lets Alpaca handle direction automatically.
                         await executor.close_position(sym)
                     logger.warning("orphan_position_closed symbol=%s qty=%d", sym, qty)
+                    from app.alerting import notify  # noqa: PLC0415
+
+                    await notify("orphan_closed", f"{sym}: closed {qty} untracked shares left "
+                                 "from a prior session", severity="warning", symbol=sym, qty=qty)
                 except Exception as exc:
                     logger.error("orphan_position_close_failed symbol=%s err=%s", sym, exc)
     except Exception as exc:

@@ -1,0 +1,88 @@
+# Stop-loss handling (ALT-ORB-01, Alpaca Paper)
+
+How a position is protected from the moment it is bought until it is flat, and what the
+code does when the broker does not behave as expected. Every rule here is pinned by a
+test (`tests/test_stop_protection.py`, `tests/test_breakeven_replace.py`,
+`tests/surface/test_trading_correctness.py`, `tests/surface/test_orb_e2e.py`).
+
+## The rule
+
+Every share the strategy owns has exactly one live stop at the broker, from the fill
+until the position is flat. The only exception is the end-of-day handover, where the
+stop is cancelled and the market exit is sent. That gap is seconds long and is verified.
+"Exactly one" matters in both directions: no stop leaves the position unprotected, and
+two stops can sell the same shares twice, which opens a short.
+
+## Lifecycle
+
+1. **Stop level.**
+   - The stop is the opening-range low (`stop_at_or_low`).
+   - It is rounded **down** to the tick: 0.01 at $1 and above, 0.0001 below. Rounding
+     down is the safe direction; the stop is never above the market.
+   - Zero or missing values are rejected before any order is sent.
+   - The strategy is long-only.
+2. **Entry = OTO order.** The breakout entry is a limit order with a stop-loss leg. Alpaca
+   activates the leg **only when the entry is completely filled**.
+3. **Partial fills.**
+   - A partially filled entry that is still working leaves the filled shares with an
+     *inactive* leg, which means no protection.
+   - As soon as reconcile sees that (from a WebSocket fill event or the 30 s poll), it
+     cancels the unfilled remainder once. Alpaca then cancels the inactive leg with it.
+   - Reconcile then places a standalone stop for exactly the shares held, within
+     seconds of the cancel.
+   - It never places a standalone stop next to a pending leg: if the entry later
+     completed, both would cover the same shares.
+4. **Protected.**
+   - Once the entry is complete and a stop is working, the position is PROTECTED (in
+     the database and in memory).
+   - Reconcile runs on every order event and every 30 s, comparing the position's own
+     broker fills (bought − sold) against the working stop.
+   - A stop that the broker cancelled, rejected or expired is re-placed.
+   - A stop that under-covers the shares is cancelled and reissued for the shares still
+     owned. Shares the old stop sold during the cancel window are subtracted, and the
+     count is capped at the holding.
+   - If a stop cannot be placed, the position is closed (see Emergency close).
+5. **Breakeven.**
+   - At +1R, measured on the bid against the actual average fill and the actual stop, the
+     stop is moved to the entry price with a single atomic broker-side replace (PATCH).
+   - There is never a moment with no stop: a rejected replace leaves the original stop.
+   - The new level is rounded **up**, so it is never below entry, and the stop never
+     moves in the loss direction.
+   - Transient errors (408/429) are retried; other rejections stop retrying for that
+     position.
+   - No breakeven move happens once the end-of-day exit owns the position.
+6. **Stop fill.**
+   - The position closes exactly once (the `was_first_close` guard), P&L is booked once,
+     and the reservation is released.
+   - Any surviving stop/target is cancelled on every close path, following replace
+     chains.
+   - On a partial stop fill, the rest stays protected by the same stop.
+7. **End of day (close − 15 min; early closes come from the broker calendar).**
+   1. Cancel the stop and wait until it is terminal. A stop replaced mid-cancel is chased
+      to its replacement.
+   2. Re-check the holding.
+   3. Market-sell `min(held, what this position still owns per its fills)`. The sell
+      never exceeds the position's own shares, so unrelated shares of the same symbol are
+      never sold.
+   4. Exit client ids are per attempt: a live exit is deduplicated by the broker, and a
+      rejected or cancelled one gets a fresh id. A fixed id could never be resubmitted.
+   5. **Verify flat:** every 45 s until close − 2 min, re-check the broker and re-run the
+      liquidation for anything still held. Anything still held at the deadline is a
+      CRITICAL alert, because after the close a market order only queues for the next
+      open, and the day stop no longer exists.
+8. **After the close.** Residual strategy shares get an exit queued for the next open,
+   plus an alert.
+
+## When something goes wrong
+
+| Situation | Behaviour |
+|---|---|
+| Entry accepted but the response was lost | RECOVERING. The order is found by its deterministic client id and its legs are adopted. |
+| Stop rejected: insufficient qty (the old stop still holds the shares) | Bounded retries, then emergency close. |
+| Symbol halted | Stops do not trigger in a halt. Emergency close waits (bounded) for the halt to lift. |
+| Emergency close | Cancels confirmed terminal first. A refused close counts as a failure and is retried (3×). Only the position's own shares are sold when the account holds more. A CRITICAL alert fires if all attempts fail. |
+| Worker crash / restart | Session restored from the DB. Existing broker stops are adopted, not duplicated. Vanished stops are re-placed. |
+| Two workers | Impossible: the worker holds a Postgres advisory lock and stops trading if it loses it. |
+| Leftover shares from a prior session | Closed at the next startup if the account is dedicated (`ALTOGUARDA_ORB_ACCOUNT_DEDICATED=true`, the default). On a shared account they are alerted, never sold. Shorts are always covered, because the strategy is long-only. |
+
+Alerts go to `vault_alert_webhook_url` (see `ops/DEPLOYMENT.md`).

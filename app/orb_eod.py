@@ -145,6 +145,84 @@ async def eod_liquidation(
     logger.info("eod_liquidation_complete session_id=%s", session_id[:16])
 
 
+EOD_VERIFY_INTERVAL_SECONDS = 45
+EOD_FINAL_MARGIN = timedelta(minutes=2)
+
+
+async def _still_held_positions(
+    session_id: str, executor: Executor, session: ORBSessionState | None = None
+) -> list[tuple[str, str, int]]:
+    """[(position_id, symbol, strategy_remaining)] for open positions the broker still holds."""
+    from app.orb_monitor import reconcile_position, strategy_remaining_shares  # noqa: PLC0415
+
+    async with _sessions() as db:
+        rows = (await db.execute(
+            text("""SELECT id, symbol FROM orb_positions WHERE session_id=:sid
+                    AND state NOT IN ('CLOSED','CANCELED','REJECTED')"""),
+            {"sid": session_id},
+        )).mappings().all()
+    if not rows:
+        return []
+    held = {str(p.get("symbol")): int(float(p.get("qty") or 0))
+            for p in await executor.get_all_positions()}
+    out = []
+    for r in rows:
+        if held.get(r["symbol"], 0) <= 0:
+            continue
+        remaining = await strategy_remaining_shares(r["id"], executor)
+        if remaining == 0:
+            # Exit filled; let reconcile record the close.
+            try:
+                await reconcile_position(r["id"], executor, session=session)
+            except Exception as exc:
+                logger.debug("eod_verify_reconcile_failed pid=%s err=%s", r["id"][:8], exc)
+            continue
+        out.append((r["id"], r["symbol"], remaining if remaining is not None else -1))
+    return out
+
+
+async def ensure_flat_before_close(
+    session_close: datetime, executor: Executor, session: ORBSessionState | None = None
+) -> None:
+    """Re-check after EOD liquidation and retry until every strategy position is flat.
+
+    eod_liquidation is idempotent (per-attempt exit ids: a live exit is deduplicated, a
+    dead one replaced; sells capped at the position's own remaining shares), so it is
+    simply re-run every 45 s until close - 2 min. Anything still held then is a CRITICAL
+    alert: after the close a market order only queues for the next open, and the day
+    stop has already been cancelled, so the position would sit overnight unprotected.
+    """
+    from app.alerting import notify  # noqa: PLC0415
+
+    sess = session if session is not None else _sess()
+    deadline = session_close - EOD_FINAL_MARGIN
+    still: list[tuple[str, str, int]] = []
+    while True:
+        await asyncio.sleep(EOD_VERIFY_INTERVAL_SECONDS)
+        try:
+            still = await _still_held_positions(sess.session_id, executor, session=sess)
+        except Exception as exc:
+            logger.warning("eod_verify_failed err=%r — retrying", exc)
+            still = still or [("?", "?", -1)]
+        if not still:
+            logger.info("eod_verified_flat — no strategy position held")
+            return
+        if datetime.now(UTC) >= deadline:
+            break
+        logger.warning("eod_not_flat_retrying positions=%s", [(s, q) for _, s, q in still])
+        try:
+            await eod_liquidation(sess.session_id, executor, session=sess)
+        except Exception as exc:  # keep verifying; never abort the EOD phase
+            logger.error("eod_liquidation_retry_failed err=%r", exc)
+    for pid, sym, qty in still:
+        logger.critical(
+            "EOD_NOT_FLAT symbol=%s pid=%s strategy_qty=%s — position will be held overnight "
+            "without a stop unless closed manually", sym, pid[:8], qty,
+        )
+    await notify("eod_not_flat", "strategy positions still held at the close: "
+                 + ", ".join(f"{s}({q})" for _, s, q in still))
+
+
 async def _session_eod_phase(
     executor: Executor,
     session_date: date,
@@ -187,35 +265,49 @@ async def _session_eod_phase(
     sess.new_entries_open = False
     logger.info("entry_window_closed — no new entries")
 
-    # EOD liquidation
+    # EOD liquidation, then verify flat before the close (retrying while orders still
+    # execute today — after the close a market order only queues for the next open).
     await _wait_until(eod_liq_start)
     await eod_liquidation(sess.session_id, executor, session=sess)
+    try:
+        await ensure_flat_before_close(session_close, executor, session=sess)
+    except Exception as exc:  # teardown below must still run
+        logger.error("eod_verify_flat_error err=%r", exc)
 
     # Wait for session close + 5 min reconciliation
     await _wait_until(session_close + timedelta(minutes=5))
 
-    # Final reconcile: detect AND close any residual broker positions
+    # Final reconcile: detect AND close any residual strategy shares. Sells only what each
+    # position still owns per its own fills (never other shares of the same symbol), with
+    # the exit id chain (a dead earlier exit gets a fresh id). After the close the order
+    # queues for the next open — the alert matters more than the order.
     try:
-        strategy_syms = {
-            pos.symbol for pos in sess.active_positions.values() if not pos.is_terminal()
-        }
-        if strategy_syms:
-            all_positions = await executor.get_all_positions()
-            for p in all_positions:
-                sym = p.get("symbol")
-                qty = p.get("qty")
-                if sym in strategy_syms and qty and int(float(qty)) > 0:
-                    logger.error(
-                        "RESIDUAL_POSITION_AFTER_CLOSE symbol=%s qty=%s — closing now",
-                        sym, qty,
-                    )
-                    try:
-                        await executor.close_position(sym)
-                        logger.info("residual_force_closed symbol=%s", sym)
-                    except Exception as close_exc:
-                        logger.error(
-                            "residual_force_close_failed symbol=%s err=%s", sym, close_exc
-                        )
+        from app.alerting import notify  # noqa: PLC0415
+        from app.execution.intents import ExitIntent  # noqa: PLC0415
+        from app.orb_stops import usable_client_id  # noqa: PLC0415
+
+        for pid, sym, remaining in await _still_held_positions(sess.session_id, executor,
+                                                               session=sess):
+            held = await executor.get_symbol_holding(sym) or 0
+            qty = min(held, remaining) if remaining > 0 else 0
+            logger.error(
+                "RESIDUAL_POSITION_AFTER_CLOSE symbol=%s strategy_qty=%s held=%s — exiting",
+                sym, remaining, held,
+            )
+            if qty <= 0:
+                await notify("residual_after_close", f"{sym}: strategy quantity unknown; "
+                             "close manually", symbol=sym)
+                continue
+            try:
+                cid = await usable_client_id(f"exit:{pid}", executor)
+                await executor.submit_exit(ExitIntent(symbol=sym, quantity=qty, client_order_id=cid))
+                logger.error("residual_exit_queued symbol=%s qty=%d (fills at next open)", sym, qty)
+                await notify("residual_after_close", f"{sym}: {qty} shares held after the close; "
+                             "exit queued for the next open", symbol=sym, qty=qty)
+            except Exception as close_exc:
+                logger.critical("residual_exit_failed symbol=%s err=%s", sym, close_exc)
+                await notify("residual_exit_failed", f"{sym}: could not queue exit: {close_exc!r}",
+                             symbol=sym)
     except Exception as exc:
         logger.warning("post_session_reconcile_error err=%s", exc)
 

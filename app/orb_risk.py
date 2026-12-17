@@ -311,6 +311,16 @@ async def intraday_sweep(executor: Executor, sess: ORBSessionState) -> None:
             continue
         sess.short_cover_attempted.add(sym)
         kind = "short" if qty < 0 else "orphan_long"
+        from app.alerting import notify  # noqa: PLC0415
+
+        if qty > 0 and not settings.ALTOGUARDA_ORB_ACCOUNT_DEDICATED:
+            logger.critical("sweep_untracked_long_not_sold sym=%s qty=%d — shared account; "
+                            "review manually", sym, qty)
+            await notify("orphan_long", f"{sym}: {qty} untracked shares (shared account — "
+                         "not sold)", symbol=sym, qty=qty)
+            continue
+        await notify("sweep_close", f"{sym}: closing untracked {kind} position qty={qty}",
+                     symbol=sym, qty=qty)
         logger.error("sweep_untracked_position sym=%s qty=%d kind=%s — closing", sym, qty, kind)
         try:
             ok = await executor.close_position(sym)

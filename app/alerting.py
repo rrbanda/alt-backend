@@ -36,7 +36,8 @@ async def notify(event: str, message: str, severity: str = "critical", **fields:
     url = _webhook_url()
     if not url:
         return False
-    key = f"{event}:{severity}"
+    # Per symbol: one symbol's alert must not suppress another's.
+    key = f"{event}:{severity}:{fields.get('symbol', '')}"
     now = time.monotonic()
     if now - _last_sent.get(key, -1e9) < ALERT_MIN_INTERVAL_SECONDS:
         return False

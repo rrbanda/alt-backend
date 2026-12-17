@@ -752,7 +752,17 @@ async def process_breakout_signal(
         await _persist_signal_rejection(session_id, candidate, trigger_price, trigger_time, "INVALID_QUOTE")
         return
     _is_retest_entry, _order_type, ask = _quote_result
-    _submitted_limit = entry_limit
+    # Resolve the price actually submitted BEFORE sizing: retest entries go in at
+    # ask + buffer (above entry_limit), and sizing from entry_limit understated the
+    # per-share risk to the stop, so retests carried more risk than the budget allows.
+    _submitted_limit = _calculate_entry_limit(
+        entry_limit=entry_limit,
+        or_high=candidate["or_high"],
+        is_etf_floor=_is_etf_floor,
+        is_retest_entry=_is_retest_entry,
+        ask=ask,
+        sym=sym,
+    )
 
     # Use rearm attempt count so each retry gets a fresh DB slot.
     _attempt = sess.session_rearm_count.get(sym, 0)
@@ -783,7 +793,7 @@ async def process_breakout_signal(
             db=db,
             session_id=session_id,
             sym=sym,
-            entry_limit=entry_limit,
+            entry_limit=max(entry_limit, _submitted_limit),  # worst entry = what we submit
             stop_ref=stop_ref,
             candidate=candidate,
             account=account,
@@ -910,15 +920,7 @@ async def process_breakout_signal(
         is_etf_floor=_is_etf_floor,
     )
 
-    # Refine submitted price (no profit target — exit_rule is stop_or_eod).
-    _submitted_limit = _calculate_entry_limit(
-        entry_limit=entry_limit,
-        or_high=candidate["or_high"],
-        is_etf_floor=_is_etf_floor,
-        is_retest_entry=_is_retest_entry,
-        ask=ask,
-        sym=sym,
-    )
+    # _submitted_limit was resolved before sizing (see above).
 
     # M5: For retest entries the ENTRY command was persisted with entry_limit (ask unknown at
     # DB-write time). Patch the payload now that _calculate_entry_limit resolved the actual

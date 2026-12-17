@@ -179,6 +179,11 @@ class ORBSessionState:
     # Never re-added, even when a newer record lifts the exclusion (no baseline/stream slot,
     # and the 09:35:30 full-universe ranking also skips them).
     eligibility_dropped: set[str] = field(default_factory=set)
+    # Positions whose partially filled entry remainder was cancelled so the filled shares
+    # get a live stop (OTO legs stay inactive until the entry fills completely).
+    partial_entry_cancels: set[str] = field(default_factory=set)
+    # Positions whose emergency close was exhausted this session (bounded retries).
+    emergency_exhausted: set[str] = field(default_factory=set)
 
     def reset(self) -> None:
         """Clear all mutable state for a new session. Call at session start."""
@@ -214,6 +219,8 @@ class ORBSessionState:
         self.full_universe_sectors.clear()
         self.eligibility_excluded.clear()
         self.eligibility_dropped.clear()
+        self.partial_entry_cancels.clear()
+        self.emergency_exhausted.clear()
         self.attribution_tasks.clear()
         self.processed_fill_ids.clear()
         self.short_cover_attempted.clear()

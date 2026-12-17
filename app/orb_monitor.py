@@ -279,6 +279,16 @@ async def reconcile_position(
     avg_entry = (cum_buy_cost / cum_buy_qty) if cum_buy_qty > 0 else Decimal("0")
     avg_exit = (cum_sell_proceeds / cum_sell_qty) if cum_sell_qty > 0 else Decimal("0")
 
+    # Alpaca activates OTO stop legs only once the entry is COMPLETELY filled. A partially
+    # filled entry that is still working leaves the filled shares with no live stop until
+    # it completes or its TTL cancels it (up to 10 min for retests). Cancel the unfilled
+    # remainder now: the inactive leg is cancelled with it, and the cancel path routes the
+    # partial fill back here, which places a standalone stop for exactly the shares held.
+    # (A standalone stop next to the pending leg would double-cover the shares if the
+    # entry later completed.)
+    if cum_buy_qty > 0 and not all_entries_terminal:
+        await _cancel_partial_entry_remainder(position_id, sym, pos_row, executor, sess)
+
     logger.debug(
         "reconcile pos=%s sym=%s remaining=%d buy=%d sell=%d all_entry_terminal=%s has_stop=%s",
         position_id[:8],
@@ -361,6 +371,20 @@ async def reconcile_position(
         # active_stop_broker_id may be None when has_active_stop was set via the
         # conservative exception path (fix #2) — use stop_order_id from pos_row as fallback.
         _stop_evidence = active_stop_broker_id or pos_row.get("stop_order_id")
+        # Entry complete and a stop is working: the position is protected. OTO entries are
+        # kept SUBMITTED in memory until here (so the TTL cancel can fire on no fill);
+        # without this transition breakeven, which requires PROTECTED, never ran for them.
+        _mem = sess.active_positions.get(position_id)
+        if (
+            all_entries_terminal
+            and _mem is not None
+            and _stop_evidence
+            and _mem.state in (ORBPositionState.SUBMITTED, ORBPositionState.RECOVERING)
+            and not getattr(_mem, "eod_exit_attempted", False)
+        ):
+            _mem.transition(ORBPositionState.PROTECTED)
+            logger.info("position_protected pid=%s sym=%s stop=%s", position_id[:8], sym,
+                        (_stop_evidence or "?")[:8])
         if pos_row.get("state") == "RECOVERING" and _stop_evidence:
             async with _sessions.begin() as _db:
                 await _db.execute(
@@ -386,7 +410,97 @@ async def reconcile_position(
             remaining_shares,
             pos_row,
             executor,
+            session=sess,
         )
+
+
+async def strategy_remaining_shares(position_id: str, executor: Executor) -> int | None:
+    """Shares this position still owns per its own broker fills (bought - sold).
+
+    Exit sizes must never exceed this: the account may hold other shares of the same
+    symbol (manual trades), and min(entry qty, account holding) would sell those after a
+    partial exit. None when the position or its fills cannot be read.
+    """
+    try:
+        cmd_rows, pos_row = await _load_position_records(position_id)
+        if not pos_row:
+            return None
+        acc = await _accumulate_fill_data(list(cmd_rows), pos_row, executor)
+    except Exception as exc:
+        logger.warning("strategy_remaining_failed pid=%s err=%s", position_id[:8], exc)
+        return None
+    return max(0, acc[0] - acc[2])
+
+
+PARTIAL_ENTRY_GRACE_SECONDS = 5
+
+
+async def _cancel_partial_entry_remainder(
+    position_id: str,
+    sym: str,
+    pos_row: Any,
+    executor: Executor,
+    sess: ORBSessionState,
+) -> None:
+    """Protect a partially filled entry whose OTO leg cannot activate (once per position).
+
+    A limit entry often fills in several prints within milliseconds; cancelling at the
+    first print would systematically shrink positions. So wait a short grace period,
+    then act only if the BROKER still reports the entry partially filled and working.
+    """
+    if position_id in sess.partial_entry_cancels:
+        return
+    mem = sess.active_positions.get(position_id)
+    if mem is not None and getattr(mem, "eod_exit_attempted", False):
+        return  # EOD owns the position and cancels entries itself
+    bid = pos_row.get("broker_order_id")
+    if not bid:
+        return
+    sess.partial_entry_cancels.add(position_id)
+
+    async def _grace_then_protect() -> None:
+        await asyncio.sleep(PARTIAL_ENTRY_GRACE_SECONDS)
+        try:
+            entry = await executor.get_order_state_by_broker_id(bid)
+        except Exception as exc:
+            logger.warning("partial_entry_check_failed sym=%s err=%s", sym, exc)
+            sess.partial_entry_cancels.discard(position_id)  # let a later reconcile retry
+            return
+        if entry is None or entry.status in ORDER_TERMINAL_STATUSES or entry.filled_qty <= 0:
+            return  # completed (leg now active), cancelled, or nothing filled
+        logger.warning(
+            "partial_entry_unprotected sym=%s pid=%s filled=%d/%d — OTO stop leg stays "
+            "inactive until the entry fills completely; cancelling the remainder so the "
+            "filled shares get a live stop", sym, position_id[:8], entry.filled_qty,
+            entry.planned_qty,
+        )
+        try:
+            await executor.cancel_order(bid)
+        except Exception as exc:  # the poll below still confirms the terminal state
+            logger.warning("partial_entry_cancel_failed sym=%s err=%s", sym, exc)
+        # Poll to terminal, then reconcile (places the standalone stop for the filled
+        # shares). Reconcile again shortly after: the cancelled leg may still be
+        # pending_cancel on the first pass.
+        for _ in range(15):
+            await asyncio.sleep(1)
+            try:
+                os = await executor.get_order_state_by_broker_id(bid)
+            except Exception as exc:
+                logger.debug("partial_entry_poll_failed sym=%s err=%s", sym, exc)
+                continue
+            if os is not None and os.status in ORDER_TERMINAL_STATUSES:
+                await reconcile_position(position_id, executor, session=sess)
+                await asyncio.sleep(3)
+                await reconcile_position(position_id, executor, session=sess)
+                return
+        logger.error(
+            "partial_entry_cancel_unconfirmed sym=%s pid=%s — still not terminal after 15s; "
+            "periodic reconcile keeps checking", sym, position_id[:8],
+        )
+
+    task = asyncio.create_task(_grace_then_protect(), name=f"orb-partial-protect-{sym}")
+    sess.background_tasks.add(task)
+    task.add_done_callback(sess.background_tasks.discard)
 
 
 async def _poll_orders_fallback(
@@ -424,6 +538,7 @@ async def _poll_orders_fallback(
                                     "event": "fill" if status == "filled" else "partial_fill",
                                 },
                                 executor,
+                                session=sess,
                             )
                         elif status in ORDER_DEAD_STATUSES:
                             await _handle_order_terminal(oid, status, executor, session=sess)
@@ -449,6 +564,7 @@ async def _poll_orders_fallback(
                                     "event": "fill",
                                 },
                                 executor,
+                                session=sess,
                             )
 
         except asyncio.CancelledError:
@@ -638,7 +754,7 @@ async def _eod_cancel_target_order(position_id: str, sym: str, executor: Executo
                     t_state = await executor.get_order_state_by_broker_id(t_bid)
                 else:
                     t_state = await executor.get_order_state(tr["id"])
-                if t_state and t_state.status not in ("canceled", "expired", "rejected", "filled"):
+                if t_state and t_state.status not in ORDER_TERMINAL_STATUSES:
                     cancelled = await executor.cancel_order(t_state.broker_order_id)
                     if cancelled:
                         logger.info("eod_target_cancelled symbol=%s", sym)
@@ -716,10 +832,13 @@ async def _eod_submit_market_exit(
 ) -> None:
     """Persist and submit a deterministic market EXIT command for EOD liquidation.
 
-    Idempotent: the client_order_id is a deterministic hash of position_id so
-    duplicate submissions (e.g. from restart) are deduplicated by Alpaca.
+    Idempotent: the client_order_id is deterministic per attempt, so a live exit is
+    deduplicated by Alpaca on restart/retry, while a dead one (rejected, cancelled,
+    expired) gets the next attempt id — a fixed id could never be re-submitted.
     """
-    exit_id = hashlib.sha256(f"exit:{position_id}".encode()).hexdigest()[:32]
+    from app.orb_stops import usable_client_id  # noqa: PLC0415
+
+    exit_id = await usable_client_id(f"exit:{position_id}", executor)
     try:
         async with _sessions.begin() as db:
             await db.execute(
@@ -808,5 +927,13 @@ async def _eod_exit_one_position(
         logger.warning(
             "eod_holding_check_failed symbol=%s err=%s — proceeding with DB qty", sym, exc
         )
+    # Never sell more than this position still owns per its own fills (a prior partial
+    # exit, or unrelated shares of the same symbol in the account).
+    remaining = await strategy_remaining_shares(position_id, executor)
+    if remaining is not None:
+        if remaining <= 0:
+            logger.info("eod_skip_exit symbol=%s — position already flat by its fills", sym)
+            return
+        qty = min(qty, remaining)
 
     await _eod_submit_market_exit(position_id, sym, qty, executor, sess)

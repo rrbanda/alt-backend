@@ -169,6 +169,11 @@ class Settings(BaseSettings):
     # critical events go to this webhook (Slack-compatible JSON; empty = off).
     ALTOGUARDA_ORB_METRICS_PORT: int = 9108
     ALTOGUARDA_ALERT_WEBHOOK_URL: str = ""
+    # True: the broker account is used only by ALT-ORB-01, so leftover LONG shares in a
+    # symbol it traded (with no open strategy position) are its own unprotected residue
+    # and are sold. False (shared account): they are alerted, never sold. Shorts are always
+    # covered — the strategy is long-only, so a short is always an error.
+    ALTOGUARDA_ORB_ACCOUNT_DEDICATED: bool = True
     # Comma-separated alt-agi reason codes (alt_agi/pipeline/event_risk.py BLOCKING_REASONS ⊇
     # these). PRICE_BELOW_MIN is omitted: the worker's own $5 price floor already applies.
     ALTOGUARDA_ORB_ELIGIBILITY_HARD_REASONS: str = "HALTED,SPLIT_WITHIN_2_SESSIONS,ILLIQUID"

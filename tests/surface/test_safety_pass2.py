@@ -511,13 +511,13 @@ async def test_emergency_close_waits_while_halted():
     async def fake_sleep(s):
         sleeps.append(s)
         if len(sleeps) == 2:
-            assert not ex.close_position.await_count
+            assert not ex.submit_exit.await_count       # nothing sold while halted
             sess.halted_symbols.discard("AAPL")
 
     factory, _ = _db_factory()
     ex = AsyncMock()
     ex.get_symbol_holding = AsyncMock(return_value=10)
-    ex.close_position = AsyncMock(return_value=True)
+    ex.get_order_state = AsyncMock(return_value=None)
     with patch.object(orb_stops, "_sessions", factory), \
          patch.object(orb_stops.asyncio, "sleep", fake_sleep), \
          patch.object(orb_stops.asyncio, "create_task", MagicMock()), \
@@ -525,7 +525,8 @@ async def test_emergency_close_waits_while_halted():
         await orb_stops._emergency_close("pid-1", "AAPL", 10, ex, session=sess)
     assert sleeps[:2] == [orb_stops._HALT_POLL_SECONDS] * 2
     assert sleeps[2] == 1  # first retry backoff begins only after the halt lifts
-    ex.close_position.assert_awaited_once_with("AAPL")
+    ex.submit_exit.assert_awaited_once()             # sold once the halt lifted
+    assert ex.submit_exit.await_args.args[0].quantity == 10
 
 
 # ── Intraday sweep ────────────────────────────────────────────────────────────
@@ -553,7 +554,7 @@ async def test_intraday_sweep_only_touches_orb_symbols():
         {"id": "o-tsla", "symbol": "TSLA", "side": "sell"},
         {"id": "o-msft", "symbol": "MSFT", "side": "sell"},
     ])
-    ex.close_position = AsyncMock(return_value=True)
+    ex.get_order_state = AsyncMock(return_value=None)
     with patch.object(orb_risk, "_sessions", factory), \
          patch("app.orb_monitor.reconcile_position", AsyncMock()) as recon:
         await orb_risk.intraday_sweep(ex, sess)
