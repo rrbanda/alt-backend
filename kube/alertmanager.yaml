@@ -1,0 +1,97 @@
+# Alertmanager — routes every alert (firing + resolved) to alt-agi (podman only).
+#
+# Deployed only by ansible/deploy.yml:
+#   podman kube play --replace alertmanager.yaml --configmap monitoring-configmap.yaml \
+#     --network intelligence-bridge
+#
+# - Image: official docker.io/prom/alertmanager, pinned by digest
+#   (-e alertmanager_image=docker.io/prom/alertmanager@sha256:<index digest>).
+# - Receiver: http://alt-agi:8090/v1/ops/alerts/webhook with the `monitoring` principal's
+#   bearer token (podman secret altoguarda-monitoring-env). alt-agi stores the alerts and
+#   serves them to the UI (GET /v1/ops/alerts); it also tracks the Watchdog heartbeat.
+# - No host port: the UI/API (unauthenticated) is reachable only on intelligence-bridge.
+#   Single instance: HA gossip disabled (--cluster.listen-address=).
+# - Kubernetes uses the Prometheus Operator component instead (not converted by gen_k8s).
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: alertmanager-data
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 256Mi
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: alertmanager
+  labels:
+    app: altoguarda-monitoring
+    role: alertmanager
+spec:
+  restartPolicy: Always
+
+  containers:
+  - name: alertmanager
+    image: ALERTMANAGER_IMAGE_PLACEHOLDER   # pinned digest, substituted by ansible/deploy.yml
+    args:
+    - --config.file=/etc/alertmanager/config/alertmanager.yml
+    - --storage.path=/alertmanager
+    - --web.listen-address=:9093
+    - --cluster.listen-address=
+
+    ports:
+    - containerPort: 9093             # intentionally not mapped to the host
+      protocol: TCP
+
+    livenessProbe:
+      exec:
+        command: ["wget", "-q", "-T", "4", "-O", "/dev/null", "http://127.0.0.1:9093/-/healthy"]
+      initialDelaySeconds: 15
+      periodSeconds: 30
+      timeoutSeconds: 5
+      failureThreshold: 5
+
+    resources:
+      requests:
+        cpu: "20m"
+        memory: 64Mi
+      limits:
+        cpu: "500m"
+        memory: 256Mi
+
+    volumeMounts:
+    - name: data
+      mountPath: /alertmanager        # silences + notification log
+    - name: config
+      mountPath: /etc/alertmanager/config
+      readOnly: true
+    - name: token
+      mountPath: /etc/alertmanager/secrets
+      readOnly: true
+
+    securityContext:
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      runAsNonRoot: true
+      runAsUser: 65534               # image user `nobody`; owns /alertmanager in the image
+      runAsGroup: 65534
+      capabilities:
+        drop: [ALL]
+
+  volumes:
+  - name: data
+    persistentVolumeClaim:
+      claimName: alertmanager-data
+  - name: config
+    configMap:
+      name: altoguarda-monitoring-config
+      items:
+      - {key: alertmanager.yml, path: alertmanager.yml}
+  - name: token
+    secret:
+      secretName: altoguarda-monitoring-env
+      items:
+      - {key: ALT_AGI_MONITORING_TOKEN, path: monitoring-token}

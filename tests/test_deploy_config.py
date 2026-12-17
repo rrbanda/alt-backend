@@ -39,13 +39,14 @@ EXPECTED_SCOPES = {
     "pipeline": ["write"], "orb-worker": ["write"], "api": ["read"], "reader": ["read"],
     "alt-ui": ["read"], "hermes": ["write"], "operator": ["admin"],
     "issue-filer": ["write"], "experiment-runner": ["write"], "experiment-promoter": ["write"],
+    "monitoring": ["write"],   # scrape /metrics + post /v1/ops/alerts/webhook (alt-agi confines it)
 }
 # Least privilege: every account-scoped machine principal (incl. pipeline) is limited to
 # the paper environment. Unrestricted (no "environments" key): the human operator and the
 # experiment-loop principals (experiments are research data, not account-scoped).
 EXPECTED_ENVIRONMENTS = {
     "pipeline": ["paper"], "orb-worker": ["paper"], "api": ["paper"], "reader": ["paper"],
-    "alt-ui": ["paper"], "hermes": ["paper"], "issue-filer": ["paper"],
+    "alt-ui": ["paper"], "hermes": ["paper"], "issue-filer": ["paper"], "monitoring": ["paper"],
 }
 # Host-side clients (launchd jobs, not pods): digest in ALT_AGI_API_TOKENS, plaintext only
 # in a 0600 host env file written by deploy.yml.
@@ -105,6 +106,7 @@ def test_template_renders_pod_secrets_with_scoped_tokens():
         "altoguarda-backup-env", "altoguarda-alerting",       # optional; empty by default
         "ghcr-pull",                                          # k8s image pull secret
         "altoguarda-hermes-env",
+        "altoguarda-monitoring-env",                          # prometheus + alertmanager
     }
     assert secrets["altoguarda-backup-env"]["BACKUP_S3_BUCKET"] == ""   # disabled by default
     for secret, var in (("altoguarda-worker-env", "orb_worker"), ("altoguarda-api-env", "api"),
@@ -321,7 +323,7 @@ def test_converge_is_idempotent_by_construction():
         "Recreate alt-agi", "Recreate db",
         "Recreate api (runs migrations in its setup-db init container)",
         "Recreate orb-worker and alt-backend-reader", "Recreate db-maintenance",
-        "Recreate hermes"}
+        "Recreate hermes", "Recreate alertmanager and prometheus"}
     for t in plays:
         assert "in recreate" in str(t["when"]), t["name"]   # only when the plan says so
     # pod secrets rendered in memory, never written to disk
@@ -340,7 +342,8 @@ def test_rendering_is_normalized_and_per_pod():
     assert "from_yaml_all" in build and "d.kind == 'Pod'" in build
     units = {u["name"]: u for u in doc["vars"]["units"]}
     assert units["services"]["split"] is True
-    assert set(units) == {"alt-agi", "db", "services", "db-maintenance", "hermes"}
+    assert set(units) == {"alt-agi", "db", "services", "db-maintenance", "hermes",
+                          "alertmanager", "prometheus"}
     assert units["hermes"]["networks"] == ["intelligence-bridge"]     # bridge only
     assert units["hermes"]["configmap"] == "hermes-configmap.yaml"
     assert "replace('HERMES_IMAGE_PLACEHOLDER', hermes_image)" in build
@@ -371,7 +374,8 @@ def test_recreate_decision_covers_files_configmaps_secrets_liveness_and_db_clien
         assert needle in decide, needle
     assert doc["vars"]["agi_clients"] == ["hermes"]   # alt-agi restart → re-discover MCP tools
     # the secretKeyRef regex finds every pod secret the manifests reference
-    manifests = ("agi.yaml", "db.yaml", "services.yaml", "maintenance.yaml", "hermes.yaml")
+    manifests = ("agi.yaml", "db.yaml", "services.yaml", "maintenance.yaml", "hermes.yaml",
+                 "prometheus.yaml", "alertmanager.yaml")
     text = "".join((ROOT / "kube" / f).read_text() for f in manifests)
     refs = set(re.findall(r"altoguarda-[a-z]+(?:-[a-z]+)*-env", text))
     rendered = {d["metadata"]["name"] for d in _render(_vault())}
@@ -437,7 +441,8 @@ def test_stack_restarts_after_reboot():
               "Enable podman-restart.service (Linux host)",
               "Start the Podman VM at login (macOS LaunchAgent)"):
         assert n in names, n
-    for f in ("agi.yaml", "db.yaml", "services.yaml", "maintenance.yaml", "hermes.yaml"):
+    for f in ("agi.yaml", "db.yaml", "services.yaml", "maintenance.yaml", "hermes.yaml",
+              "prometheus.yaml", "alertmanager.yaml"):
         for d in yaml.safe_load_all((ROOT / "kube" / f).read_text()):
             if d and d.get("kind") == "Pod":
                 assert d["spec"]["restartPolicy"] == "Always", (f, d["metadata"]["name"])
@@ -466,7 +471,10 @@ def test_down_is_guarded_and_keeps_data():
     assert down["tasks"][0]["name"].startswith("Refuse to stop the stack during market hours")
     assert set(down["vars"]["stack_pods"]) == set(_play("deploy.yml")["vars"]["stack_pods"])
     assert "db-maintenance" in down["vars"]["stack_pods"]
-    assert down["vars"]["stack_pods"][0] == "hermes"          # removed before alt-agi
+    order = down["vars"]["stack_pods"]
+    # dependants of alt-agi (monitoring, hermes) are removed before it
+    assert order[:3] == ["prometheus", "alertmanager", "hermes"]
+    assert order[-1] == "alt-agi"
     assert "hermes" in _play("deploy.yml")["vars"]["stack_pods"]
 
 
@@ -851,3 +859,286 @@ def test_alpaca_keys_reach_only_the_runner_host_file_and_existing_pods():
         if "vault_alpaca_key_id" in line or "vault_alpaca_secret_key" in line:
             secrets_with_key.add(current)
     assert secrets_with_key == {"altoguarda-api-env", "altoguarda-worker-env"}, secrets_with_key
+
+
+# ── monitoring: Prometheus + Alertmanager pods → alt-agi (podman only) ──────
+
+# rrbanda/alt-agi deploy/alerts/alt-agi.rules.yml @ db28e25, vendored verbatim into
+# kube/monitoring-configmap.yaml (key alt-agi.rules.yml). To update: copy the new upstream
+# file into the ConfigMap and change this pin (and the header note) in the same commit.
+ALT_AGI_RULES_SHA256 = "a19994384c35126ac12b8a76e2e4deb1d6c105dce4864b57e9ebc18d6fc150a5"
+_ALT_AGI_RULES = (Path(os.environ.get("ALT_AGI_REPO") or ROOT.parent / "alt-agi")
+                  / "deploy" / "alerts" / "alt-agi.rules.yml")
+MONITORING_PODS = ("prometheus", "alertmanager")
+
+
+def _pod(file: str) -> dict:
+    return next(d for d in yaml.safe_load_all((ROOT / "kube" / file).read_text())
+                if d and d.get("kind") == "Pod")
+
+
+def _monitoring_cm() -> dict[str, str]:
+    cm = yaml.safe_load((ROOT / "kube" / "monitoring-configmap.yaml").read_text())
+    assert cm["kind"] == "ConfigMap" and cm["metadata"]["name"] == "altoguarda-monitoring-config"
+    return cm["data"]
+
+
+def _mounts(pod: dict) -> tuple[dict, dict]:
+    c = pod["spec"]["containers"][0]
+    return ({m["mountPath"]: m for m in c["volumeMounts"]},
+            {v["name"]: v for v in pod["spec"]["volumes"]})
+
+
+@pytest.mark.parametrize("name", MONITORING_PODS)
+def test_monitoring_pod_manifest(name):
+    pod = _pod(f"{name}.yaml")
+    assert pod["metadata"]["name"] == name and pod["spec"]["restartPolicy"] == "Always"
+    [c] = pod["spec"]["containers"]                      # one container per pod
+    assert c["image"] == f"{name.upper()}_IMAGE_PLACEHOLDER"
+    assert "command" not in c                            # image entrypoint, our args
+    probe = c["livenessProbe"]
+    assert set(probe) & {"httpGet", "tcpSocket"} == set()
+    cmd = probe["exec"]["command"]
+    assert cmd[0] == "wget" and cmd[-1].startswith("http://127.0.0.1:") and "/-/healthy" in cmd[-1]
+    sc = c["securityContext"]
+    assert sc["readOnlyRootFilesystem"] is True and sc["runAsNonRoot"] is True
+    assert sc["allowPrivilegeEscalation"] is False and sc["capabilities"]["drop"] == ["ALL"]
+    assert c["resources"]["limits"]["memory"] and c["resources"]["limits"]["cpu"]
+    mounts, vols = _mounts(pod)
+    data_path = {"prometheus": "/prometheus", "alertmanager": "/alertmanager"}[name]
+    assert vols[mounts[data_path]["name"]]["persistentVolumeClaim"]["claimName"] == f"{name}-data"
+    cfg = mounts[f"/etc/{name}/config"]
+    assert cfg["readOnly"] is True
+    assert vols[cfg["name"]]["configMap"]["name"] == "altoguarda-monitoring-config"
+    tok = mounts[f"/etc/{name}/secrets"]
+    assert tok["readOnly"] is True
+    assert vols[tok["name"]]["secret"] == {
+        "secretName": "altoguarda-monitoring-env",
+        "items": [{"key": "ALT_AGI_MONITORING_TOKEN", "path": "monitoring-token"}]}
+    assert pod["spec"].get("hostNetwork") is not True
+    pvc = next(d for d in yaml.safe_load_all((ROOT / "kube" / f"{name}.yaml").read_text())
+               if d and d.get("kind") == "PersistentVolumeClaim")
+    assert pvc["metadata"]["name"] == f"{name}-data"
+
+
+def test_monitoring_ports_never_leave_loopback():
+    am = _pod("alertmanager.yaml")["spec"]["containers"][0]
+    assert all("hostPort" not in p and "hostIP" not in p for p in am["ports"])   # internal only
+    prom = _pod("prometheus.yaml")["spec"]["containers"][0]
+    for p in prom["ports"]:
+        if "hostPort" in p:
+            assert p["hostIP"] == "127.0.0.1", p
+    args = prom["args"]
+    assert "--storage.tsdb.retention.time=15d" in args
+    # read-only HTTP API: no remote shutdown/reload, no TSDB deletion
+    assert not any(a.startswith(("--web.enable-lifecycle", "--web.enable-admin-api")) for a in args)
+    assert "--cluster.listen-address=" in am["args"]                              # no HA gossip
+
+
+def test_monitoring_images_must_be_pinned_by_digest():
+    doc = _play("deploy.yml")
+    v = doc["vars"]
+    assert v["prometheus_image"] == "" and v["alertmanager_image"] == ""
+    that = _task(doc, "Require pinned images")["ansible.builtin.assert"]["that"]
+    for img in ("prometheus_image", "alertmanager_image"):
+        assert f"{img} is match(digest_re)" in that
+        assert img in _task(doc, "Pull images (no-op when the pinned digest is already present)")["loop"]
+        placeholder = img.replace("_image", "").upper() + "_IMAGE_PLACEHOLDER"
+        assert f"replace('{placeholder}', {img})" in (
+            _task(doc, "Build per-pod specs")["ansible.builtin.set_fact"]["pod_specs"])
+    assert not re.match(v["digest_re"], "docker.io/prom/prometheus:latest")
+    running = _task(doc, "Assert pods run the pinned images")["ansible.builtin.assert"]["that"]
+    assert any("prometheus-prometheus" in c and "prometheus_image" in c for c in running)
+    assert any("alertmanager-alertmanager" in c and "alertmanager_image" in c for c in running)
+    # the documented digests are valid pins of the official images
+    deployment = (ROOT / "ops" / "DEPLOYMENT.md").read_text()
+    for repo in ("docker.io/prom/prometheus", "docker.io/prom/alertmanager"):
+        pins = re.findall(re.escape(repo) + r"@sha256:[0-9a-f]{64}", deployment)
+        assert pins and all(re.match(v["digest_re"], p) for p in pins), repo
+
+
+def test_monitoring_units_and_converge_order():
+    doc = _play("deploy.yml")
+    units = {u["name"]: u for u in doc["vars"]["units"]}
+    for name in MONITORING_PODS:
+        assert units[name] == {"name": name, "src": f"{name}.yaml",
+                               "configmap": "monitoring-configmap.yaml",
+                               "networks": ["intelligence-bridge"]}
+        assert name in doc["vars"]["stack_pods"]
+        assert name not in doc["vars"]["agi_clients"] + doc["vars"]["db_clients"]
+    # db-maintenance posts backup failures to alt-agi: it must reach the bridge
+    assert "intelligence-bridge" in units["db-maintenance"]["networks"]
+    names = [t["name"] for t in doc["tasks"]]
+    rec = names.index("Recreate alertmanager and prometheus")
+    assert names.index("Wait for alt-agi health") < rec
+    assert names.index("Wait for orb-worker metrics (Prometheus scrape target)") < rec  # trading first
+    assert rec < names.index("Wait for monitoring health")
+    assert _task(doc, "Recreate alertmanager and prometheus")["loop"] == ["alertmanager", "prometheus"]
+    wait = _task(doc, "Wait for monitoring health")
+    assert wait["containers.podman.podman_container_exec"]["argv"][0] == "wget"
+    assert {i["name"] for i in wait["loop"]} == {"prometheus-prometheus", "alertmanager-alertmanager"}
+    # the recreate decision sees the token secret through the pods' secretName
+    for name in MONITORING_PODS:
+        refs = re.findall(r"altoguarda-[a-z]+(?:-[a-z]+)*-env", (ROOT / "kube" / f"{name}.yaml").read_text())
+        assert "altoguarda-monitoring-env" in refs
+
+
+def test_monitoring_token_digest_in_alt_agi_plaintext_only_in_monitoring_secret():
+    vault = _vault()
+    secrets = _by_name(_render(vault))
+    raw = vault["vault_alt_agi_token_monitoring"]
+    principals = {p["name"]: p for p in json.loads(
+        secrets["altoguarda-agi-runtime-env"]["ALT_AGI_API_TOKENS"])}
+    assert principals["monitoring"] == {
+        "name": "monitoring", "token_sha256": hashlib.sha256(raw.encode()).hexdigest(),
+        "scopes": ["write"], "environments": ["paper"]}
+    assert secrets["altoguarda-monitoring-env"] == {"ALT_AGI_MONITORING_TOKEN": raw}
+    holders = {n for n, d in secrets.items() if any(raw in str(v) for v in d.values())}
+    assert holders == {"altoguarda-monitoring-env"}
+    # no other credential reaches the monitoring pods
+    for name, value in vault.items():
+        if name != "vault_alt_agi_token_monitoring":
+            assert value not in secrets["altoguarda-monitoring-env"].values(), name
+    token_vars = yaml.safe_load((ANSIBLE / "vars" / "agi_tokens.yml").read_text())["agi_token_vars"]
+    assert token_vars["monitoring"] == "vault_alt_agi_token_monitoring"   # asserted in preflight
+
+
+def test_template_fails_when_monitoring_token_is_missing():
+    vault = _vault()
+    del vault["vault_alt_agi_token_monitoring"]
+    with pytest.raises(jinja2.UndefinedError):
+        _render(vault)
+
+
+def test_prometheus_config():
+    data = _monitoring_cm()
+    cfg = yaml.safe_load(data["prometheus.yml"])
+    assert cfg["global"]["scrape_interval"] == "30s"
+    jobs = {j["job_name"]: j for j in cfg["scrape_configs"]}
+    targets = {n: j["static_configs"][0]["targets"] for n, j in jobs.items()}
+    assert targets["alt-agi"] == ["alt-agi:8090"]
+    assert targets["orb-worker"] == ["orb-worker:9108"]
+    assert targets["api"] == ["api:8000"]
+    # alt-agi /metrics needs read scope (METRICS_PUBLIC=false): token from the mounted secret,
+    # never inline
+    assert jobs["alt-agi"]["authorization"] == {
+        "type": "Bearer", "credentials_file": "/etc/prometheus/secrets/monitoring-token"}
+    assert "credentials" not in str(jobs["alt-agi"]["authorization"]).replace("credentials_file", "")
+    for name in ("orb-worker", "api"):                    # anonymous; never sent the token
+        assert "authorization" not in jobs[name]
+    assert cfg["alerting"]["alertmanagers"][0]["static_configs"][0]["targets"] == ["alertmanager:9093"]
+    # every rule file is mounted from the ConfigMap at the path Prometheus reads
+    pod = _pod("prometheus.yaml")
+    mounts, vols = _mounts(pod)
+    items = {i["path"] for i in vols[mounts["/etc/prometheus/config"]["name"]]["configMap"]["items"]}
+    assert {f"/etc/prometheus/config/{i}" for i in items} == (
+        set(cfg["rule_files"]) | {"/etc/prometheus/config/prometheus.yml"})
+    assert all(i in data for i in items)
+    args = pod["spec"]["containers"][0]["args"]
+    assert "--config.file=/etc/prometheus/config/prometheus.yml" in args
+
+
+def test_alertmanager_routes_everything_to_alt_agi():
+    data = _monitoring_cm()
+    cfg = yaml.safe_load(data["alertmanager.yml"])
+    route = cfg["route"]
+    assert route["receiver"] == "alt-agi" and route["group_by"] == ["alertname"]
+    assert route["repeat_interval"] == "4h"
+    [recv] = cfg["receivers"]
+    [hook] = recv["webhook_configs"]
+    assert hook["url"] == "http://alt-agi:8090/v1/ops/alerts/webhook"   # in-network, no host
+    assert hook["send_resolved"] is True
+    assert hook["http_config"]["authorization"] == {
+        "type": "Bearer", "credentials_file": "/etc/alertmanager/secrets/monitoring-token"}
+    assert "host.containers.internal" not in data["alertmanager.yml"]
+    # Watchdog re-sent well inside alt-agi's 10-minute "monitoring down" window
+    [wd] = route["routes"]
+    assert wd["matchers"] == ['alertname="Watchdog"'] and wd["receiver"] == "alt-agi"
+
+    def minutes(v: str) -> int:
+        return int(v[:-1]) * {"s": 1 / 60, "m": 1, "h": 60}[v[-1]]
+
+    assert minutes(wd["repeat_interval"]) + minutes(wd["group_interval"]) < 10
+    items = _pod("alertmanager.yaml")["spec"]["volumes"]
+    cm = next(v for v in items if "configMap" in v)["configMap"]["items"]
+    assert cm == [{"key": "alertmanager.yml", "path": "alertmanager.yml"}]
+
+
+def _rule_files() -> dict[str, dict]:
+    data = _monitoring_cm()
+    return {k: yaml.safe_load(v) for k, v in data.items() if k.endswith(".rules.yml")}
+
+
+def test_rule_files_parse_and_have_required_fields():
+    files = _rule_files()
+    assert set(files) == {"alt-agi.rules.yml", "orb-worker.rules.yml", "monitoring.rules.yml"}
+    names = []
+    for fname, doc in files.items():
+        for g in doc["groups"]:
+            assert g["name"] and g["rules"], fname
+            for r in g["rules"]:
+                assert set(r) <= {"alert", "expr", "for", "labels", "annotations",
+                                  "keep_firing_for"}, (fname, r)
+                assert r["alert"] and r["expr"], (fname, r)
+                assert r["labels"]["severity"] in {"critical", "warning", "info", "none"}, r
+                assert r["annotations"]["summary"], r
+                names.append(r["alert"])
+    assert len(names) == len(set(names))                     # no duplicate alert names
+    assert len([r for g in files["alt-agi.rules.yml"]["groups"] for r in g["rules"]]) == 24
+    wd = next(r for g in files["monitoring.rules.yml"]["groups"] for r in g["rules"]
+              if r["alert"] == "Watchdog")
+    assert wd["expr"] == "vector(1)" and "for" not in wd    # always firing, immediately
+
+
+@pytest.mark.skipif(__import__("shutil").which("promtool") is None, reason="promtool not installed")
+def test_rule_files_pass_promtool(tmp_path):
+    import subprocess
+    paths = []
+    for k, v in _monitoring_cm().items():
+        if k.endswith(".rules.yml"):
+            (tmp_path / k).write_text(v)
+            paths.append(str(tmp_path / k))
+    out = subprocess.run(["promtool", "check", "rules", *paths], capture_output=True, text=True)
+    assert out.returncode == 0, out.stdout + out.stderr
+
+
+def test_vendored_alt_agi_rules_match_the_pinned_copy():
+    text = _monitoring_cm()["alt-agi.rules.yml"]
+    assert hashlib.sha256(text.encode()).hexdigest() == ALT_AGI_RULES_SHA256
+    header = (ROOT / "kube" / "monitoring-configmap.yaml").read_text().split("apiVersion:", 1)[0]
+    assert "deploy/alerts/alt-agi.rules.yml" in header and ALT_AGI_RULES_SHA256 in header
+
+
+@pytest.mark.skipif(not _ALT_AGI_RULES.is_file(), reason="alt-agi checkout not found (set ALT_AGI_REPO)")
+def test_vendored_alt_agi_rules_in_sync_with_upstream():
+    assert _monitoring_cm()["alt-agi.rules.yml"] == _ALT_AGI_RULES.read_text(), (
+        "alt-agi changed its alert rules: re-vendor into kube/monitoring-configmap.yaml "
+        "and update ALT_AGI_RULES_SHA256")
+
+
+def test_orb_worker_rules_are_the_operator_rules_minus_kubernetes_only_groups():
+    src = yaml.safe_load((ROOT / "kube" / "k8s" / "components" / "monitoring" / "orb-alerts.yaml")
+                         .read_text())
+    expected = [g for g in src["spec"]["groups"] if g["name"] != "orb.backup"]
+    assert _rule_files()["orb-worker.rules.yml"]["groups"] == expected
+    # the dropped group really is Kubernetes-only (kube-state-metrics)
+    backup = next(g for g in src["spec"]["groups"] if g["name"] == "orb.backup")
+    assert all("kube_" in r["expr"] for r in backup["rules"])
+
+
+def test_monitoring_pods_are_podman_only():
+    spec = importlib.util.spec_from_file_location("gen_k8s", ROOT / "scripts" / "gen_k8s.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)  # type: ignore[union-attr]
+    for f in ("prometheus.yaml", "alertmanager.yaml", "monitoring-configmap.yaml"):
+        assert f not in mod.SOURCES, f
+        assert f in mod.__doc__, f                      # exclusion documented
+
+
+def test_alert_webhook_guidance_points_at_alt_agi():
+    readme = (ANSIBLE / "vault" / "README.md").read_text()
+    assert "http://alt-agi:8090/v1/ops/alerts/worker" in readme
+    assert "`vault_alt_agi_token_monitoring`" in readme
+    for f in ("ops/DEPLOYMENT.md", "ansible/vault/README.md", "kube/README.md"):
+        text = (ROOT / f).read_text()
+        assert "host.containers.internal" not in text and "osascript" not in text, f

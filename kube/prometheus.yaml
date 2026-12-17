@@ -1,0 +1,106 @@
+# Prometheus — scrapes the stack and evaluates the alert rules (podman only).
+#
+# Deployed only by ansible/deploy.yml:
+#   podman kube play --replace prometheus.yaml --configmap monitoring-configmap.yaml \
+#     --network intelligence-bridge
+#
+# - Image: official docker.io/prom/prometheus, pinned by digest
+#   (-e prometheus_image=docker.io/prom/prometheus@sha256:<index digest>).
+# - On intelligence-bridge, where alt-agi:8090, orb-worker:9108 and api:8000 resolve.
+# - alt-agi /metrics needs read scope: the `monitoring` principal's token is mounted from
+#   podman secret altoguarda-monitoring-env (vault_alt_agi_token_monitoring).
+# - Alerts go to alertmanager:9093 → alt-agi. UI/API on 127.0.0.1:18854 only (read-only:
+#   no --web.enable-lifecycle / --web.enable-admin-api).
+# - Kubernetes uses the Prometheus Operator component (kube/k8s/components/monitoring)
+#   instead; scripts/gen_k8s.py intentionally does not convert this file.
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: prometheus-data
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 2Gi
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: prometheus
+  labels:
+    app: altoguarda-monitoring
+    role: prometheus
+spec:
+  restartPolicy: Always
+
+  containers:
+  - name: prometheus
+    image: PROMETHEUS_IMAGE_PLACEHOLDER   # pinned digest, substituted by ansible/deploy.yml
+    args:
+    - --config.file=/etc/prometheus/config/prometheus.yml
+    - --storage.tsdb.path=/prometheus
+    - --storage.tsdb.retention.time=15d
+    - --storage.tsdb.retention.size=1500MB
+    - --web.listen-address=:9090
+
+    ports:
+    - containerPort: 9090
+      hostPort: 18854
+      hostIP: "127.0.0.1"            # UI for the operator; never on other interfaces
+      protocol: TCP
+
+    livenessProbe:
+      # exec, not httpGet (podman would run curl, which the image lacks): busybox wget
+      # ships in the official image.
+      exec:
+        command: ["wget", "-q", "-T", "4", "-O", "/dev/null", "http://127.0.0.1:9090/-/healthy"]
+      initialDelaySeconds: 30
+      periodSeconds: 30
+      timeoutSeconds: 5
+      failureThreshold: 5
+
+    resources:
+      requests:
+        cpu: "100m"
+        memory: 256Mi
+      limits:
+        cpu: "1"
+        memory: 1Gi
+
+    volumeMounts:
+    - name: data
+      mountPath: /prometheus
+    - name: config
+      mountPath: /etc/prometheus/config
+      readOnly: true
+    - name: token
+      mountPath: /etc/prometheus/secrets
+      readOnly: true
+
+    securityContext:
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      runAsNonRoot: true
+      runAsUser: 65534               # image user `nobody`; owns /prometheus in the image
+      runAsGroup: 65534
+      capabilities:
+        drop: [ALL]
+
+  volumes:
+  - name: data
+    persistentVolumeClaim:
+      claimName: prometheus-data
+  - name: config
+    configMap:
+      name: altoguarda-monitoring-config
+      items:
+      - {key: prometheus.yml, path: prometheus.yml}
+      - {key: alt-agi.rules.yml, path: alt-agi.rules.yml}
+      - {key: orb-worker.rules.yml, path: orb-worker.rules.yml}
+      - {key: monitoring.rules.yml, path: monitoring.rules.yml}
+  - name: token
+    secret:
+      secretName: altoguarda-monitoring-env
+      items:
+      - {key: ALT_AGI_MONITORING_TOKEN, path: monitoring-token}
