@@ -166,8 +166,10 @@ NOT_BACKTESTABLE: tuple[str, ...] = (
     "ranks the full prefiltered universe (paper selection)",
     "IEX vs SIP RVOL: cache is SIP; live RVOL is an IEX ratio",
     "entry_mode production_confirm_limit, confirm_seconds, entry_ttl_seconds, "
-    "entry_retest_ttl_seconds, entry chase limit (OR_high + 0.025*ATR): engine models "
-    "every entry as a stop at the OR boundary",
+    "entry_retest_ttl_seconds, entry limit cap (OR_high + 0.025*ATR; live retest entries "
+    "rest at that limit and never chase, ETF-floor market orders are sized at the worst "
+    "plausible fill): engine models every entry as a stop at the OR boundary, filling "
+    "at the bar open when it gaps through",
     "rs_filter / rs_tolerance and range_filter (or_range_min_pct, "
     "or_range_max_atr_multiple): not implemented in the engine",
     "allow_short: live is long_only; borrow/locate costs are not modelled",
