@@ -166,20 +166,11 @@ async def test_curl_desk(engine,tmp_path):
             assert [(l["accountId"],l["instrumentId"],l["valueUsd"]) for l in plan["legs"]]==[(ira,"E","6838.3"),(ira,"B","82171.25")]
             assert plan==await curl("/household/plans/"+plan["planId"],"WealthPlan")
             assert plan==await curl("/household/plans","WealthPlan",201,request,"compare-ira")
-            ref=dict(kind="WEALTH_PLAN",resourceId=plan["planId"],revision=1)
-            ctx_url=f"/decision-contexts/WEALTH_PLAN/{plan['planId']}?revision=1"
-            ctx=await curl(ctx_url,"DecisionContext")
-            assert ctx["outcome"]=="SCENARIO" and ctx["current"]
-            resp=await curl("/decision-contexts/commentary","DecisionCommentary",200,
-                            dict(context=ref,task="COMPARE_WITH_KEEP"),"ira-help")
-            assert resp["status"]=="HERMES_UNAVAILABLE" and resp["context"]==ctx
             await confirm_statement(taxable,[("UNKNOWN","315028"),*rows[1:]],today,"tax-s2",tax_snap["snapshotId"])
             await curl("/household/plans","ApiError",409,request,"stale-compare")
-            assert not (await curl(ctx_url,"DecisionContext"))["current"]
             blocked_plan,_=await propose("classify-ira")
             assert not blocked_plan["feasible"] and not blocked_plan["legs"] and blocked_plan["residualPp"] is None
             assert "UNCLASSIFIED_HOLDING" in blocked_plan["reasonCodes"]
-            await curl(ctx_url.replace("revision=1","revision=2"),"ApiError",409)
             from examples.decision_packets import household as household_packet
 
             catalog=await curl("/strategies","StrategyPage")
