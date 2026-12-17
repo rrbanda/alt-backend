@@ -19,3 +19,6 @@ agi_token_vars:
   experiment-promoter: vault_alt_agi_token_experiment_promoter  # write — records promotion PRs (experiment loop)
   # Monitoring pods: Prometheus scrapes /metrics, Alertmanager posts /v1/ops/alerts/webhook.
   monitoring:          vault_alt_agi_token_monitoring           # write — confined by alt-agi to the alert webhook
+  # db-maintenance pod: posts backup/retention failures to alt-agi /v1/ops/alerts/worker
+  # (alt-agi ALT_AGI_WORKER_ALERT_PRINCIPALS). Plaintext only in altoguarda-maintenance-env.
+  db-maintenance:      vault_alt_agi_token_db_maintenance       # write — worker-alert sender only

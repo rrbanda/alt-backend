@@ -248,7 +248,9 @@ version that has tags. Per-platform manifests are not attested.
 - **Monitoring** (optional; needs the Prometheus Operator; the Podman monitoring pods
   are not converted): `-e enable_monitoring=true`
   adds ServiceMonitors for orb-worker (`:9108`) and api, the alert rules and an
-  AlertmanagerConfig that posts to `vault_alert_webhook_url`.
+  AlertmanagerConfig that posts to `vault_k8s_alertmanager_webhook_url` (alt-agi
+  `POST /v1/ops/alerts/webhook`, bearer = the `monitoring` token; not
+  `vault_alert_webhook_url`, which is the workers' `/alerts/worker` URL).
 - **Single worker:** the orb-worker also holds a Postgres advisory lock. A second
   worker (rollout overlap, stuck pod) waits instead of trading, and a worker that
   loses the lock stops trading and exits.
@@ -293,11 +295,24 @@ orb-worker, db-maintenance critical events ────────────�
   more than 10 minutes, so a dead Prometheus or Alertmanager is noticed.
 - **Worker events:** set `vault_alert_webhook_url` to
   `http://alt-agi:8090/v1/ops/alerts/worker` (Slack-compatible JSON from orb-worker and
-  db-maintenance; db-maintenance joins `intelligence-bridge` for this). Neither sends an
-  `Authorization` header (`app/alerting.py` has no header option), so alt-agi must accept
-  that endpoint unauthenticated from the pod network, or the worker needs a code change to
-  send its `ALT_AGI_API_TOKEN`. Changing the value recreates orb-worker and db-maintenance
-  (deploy outside market hours).
+  db-maintenance; db-maintenance joins `intelligence-bridge` for this). Both authenticate
+  with a bearer: orb-worker sends its own `ALT_AGI_API_TOKEN` (`orb-worker` principal) to
+  a same-origin URL (#62); db-maintenance sends `ALT_AGI_ALERT_TOKEN` from
+  `altoguarda-maintenance-env` (`db-maintenance` principal, `vault_alt_agi_token_db_maintenance`,
+  scopes `["write"]`, environments `["paper"]`). alt-agi accepts only the principals in
+  `ALT_AGI_WORKER_ALERT_PRINCIPALS` (`orb-worker,db-maintenance`, `kube/agi-configmap.yaml`).
+  Changing the URL recreates orb-worker and db-maintenance (deploy outside market hours).
+- **Alertmanager API is unauthenticated** on `intelligence-bridge` (no host port). This
+  is accepted: only the stack's own pods share that network, and Hermes, the only LLM on
+  it, has no HTTP/terminal tools (MCP tools only), so nothing untrusted can silence or
+  inject alerts through it.
+- **Minimum alt-agi build:** deploy monitoring only with an alt-agi image at or after
+  commit `0a373c9` (rrbanda/alt-agi), the build that confines the `monitoring` principal
+  to the alert endpoints and accepts `db-maintenance` worker alerts. Older builds treat
+  `monitoring` as an ordinary paper-scoped write principal. `deploy.yml` requires a
+  digest-pinned `agi_image` but cannot check its age: verify the digest's source commit
+  (`gh attestation verify` / the image's `org.opencontainers.image.revision` label)
+  before deploying.
 - **Images** (resolved 2026-12-17 from Docker Hub with
   `skopeo inspect --raw docker://docker.io/prom/<name>:<tag> | shasum -a 256`, multi-arch
   index digests, no pull):

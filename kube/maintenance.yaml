@@ -33,7 +33,9 @@ spec:
           log() { echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) db-maintenance $*"; }
           alert() {  # best effort; ALTOGUARDA_ALERT_WEBHOOK_URL empty = disabled
             [ -n "${ALTOGUARDA_ALERT_WEBHOOK_URL:-}" ] || return 0
+            # alt-agi /v1/ops/alerts/worker requires the db-maintenance principal (busybox wget)
             wget -q -T 10 -O /dev/null --header 'Content-Type: application/json' \
+              --header "Authorization: Bearer $ALT_AGI_ALERT_TOKEN" \
               --post-data "{\"text\":\"[CRITICAL] altoguarda db-maintenance: $1\",\"event\":\"db_maintenance\",\"severity\":\"critical\"}" \
               "$ALTOGUARDA_ALERT_WEBHOOK_URL" || log "alert delivery failed"
           }
@@ -83,6 +85,11 @@ spec:
               name: altoguarda-worker-env
               key: ALTOGUARDA_ALERT_WEBHOOK_URL
               optional: true
+        - name: ALT_AGI_ALERT_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: altoguarda-maintenance-env
+              key: ALT_AGI_ALERT_TOKEN
         - name: BACKUP_KEEP_DAYS
           value: "14"
         - name: RETENTION_DAYS

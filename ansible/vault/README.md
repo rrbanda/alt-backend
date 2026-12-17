@@ -81,6 +81,16 @@ Add it once (the preflight refuses to deploy without it):
 vault_alt_agi_token_monitoring: "<generated>"
 ```
 
+**db-maintenance principal.** The db-maintenance pod posts backup/retention failures to
+alt-agi `POST /v1/ops/alerts/worker` as `db-maintenance` (scopes `["write"]`, environments
+`["paper"]`; alt-agi `ALT_AGI_WORKER_ALERT_PRINCIPALS`). alt-agi gets only its digest; the
+plaintext is only in pod secret `altoguarda-maintenance-env`. Add it once (the preflight
+refuses to deploy without it):
+
+```
+vault_alt_agi_token_db_maintenance: "<generated>"
+```
+
 To add a new principal, generate a value (`python3 -c 'import secrets;
 print(secrets.token_urlsafe(32))'`), add it with `ansible-vault edit`, and add it to
 `ansible/vars/agi_tokens.yml` and `templates/kube-secrets.yml.j2`.
@@ -90,15 +100,16 @@ print(secrets.token_urlsafe(32))'`), add it with `ansible-vault edit`, and add i
 pods that use them. Then hand the new token to that consumer (alt-ui, Hermes, operator); the host client
 env files are rewritten by `deploy.yml` itself.
 
-The 7 `altoguarda-*-env` secrets (db-env, api-env, worker-env, reader-env,
-pgpassword-env, agi-runtime-env, hermes-env) are rendered from the vault by `deploy.yml` in memory
+The `altoguarda-*-env` secrets (db-env, api-env, worker-env, reader-env,
+pgpassword-env, agi-runtime-env, hermes-env, monitoring-env, maintenance-env, backup-env) are rendered from the vault by `deploy.yml` in memory
 and rewritten only when their content changes.
 
 ### Optional
 
 | Ansible variable | Used for |
 |---|---|
-| `vault_alert_webhook_url` | Critical-event webhook (Slack-compatible JSON): session crash, lost worker lock, stale reconciliation, failed backup/retention. Unset or empty disables it. **Set it to `http://alt-agi:8090/v1/ops/alerts/worker`** so these events land in alt-agi next to the Prometheus alerts (UI: `GET /v1/ops/alerts`); both senders reach alt-agi on `intelligence-bridge`. The worker and db-maintenance send no `Authorization` header (`app/alerting.py`), so alt-agi must accept this endpoint without a bearer token from the pod network (or the worker needs a code change to send its `ALT_AGI_API_TOKEN`). Delivered only in `altoguarda-worker-env`, so changing it recreates orb-worker and db-maintenance, never the database. On Kubernetes the same value is the AlertmanagerConfig receiver. |
+| `vault_alert_webhook_url` | Critical-event webhook (Slack-compatible JSON): session crash, lost worker lock, stale reconciliation, failed backup/retention. Unset or empty disables it. **Set it to `http://alt-agi:8090/v1/ops/alerts/worker`** so these events land in alt-agi next to the Prometheus alerts (UI: `GET /v1/ops/alerts`); both senders reach alt-agi on `intelligence-bridge`. Both send a bearer: the worker its own `ALT_AGI_API_TOKEN` (`orb-worker`, same-origin URLs only, #62), db-maintenance `vault_alt_agi_token_db_maintenance`. Delivered only in `altoguarda-worker-env`, so changing it recreates orb-worker and db-maintenance, never the database. Not used on Kubernetes for Alertmanager (see `vault_k8s_alertmanager_webhook_url`). |
+| `vault_k8s_alertmanager_webhook_url` | Kubernetes only (`-e enable_monitoring=true`): AlertmanagerConfig receiver, alt-agi `POST /v1/ops/alerts/webhook` (e.g. `http://alt-agi.altoguarda.svc:8090/v1/ops/alerts/webhook`). Alertmanager authenticates with `vault_alt_agi_token_monitoring` (Secret `altoguarda-alerting`, key `token`). Empty disables delivery. |
 | `vault_backup_s3_*` | Off-host backup upload (see `ops/DEPLOYMENT.md`). Unset disables it. |
 
 ### Hermes (agent tier) credentials

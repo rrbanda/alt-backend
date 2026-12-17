@@ -118,6 +118,10 @@
       changed_when: false
       check_mode: false
 
+    # agi_image must be pinned by digest. Monitoring additionally needs an alt-agi build at
+    # or after rrbanda/alt-agi 0a373c9 (confines the `monitoring` principal, accepts
+    # db-maintenance worker alerts); the digest's age cannot be checked here — see
+    # ops/DEPLOYMENT.md "Minimum alt-agi build".
     - name: Require pinned images
       ansible.builtin.assert:
         that:

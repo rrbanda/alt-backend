@@ -69,6 +69,7 @@ secret `alt-agi-token-<name>` and gives alt-agi only their SHA-256 digests
 | `alt-agi-token-hermes` | `hermes` / write | hermes pod `ALT_AGI_HERMES_TOKEN` (alt-agi MCP server) |
 | `alt-agi-token-operator` | `operator` / admin | humans only (purge, quarantine, checkpoint); never injected into a pod |
 | `alt-agi-token-monitoring` | `monitoring` / write (confined by alt-agi to the alert webhook) | prometheus + alertmanager pods (file from `altoguarda-monitoring-env`) |
+| `alt-agi-token-db-maintenance` | `db-maintenance` / write, paper (worker-alert sender: `POST /v1/ops/alerts/worker`) | db-maintenance pod (`ALT_AGI_ALERT_TOKEN` from `altoguarda-maintenance-env`) |
 
 **Retrieve a token** for alt-ui, Hermes or operator use. Do this on the host and put it
 straight into your own config or clipboard; never paste it into tickets or chat.
