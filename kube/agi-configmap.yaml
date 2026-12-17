@@ -52,4 +52,6 @@ data:
   # Experiment loop: host-side backtest runner and promoter (launchd, not pods).
   ALT_AGI_EXPERIMENT_RUNNER_PRINCIPALS: "experiment-runner"
   ALT_AGI_EXPERIMENT_PROMOTER_PRINCIPALS: "experiment-promoter"
+  # No interactive OpenAPI docs in production (nothing uses alt-agi's /docs).
+  ALT_AGI_DOCS_ENABLED: "false"
   # ALT_AGI_AGENT_SCHEDULE deliberately unset: alt-agi's default post-close schedule applies.
