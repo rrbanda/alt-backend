@@ -54,7 +54,9 @@ def test_catalog_current_matches_production_preset() -> None:
     cur = current_values()
     assert cur["rvol_min"] == float(params.rvol_min)
     assert cur["top_n"] == params.top_n
-    assert cur["dead_zone"] == list(params.dead_zone) if params.dead_zone else None
+    assert cur["dead_zone"] == (list(params.dead_zone) if params.dead_zone else None)
+    assert cur["dead_zone"] is None  # removed from live 2026-12-01
+    assert cur["breakeven_at_r"] == "none"
     assert cur["stop_mode"] == params.stop_mode
     assert cur["profit_target_r"] == "none"
 
@@ -95,7 +97,8 @@ def test_data_coverage_bounds() -> None:
     ({"dead_zone": ["09:00", "09:40"]}, "09:35"),
     ({"dead_zone": ["10:00", "13:00"]}, "at most 120"),
     ({"dead_zone": ["10", "11"]}, "HH:MM"),
-    ({"dead_zone": ["10:00", "10:30"]}, "equals the current"),
+    ({"dead_zone": None}, "equals the current"),
+    ({"breakeven_at_r": "none"}, "equals the current"),
     ({"risk_per_trade": 0.0025}, "equals the current"),
     ({"stop_mode": "or_low"}, "equals the current"),
     ("rvol_min", "object"),
@@ -108,9 +111,9 @@ def test_override_validation_rejects(overrides: object, fragment: str) -> None:
 
 def test_override_validation_accepts_and_converts() -> None:
     values, errs = validate_overrides(
-        {"rvol_min": 1.5, "dead_zone": None, "profit_target_r": "2.0"})
+        {"rvol_min": 1.5, "breakeven_at_r": "1.0", "profit_target_r": "2.0"})
     assert errs == []
-    assert values == {"rvol_min": Decimal("1.5"), "dead_zone": None,
+    assert values == {"rvol_min": Decimal("1.5"), "breakeven_at_r": Decimal("1.0"),
                       "profit_target_r": Decimal("2.0")}
     values, errs = validate_overrides({"rvol_min": 2, "dead_zone": ["11:00", "11:30"]})
     assert errs == [] and values["dead_zone"] == ("11:00", "11:30")
@@ -144,9 +147,13 @@ def test_promotion_locations_match_repo_once_with_current_value(name: str) -> No
     """Drift detector: every mapped location exists exactly once in this checkout and
     holds the catalog's current value (so promote edits the real production value)."""
     spec = SPECS_BY_NAME[name]
-    lo, hi = spec.min, spec.max
-    assert lo is not None and hi is not None
-    new = hi if current_values()[name] != hi else lo
+    cur = current_values()[name]
+    if spec.choices:
+        new = next(c for c in spec.choices if c != cur)
+    else:
+        lo, hi = spec.min, spec.max
+        assert lo is not None and hi is not None
+        new = hi if cur != hi else lo
     edits = plan_edits({name: new}, lambda p: (REPO / p).read_text())
     assert {loc.file for loc in PROMOTION_MAP[name].locations} == set(edits)
 
@@ -209,11 +216,28 @@ def test_fidelity_block_from_single_source(monkeypatch: pytest.MonkeyPatch) -> N
     import backtest.experiment_catalog as ec
     cat = build_catalog()
     assert cat["fidelity"] == {"status": "partial", "gaps": list(FIDELITY_GAPS)}
-    assert len(FIDELITY_GAPS) == 8
-    for kw in ("retest", "rs_filter", "dead zone", "hard-coded", "2026-2027", "sma200",
-               "entry_limit", "ETF"):
+    assert len(FIDELITY_GAPS) == 6
+    for kw in ("retest", "rs_filter", "2026-2027", "sma200", "entry_limit", "ETF"):
         assert any(kw in g for g in FIDELITY_GAPS), kw
     monkeypatch.setattr(ec, "FIDELITY_GAPS", ())
     matched = ec.build_catalog()
     assert matched["fidelity"] == {"status": "matched", "gaps": []}
     assert matched["catalog_version"] != cat["catalog_version"]  # fidelity is versioned
+
+
+def test_breakeven_and_timing_promotion_edit_rule_manifest() -> None:
+    files = {"app/research/alt_orb.py": (REPO / "app/research/alt_orb.py").read_text()}
+    edits = plan_edits({"breakeven_at_r": "1.0", "eod_exit_min_before_close": 10,
+                        "entry_cutoff_min_before_close": 45}, _reader(files))
+    ao = edits["app/research/alt_orb.py"]
+    assert '"breakeven_at_r": (\n        Decimal("1.0"),' in ao
+    assert '"eod_liquidation_min_before_close": (10,' in ao
+    assert '"entry_cutoff_min_before_close": (45,' in ao
+    assert set(edits) == {"app/research/alt_orb.py"}
+    assert "1.0" in SPECS_BY_NAME["breakeven_at_r"].choices  # type: ignore[operator]
+
+
+def test_dead_zone_testable_but_not_promotable() -> None:
+    _, errs = validate_overrides({"dead_zone": ["10:00", "10:30"]})
+    assert errs == []
+    assert PROMOTION_MAP["dead_zone"].unmapped_reason

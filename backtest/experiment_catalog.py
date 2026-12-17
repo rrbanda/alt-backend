@@ -89,8 +89,9 @@ PARAM_SPECS: tuple[ParamSpec, ...] = (
     ParamSpec(
         "dead_zone", "time_range|null",
         "No new entries while the 1-min bar's ET open time is in [start, end). null = no "
-        "dead zone. Both times 09:35-15:55, start < end, <= 120 minutes. NOTE: the live "
-        "worker does not read RULE_MANIFEST dead_zone_* today (no automatic promotion).",
+        "dead zone (production: removed from live 2026-12-01). Both times 09:35-15:55, "
+        "start < end, <= 120 minutes. Testable only: no live code path reads a dead zone, "
+        "so a passing result needs new entry-gate code (no automatic PR).",
     ),
     ParamSpec(
         "entry_cutoff_min_before_close", "int",
@@ -118,8 +119,9 @@ PARAM_SPECS: tuple[ParamSpec, ...] = (
     ),
     ParamSpec(
         "breakeven_at_r", "enum",
-        "Move the stop to entry once price reaches this R (none = never). Promotion needs "
-        "order-path code (no automatic PR).",
+        "Move the stop to entry once price reaches this R (none = never; live "
+        "RULE_MANIFEST breakeven_at_r, checked by the monitor on the bid; the backtest "
+        "triggers on the 1-min bar high).",
         choices=_BE_CHOICES, choice_values=_dec_choices(_BE_CHOICES),
     ),
     ParamSpec(
@@ -194,10 +196,6 @@ FIDELITY_GAPS: tuple[str, ...] = (
     "at that limit up to 600s, never chasing",
     "rs_filter / range_filter: True in production() but not applied by the engine; live "
     "applies the SPY relative-strength check and is_range_valid",
-    "dead zone: backtest blocks entries 10:00-10:30 ET; live enforces no dead zone "
-    "(RULE_MANIFEST dead_zone_* unread)",
-    "entry cutoff (30 min) / EOD exit (15 min) are hard-coded in live orb_eod.py, not "
-    "read from RULE_MANIFEST (values currently equal)",
     "macro_blackout: FOMC/CPI/NFP date sets cover only 2026-2027, so the blackout never "
     "fires over the 2016-2023 cache",
     "bear_regime_reduction: prefilter cache has no sma200 column, so the SPY<SMA200 "
@@ -438,16 +436,13 @@ PROMOTION_MAP: dict[str, Promotion] = {
                  r"top20 = candidates_raw\[:(?P<value>\d+)\]"),
     )),
     "min_open_price": Promotion((_rm("universe_price_min", True),)),
-    "entry_cutoff_min_before_close": Promotion((
-        _rm("entry_cutoff_min_before_close", False),
-        Location("app/orb_eod.py", "entry_cutoff (minutes before close)",
-                 r"entry_cutoff = session_close - timedelta\(minutes=(?P<value>\d+)\)"),
-    )),
-    "eod_exit_min_before_close": Promotion((
-        _rm("eod_liquidation_min_before_close", False),
-        Location("app/orb_eod.py", "eod_liq_start (minutes before close)",
-                 r"eod_liq_start = session_close - timedelta\(minutes=(?P<value>\d+)\)"),
-    )),
+    # live orb_eod reads these via alt_orb._ENTRY_CUTOFF_DELTA / EOD_LIQUIDATION_DELTA
+    "entry_cutoff_min_before_close": Promotion((_rm("entry_cutoff_min_before_close", False),)),
+    "eod_exit_min_before_close": Promotion((_rm("eod_liquidation_min_before_close", False),)),
+    # live orb_stops._check_and_move_breakeven reads RULE_MANIFEST["breakeven_at_r"]
+    "breakeven_at_r": Promotion((Location(
+        _AO, 'RULE_MANIFEST["breakeven_at_r"]',
+        r'"breakeven_at_r":\s*\(\s*(?P<value>None|Decimal\("[^"]+"\)),'),)),
     "risk_per_trade": Promotion((
         Location(_PF, "RISK_PER_TRADE",
                  r'(?m)^RISK_PER_TRADE = Decimal\("(?P<value>[^"]+)"\)'),
@@ -470,16 +465,14 @@ PROMOTION_MAP: dict[str, Promotion] = {
                  r"min_quantity=(?P<value>\d+),"),
     )),
     "dead_zone": Promotion(unmapped_reason=(
-        "the live worker does not enforce a dead zone (RULE_MANIFEST dead_zone_* is read "
-        "by no order-path code); promoting needs new entry-gate code")),
+        "no live code path reads a dead zone (removed from live 2026-12-01); promoting "
+        "needs new entry-gate code")),
     "stop_mode": Promotion(unmapped_reason=(
         "live stop is hard-coded alt_orb.stop_at_or_low in orb_or_collection.py; "
         "switching modes needs order-path code")),
     "profit_target_r": Promotion(unmapped_reason=(
         "live exit_rule is stop_or_eod with no take-profit leg (orb_entry / "
         "execution.intents); a target needs order-path code")),
-    "breakeven_at_r": Promotion(unmapped_reason=(
-        "live has no breakeven stop move; needs order-path code (orb_stops)")),
 }
 assert set(PROMOTION_MAP) == set(SPECS_BY_NAME)
 
@@ -490,6 +483,8 @@ def render_value(spec: ParamSpec, json_value: Any) -> str:
         return str(int(json_value))
     if spec.type == "float":
         return str(Decimal(str(json_value)))
+    if spec.type == "enum" and spec.name == "breakeven_at_r":
+        return "None" if json_value == "none" else f'Decimal("{json_value}")'
     raise ValueError(f"{spec.name}: type {spec.type} has no textual promotion form")
 
 
@@ -548,4 +543,13 @@ def plan_edits(
 
 
 def _coerce(spec: ParamSpec, raw: str) -> Any:
+    if spec.type == "enum":
+        if raw == "None":
+            return "none"
+        m = re.fullmatch(r'Decimal\("([^"]+)"\)', raw)
+        val = Decimal(m.group(1)) if m else None
+        for label, v in spec.choice_values.items():
+            if v is not None and v == val:
+                return label
+        return raw
     return int(raw) if spec.type == "int" else float(Decimal(raw))

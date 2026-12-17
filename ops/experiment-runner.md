@@ -63,7 +63,7 @@ python -m backtest.cli experiments --print-catalog          # what agents may ch
 python -m backtest.cli experiments --once                   # one claimed experiment
 python -m backtest.cli experiments --once --max-hours 6     # extra wall-clock cap
 python -m backtest.cli experiments --dry-run --start 2022-06-01 --end 2022-06-08 \
-    --override rvol_min=1.5 --override dead_zone=null       # local, no alt-agi
+    --override rvol_min=1.5 --override breakeven_at_r=1.0     # local, no alt-agi
 python -m backtest.cli experiments-promote                  # PRs + PR-state sync
 ```
 
@@ -117,6 +117,6 @@ Runtime: ~7 s per trading day per arm nice'd on this Mac (smoke: 6 days × 2 arm
   `POST /v1/experiments/{id}/promotion-pr`.
 - **PR_OPENED** → `gh pr view` state; MERGED/CLOSED → `POST .../promotion-status`.
 
-Parameters without a production constant (`dead_zone` — live does not enforce one,
-`stop_mode`, `profit_target_r`, `breakeven_at_r`) fail safe with the reason: nothing is
+Parameters without a live code path (`dead_zone` — removed from live 2026-12-01,
+`stop_mode`, `profit_target_r`) fail safe with the reason: nothing is
 pushed and the item is retried each night until a human handles it or alt-agi rejects it.
