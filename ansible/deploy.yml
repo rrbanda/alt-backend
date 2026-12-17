@@ -82,6 +82,12 @@
           ALT_AGI_API_URL: "{{ alt_agi_host_url }}"
           ALTOGUARDA_API_URL: "{{ altoguarda_api_host_url }}"
           ALTOGUARDA_API_READER_KEY: "{{ vault_agent_api_key }}"
+          # Forward confirmation (#58) downloads post-promotion bars with the paper key pair
+          # (user decision 2026-12-17; no data-only key exists). The runner's transport only
+          # reaches https://data.alpaca.markets (backtest/alpaca_data.MarketDataOnlyTransport);
+          # trading hosts are refused before any request. Host file only — no pod gets these.
+          ALPACA_KEY_ID: "{{ vault_alpaca_key_id }}"
+          ALPACA_SECRET_KEY: "{{ vault_alpaca_secret_key }}"
       - path: "{{ lookup('env', 'HOME') }}/.config/alt-agi/issue-filer.env"
         env:
           ALT_AGI_ISSUE_FILER_TOKEN: "{{ vault_alt_agi_token_issue_filer }}"

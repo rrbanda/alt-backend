@@ -775,6 +775,9 @@ def test_host_client_env_files_are_templated_private_and_unlogged():
             # account_scale equity pin: api pod GET /api/v1/live/account (AGENT_API_KEY)
             "ALTOGUARDA_API_URL": "http://127.0.0.1:18849",
             "ALTOGUARDA_API_READER_KEY": vault["vault_agent_api_key"],
+            # forward-run market data (paper key pair; transport limited to the data host)
+            "ALPACA_KEY_ID": vault["vault_alpaca_key_id"],
+            "ALPACA_SECRET_KEY": vault["vault_alpaca_secret_key"],
         },
         "/home/op/.config/alt-agi/issue-filer.env": {
             "ALT_AGI_ISSUE_FILER_TOKEN": _tok(vault, "issue-filer"),
@@ -830,3 +833,21 @@ _ALT_AGI_PROFILE = (Path(os.environ.get("ALT_AGI_REPO") or ROOT.parent / "alt-ag
 def test_hermes_configmap_mirrors_alt_agi_profile_exactly():
     cm = next(d for d in yaml.safe_load_all((ROOT / "kube" / "hermes-configmap.yaml").read_text()) if d)
     assert cm["data"]["config.yaml"] == _ALT_AGI_PROFILE.read_text()
+
+
+def test_alpaca_keys_reach_only_the_runner_host_file_and_existing_pods():
+    """The paper key pair goes to the experiment runner's 0600 host env file and to the
+    pods that already had it (api, orb-worker) — no other host file and no new pod."""
+    doc = _play("deploy.yml")
+    files = doc["vars"]["host_client_env_files"]
+    holders = [f["path"] for f in files
+               if any("vault_alpaca" in str(v) for v in f["env"].values())]
+    assert holders == ["{{ lookup('env', 'HOME') }}/.config/alt-backend/experiment-runner.env"]
+    tpl = (ANSIBLE / "templates" / "kube-secrets.yml.j2").read_text()
+    secrets_with_key, current = set(), None
+    for line in tpl.splitlines():
+        if line.strip().startswith("name:"):
+            current = line.split(":", 1)[1].strip()
+        if "vault_alpaca_key_id" in line or "vault_alpaca_secret_key" in line:
+            secrets_with_key.add(current)
+    assert secrets_with_key == {"altoguarda-api-env", "altoguarda-worker-env"}, secrets_with_key
