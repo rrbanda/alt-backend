@@ -19,7 +19,7 @@ data:
     # Hermes profile for the alt-agi advisory agent tier.
     #
     # Mounted read-only as $HERMES_HOME/config.yaml (HERMES_HOME=/opt/data in the official
-    # image) by kube/hermes.yaml (alt-backend). Secrets come from the container
+    # image) by compose.yaml / compose.dev.yaml. Secrets come from the container
     # environment, never from this file:
     #   LLM_BASE_URL / LLM_API_KEY / LLM_MODEL  — any OpenAI-compatible endpoint
     #   ALT_AGI_MCP_URL                         — e.g. http://alt-agi:8090/mcp
@@ -35,6 +35,8 @@ data:
     # The agent reaches alt-agi ONLY through the typed MCP tools below. It has no terminal,
     # code-execution, file, browser or web tools, so it never sees the alt-agi token and
     # cannot call alt-agi (or anything else) outside those tools.
+    # Validated against Hermes v1.0.5 — docker.io/nousresearch/hermes-agent@sha256:26b503759c276c8cfee55026e47d3153226f9c82ee6d5eec9c6be4ec4e79588a
+    # (the digest compose.yaml / compose.dev.yaml pin). Bump _config_version with the image.
     _config_version: 59
 
     model:
@@ -67,6 +69,10 @@ data:
         - video_gen
         - computer_use
         - tts
+        # Live check (2026-12-17, v1.0.5): with the list above the api_server platform still
+        # enabled `todo` and `vision` (vision_analyze can fetch arbitrary URLs = an egress path).
+        - vision
+        - todo
         # No skill CRUD: alt-agi delivers the reviewed skill text inline in each run. A live
         # run showed the agent editing its own SKILL.md via skill_manage (same toolset as
         # skill_view/skills_list), so the whole `skills` toolset is disabled.
@@ -87,6 +93,8 @@ data:
           Authorization: "Bearer ${ALT_AGI_HERMES_TOKEN}"
         trust: full
         timeout: 120
+        # Must equal alt_agi.mcp_server.server.TOOL_NAMES (tests/integration/test_agent_tier.py);
+        # alt-backend's kube/hermes-configmap.yaml mirrors this list.
         tools:
           include:
             - get_session_summary
@@ -117,3 +125,18 @@ data:
     memory:
       memory_enabled: false
       user_profile_enabled: false
+
+    # Authoritative per-platform allowlist: runs arrive through the API server, and an
+    # explicitly saved list is the ONLY set enabled there (no platform defaults, no native
+    # toolset recovery). Live check 2026-12-17 (v1.0.5): without it, disabling todo/vision
+    # made Hermes fall back to native toolsets (mobile_device). `altagi` = the MCP server.
+    platform_toolsets:
+      api_server:
+        - altagi
+
+    # Defense in depth: no terminal toolset is enabled (disabled_toolsets), but Hermes' default
+    # terminal backend is `local` (shell inside the pod) and the API server warns about it. A
+    # docker backend has no docker socket in the pod, so even a re-enabled terminal tool fails
+    # closed instead of running shell commands.
+    terminal:
+      backend: docker
