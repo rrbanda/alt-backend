@@ -14,7 +14,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from app.execution.intents import (
-    TERMINAL_STATES,
     ORBPosition,
     ORBPositionState,
 )
@@ -121,10 +120,11 @@ def _make_db_mock(pos_row=None, cmd_rows=None):
 @pytest.mark.asyncio
 async def test_reconcile_no_op_when_position_not_found():
     """reconcile_position is a no-op when position_id has no DB row."""
-    import app.orb_worker as worker
-    from app.orb_monitor import reconcile_position
-    from app.execution.intents import ORBSessionState
     from datetime import date
+
+    import app.orb_worker as worker
+    from app.execution.intents import ORBSessionState
+    from app.orb_monitor import reconcile_position
 
     mock_executor = AsyncMock()
     mock_ctx = _make_db_mock(pos_row=None, cmd_rows=[])
@@ -142,10 +142,11 @@ async def test_reconcile_no_op_when_position_not_found():
 @pytest.mark.asyncio
 async def test_reconcile_eod_guard_in_memory():
     """When eod_exit_attempted=True in active_positions, skip stop re-placement."""
-    import app.orb_worker as worker
-    from app.orb_monitor import reconcile_position
-    from app.execution.intents import ORBSessionState
     from datetime import date
+
+    import app.orb_worker as worker
+    from app.execution.intents import ORBSessionState
+    from app.orb_monitor import reconcile_position
 
     pid = "test-pid-eod-guard"
     pos = ORBPosition(
@@ -207,10 +208,11 @@ async def test_reconcile_eod_guard_in_memory():
 @pytest.mark.asyncio
 async def test_reconcile_eod_guard_db_state():
     """When DB state='EXITING', skip stop re-placement even without in-memory flag."""
-    import app.orb_worker as worker
-    from app.orb_monitor import reconcile_position
-    from app.execution.intents import ORBSessionState
     from datetime import date
+
+    import app.orb_worker as worker
+    from app.execution.intents import ORBSessionState
+    from app.orb_monitor import reconcile_position
 
     pid = "test-pid-exiting-db"
     # Empty in-memory session (no position for this pid)
@@ -275,9 +277,10 @@ def _make_candidate(is_bullish=True, entry_limit="100.00", or_high="99.00", stop
 
 
 def test_check_preconditions_allows_eligible_signal():
-    from app.orb_entry import _check_entry_preconditions
     from datetime import UTC, datetime, timedelta
     from decimal import Decimal
+
+    from app.orb_entry import _check_entry_preconditions
 
     finalized_at = datetime.now(UTC) - timedelta(seconds=10)
     session_close = datetime.now(UTC) + timedelta(hours=4)
@@ -291,9 +294,10 @@ def test_check_preconditions_allows_eligible_signal():
 
 
 def test_check_preconditions_rejects_missing_entry_limit():
-    from app.orb_entry import _check_entry_preconditions
     from datetime import UTC, datetime, timedelta
     from decimal import Decimal
+
+    from app.orb_entry import _check_entry_preconditions
 
     finalized_at = datetime.now(UTC) - timedelta(seconds=10)
     session_close = datetime.now(UTC) + timedelta(hours=4)
@@ -305,9 +309,10 @@ def test_check_preconditions_rejects_missing_entry_limit():
 
 
 def test_check_preconditions_rejects_missing_stop_reference():
-    from app.orb_entry import _check_entry_preconditions
     from datetime import UTC, datetime, timedelta
     from decimal import Decimal
+
+    from app.orb_entry import _check_entry_preconditions
 
     finalized_at = datetime.now(UTC) - timedelta(seconds=10)
     session_close = datetime.now(UTC) + timedelta(hours=4)
@@ -319,9 +324,10 @@ def test_check_preconditions_rejects_missing_stop_reference():
 
 
 def test_check_preconditions_rejects_price_exceeds_limit():
-    from app.orb_entry import _check_entry_preconditions
     from datetime import UTC, datetime, timedelta
     from decimal import Decimal
+
+    from app.orb_entry import _check_entry_preconditions
 
     finalized_at = datetime.now(UTC) - timedelta(seconds=10)
     session_close = datetime.now(UTC) + timedelta(hours=4)
@@ -339,9 +345,10 @@ def test_check_preconditions_rejects_price_exceeds_limit():
 
 def test_daily_loss_limit_no_config():
     """When ALTOGUARDA_ORB_MAX_DAILY_LOSS_USD is not set, always passes."""
-    from app.orb_entry import _check_daily_loss_limit
     from decimal import Decimal
     from unittest.mock import patch
+
+    from app.orb_entry import _check_daily_loss_limit
     with patch("app.orb_signal.settings") as mock_settings:
         mock_settings.ALTOGUARDA_ORB_MAX_DAILY_LOSS_USD = "NONE"
         result = _check_daily_loss_limit(Decimal("-999"))
@@ -350,9 +357,10 @@ def test_daily_loss_limit_no_config():
 
 def test_daily_loss_limit_not_reached():
     """P&L above the limit → no rejection."""
-    from app.orb_entry import _check_daily_loss_limit
     from decimal import Decimal
     from unittest.mock import patch
+
+    from app.orb_entry import _check_daily_loss_limit
     with patch("app.orb_signal.settings") as mock_settings:
         mock_settings.ALTOGUARDA_ORB_MAX_DAILY_LOSS_USD = "500"
         result = _check_daily_loss_limit(Decimal("-200"))
@@ -361,9 +369,10 @@ def test_daily_loss_limit_not_reached():
 
 def test_daily_loss_limit_reached():
     """P&L at or below the limit → rejection."""
-    from app.orb_entry import _check_daily_loss_limit
     from decimal import Decimal
     from unittest.mock import patch
+
+    from app.orb_entry import _check_daily_loss_limit
     with patch("app.orb_signal.settings") as mock_settings:
         mock_settings.ALTOGUARDA_ORB_MAX_DAILY_LOSS_USD = "500"
         result = _check_daily_loss_limit(Decimal("-500"))
@@ -371,9 +380,10 @@ def test_daily_loss_limit_reached():
 
 
 def test_daily_loss_limit_exceeded():
-    from app.orb_entry import _check_daily_loss_limit
     from decimal import Decimal
     from unittest.mock import patch
+
+    from app.orb_entry import _check_daily_loss_limit
     with patch("app.orb_signal.settings") as mock_settings:
         mock_settings.ALTOGUARDA_ORB_MAX_DAILY_LOSS_USD = "500"
         result = _check_daily_loss_limit(Decimal("-600"))
@@ -491,8 +501,11 @@ def test_rank_assigns_sequential_rank():
          "tv_rvol": None}
         for i in range(5)
     ]
-    result = _rank_scan_universe_by_catalyst([], {})  # empty → empty
-    assert result == []
+    assert _rank_scan_universe_by_catalyst([], {}) == []  # empty → empty
+    # No gap stocks: all go to the ADV slots, highest ADV first, ranks 1..N in order.
+    result = _rank_scan_universe_by_catalyst(stocks, {})
+    assert [r["rank"] for r in result] == list(range(1, len(stocks) + 1))
+    assert [r["symbol"] for r in result] == [f"SYM{i}" for i in range(5)]
 
 
 # ---------------------------------------------------------------------------
@@ -503,6 +516,7 @@ def test_rank_assigns_sequential_rank():
 async def test_scan_otc_filter_removes_otc_symbols():
     """OTC symbols from TradingView scan are removed before bar fetching."""
     from datetime import date
+
     from app.orb_scan import build_universe_from_premarket_scan
 
     # Two scan candidates — one NYSE, one OTC
@@ -537,6 +551,7 @@ async def test_scan_otc_filter_removes_otc_symbols():
 async def test_scan_otc_filter_fails_open():
     """OTC filter failure leaves candidates unchanged (fail-open)."""
     from datetime import date
+
     from app.orb_scan import build_universe_from_premarket_scan
 
     candidates = [

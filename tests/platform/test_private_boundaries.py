@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from uuid import uuid4
 
 import httpx
@@ -14,7 +14,7 @@ from app.models.ticket import Ticket, TicketLeg
 
 
 def _token(scope, subject, audience="alt-backend"):
-    now = int(datetime.now(timezone.utc).timestamp())
+    now = int(datetime.now(UTC).timestamp())
     return jwt.encode({"sub": subject, "iss": "alpharadar-desk", "aud": audience,
                        "mode": "PAPER", "scope": scope, "iat": now, "exp": now + 60},
                       settings.NEXTAUTH_SECRET, algorithm="HS256")
@@ -39,7 +39,7 @@ async def test_owner_and_publisher_boundaries(db, monkeypatch):
                          side="BUY", quantity=1))
         await db.flush()
         db.add(OrderProjection(id="o-"+suffix, leg_id="l-"+suffix, status="INTENT",
-                               updated_at=datetime.now(timezone.utc)))
+                               updated_at=datetime.now(UTC)))
     await db.commit()
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as c:
         for token in [_token("test:foreign", "owner-test"), _token(settings.gate_scope, "someone")]:

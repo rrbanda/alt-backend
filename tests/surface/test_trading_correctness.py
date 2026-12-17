@@ -11,10 +11,8 @@ No database required — patches the DB session factory. Runs in the standard un
 """
 from __future__ import annotations
 
-import hashlib
-import json
 import uuid
-from datetime import UTC, date, datetime, time
+from datetime import date
 from decimal import Decimal
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -26,8 +24,6 @@ from app.execution.intents import (
     AccountState,
     BuyIntent,
     ExitIntent,
-    ORBPosition,
-    ORBPositionState,
     ORBSessionState,
     OrderState,
     StopIntent,
@@ -39,10 +35,8 @@ from app.orb_utilities import (
     FOMC_ANNOUNCEMENT_DATES,
     MACRO_BLACKOUT_DATES,
     NFP_RELEASE_DATES,
-    is_fomc_announcement_day,
     is_macro_blackout_day,
 )
-
 
 # ---------------------------------------------------------------------------
 # FakeBrokerExecutor — simulates Alpaca bracket order lifecycle

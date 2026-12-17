@@ -8,7 +8,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-
 # ---------------------------------------------------------------------------
 # Shared helpers
 # ---------------------------------------------------------------------------
@@ -62,6 +61,7 @@ async def test_search_instruments_returns_list():
 @pytest.mark.asyncio
 async def test_search_instruments_invalid_class_rejected():
     from fastapi import HTTPException
+
     from app.services.alpaca_market import asset_search
 
     with pytest.raises(HTTPException) as exc_info:
@@ -155,6 +155,7 @@ async def test_get_latest_bar_returns_ohlcv():
 @pytest.mark.asyncio
 async def test_get_latest_bar_symbol_mismatch_fails():
     from fastapi import HTTPException
+
     from app.services.alpaca_market import latest_bar
 
     # Alpaca returns wrong symbol in response
@@ -233,6 +234,7 @@ async def test_list_corporate_actions_empty():
 @pytest.mark.asyncio
 async def test_list_corporate_actions_invalid_type_rejected():
     from fastapi import HTTPException
+
     from app.services.alpaca_market import corporate_actions
 
     with pytest.raises(HTTPException) as exc_info:

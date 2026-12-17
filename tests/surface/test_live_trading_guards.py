@@ -4,10 +4,8 @@ All guards are pure functions — no DB, no Alpaca, no mocks needed.
 """
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime
 from decimal import Decimal
-
-import pytest
 
 from app.services.live_trading_guards import (
     check_circuit_breaker,

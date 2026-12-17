@@ -14,9 +14,6 @@ Production code must produce every asserted DB row.
 """
 from __future__ import annotations
 
-import asyncio
-import hashlib
-import json
 import os
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
@@ -37,6 +34,7 @@ def _has_orb_db() -> bool:
         return False
     try:
         import asyncio as _aio
+
         from sqlalchemy.ext.asyncio import create_async_engine
         async def _probe():
             engine = create_async_engine(url, pool_pre_ping=True, pool_size=1)
@@ -279,12 +277,12 @@ async def test_orb_trading_lifecycle(db, orb_sessions, broker, patch_settings):
     10.   DB ledger consistency: no PENDING reservations, no unresolved positions.
     """
     from app.orb_worker import (
-        persist_session,
+        _query_live_exposure,
+        eod_liquidation,
         finalize_candidates,
+        persist_session,
         process_breakout_signal,
         reconcile_position,
-        eod_liquidation,
-        _query_live_exposure,
     )
 
     NOW = datetime.now(UTC)

@@ -1,11 +1,9 @@
 """Tests for catalyst-first universe construction from premarket scan."""
-from decimal import Decimal as D
 import asyncio
-from unittest.mock import patch, AsyncMock, MagicMock
+from decimal import Decimal as D
+from unittest.mock import AsyncMock, MagicMock, patch
 
-import pytest
 import app.orb_universe  # noqa: F401 — needed for patch targets
-
 
 # ── _fetch_premarket_scan_symbols() ─────────────────────────────────────────
 
@@ -113,7 +111,7 @@ def test_fetch_returns_empty_when_scan_disabled():
     async def run():
         with patch.object(universe_mod.settings, "ALT_AGI_API_URL", "http://alt-agi:8090"), \
              patch.object(universe_mod.settings, "ALT_AGI_PREMARKET_SCAN_ENABLED", False):
-            with patch("app.orb_universe.httpx.AsyncClient") as mock_cls:
+            with patch("app.orb_universe.httpx.AsyncClient"):
                 return await universe_mod._fetch_premarket_scan_symbols("2024-01-02")
 
     result = asyncio.run(run())

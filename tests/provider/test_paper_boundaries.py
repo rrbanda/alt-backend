@@ -1,8 +1,8 @@
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import pytest
-from uuid import uuid4
 from fastapi import HTTPException
 
 from app.brokers import alpaca_paper as paper

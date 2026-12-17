@@ -12,9 +12,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from app.execution.intents import ORBPosition, ORBPositionState, ORBSessionState
-
-
 # ---------------------------------------------------------------------------
 # _check_entry_preconditions — pure, no I/O
 # ---------------------------------------------------------------------------
@@ -367,6 +364,7 @@ async def test_verify_alpaca_success_on_first_attempt():
 @pytest.mark.asyncio
 async def test_verify_alpaca_401_returns_false():
     import httpx
+
     from app.orb_worker import _verify_alpaca_at_startup
 
     mock_probe = AsyncMock()
@@ -382,6 +380,7 @@ async def test_verify_alpaca_401_returns_false():
 @pytest.mark.asyncio
 async def test_verify_alpaca_transient_then_success():
     import httpx
+
     from app.orb_worker import _verify_alpaca_at_startup
 
     mock_probe = AsyncMock()

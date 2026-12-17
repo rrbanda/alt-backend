@@ -98,8 +98,9 @@ PROV_SCAN = [{"symbol": "EARLY"}]
 
 
 def _now(h, m):
-    from app.orb_utilities import _et
     from datetime import time
+
+    from app.orb_utilities import _et
     return _et(D, time(h, m))
 
 

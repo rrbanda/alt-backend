@@ -9,11 +9,10 @@ import asyncio
 import logging
 import os
 import subprocess
-import sys
 from pathlib import Path
 
-from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy import text
+from sqlalchemy.ext.asyncio import create_async_engine
 
 logging.basicConfig(level=logging.INFO, format="%(message)s")
 log = logging.getLogger(__name__)

@@ -1,15 +1,14 @@
 """Behavioral tests: actual causal sequence of worker intelligence integration."""
-import hashlib
-import json
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from decimal import Decimal
+
 import pytest
 
-from app.services.orb_snapshot import candidate_snap_id, candidate_content_digest
+from app.research.orb_portfolio import allocate
 from app.services.intelligence_consumer import IntelligenceConsumer, _is_operational
-from app.research.orb_portfolio import allocate, RISK_PER_TRADE
+from app.services.orb_snapshot import candidate_content_digest, candidate_snap_id
 
-FROZEN_AT = datetime(2026, 11, 28, 14, 35, 0, tzinfo=timezone.utc)
+FROZEN_AT = datetime(2026, 11, 28, 14, 35, 0, tzinfo=UTC)
 SESSION_ID = "test-session-01"
 CONFIG_DIGEST = "test-config-digest-abc123"
 
@@ -20,15 +19,16 @@ def test_exporter_and_worker_derive_same_snap_id():
     assert len(id1) == 64
 
 def test_snap_id_differs_before_and_after_freeze():
-    frozen_v1 = datetime(2026, 11, 28, 14, 35, 0, tzinfo=timezone.utc)
-    frozen_v2 = datetime(2026, 11, 28, 14, 35, 1, tzinfo=timezone.utc)
+    frozen_v1 = datetime(2026, 11, 28, 14, 35, 0, tzinfo=UTC)
+    frozen_v2 = datetime(2026, 11, 28, 14, 35, 1, tzinfo=UTC)
     id1 = candidate_snap_id(SESSION_ID, frozen_v1, CONFIG_DIGEST)
     id2 = candidate_snap_id(SESSION_ID, frozen_v2, CONFIG_DIGEST)
     assert id1 != id2
 
 def test_snap_id_differs_from_datetime_now_approximation():
-    import time; time.sleep(0.01)
-    now_approx = datetime.now(timezone.utc)
+    import time
+    time.sleep(0.01)
+    now_approx = datetime.now(UTC)
     id_committed = candidate_snap_id(SESSION_ID, FROZEN_AT, CONFIG_DIGEST)
     id_approx = candidate_snap_id(SESSION_ID, now_approx, CONFIG_DIGEST)
     assert id_committed != id_approx

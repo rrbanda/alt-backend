@@ -12,10 +12,9 @@ import subprocess as sp
 import time
 from contextlib import contextmanager
 from datetime import UTC, datetime
+from pathlib import Path
 from tempfile import NamedTemporaryFile
 from uuid import uuid4
-
-from pathlib import Path
 
 NAME = "alpharadar-basic-observe"
 ROOT = Path.home()/".local/share/alpharadar/alpaca-paper/basic-observer"

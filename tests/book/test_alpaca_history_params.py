@@ -5,11 +5,9 @@ All tests mock the underlying read() call — no network or DB needed.
 """
 from __future__ import annotations
 
-from datetime import datetime, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-
 
 # ---------------------------------------------------------------------------
 # Shared account fixture
@@ -80,6 +78,7 @@ async def test_history_intraday_timeframe():
 async def test_history_invalid_period_rejected():
     """Invalid period raises HTTPException 400."""
     from fastapi import HTTPException
+
     from app.brokers.alpaca_paper import history
 
     account = _make_account()
@@ -96,6 +95,7 @@ async def test_history_invalid_period_rejected():
 async def test_history_invalid_timeframe_rejected():
     """Invalid timeframe raises HTTPException 400."""
     from fastapi import HTTPException
+
     from app.brokers.alpaca_paper import history
 
     account = _make_account()
@@ -153,7 +153,7 @@ async def test_account_activities_fills():
     account = _make_account()
     with (
         patch("app.brokers.alpaca_paper.verify_account", new=AsyncMock()),
-        patch("app.brokers.alpaca_paper.read", new=AsyncMock(return_value=_MOCK_FILL_ACTIVITIES)) as mock_read,
+        patch("app.brokers.alpaca_paper.read", new=AsyncMock(return_value=_MOCK_FILL_ACTIVITIES)),
     ):
         result = await account_activities(account, activity_type="FILL")
 
@@ -191,6 +191,7 @@ async def test_account_activities_dividends():
 async def test_account_activities_invalid_type():
     """Unknown activity type raises HTTPException 400."""
     from fastapi import HTTPException
+
     from app.brokers.alpaca_paper import account_activities
 
     account = _make_account()
@@ -242,6 +243,7 @@ async def test_account_config_returns_structured_data():
 async def test_account_config_alpaca_non_dict_fails():
     """Non-dict response from Alpaca raises HTTPException 503."""
     from fastapi import HTTPException
+
     from app.brokers.alpaca_paper import account_config
 
     account = _make_account()

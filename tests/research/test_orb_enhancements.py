@@ -6,7 +6,6 @@ import pytest
 
 from app.research.alt_orb import RULE_MANIFEST, compute_vwap_or
 
-
 # ── compute_vwap_or() ────────────────────────────────────────────────────────
 
 def test_vwap_or_typical_price():

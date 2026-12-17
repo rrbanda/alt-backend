@@ -45,7 +45,7 @@ jobs:
       - run: python -m pip install -e '.[dev,research]'
 
       - name: Lint (ruff)
-        run: python -m ruff check app/
+        run: python -m ruff check app/ tests/ backtest/ scripts/ ops/
 
       - name: Type check (mypy — all ORB modules)
         run: |

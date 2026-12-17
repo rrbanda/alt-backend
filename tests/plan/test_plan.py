@@ -6,8 +6,6 @@ from __future__ import annotations
 
 from decimal import Decimal
 
-import pytest
-
 
 def test_h1_oracle_ira_exchanges():
     """

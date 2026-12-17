@@ -1,5 +1,5 @@
 """Smoke test: intelligence-export router is importable and capabilities endpoint defined."""
-from app.routers.intelligence_export import router, _snap_id
+from app.routers.intelligence_export import _snap_id, router
 
 
 def test_snap_id_deterministic():

@@ -5,18 +5,15 @@ so no real network or database is needed.
 """
 from __future__ import annotations
 
-import json
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
-from fastapi.testclient import TestClient
 
-from app.routers.live import _now_et, _phase_and_next, router
-
+from app.routers.live import _phase_and_next
 
 # ---------------------------------------------------------------------------
 # Phase logic tests — pure function, no I/O
@@ -41,7 +38,7 @@ from app.routers.live import _now_et, _phase_and_next, router
     ],
 )
 def test_phase_and_next(hour, minute, positions, expected_phase, expected_next):
-    now_et = datetime.now(timezone.utc).replace(hour=hour, minute=minute, second=0)
+    now_et = datetime.now(UTC).replace(hour=hour, minute=minute, second=0)
     phase, next_event, secs = _phase_and_next(now_et, positions)
     assert phase == expected_phase, f"Expected {expected_phase!r}, got {phase!r} at {hour}:{minute:02d}"
     assert next_event == expected_next
@@ -49,7 +46,7 @@ def test_phase_and_next(hour, minute, positions, expected_phase, expected_next):
 
 
 def test_phase_monitoring_requires_positions():
-    now_et = datetime.now(timezone.utc).replace(hour=12, minute=0, second=0)
+    now_et = datetime.now(UTC).replace(hour=12, minute=0, second=0)
     phase_no_pos, _, _ = _phase_and_next(now_et, 0)
     phase_with_pos, _, _ = _phase_and_next(now_et, 1)
     assert phase_no_pos == "awaiting_breakout"
@@ -59,7 +56,7 @@ def test_phase_monitoring_requires_positions():
 def test_phase_eod_countdown_decreases():
     """Seconds to eod_liquidation decreases as time approaches 15:45."""
     # Use fixed datetimes — not now() — so the test is not time-of-day dependent.
-    base = datetime(2026, 12, 4, 10, 0, 0, tzinfo=timezone.utc)
+    base = datetime(2026, 12, 4, 10, 0, 0, tzinfo=UTC)
     now_early = base.replace(hour=11, minute=0)
     now_late = base.replace(hour=14, minute=0)
     _, _, secs_early = _phase_and_next(now_early, 1)
@@ -134,6 +131,7 @@ async def test_get_live_account_happy_path(alpaca_settings):
 @pytest.mark.asyncio
 async def test_get_live_account_alpaca_error(alpaca_settings):
     from fastapi import HTTPException
+
     from app.routers.live import get_live_account
 
     mock_response = MagicMock()
@@ -293,7 +291,7 @@ async def test_worker_status_monitoring_phase(alpaca_settings):
     mock_ctx.__aexit__ = AsyncMock(return_value=False)
 
     # Simulate 11:30 AM ET — monitoring phase
-    fixed_et = datetime(2026, 12, 3, 11, 30, 0, tzinfo=timezone.utc)
+    fixed_et = datetime(2026, 12, 3, 11, 30, 0, tzinfo=UTC)
 
     with (
         patch("app.routers.live.async_session_factory", return_value=mock_ctx),
@@ -320,8 +318,9 @@ async def test_worker_status_monitoring_phase(alpaca_settings):
 @pytest.mark.asyncio
 async def test_sse_stream_yields_valid_event(alpaca_settings):
     """SSE stream yields at least one properly formatted event."""
-    from app.routers.live import _stream_live_data
     from unittest.mock import MagicMock
+
+    from app.routers.live import _stream_live_data
 
     mock_response = MagicMock()
     mock_response.status_code = 200
@@ -348,14 +347,13 @@ async def test_sse_stream_yields_valid_event(alpaca_settings):
     assert "data: " in events[0]
     # Data must be valid JSON
     import json as _json
-    data_line = [l for l in events[0].split('\n') if l.startswith('data: ')][0]
+    data_line = [ln for ln in events[0].split('\n') if ln.startswith('data: ')][0]
     parsed = _json.loads(data_line[6:])
     assert "as_of" in parsed or "error" in parsed
 
 
 def test_sse_interval_clamped():
     """SSE interval is clamped to [2, 30] range."""
-    from fastapi.testclient import TestClient
     # Just verify the clamping logic by importing
     min_interval = max(2, min(30, 0))   # 0 → 2
     max_interval = max(2, min(30, 100)) # 100 → 30
@@ -436,8 +434,9 @@ _MOCK_SNAPSHOTS = {
 
 @pytest.mark.asyncio
 async def test_get_market_snapshots_happy_path(alpaca_settings):
-    from app.routers.live import get_market_snapshots
     from fastapi import Request as FastAPIRequest
+
+    from app.routers.live import get_market_snapshots
 
     mock_response = MagicMock()
     mock_response.status_code = 200
@@ -472,8 +471,9 @@ async def test_get_market_snapshots_happy_path(alpaca_settings):
 @pytest.mark.asyncio
 async def test_get_market_snapshots_empty_symbols(alpaca_settings):
     from fastapi import HTTPException
-    from app.routers.live import get_market_snapshots
     from fastapi import Request as FastAPIRequest
+
+    from app.routers.live import get_market_snapshots
 
     mock_request = MagicMock(spec=FastAPIRequest)
     mock_request.client = MagicMock()
@@ -487,8 +487,9 @@ async def test_get_market_snapshots_empty_symbols(alpaca_settings):
 @pytest.mark.asyncio
 async def test_get_market_snapshots_too_many_symbols(alpaca_settings):
     from fastapi import HTTPException
-    from app.routers.live import get_market_snapshots
     from fastapi import Request as FastAPIRequest
+
+    from app.routers.live import get_market_snapshots
 
     mock_request = MagicMock(spec=FastAPIRequest)
     mock_request.client = MagicMock()
@@ -503,8 +504,9 @@ async def test_get_market_snapshots_too_many_symbols(alpaca_settings):
 @pytest.mark.asyncio
 async def test_get_market_snapshots_alpaca_error(alpaca_settings):
     from fastapi import HTTPException
-    from app.routers.live import get_market_snapshots
     from fastapi import Request as FastAPIRequest
+
+    from app.routers.live import get_market_snapshots
 
     mock_response = MagicMock()
     mock_response.status_code = 403
