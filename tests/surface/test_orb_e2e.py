@@ -297,16 +297,9 @@ def test_cancel_does_rest_get_after_delete():
     assert "get_order_state" in combined, "_cancel_if_unfilled must fetch order state to confirm cancel (GET)"
 
 
-def test_orb_not_in_execution_registry():
-    """ALT-ORB-01 must not appear in execution_registry — momentum_worker must never route ORB."""
-    from app.services import strategy_catalog
-    from app.services.session_scan import ORB
-    assert ORB not in strategy_catalog.execution_registry()
-
-
 def test_orb_in_versions_registry():
     from app.services import strategy_catalog
-    from app.services.session_scan import ORB
+    from app.services.strategy_catalog import ORB
     versions = [v["version"] for v in strategy_catalog.versions()]
     assert ORB in versions
 

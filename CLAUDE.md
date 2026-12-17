@@ -23,13 +23,11 @@ Autonomous paper trading backend for the **ALT-ORB-01** opening range breakout s
 
 ---
 
-## Two strategies — only one is active
+## One strategy
 
-**ALT-ORB-01** (active): `app/orb_*.py` — 16 modules, deployed via `ansible/deploy.yml`.
+**ALT-ORB-01**: `app/orb_*.py` — 16 modules, deployed via `ansible/deploy.yml`.
 
-**ALT-MOM-01** (inactive): `app/momentum_worker.py`, `app/validation_worker.py`, `app/strategy_worker.py`, `app/standing_read_api.py`, `app/services/momentum_*.py`, `app/research/alt_mom.py`, `app/brokers/momentum_*.py`. All execution flags default `False`. **Not deployed.** Ignore these files unless working on ALT-MOM-01 specifically. See `STRATEGIES.md`.
-
-The two strategies share infrastructure (database, FastAPI app, config) but have **zero import dependencies on each other**.
+ALT-MOM-01 was removed on 2026-12-17. Its DB tables and ORM models are kept as table definitions only; see `STRATEGIES.md`.
 
 ---
 

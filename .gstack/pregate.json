@@ -1,11 +1,4 @@
 {
   "runner": "python3 -m pytest {files}",
-  "dependencies": {
-    "migrations/versions/0058_pilot_epoch.py": ["tests/tickets/test_pilot_pending.py"],
-    "migrations/versions/0059_pilot_pending.py": ["tests/tickets/test_pilot_pending.py"],
-    "scripts/RankedPaperPanel.swift": ["tests/tickets/test_ranked_mac_panel.py"],
-    "scripts/pilot_eligibility.py": ["tests/tickets/test_pilot_pending.py"],
-    "scripts/pilot_pending_acl.sql": ["tests/tickets/test_pilot_pending.py"],
-    "scripts/ranked_pilot_worker.py": ["tests/tickets/test_ranked_worker_lease.py"]
-  }
+  "dependencies": {}
 }

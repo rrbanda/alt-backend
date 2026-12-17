@@ -8,10 +8,9 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import text
 
 from app.database import async_session_factory
-from app.routers import intelligence_export, paper_backend
+from app.routers import intelligence_export
 
-app = FastAPI(title="ALT Paper reads + Intelligence Export", version="0.28.0")
-app.include_router(paper_backend.router, prefix="/api/v1")
+app = FastAPI(title="ALT Intelligence Export reader", version="0.28.0")
 app.include_router(intelligence_export.router)
 
 

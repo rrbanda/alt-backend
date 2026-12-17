@@ -4,7 +4,6 @@ from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -13,9 +12,8 @@ from app.main import create_app
 from app.models.account import Account
 from app.models.order import OrderProjection
 from app.models.risk import RiskSnapshot
-from app.models.strategy import ScanRun, Strategy
 from app.models.ticket import Ticket, TicketLeg
-from app.routers import risk, trading
+from app.routers import risk
 from app.services.projection_service import get_home_next_move
 
 
@@ -106,36 +104,6 @@ async def test_foreign_unknown_order_does_not_displace_own_open_ticket(db: Async
     own = await get_home_next_move(db, "own")
     assert own["category"] == "ACTIONABLE_TRADE" and own["reference_id"] == "own"
     assert (await get_home_next_move(db, "other"))["category"] == "UNPROTECTED_POSITION"
-
-
-async def test_watchlist_distinguishes_no_scan_from_completed_empty_scan(db: AsyncSession) -> None:
-    now = datetime.now(UTC)
-    user = User("owner", None, "own")
-    db.add(Account(id="example", scope="own", name="Account", type="TAXABLE"))
-    await db.flush()
-    with pytest.raises(HTTPException) as missing:
-        await trading.list_strategy_watchlist("example", user, db)
-    assert missing.value.status_code == 409
-    db.add(Strategy(id="strategy", name="test", version="v1"))
-    await db.flush()
-    run = ScanRun(
-        id="run",
-        strategy_id="strategy",
-        scope=user.scope,
-        started_at=now,
-        completed_at=now,
-        status="COMPLETED",
-        candidate_count=0,
-    )
-    db.add(run)
-    await db.flush()
-    page = await trading.list_strategy_watchlist("example", user, db,scanId="run")
-    assert page["items"] == [] and page["scanStatus"] == "COMPLETE"
-    run.stale = True
-    await db.flush()
-    with pytest.raises(HTTPException) as stale:
-        await trading.list_strategy_watchlist("example", user, db,scanId="run")
-    assert stale.value.status_code == 503
 
 
 async def test_risk_history_reads_only_dated_scope_observations(db: AsyncSession) -> None:
