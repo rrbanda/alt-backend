@@ -67,6 +67,19 @@
     db_clients: [api, orb-worker, alt-backend-reader]
     # Pods that discover alt-agi's MCP tools at startup: recreated whenever alt-agi is.
     agi_clients: [hermes]
+    # Host-side alt-agi clients (launchd jobs, not pods): plaintext tokens from the vault,
+    # written 0600 (alt-agi itself receives only the digests).
+    alt_agi_host_url: http://127.0.0.1:8090
+    host_client_env_files:
+      - path: "{{ lookup('env', 'HOME') }}/.config/alt-backend/experiment-runner.env"
+        env:
+          ALT_AGI_EXPERIMENT_RUNNER_TOKEN: "{{ vault_alt_agi_token_experiment_runner }}"
+          ALT_AGI_EXPERIMENT_PROMOTER_TOKEN: "{{ vault_alt_agi_token_experiment_promoter }}"
+          ALT_AGI_API_URL: "{{ alt_agi_host_url }}"
+      - path: "{{ lookup('env', 'HOME') }}/.config/alt-agi/issue-filer.env"
+        env:
+          ALT_AGI_ISSUE_FILER_TOKEN: "{{ vault_alt_agi_token_issue_filer }}"
+          ALT_AGI_URL: "{{ alt_agi_host_url }}"
 
   vars_files:
     - vault/secrets.yml   # AES256 encrypted — the single source of credentials
@@ -193,6 +206,31 @@
       loop_control:
         label: "{{ item.key }}"
       no_log: true
+
+    # Host-side alt-agi clients (launchd jobs on the Mac, not pods) read their tokens from
+    # these files. Written only when the content changes (idempotent); never logged/diffed.
+    - name: Host client config directories
+      ansible.builtin.file:
+        path: "{{ item.path | dirname }}"
+        state: directory
+        mode: "0700"
+      loop: "{{ host_client_env_files }}"
+      loop_control:
+        label: "{{ item.path | dirname }}"
+
+    - name: Host client env files (alt-agi tokens for launchd jobs)
+      ansible.builtin.copy:
+        dest: "{{ item.path }}"
+        content: |
+          {% for k, v in item.env.items() %}
+          {{ k }}={{ v }}
+          {% endfor %}
+        mode: "0600"
+      loop: "{{ host_client_env_files }}"
+      loop_control:
+        label: "{{ item.path }}"
+      no_log: true
+      diff: false
 
     # Pod secrets: Kubernetes Secret documents stored as podman secrets — exactly what
     # `kube play` resolves secretKeyRef against. Rendered in memory, never on disk.
