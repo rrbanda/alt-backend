@@ -338,14 +338,14 @@ RISK_TICK_FAILURES_BEFORE_BLOCK = 3
 
 
 async def _set_risk_degraded(sess: ORBSessionState, reason: str) -> None:
-    from app.alerting import notify  # noqa: PLC0415
+    from app.alerting import fire  # noqa: PLC0415
 
     if reason not in sess.risk_degraded:
         sess.risk_degraded.add(reason)
         sess.risk_degraded_reason = ",".join(sorted(sess.risk_degraded))
         logger.error("risk_degraded reason=%s — new entries blocked until risk data recovers",
                      reason)
-        await notify("risk_degraded", f"new entries blocked: {reason}")
+        fire("risk_degraded", f"new entries blocked: {reason}")
 
 
 def _clear_risk_degraded(sess: ORBSessionState, reason: str) -> None:
@@ -461,15 +461,15 @@ async def intraday_sweep(executor: Executor, sess: ORBSessionState) -> None:
             continue
         sess.short_cover_attempted.add(sym)
         kind = "short" if qty < 0 else "orphan_long"
-        from app.alerting import notify  # noqa: PLC0415
+        from app.alerting import fire  # noqa: PLC0415
 
         if qty > 0 and not settings.ALTOGUARDA_ORB_ACCOUNT_DEDICATED:
             logger.critical("sweep_untracked_long_not_sold sym=%s qty=%d — shared account; "
                             "review manually", sym, qty)
-            await notify("orphan_long", f"{sym}: {qty} untracked shares (shared account — "
+            fire("orphan_long", f"{sym}: {qty} untracked shares (shared account — "
                          "not sold)", symbol=sym, qty=qty)
             continue
-        await notify("sweep_close", f"{sym}: closing untracked {kind} position qty={qty}",
+        fire("sweep_close", f"{sym}: closing untracked {kind} position qty={qty}",
                      symbol=sym, qty=qty)
         logger.error("sweep_untracked_position sym=%s qty=%d kind=%s — closing", sym, qty, kind)
         try:

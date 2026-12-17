@@ -6,12 +6,15 @@ This covers deployments without it (a single VM running podman) and the events t
 must reach a human even if metrics are not scraped: a crashed session, a lost
 single-instance lock, a stuck reconciliation loop.
 
-Configured by ``ALTOGUARDA_ALERT_WEBHOOK_URL`` (empty = disabled). Never raises and
-never blocks trading for more than the short HTTP timeout. Identical events are
-rate-limited so a flapping condition cannot flood the channel.
+Configured by ``ALTOGUARDA_ALERT_WEBHOOK_URL`` (empty = disabled). Never raises.
+Trading code calls ``fire()``, which never waits for the network: a slow or
+black-holed webhook cannot delay a close or a flatten. Identical events are
+rate-limited (after a successful delivery) so a flapping condition cannot flood
+the channel, and a failed delivery is retried by the next occurrence.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from typing import Any
@@ -25,6 +28,8 @@ logger = logging.getLogger(__name__)
 ALERT_TIMEOUT_SECONDS = 5.0
 ALERT_MIN_INTERVAL_SECONDS = 900  # same event key at most once per 15 min
 _last_sent: dict[str, float] = {}
+_in_flight: set[str] = set()
+_background: set[asyncio.Task[bool]] = set()
 
 
 def _webhook_url() -> str:
@@ -52,9 +57,9 @@ async def notify(event: str, message: str, severity: str = "critical", **fields:
     # Per symbol: one symbol's alert must not suppress another's.
     key = f"{event}:{severity}:{fields.get('symbol', '')}"
     now = time.monotonic()
-    if now - _last_sent.get(key, -1e9) < ALERT_MIN_INTERVAL_SECONDS:
+    if now - _last_sent.get(key, -1e9) < ALERT_MIN_INTERVAL_SECONDS or key in _in_flight:
         return False
-    _last_sent[key] = now
+    _in_flight.add(key)
     env = getattr(settings, "ENVIRONMENT", "paper")
     detail = " ".join(f"{k}={v}" for k, v in sorted(fields.items()))
     text = f"[{severity.upper()}] altoguarda/{env} {event}: {message}"
@@ -68,7 +73,30 @@ async def notify(event: str, message: str, severity: str = "critical", **fields:
             r = await (c.post(url, json=payload, headers=headers) if headers
                        else c.post(url, json=payload))
             r.raise_for_status()
+        _last_sent[key] = time.monotonic()  # throttle only what was delivered
         return True
     except Exception as exc:  # alerting must never take trading down
         logger.warning("alert_delivery_failed event=%s err=%r", event, exc)
         return False
+    finally:
+        _in_flight.discard(key)
+
+
+def fire(event: str, message: str, severity: str = "critical", **fields: Any) -> None:
+    """Send an alert without waiting for the network (use from trading code).
+
+    Runs ``notify`` as an eager task: it executes synchronously up to its first network
+    await, then returns control to the caller; delivery finishes in the background. A
+    reference is kept until it completes so the task is not garbage-collected. Outside
+    an event loop this is a no-op.
+    """
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    task: asyncio.Task[bool] = asyncio.Task(
+        notify(event, message, severity, **fields), loop=loop, eager_start=True
+    )
+    if not task.done():
+        _background.add(task)
+        task.add_done_callback(_background.discard)
