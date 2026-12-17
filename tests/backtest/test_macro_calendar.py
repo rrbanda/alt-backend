@@ -61,7 +61,20 @@ def test_counts_and_weekdays() -> None:
 
 
 def test_live_dates_still_win_and_ordinary_days_clear() -> None:
+    assert macro_blackout_event(date(2026, 12, 9)) == "FOMC_ANNOUNCEMENT_DAY"
+    assert macro_blackout_event(date(2026, 12, 10)) == "CPI_RELEASE_DAY"
+    assert macro_blackout_event(date(2022, 3, 1)) is None
+
+
+def test_backtest_reads_live_constants_for_every_live_day() -> None:
+    """Live covers 2026-27; the backtest must agree with it on every day there."""
+    from datetime import timedelta
+
     from app.orb_utilities import is_macro_blackout_day
 
-    assert macro_blackout_event(date(2026, 12, 10)) == is_macro_blackout_day(date(2026, 12, 10))
-    assert macro_blackout_event(date(2022, 3, 1)) is None
+    historical = HISTORICAL_FOMC_DATES | HISTORICAL_CPI_DATES | HISTORICAL_NFP_DATES
+    assert max(historical) < date(2024, 1, 1)  # no overlap with the live sets
+    d = date(2026, 1, 1)
+    while d <= date(2027, 12, 31):
+        assert macro_blackout_event(d) == is_macro_blackout_day(d), d
+        d += timedelta(days=1)

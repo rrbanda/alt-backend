@@ -10,9 +10,10 @@ from __future__ import annotations
 
 import csv
 import logging
+from bisect import bisect_right
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -85,6 +86,36 @@ _TRADE_FIELDS = [
 _REJECTION_FIELDS = ["date", "symbol", "time", "reason"]
 
 
+
+MarkIndex = tuple[list[datetime], list[Decimal]]
+
+
+def build_mark_index(bars: list[dict[str, Any]]) -> MarkIndex:
+    """Per-symbol mark-to-market index, in bar order. Pure.
+
+    ``ends[i]`` is the running max of bar end times (bar ts + 1 min) over bars 0..i and
+    ``closes[i]`` the close of bar i. ``mark_at`` then returns the close of the last bar of
+    the longest prefix that has entirely ended by t — exactly what a scan that stops at the
+    first not-yet-ended bar returns, as a bisect instead of a linear scan per sizing call.
+    """
+    from backtest.live_entry import parse_ts  # noqa: PLC0415
+
+    ends: list[datetime] = []
+    closes: list[Decimal] = []
+    for b in bars:
+        end = parse_ts(b["ts"]) + timedelta(minutes=1)
+        ends.append(end if not ends or end > ends[-1] else ends[-1])
+        closes.append(Decimal(str(b["close"])))
+    return ends, closes
+
+
+def mark_at(index: MarkIndex | None, t: datetime, fallback: Decimal) -> Decimal:
+    """Last close of a bar ended by t (see ``build_mark_index``); fallback if none. Pure."""
+    if index is None:
+        return fallback
+    k = bisect_right(index[0], t)
+    return index[1][k - 1] if k else fallback
+
 def _load_minute_bars(d: date) -> list[dict]:  # type: ignore[type-arg]
     """Load 1-min bars for date d. Returns empty list if no file."""
     from backtest.cache import DATA_ROOT, read_parquet  # noqa: PLC0415
@@ -127,7 +158,6 @@ def _bars_from_ts(bars: list[dict], ts: str) -> list[dict]:  # type: ignore[type
 
 def _or_finalization_ts(d: date) -> str:
     """Return the UTC ISO timestamp of OR finalization (09:35 ET)."""
-    from datetime import datetime  # noqa: PLC0415
     from zoneinfo import ZoneInfo  # noqa: PLC0415
     ET = ZoneInfo("America/New_York")
     dt_et = datetime(d.year, d.month, d.day, 9, 35, 0, tzinfo=ET)
@@ -204,7 +234,6 @@ def _run_day_production(
     that instant, exactly the inputs ``_compute_entry_allocation`` reads. Returns
     (trades in entry order, counters, candidates without minute bars).
     """
-    from datetime import datetime  # noqa: PLC0415
     from zoneinfo import ZoneInfo  # noqa: PLC0415
 
     from app.orb_entry import compute_entry_size  # noqa: PLC0415
@@ -274,14 +303,10 @@ def _run_day_production(
             prior_close=c.prior_close, entry_limit=lim, stop_reference=stop, payload=c,
         ))
 
+    mark_index = {sym: build_mark_index(bars) for sym, bars in by_sym.items()}
+
     def _mark(sym: str, t: datetime, fallback: Decimal) -> Decimal:
-        last = fallback
-        for b in by_sym.get(sym, []):
-            if parse_ts(b["ts"]) + timedelta(minutes=1) <= t:
-                last = Decimal(str(b["close"]))
-            else:
-                break
-        return last
+        return mark_at(mark_index.get(sym), t, fallback)
 
     # live book: orders (unfilled) and positions (filled), all non-terminal until exit
     orders: dict[str, dict[str, Any]] = {}
@@ -416,6 +441,7 @@ def _run_day_production(
         first_bar=first_bar, spy_prior_close=spy_prior_close, rs_filter=params.rs_filter,
         rs_tolerance=params.rs_tolerance, entry_ttl_seconds=params.entry_ttl_seconds,
         retest_ttl_seconds=params.retest_ttl_seconds, confirm_seconds=params.confirm_seconds,
+        ambiguity_mode=getattr(params, "ambiguity_mode", "conservative"),
         market_slippage=_mkt_slip,
     )
     counters = simulate_entries(ecands, by_sym, spy_bars, ctx, sizer, on_order, on_cancel,
@@ -789,6 +815,7 @@ def run_backtest(
         import json  # noqa: PLC0415
         diag = dict(vars(diagnostics))
         diag["missing_bar_candidates"] = missing_bar_candidates
+        diag["ambiguity_mode"] = getattr(params, "ambiguity_mode", "conservative")
         diag["label"] = LABEL
         (output_dir / "entry_diagnostics.json").write_text(
             json.dumps(diag, indent=2, sort_keys=True), encoding="utf-8"

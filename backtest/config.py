@@ -72,7 +72,7 @@ class StrategyParams:
     rvol_min: Decimal = Decimal("1.0")
     top_n: int = 20
     universe_mode: str = "full"          # "full" | "production_approx"
-    include_etf_floor: bool = False      # production adds SPY/QQQ with rvol forced to 1.0
+    include_etf_floor: bool = False      # production appends SPY/QQQ (RVOL-exempt, real RVOL)
     exclude_etfs: bool = False
 
     # ── direction ────────────────────────────────────────────────────────────
@@ -82,6 +82,10 @@ class StrategyParams:
     # ── entry ────────────────────────────────────────────────────────────────
     entry_mode: str = "stop_at_or"       # "stop_at_or" | "production_confirm_limit"
     confirm_seconds: int = 60            # production only
+    # production only: intra-bar ambiguity resolution for crossings and confirmations,
+    # "conservative" (ambiguous = no crossing / close decides) | "optimistic"
+    # (ambiguous = crossing at the level / confirmation passes). See backtest/live_entry.py.
+    ambiguity_mode: str = "conservative"
     entry_ttl_seconds: int = 60          # production only
     retest_ttl_seconds: int = 600        # production only
     rs_filter: bool = False              # production relative-strength vs SPY
@@ -191,6 +195,8 @@ def production(
         entry_ttl_seconds=int(rm["entry_ttl_seconds"][0]),
         retest_ttl_seconds=int(rm["entry_retest_ttl_seconds"][0]),
         rs_filter=True,
+        # TODO(live-parity): read a module-level _RS_TOLERANCE once it is lifted into
+        # app/orb_entry.py with a pure helper (see backtest/live_entry.relative_weakness).
         # _RS_TOLERANCE is a local constant inside orb_entry._check_relative_strength;
         # tests/backtest/test_live_parity.py pins this value against the live coroutine.
         rs_tolerance=Decimal("0.005"),

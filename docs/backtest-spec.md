@@ -270,7 +270,7 @@ class StrategyParams:
     rvol_min: Decimal = Decimal("1.0")
     top_n: int = 20
     universe_mode: str = "full"            # "full" | "production_approx" (§8 V8)
-    include_etf_floor: bool = False        # production adds SPY/QQQ with rvol forced to 1.0
+    include_etf_floor: bool = False        # production appends SPY/QQQ (RVOL-exempt, real RVOL)
     exclude_etfs: bool = False
     # direction
     allow_long: bool = True

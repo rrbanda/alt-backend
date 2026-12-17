@@ -27,7 +27,8 @@ Bar model (no look-ahead: a decision at bar-start time T uses only bars with ts 
 * Crossing in bar b: armed (last known price <= OR_high) and b.high > OR_high; or not armed,
   b.low <= OR_high and b.close > OR_high (a dip then a rise inside the bar — certain because
   the close is the last trade). Not armed with low <= OR_high < high but close <= OR_high is
-  *ambiguous* (the rise may precede the dip): counted, treated as no crossing. After every
+  *ambiguous* (the rise may precede the dip): counted, and resolved by ``ambiguity_mode``
+  (below). After every
   bar the detector is armed iff close <= OR_high. Initial state at the 09:35 bar: armed iff
   its open <= OR_high (proxy for the 09:35:00-09:35:30 trades that set ``prev`` live).
 * The trigger time inside bar b is unknown, so the confirmation instant (trigger + 60 s)
@@ -36,6 +37,14 @@ Bar model (no look-ahead: a decision at bar-start time T uses only bars with ts 
   confirmation is counted *ambiguous* when b+1's open and close lie on different sides of
   OR_high. SPY's price for the relative-strength check uses the same instant (SPY bar
   b+1 close; missing -> fail open, like live).
+* ``ambiguity_mode`` (``StrategyParams.ambiguity_mode``) resolves both kinds of ambiguity
+  the same way. ``"conservative"`` (default): an ambiguous crossing is no crossing, and an
+  ambiguous confirmation is decided on b+1's close (so open > OR_high >= close rejects).
+  ``"optimistic"``: an ambiguous crossing is a crossing at the level, and an ambiguous
+  confirmation passes — on b+1's close when it is above OR_high, else on b+1's open (a real
+  trade above OR_high that may have been the confirmation instant). Certain outcomes are
+  identical in both modes; ``DayCounters`` reports how many ambiguities each mode resolved
+  as a crossing / pass (``*_resolved_true``). A robust result agrees across both modes.
 * An order placed at T rests from bar T on; it fills in the first bar with ts < T + TTL
   whose low <= limit, at min(limit, open) (gap-down-through fills at the open, never above
   the limit). ETF market orders fill at the open of the first bar >= T plus the configured
@@ -51,6 +60,7 @@ from decimal import Decimal
 from typing import Any
 
 ONE_MIN = timedelta(minutes=1)
+AMBIGUITY_MODES = ("conservative", "optimistic")
 MAX_ENTRY_ATTEMPTS = 2  # orb_entry._poll_cancel_until_terminal: re-arm while rearm_count < 2
 
 
@@ -65,6 +75,10 @@ def parse_ts(ts: Any) -> datetime:
 # ---------------------------------------------------------------------------
 
 
+# TODO(live-parity): lift a pure ``relative_weakness(latest, prior, spy_last, spy_prior,
+# tolerance)`` helper (and a module-level _RS_TOLERANCE) into app/orb_entry.py, have
+# _check_relative_strength call it, and import it here and in backtest/config.py instead
+# of restating the rule and the 0.005 tolerance (live is an async coroutine today).
 def relative_weakness(
     latest_price: Decimal,
     stock_prior_close: Decimal | None,
@@ -92,12 +106,14 @@ def is_retest(last: Decimal, entry_limit: Decimal) -> bool:
 
 
 def bar_crossing(armed: bool, high: Decimal, low: Decimal, close: Decimal,
-                 or_high: Decimal) -> tuple[bool, bool]:
+                 or_high: Decimal, ambiguity_mode: str = "conservative") -> tuple[bool, bool]:
     """(crossed, ambiguous) for one bar given the detector state entering it.
 
     Uses the live crossing predicate ``alt_orb.is_breakout(last, or_high, prev)`` on the
     bar's extreme prices: armed -> prev <= OR_high, last = high; not armed -> a dip to the
     low re-arms the detector and the close (the last trade, so after the dip) must cross.
+    An ambiguous bar (not armed, low <= OR_high < high, close <= OR_high) is no crossing in
+    ``conservative`` mode and a crossing in ``optimistic`` mode.
     """
     from app.research.alt_orb import is_breakout  # noqa: PLC0415
 
@@ -106,8 +122,24 @@ def bar_crossing(armed: bool, high: Decimal, low: Decimal, close: Decimal,
     if low <= or_high:
         if is_breakout(close, or_high, low):
             return True, False
-        return False, high > or_high
+        ambiguous = high > or_high
+        return ambiguous and ambiguity_mode == "optimistic", ambiguous
     return False, False
+
+
+def confirm_price(
+    open_: Decimal, close: Decimal, or_high: Decimal, ambiguity_mode: str = "conservative",
+) -> tuple[Decimal, bool]:
+    """(latest, ambiguous) for the confirmation bar b+1.
+
+    Ambiguous when open and close lie on different sides of OR_high. Conservative: the
+    close (last trade) decides. Optimistic: an ambiguous confirmation passes — the close
+    when above OR_high, else the open (a trade above OR_high).
+    """
+    ambiguous = (open_ > or_high) != (close > or_high)
+    if ambiguous and ambiguity_mode == "optimistic" and close <= or_high:
+        return open_, True
+    return close, ambiguous
 
 
 def worst_entry_and_limit(
@@ -223,6 +255,9 @@ class DayCounters:
     crossings: int = 0
     cross_ambiguous: int = 0
     confirm_ambiguous: int = 0
+    # ambiguities the active ambiguity_mode resolved as a crossing / a passed confirmation
+    cross_ambiguous_resolved_true: int = 0
+    confirm_ambiguous_resolved_true: int = 0
     confirm_rejected: int = 0
     rs_rejected: int = 0
     precondition_rejected: int = 0
@@ -264,6 +299,7 @@ class DayContext:
     entry_ttl_seconds: int
     retest_ttl_seconds: int
     confirm_seconds: int = 60
+    ambiguity_mode: str = "conservative"   # see module docstring
     market_slippage: Callable[[Decimal], Decimal] = lambda p: Decimal("0")
 
 
@@ -293,6 +329,8 @@ def simulate_entries(
     """
     if ctx.confirm_seconds != 60:
         raise ValueError("bar model supports confirm_seconds=60 only (1-minute bars)")
+    if ctx.ambiguity_mode not in AMBIGUITY_MODES:
+        raise ValueError(f"ambiguity_mode must be one of {AMBIGUITY_MODES}")
     counters = DayCounters()
     states: list[_SymState] = []
     for ec in cands:
@@ -348,9 +386,11 @@ def simulate_entries(
                     s.order = {}
             # crossing detector runs on every trade after finalization (orb_stream.py:322)
             armed = (o <= s.cand.or_high) if s.armed is None else s.armed
-            crossed, ambiguous = bar_crossing(armed, h, lo, c, s.cand.or_high)
+            crossed, ambiguous = bar_crossing(armed, h, lo, c, s.cand.or_high,
+                                              ctx.ambiguity_mode)
             if ambiguous:
                 counters.cross_ambiguous += 1
+                counters.cross_ambiguous_resolved_true += int(crossed)
             s.armed = c <= s.cand.or_high
             # on_breakout_handler: only while entries are open, no pending confirmation and
             # no live entry for the symbol (sess.session_entries)
@@ -380,13 +420,14 @@ def _confirm(
     cb = s.bars.get(s.confirm_bar_ts)
     ambiguous = False
     if cb is not None:
-        latest = Decimal(str(cb["close"]))
-        ambiguous = (Decimal(str(cb["open"])) > c.or_high) != (latest > c.or_high)
+        latest, ambiguous = confirm_price(Decimal(str(cb["open"])), Decimal(str(cb["close"])),
+                                          c.or_high, ctx.ambiguity_mode)
     else:
         assert s.fallback_close is not None
         latest = s.fallback_close
     if ambiguous:
         counters.confirm_ambiguous += 1
+        counters.confirm_ambiguous_resolved_true += int(latest > c.or_high)
     if latest <= c.or_high:
         counters.confirm_rejected += 1
         on_reject(c.symbol, t, "CANDLE_CLOSE_REJECTED")

@@ -333,3 +333,59 @@ def test_live_ranking_keeps_bearish_and_range_filters_before_ranking(
     assert {c.symbol: c.side for c in paper} == {
         "NARROW": "long", "WIDE": "long", "BEAR": "short", "BULL": "long",
     }
+
+
+@needs_pyarrow
+def test_etf_floor_real_rvol_and_flagged_only_when_appended(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Live (orb_scan._add_etf_floor_to_universe + _compute_ranked_candidates): SPY/QQQ are
+    appended only when absent, exempt from the RVOL threshold, ranked by their REAL RVOL,
+    flagged is_etf_floor only when appended, and need a full OR snapshot."""
+    monkeypatch.setenv("BACKTEST_DATA_DIR", str(tmp_path))
+    import importlib  # noqa: PLC0415
+
+    import backtest.cache  # noqa: PLC0415
+    importlib.reload(backtest.cache)
+
+    d = date(2024, 1, 10)
+    d_iso = d.isoformat()
+    syms = {
+        # sym: today's OR volume (baseline 50000 -> rvol = vol / 50000), high, low
+        "STK": (60000, "51.00", "49.00"),    # rvol 1.2, on merit
+        "SPY": (100000, "51.00", "49.00"),   # rvol 2.0, on merit -> not a floor name
+        "QQQ": (25000, "51.00", "49.00"),    # rvol 0.5, below threshold -> floor, real rvol
+    }
+    _write_parquet(pd.DataFrame([_make_pf_row(d_iso, s) for s in syms]),
+                   tmp_path / "prefilter" / "2024.parquet")
+    from backtest.calendar import trading_days  # noqa: PLC0415
+    prior = trading_days(date.fromordinal(d.toordinal() - 30),
+                         date.fromordinal(d.toordinal() - 1))[-14:]
+
+    def write(today_high_low: dict[str, tuple[str, str]]) -> None:
+        rows = []
+        for s, (vol, _, _) in syms.items():
+            h, lo = today_high_low[s]
+            rows.append(_make_or_row(d_iso, s, volume=vol, h=h, lo=lo))
+            rows += [_make_or_row(p.isoformat(), s, volume=50000) for p in prior]
+        _write_parquet(pd.DataFrame([r for r in rows if r["date"].startswith("2024")]),
+                       tmp_path / "opening5" / "2024.parquet")
+        _write_parquet(pd.DataFrame([r for r in rows if r["date"].startswith("2023")]),
+                       tmp_path / "opening5" / "2023.parquet")
+
+    from backtest.universe import build_candidates  # noqa: PLC0415
+    live = _params(entry_mode="production_confirm_limit", range_filter=True,
+                   allow_short=False, include_etf_floor=True)
+
+    write({s: (v[1], v[2]) for s, v in syms.items()})
+    got = build_candidates(d, live)
+    assert [(c.symbol, c.rvol, c.is_etf_floor, c.rvol_rank) for c in got] == [
+        ("SPY", Decimal("2"), False, 1),
+        ("STK", Decimal("1.2"), False, 2),
+        ("QQQ", Decimal("0.5"), True, 3),
+    ]
+
+    # QQQ with a missing OR high (or low) has no OR snapshot: never appended
+    for missing in (("", "49.00"), ("51.00", "")):
+        write({**{s: (v[1], v[2]) for s, v in syms.items()}, "QQQ": missing})
+        assert "QQQ" not in {c.symbol for c in build_candidates(d, live)}

@@ -436,6 +436,9 @@ def _build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--end", type=_parse_date, metavar="YYYY-MM-DD",
                        help="Override end date")
     run_p.add_argument("--name", default=None, help="Run name (default: preset)")
+    run_p.add_argument("--ambiguity-mode", choices=["conservative", "optimistic"],
+                       default="conservative",
+                       help="Intra-bar ambiguity for production crossings/confirms")
 
     # sweep-costs
     sc_p = sub.add_parser("sweep-costs", help="Run cost sensitivity grid")
@@ -469,6 +472,9 @@ def _build_parser() -> argparse.ArgumentParser:
     vp.add_argument("--allow-short", action="store_true",
                     help="Trade shorts too (paper). Default long-only like the worker")
     vp.add_argument("--etf-floor", action="store_true", help="Add SPY/QQQ floor to every arm")
+    vp.add_argument("--ambiguity-mode", choices=["conservative", "optimistic"],
+                    default="conservative",
+                    help="Intra-bar ambiguity for production crossings/confirms")
     vp.add_argument("--agi-url", default=os.environ.get("ALT_AGI_API_URL", ""),
                     help="alt-agi base URL for point-in-time intelligence (optional)")
     vp.add_argument("--agi-from", type=_parse_date, default=None, metavar="YYYY-MM-DD",
@@ -508,6 +514,10 @@ def cmd_run(args: argparse.Namespace) -> int:
         if args.name:
             kwargs["name"] = args.name
         cfg = replace(cfg, **kwargs)
+
+    if getattr(args, "ambiguity_mode", "conservative") != cfg.params.ambiguity_mode:
+        from dataclasses import replace  # noqa: PLC0415
+        cfg = replace(cfg, params=replace(cfg.params, ambiguity_mode=args.ambiguity_mode))
 
     run_name = cfg.name
     output_dir = RUNS_DIR / run_name
@@ -643,7 +653,8 @@ def cmd_variants(args: argparse.Namespace) -> int:
 
     base = paper() if args.preset == "paper" else production()
     params = replace(base.params, allow_short=bool(args.allow_short),
-                     include_etf_floor=bool(args.etf_floor or base.params.include_etf_floor))
+                     include_etf_floor=bool(args.etf_floor or base.params.include_etf_floor),
+                     ambiguity_mode=getattr(args, "ambiguity_mode", "conservative"))
     costs = replace(base.costs, slippage_per_share=Decimal(args.slippage_per_share))
     if args.slippage_ticks is not None:
         costs = replace(costs, slippage_ticks_entry=args.slippage_ticks,

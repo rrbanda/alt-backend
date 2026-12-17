@@ -379,3 +379,93 @@ def test_production_day_missing_bars_counted() -> None:
 def test_engine_blackout_uses_historical_dates(d: date, event: str) -> None:
     from backtest.macro_calendar import macro_blackout_event  # noqa: PLC0415
     assert macro_blackout_event(d) == event
+
+
+# ---------------------------------------------------------------------------
+# Intra-bar ambiguity: ambiguity_mode = conservative | optimistic
+# ---------------------------------------------------------------------------
+
+
+def test_bar_crossing_and_confirm_price_modes() -> None:
+    from backtest.live_entry import bar_crossing, confirm_price  # noqa: PLC0415
+    H = OR_HIGH
+    amb = (False, Decimal("50.10"), Decimal("49.95"), Decimal("49.98"), H)
+    assert bar_crossing(*amb) == (False, True)
+    assert bar_crossing(*amb, "conservative") == (False, True)
+    assert bar_crossing(*amb, "optimistic") == (True, True)
+    # certain outcomes are mode-independent
+    for args in [(True, Decimal("50.10"), Decimal("49.90"), Decimal("49.95"), H),
+                 (False, Decimal("50.10"), Decimal("49.95"), Decimal("50.02"), H),
+                 (False, Decimal("50.10"), Decimal("50.01"), Decimal("50.05"), H),
+                 (True, Decimal("49.99"), Decimal("49.90"), Decimal("49.95"), H)]:
+        assert bar_crossing(*args, "conservative") == bar_crossing(*args, "optimistic")
+    # open above, close at/below: conservative rejects on the close, optimistic passes
+    assert confirm_price(Decimal("50.03"), Decimal("49.98"), H) == (Decimal("49.98"), True)
+    assert confirm_price(Decimal("50.03"), Decimal("49.98"), H, "optimistic") == (
+        Decimal("50.03"), True)
+    # open at/below, close above: both pass on the close
+    for mode in ("conservative", "optimistic"):
+        assert confirm_price(Decimal("49.98"), Decimal("50.03"), H, mode) == (
+            Decimal("50.03"), True)
+        assert confirm_price(Decimal("50.01"), Decimal("50.03"), H, mode) == (
+            Decimal("50.03"), False)
+
+
+def test_ambiguous_crossing_conservative_waits_optimistic_crosses() -> None:
+    bars = [bar(9, 35, "50.02", "50.03", "50.01", "50.02"),   # opens above: not armed
+            bar(9, 36, "50.02", "50.10", "49.95", "49.98"),   # ambiguous crossing
+            bar(9, 37, "50.02", "50.04", "50.01", "50.03"),   # certain crossing when armed
+            bar(9, 38, "50.03", "50.04", "50.02", "50.03"),
+            bar(9, 39, "50.03", "50.04", "50.02", "50.03"),
+            bar(9, 40, "50.03", "50.04", "50.02", "50.03")]
+    cons, opt = Recorder(), Recorder()
+    kc = cons.run(bars)
+    ko = opt.run(bars, ambiguity_mode="optimistic")
+    assert (kc.cross_ambiguous, kc.cross_ambiguous_resolved_true, kc.crossings) == (1, 0, 1)
+    assert (ko.cross_ambiguous, ko.cross_ambiguous_resolved_true, ko.crossings) == (1, 1, 1)
+    assert cons.orders[0][0] == et(9, 39)   # signal 09:37 (the certain crossing)
+    assert opt.orders[0][0] == et(9, 38)    # signal 09:36 (ambiguous taken as a crossing)
+
+
+def test_ambiguous_confirm_conservative_rejects_optimistic_enters() -> None:
+    bars = [flat(9, 35), bar(9, 36, "49.90", "50.10", "49.90", "50.02"),   # certain crossing
+            bar(9, 37, "50.03", "50.04", "49.95", "49.98"),               # ambiguous confirm
+            bar(9, 38, "49.98", "49.99", "49.90", "49.95"),
+            bar(9, 39, "49.95", "49.99", "49.90", "49.95")]
+    cons, opt = Recorder(), Recorder()
+    kc = cons.run(bars)
+    ko = opt.run(bars, ambiguity_mode="optimistic")
+    assert (kc.confirm_ambiguous, kc.confirm_ambiguous_resolved_true) == (1, 0)
+    assert cons.orders == [] and (et(9, 38), "CANDLE_CLOSE_REJECTED") in cons.rejects
+    assert (ko.confirm_ambiguous, ko.confirm_ambiguous_resolved_true) == (1, 1)
+    assert opt.orders[0][0] == et(9, 38) and ko.orders_breakout == 1
+    assert opt.fills[0].fill_price == Decimal("49.98") and opt.fills[0].confirm_ambiguous
+
+
+def test_unambiguous_day_identical_in_both_modes() -> None:
+    bars = _breakout_day("XYZ")
+    cons, opt = Recorder(), Recorder()
+    kc = cons.run(bars)
+    ko = opt.run(bars, ambiguity_mode="optimistic")
+    assert vars(kc) == vars(ko)
+    assert cons.orders == opt.orders and cons.rejects == opt.rejects
+    assert [(f.fill_price, f.fill_bar["ts"]) for f in cons.fills] == [
+        (f.fill_price, f.fill_bar["ts"]) for f in opt.fills]
+
+
+def test_unknown_ambiguity_mode_rejected() -> None:
+    with pytest.raises(ValueError, match="ambiguity_mode"):
+        Recorder().run([flat(9, 35)], ambiguity_mode="median")
+
+
+def test_production_day_passes_ambiguity_mode_to_entry_model() -> None:
+    sym = "AAA"
+    bars = [flat(9, 35, sym=sym), bar(9, 36, "49.90", "50.10", "49.90", "50.02", sym),
+            bar(9, 37, "50.03", "50.04", "49.95", "49.98", sym)]
+    bars += [bar(9, 38 + i, "49.98", "49.99", "49.90", "49.95", sym) for i in range(5)]
+    bars += [bar(15, 45, "49.50", "49.50", "49.50", "49.50", sym)]
+    assert production().params.ambiguity_mode == "conservative"
+    tc, kc, _ = _run_day(_cfg(), [_engine_cand(sym, 1)], bars)
+    to, ko, _ = _run_day(_cfg(ambiguity_mode="optimistic"), [_engine_cand(sym, 1)], bars)
+    assert tc == [] and kc.confirm_ambiguous_resolved_true == 0
+    assert len(to) == 1 and ko.confirm_ambiguous_resolved_true == 1

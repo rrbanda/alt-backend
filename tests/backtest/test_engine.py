@@ -259,3 +259,37 @@ def test_engine_3day_synthetic(
             assert t1.exit_price == t2.exit_price
             assert t1.exit_reason == t2.exit_reason
             assert t1.qty == t2.qty
+
+
+def test_mark_index_matches_linear_scan() -> None:
+    """engine.build_mark_index/mark_at (bisect) == the former per-call linear scan,
+    for sorted, shuffled and duplicate-timestamp bars, at every probe time."""
+    import random
+    from datetime import UTC, datetime, timedelta
+
+    from backtest.engine import build_mark_index, mark_at
+    from backtest.live_entry import parse_ts
+
+    def linear(bars: list[dict], t: datetime, fallback: Decimal) -> Decimal:  # type: ignore[type-arg]
+        last = fallback
+        for b in bars:
+            if parse_ts(b["ts"]) + timedelta(minutes=1) <= t:
+                last = Decimal(str(b["close"]))
+            else:
+                break
+        return last
+
+    rng = random.Random(7)
+    t0 = datetime(2024, 1, 10, 14, 30, tzinfo=UTC)
+    sorted_bars = [{"ts": (t0 + timedelta(minutes=i)).isoformat(),
+                    "close": f"{50 + rng.random():.2f}"} for i in range(60)]
+    shuffled = sorted_bars[:]
+    rng.shuffle(shuffled)
+    dupes = sorted_bars[:10] + sorted_bars[5:15] + sorted_bars[30:]
+    fb = Decimal("49.5")
+    probes = [t0 + timedelta(seconds=30 * k) for k in range(-4, 130)]
+    for bars in (sorted_bars, shuffled, dupes, []):
+        idx = build_mark_index(bars)
+        for t in probes:
+            assert mark_at(idx, t, fb) == linear(bars, t, fb)
+    assert mark_at(None, t0, fb) == fb
