@@ -40,7 +40,6 @@ services:
       INSTALLATION_ID: dev-local
       AGENT_API_KEY: dev-key-local
       BOT_MODE: DISABLED
-      PAPER_SERVICE_KEY_DIR: /tmp
     depends_on:
       postgres:
         condition: service_healthy

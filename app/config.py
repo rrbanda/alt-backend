@@ -81,36 +81,6 @@ class Settings(BaseSettings):
     # Dedicated operator-only paper conformance deployment. Zero disables submission.
     ALPACA_DATA_FEED: Literal["iex", "sip"] = "iex"
     PEAD_SCAN_ARCHIVE: str = ""  # operator-mounted point-in-time session exports
-    ALT_MOM_SCAN_ARCHIVE: str = ""  # trusted, dated OHLCV + earnings/security-master bundles
-    MOMENTUM_PAPER_SIGNING_FILE: str = ""  # approval service only; gateway receives public key only
-    MOMENTUM_PAPER_VERIFY_KEY: str = ""
-    MOMENTUM_NATIVE_ACCOUNT_ID: str = ""  # distinct, new Paper installation only
-    MOMENTUM_VALIDATION_ACCOUNT_ID: str = ""
-    MOMENTUM_VALIDATION_WORKER: bool = False
-    MOMENTUM_PAPER_AUTO: bool = False  # dedicated Nov 23 procedure only; never grants authority
-    MOMENTUM_STANDING_PAPER: bool = False
-    PAPER_SUCCESSOR_WORKER: bool = False
-    PAPER_RANKED_PILOT_WORKER: bool = False
-    PAPER_SERVICE_KEY_DIR: str = ""
-    PAPER_EXECUTOR_IMAGE: str = ""
-    PAPER_INCIDENT_DIR: str = ""
-    PAPER_COST_STATEMENT_DIR: str = ""
-    PAPER_COST_STATEMENT_PUBLIC_KEY: str = ""
-    MOMENTUM_SWING_REFERENCE_STORE: str = ""
-    PAPER_CLI_OWNER_VERIFIER: str = ""
-    PAPER_CLI_UNTIL_DISABLED: bool = False
-    GRANT_FREE_PAPER: bool = (
-        False  # issue free_paper admin grant (bypasses cost statement requirement)
-    )
-    PAPER_LATCH_AUTO_RECOVER: bool = False  # skip historical drawdown latch in paper mode
-    PAPER_AUTO_ACK_ALERTS: bool = False  # bypass unacknowledged CRITICAL alert gate in paper mode
-    MOMENTUM_EXCLUDED_ACCOUNT_ID: str = ""  # independently pinned legacy account
-    MOMENTUM_UNDERWRITING_ORIGIN: str = ""  # trusted read-only HTTPS reference publisher
-    MOMENTUM_UNDERWRITING_CA_FILE: str = ""  # optional CA pin for private reference origin only
-    STRATEGY_POLL_SECONDS: int = Field(default=30, ge=1, le=300)
-    STRATEGY_GRANT_PUBLIC_KEY: str = ""
-    POSTFILL_PAPER_ENABLED: bool = False
-    POSTFILL_POLL_SECONDS: int = Field(default=2, ge=1, le=30)
     PEAD_RESEARCH_ARCHIVE: str = ""  # content-addressed datasets for the offline worker
     ALPACA_CONNECT_TIMEOUT_SECONDS: float = Field(default=3, gt=0, le=60)
     ALPACA_READ_TIMEOUT_SECONDS: float = Field(default=8, gt=0, le=120)

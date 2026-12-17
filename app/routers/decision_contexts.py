@@ -27,7 +27,7 @@ class CommentaryRequest(BaseModel):
 
 @router.get("/{kind}/{resourceId}", operation_id="readDecisionContext")
 async def context(
-    kind: Literal["REPLAY", "WEALTH_PLAN", "SIGNAL", "TRADE_RECEIPT"],
+    kind: Literal["REPLAY", "WEALTH_PLAN"],
     resourceId: str,
     revision: int,
     user: Owner,

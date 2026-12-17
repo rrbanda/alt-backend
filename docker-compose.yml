@@ -1,27 +1,4 @@
 services:
-  strategy-worker:
-    profiles: [strategies]
-    build: .
-    command: ["python","-m","app.strategy_worker"]
-    restart: unless-stopped
-    environment:
-      ENVIRONMENT: ${ENVIRONMENT:-paper}
-      TRADING_MODE: PAPER
-      OWNER_SUBJECT: ${OWNER_SUBJECT:-}
-      INSTALLATION_ID: ${INSTALLATION_ID:-}
-      POSTGRES_HOST: postgres
-      POSTGRES_USER: ${POSTGRES_USER:-alt}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
-      POSTGRES_DB: ${POSTGRES_DB:-alt_backend}
-      DATABASE_URL: ${DATABASE_URL:-}
-      STRATEGY_POLL_SECONDS: ${STRATEGY_POLL_SECONDS:-30}
-      BOT_MODE: DISABLED
-      ALT_MOM_SCAN_ARCHIVE: /feeds/momentum
-    volumes:
-      - "${WORKER_FEEDS_DIR:-./strategy-feeds}:/feeds:ro"
-    depends_on:
-      postgres:
-        condition: service_healthy
   api:
     build: .
     env_file: .env
