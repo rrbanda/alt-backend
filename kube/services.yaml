@@ -1,5 +1,4 @@
 # Three service pods: api, orb-worker, alt-backend-reader
-# Live worker is in services-live.yaml — deployed separately after credentials are provisioned.
 #
 # Images (all GH Actions-built, pulled from GHCR):
 #   api + orb-worker: PAPER_IMAGE_PLACEHOLDER  → ghcr.io/rrbanda/alt-backend-paper@sha256:<digest>

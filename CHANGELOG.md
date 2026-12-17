@@ -43,6 +43,13 @@ Versioning follows [Semantic Versioning](https://semver.org/).
   - `podman-restart.service` enabled and a macOS LaunchAgent added, so the stack
     starts after a reboot;
   - a deploy history log for rollback.
+- Removed alternative and dead deploy artifacts:
+  - `compose.paper.yaml` and `compose.reader.yaml` (second deploy paths);
+  - `ops/scripts/export_secrets.sh` (wrote podman secrets to plaintext files);
+  - `kube/services-live.yaml` (live execution is permanently disabled);
+  - `Containerfile.paper.repack` (unreferenced);
+  - the root `archive/` folder of old compose variants.
+  `compose.dev.yaml` stays for the disposable test database.
 - Deleted the stale plaintext `kube/secrets.yaml` (gitignored, never committed;
   every value is in the vault).
 

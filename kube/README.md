@@ -13,7 +13,6 @@ that changed. How to deploy:
 | `agi.yaml` | alt-agi pod + `alt-agi-data` PVC. Placeholder: `AGI_IMAGE_PLACEHOLDER` |
 | `configmap.yaml` | Non-sensitive env for db/api/worker/reader |
 | `agi-configmap.yaml` | Non-sensitive env for alt-agi |
-| `services-live.yaml` | Live-worker manifest. Not deployed: live execution is permanently disabled |
 | `maintenance.yaml` | `db-maintenance` pod: nightly `pg_dump` to the host backup dir (14-day rotation), weekly `orb_archive_old_sessions(90)`. Placeholder: `BACKUP_DIR_PLACEHOLDER`. Replaces the old CronJob, which `podman kube play` cannot run. |
 | `alerts/` | Alert rules |
 

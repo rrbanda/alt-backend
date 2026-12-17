@@ -325,9 +325,7 @@ alt-backend/
 │   ├── build-reader.yml       Reader image build (push to main)
 │   ├── paper-release-signer.yml  Signed paper image (triggered manually)
 │   └── request-paper-release.yml  File-based trigger for paper release
-├── compose.paper.yaml         Production trading stack
 ├── compose.dev.yaml           Local development (disposable postgres)
-├── compose.reader.yaml        Intelligence reader sidecar
 ├── Containerfile.paper        Multi-role paper image definition
 ├── Dockerfile.reader          Reader image definition
 └── pyproject.toml             Build, lint, mypy, test, coverage configuration

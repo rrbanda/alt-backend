@@ -190,5 +190,5 @@ curl -s http://127.0.0.1:8090/health
 | `ghcr.io/rrbanda/alt-backend-reader` | `build-reader.yml` (every push to main) | alt-backend-reader |
 | `ghcr.io/rrbanda/alt-agi` | alt-agi repo CI | alt-agi |
 
-The compose files (`compose.paper.yaml`, `compose.dev.yaml`, `compose.reader.yaml`)
-are for local development only. They are not a deploy path.
+`compose.dev.yaml` starts a disposable PostgreSQL for local development and
+integration tests. It is not a deploy path.
