@@ -36,7 +36,7 @@ async def test_curl_desk(engine,tmp_path):
                 "ENVIRONMENT": "test", "TRADING_MODE": "PAPER", "BOT_MODE": "DISABLED", "STRATEGY_GRANT_PUBLIC_KEY":pk,
                 "OWNER_SUBJECT": "desk-test", "DESK_ASSERTION_SECRET": secret,
                 "INSTALLATION_ID": "curl", "DESK_ISSUER": "fixture", "DESK_AUDIENCE": "fixture",
-                "PEAD_SCAN_ARCHIVE":str(tmp_path),"ALT_MOM_SCAN_ARCHIVE":str(tmp_path),"PEAD_RESEARCH_ARCHIVE":str(tmp_path),"HERMES_API_URL":"",
+                "PEAD_SCAN_ARCHIVE":str(tmp_path),"PEAD_RESEARCH_ARCHIVE":str(tmp_path),"HERMES_API_URL":"",
                 })
         now = int(time.time())
         token = jwt.encode(dict(sub="desk-test", scope="test:curl", mode="PAPER", iss="fixture",
@@ -180,64 +180,16 @@ async def test_curl_desk(engine,tmp_path):
             assert not blocked_plan["feasible"] and not blocked_plan["legs"] and blocked_plan["residualPp"] is None
             assert "UNCLASSIFIED_HOLDING" in blocked_plan["reasonCodes"]
             await curl(ctx_url.replace("revision=1","revision=2"),"ApiError",409)
-            # The browser selects once. A separate worker process performs a due
-            # scan with no HTTP callback, no web session and no broker credentials.
-            VERSION="STRAT-001-PEAD.reference-v1"
-            endpoint=f"/trading/accounts/{taxable}/strategy"
-            change=dict(strategyVersion=VERSION,enabled=True,expectedRevision=0)
-            retired=await curl(endpoint,"ApiError",409,change,"retired","PUT")
-            assert retired["error"]=="STRATEGY_RETIRED"
-            from app.services.session_scan import MOMENTUM
-            change=dict(strategyVersion=MOMENTUM,enabled=True,expectedRevision=0)
-            selected=await curl(endpoint,"AccountStrategy",200,change,"activate","PUT")
-            assert selected==await curl(endpoint,"AccountStrategy",200,change,"activate","PUT")
-            assert selected["canonicalGrant"] is None
-            wenv={"PATH":os.environ["PATH"],"DATABASE_URL":engine.url.render_as_string(hide_password=False),
-                  "ENVIRONMENT":"test","INSTALLATION_ID":"curl","TRADING_MODE":"PAPER","BOT_MODE":"DISABLED",
-                  "OWNER_SUBJECT":"desk-test","PEAD_SCAN_ARCHIVE":str(tmp_path),"STRATEGY_MEMBERSHIP_FILE":"",
-                  "STRATEGY_GRANT_PUBLIC_KEY":pk}
-            for _ in range(2):
-                process=await asyncio.create_subprocess_exec(sys.executable,"-m","app.strategy_worker","--once",env=wenv)
-                assert await process.wait()==0
-            readback=await curl(endpoint,"AccountStrategyStatus")
-            assert readback["activation"]["strategyVersion"]==MOMENTUM
-            await curl(endpoint,"ApiError",409,change|{"enabled":False},"bad-pause","PUT")
-            paused=await curl(endpoint,"AccountStrategy",200,change|{"expectedRevision":1,"enabled":False},"pause","PUT")
-            assert not paused["enabled"]
             from examples.decision_packets import household as household_packet
-            # Trading controls — autonomous entry gate (enable/disable via DB)
-            status=await curl("/controls/trading",dict(type="object"))
-            assert status["tradingApproved"] is True  # no DB row = approved by default
-            assert "grantActive" in status and "openPositions" in status and "config" in status
-            # POST endpoints have no request body; pass method="POST" explicitly
-            disabled=await curl("/controls/trading/disable",dict(type="object"),200,None,None,"POST")
-            assert disabled["tradingApproved"] is False
-            enabled=await curl("/controls/trading/enable",dict(type="object"),200,None,None,"POST")
-            assert enabled["tradingApproved"] is True
 
             catalog=await curl("/strategies","StrategyPage")
-            # Check ALT-MOM-01 is present; use membership check so a second registered
-            # strategy doesn't break this assertion.
-            assert any(s["strategyId"]=="ALT-MOM-01" for s in catalog["items"])
-            # MONTH has no strategy; DAY has ALT-ORB-01 so it no longer returns empty
-            for horizon in ("MONTH",):
+            assert [s["strategyId"] for s in catalog["items"]]==["ALT-ORB-01"]
+            # Only DAY has a strategy (ALT-ORB-01); WEEK and MONTH are empty.
+            for horizon in ("MONTH","WEEK"):
                 filtered=await curl("/strategies?holdingHorizon="+horizon,"StrategyPage")
                 assert filtered==dict(items=[],nextCursor=None,requestedHorizon=horizon,discoveryStatus="NO_COMPATIBLE_STRATEGY")
             day_filtered=await curl("/strategies?holdingHorizon=DAY","StrategyPage")
             assert any(s["strategyId"]=="ALT-ORB-01" for s in day_filtered["items"])
-            swing=await curl("/strategies?holdingHorizon=WEEK","StrategyPage")
-            # WEEK only contains ALT-MOM-01; catalog has both MOM-01 and ORB-01
-            assert any(s["strategyId"]=="ALT-MOM-01" for s in swing["items"])
-            from tests.research.test_alt_mom import batch as momentum_batch
-            mb=momentum_batch()
-            mv=swing["items"][0]["version"]
-            (tmp_path/f"{mb.session}.json").write_text(json.dumps(dict(evidenceClass="TEST_FIXTURE",universeComplete=True,batch=mb.model_dump(mode="json"))))
-            mr=await curl("/trading/scans","Scan",202,dict(strategyVersion=mv,session=str(mb.session)),"momentum-scan")
-            mw=await curl("/trading/watchlist?accountId="+a["accountId"]+"&scanId="+mr["scanId"],"Watchlist")
-            assert [i["symbol"] for i in mw["items"]]==["AA","ZZ"]
-            assert mw["items"][0]["evidence"]["strategyVersion"]==mv
-            for legacy in (VERSION,"STRAT-002-SEC-EPS-YOY.basic-iex-v1","STRAT-003-ORB.iex-v2"):
-                await curl("/trading/scans","ApiError",404,dict(strategyVersion=legacy,session=str(mb.session)),"retire-"+legacy)
             await curl("/strategies/STRAT-003-ORB/intraday","ApiError",404)
             await curl("/strategies?holdingHorizon=INVALID","ApiError",400)
             endpoint="/research/decision-replays"

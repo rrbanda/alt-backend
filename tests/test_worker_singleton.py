@@ -129,7 +129,7 @@ def test_container_entrypoint_installs_sigterm_handler():
     cleanup. It must go through orb_worker.run() → _run_with_sigterm()."""
     src = (Path(__file__).resolve().parents[1] / "ops" / "portable" / "runtime.py").read_text()
     block = src[src.index('elif role == "orb-worker":'):]
-    block = block[: block.index("elif role ==", 10)]
+    block = block[: block.index("\n    el", 10)]
     code = "\n".join(ln for ln in block.splitlines() if not ln.strip().startswith("#"))
     assert "orb_run()" in code and "asyncio.run(" not in code
     assert orb_worker.run.__code__.co_names.count("_run_with_sigterm") == 1

@@ -555,39 +555,15 @@ async def test_submitted_positions_recoverable_on_restart(db):
 
 
 # ---------------------------------------------------------------------------
-# Group 10 — Isolation: ORB never competes with ALT-MOM-01
+# Group 10 — Strategy discovery
 # ---------------------------------------------------------------------------
-
-def test_orb_not_in_execution_registry():
-    """ALT-ORB-01 must NOT be in execution_registry — momentum_worker never routes ORB."""
-    from app.services import strategy_catalog
-    from app.services.session_scan import ORB
-    registry = strategy_catalog.execution_registry()
-    assert ORB not in registry, (
-        "ALT-ORB-01 in execution_registry would cause momentum_worker to route "
-        "ORB positions through standing_swing — these are separate execution paths"
-    )
-
 
 def test_orb_in_versions_registry():
     """ALT-ORB-01 must be in versions() for strategy discovery."""
     from app.services import strategy_catalog
-    from app.services.session_scan import ORB
+    from app.services.strategy_catalog import ORB
     versions = [v["version"] for v in strategy_catalog.versions()]
     assert ORB in versions
-
-
-def test_orb_bracket_not_in_registered_brackets():
-    """ORB bracket profile must not appear in momentum_worker's registered_brackets set."""
-    from app.services import strategy_catalog
-    registered = frozenset(
-        v["bracket_profile"] for v in strategy_catalog.execution_registry().values()
-    )
-    from app.services.strategy_catalog import ORB_INTRADAY_BRACKET
-    assert ORB_INTRADAY_BRACKET not in registered, (
-        "ORB bracket in execution_registry would cause momentum_worker to try to "
-        "process ORB positions, corrupting position state"
-    )
 
 
 def test_live_flag_absent_from_orb_config():
