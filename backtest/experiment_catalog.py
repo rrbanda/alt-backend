@@ -853,6 +853,50 @@ def validate_overrides(
     return (out if not errors else {}), errors
 
 
+def forward_arm_overrides(
+    old_values: Any, new_values: Any, base: RunConfig | None = None,
+) -> tuple[dict[str, Any], dict[str, Any], list[str]]:
+    """Contract v1.7 forward run: (baseline overrides, variant overrides, errors).
+
+    After a promotion is merged the CURRENT production preset already holds the promoted
+    (new) values, so each arm only overrides the parameters whose value differs from the
+    current preset: the baseline restores the old values, the variant usually needs no
+    override at all (but re-applies a new value if production drifted since the merge).
+    Both value sets are checked against the catalog (type / bounds / choices). The two
+    arms must differ in at least one parameter."""
+    errors: list[str] = []
+    if not isinstance(old_values, dict) or not isinstance(new_values, dict):
+        return {}, {}, ["forward old/new values must be objects"]
+    if not new_values or set(old_values) != set(new_values):
+        return {}, {}, [f"forward old values {sorted(old_values)} must cover exactly the "
+                        f"promoted parameters {sorted(new_values)}"]
+    if len(new_values) > MAX_OVERRIDES:
+        errors.append(f"need at most {MAX_OVERRIDES} promoted parameters, got {len(new_values)}")
+    cur = current_values(base)
+    base_ov: dict[str, Any] = {}
+    var_ov: dict[str, Any] = {}
+    differs = False
+    for name in sorted(new_values):
+        spec = SPECS_BY_NAME.get(name)
+        if spec is None or name not in cur:
+            errors.append(f"{name}: not in this engine's catalog")
+            continue
+        old, new = old_values[name], new_values[name]
+        bad = [f"{name} {which} value: {err}" for which, err in
+               (("old", _check_value(spec, old)), ("new", _check_value(spec, new))) if err]
+        if bad:
+            errors += bad
+            continue
+        differs = differs or not _equal(spec, old, new)
+        if not _equal(spec, old, cur[name]):
+            base_ov[name] = old
+        if not _equal(spec, new, cur[name]):
+            var_ov[name] = new
+    if not errors and not differs:
+        errors.append("forward old values equal the promoted values — nothing to compare")
+    return (base_ov, var_ov, errors) if not errors else ({}, {}, errors)
+
+
 def build_run_config(
     overrides: dict[str, Any] | None, start: date, end: date, name: str,
     ambiguity_mode: str | None = None, corner: Corner | None = None,
@@ -1021,6 +1065,61 @@ def plan_edits(
                 compile(text, path, "exec")
             except SyntaxError as exc:
                 raise PromotionError(f"edit to {path} does not compile: {exc}") from exc
+    return texts
+
+
+def plan_revert_edits(
+    revert_to: dict[str, Any], promoted: dict[str, Any], read_file: Any,
+) -> dict[str, str]:
+    """Contract v1.7 revert: {path: new text} restoring ``revert_to`` (the old values)
+    at exactly the promotion locations — the inverse of the promotion edit.
+
+    Production must still hold the promoted values (catalog ``current`` == promoted and
+    every location reads the promoted value), otherwise it drifted since the merge and the
+    revert fails safe. After the edit every location must read the old value exactly once
+    and nothing else in the file may change (checked by re-applying the promoted values to
+    the reverted text, which must give back the original)."""
+    if not revert_to or set(revert_to) != set(promoted):
+        raise PromotionError(f"revert values {sorted(revert_to)} must cover exactly the "
+                             f"promoted parameters {sorted(promoted)}")
+    cur = current_values()
+    for name, v in promoted.items():
+        spec = SPECS_BY_NAME.get(name)
+        if spec is None or name not in cur:
+            raise PromotionError(f"{name}: not in the catalog")
+        if not _equal(spec, v, cur[name]):
+            raise PromotionError(f"{name}: production is {cur[name]!r}, not the promoted "
+                                 f"{v!r} — drifted since the promotion; revert by hand")
+        if _equal(spec, revert_to[name], v):
+            raise PromotionError(f"{name}: revert value equals the promoted value")
+    originals: dict[str, str] = {}
+
+    def _read(path: str) -> str:
+        if path not in originals:
+            originals[path] = read_file(path)
+        return originals[path]
+
+    texts = plan_edits(revert_to, _read)
+    for name, v in revert_to.items():
+        spec = SPECS_BY_NAME[name]
+        for loc in PROMOTION_MAP[name].locations:
+            found = list(re.finditer(loc.pattern, texts[loc.file]))
+            if len(found) != 1 or not _equal(spec, _coerce(spec, found[0].group("value")), v):
+                raise PromotionError(f"{name}: {loc.file} {loc.symbol} does not read the "
+                                     "restored value after the revert edit")
+    # exact inverse: putting the promoted values back yields the original files
+    for path, text in texts.items():
+        back = text
+        for name, v in promoted.items():
+            for loc in PROMOTION_MAP[name].locations:
+                if loc.file != path:
+                    continue
+                m = next(re.finditer(loc.pattern, back))
+                s, e = m.span("value")
+                back = back[:s] + render_value(SPECS_BY_NAME[name], v) + back[e:]
+        if back != originals[path]:
+            raise PromotionError(f"revert edit to {path} is not the exact inverse of the "
+                                 "promotion (production formatting changed) — revert by hand")
     return texts
 
 

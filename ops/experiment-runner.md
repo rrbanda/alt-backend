@@ -194,7 +194,9 @@ missing token, or the engine checkout is not clean at origin/main).
   equity with compounding off. A primary reads it from the api pod's read-only
   `GET /api/v1/live/account` (Alpaca `/v2/account` proxied by the pod; the runner never
   calls Alpaca) and pins it in `$EXPERIMENT_STATE_DIR/equity-pins/<experiment_id>.json`
-  before any engine run; replications (and later forward runs) reuse the pin. The equity
+  before any engine run; replications and forward runs reuse the pin (a forward run
+  of an experiment without one pins the live equity at its first forward claim, reused by
+  every later forward window). The equity
   and the compounding flag are part of `baseline_digest`, so a replication sized
   differently is "baseline changed" at alt-agi. Missing key, unreachable pod, non-200,
   status other than `ACTIVE` or non-positive equity → runner-failure
@@ -300,3 +302,46 @@ Not automatically promotable (fail safe with the reason): `rvol_min` (its live c
 filter and `orb_full_universe`), and parameters without a live code path (`dead_zone` —
 removed from live 2026-12-01, `profit_target_r`): nothing is
 pushed and the item is retried each night until a human handles it or alt-agi rejects it.
+
+## Forward confirmation and reversals (contract v1.7)
+
+Nightly order (`ops/experiment-nightly.sh`): re-post pending results
+(`experiments --repost-only`) → forward claims (`experiments --phases forward`) →
+experiment claims (`experiments --once`, phases primary/replication/forward) →
+promotions (`experiments-promote`) → reversals (`experiments-revert`) → issue filer.
+
+- **Phases**: the claim body is `{"phases": [...]}`. "forward" is listed only when
+  `ALPACA_KEY_ID` / `ALPACA_SECRET_KEY` (market data) are set; an alt-agi that answers 422
+  to "forward" is re-asked without it. The fallback only helps against v1.7 servers: a
+  pre-v1.7 alt-agi ignores the body and may hand a forward-only invocation
+  (`--phases forward`) a primary claim, which the runner rejects (ClaimError) — keep
+  alt-agi at v1.7+ (3cf066f or later) before enabling forward keys.
+- **Forward asset list**: copied from the research cache's `assets.parquet` and re-copied
+  whenever that file's content changes (sha256 stamp); symbols listed after the research
+  cache was built are absent from forward runs (paired: both arms equally).
+- **Leftover revert branch**: a closed-unmerged revert PR leaves `experiment-revert/<id>`;
+  the next revert refuses with a message naming the `git push origin --delete` command.
+- **Forward data**: bars for the forward window go to `FORWARD_DATA_DIR` (default
+  `~/.altoguarda/forward_data/`), never `backtest_data/` (a root equal to, inside or
+  containing the research cache is refused). `backtest/forward_data.py` runs the existing
+  downloader in a child process bound to that root: daily + raw daily over 400 calendar days
+  (SMA200 / ATR history; re-fetched and merged each time), prefilter + opening-5 from 15
+  sessions before the window (RVOL baseline), minute bars for the window. Per-day datasets
+  are append-only; the manifest + file fingerprints form the data digest. The asset list is
+  a read-only copy of the research cache's `assets.parquet` (Alpaca's assets endpoint is on
+  the trading host and is never called), so symbols listed later are absent.
+- **Forward run**: baseline = the old values, variant = the promoted values, both on the
+  CURRENT preset (each arm overrides only what differs from it), at every corner, with the
+  current engine (clean origin/main) in an `experiment-arm` child bound to the forward cache.
+  The result is posted with `phase: "forward"` and kept under
+  `<runs>/<id>/forward-<window end>/`. Download problems → runner-failure
+  `forward_data_unavailable: ...`.
+- **Reversals**: `experiments-revert` (promoter token) reads `GET /v1/experiments/reversals`.
+  For REVERSAL_PROPOSED it opens a REVERT PR on `experiment-revert/<id>` with marker
+  `<!-- alt-agi-experiment-revert: <id> -->`: the exact inverse edit at the PROMOTION_MAP
+  locations. Production must still hold the promoted values, the edit must compile, and
+  putting the promoted values back must reproduce the original files. Then it posts
+  `/reversal-pr`. REVERSAL_PR_OPENED is synced through `/reversal-status`: merged →
+  REVERTED, closed → MONITORING. Lookup uses the head branch + exact marker only; an OPEN or
+  MERGED PR is reused, and PRs closed unmerged belong to earlier cycles. A remote branch
+  with different content is never force-pushed: delete it by hand. Nothing is ever merged.
