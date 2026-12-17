@@ -684,3 +684,5 @@ def test_hermes_profile_exposes_only_altagi_tools_and_no_local_shell():
     assert profile["terminal"]["backend"] != "local"
     disabled = set(profile["agent"]["disabled_toolsets"])
     assert {"terminal", "code_execution", "file", "browser", "web", "skills", "vision", "todo"} <= disabled
+    # tools exposed directly, no tool_search/tool_call bridge (string "off", not YAML false)
+    assert profile["tools"]["tool_search"]["enabled"] == "off"
