@@ -27,7 +27,7 @@ Autonomous paper trading backend for the **ALT-ORB-01** opening range breakout s
 
 **ALT-ORB-01**: `app/orb_*.py` — 16 modules, deployed via `ansible/deploy.yml`.
 
-ALT-MOM-01 was removed on 2026-12-17. Its DB tables and ORM models are kept as table definitions only; see `STRATEGIES.md`.
+ALT-MOM-01 was removed on 2026-12-17; migration `0078_drop_alt_mom_tables` dropped its tables and ORM models. See `STRATEGIES.md`.
 
 ---
 

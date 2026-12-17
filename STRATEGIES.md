@@ -24,21 +24,16 @@ ALT-ORB-01 deployment, and its code was removed from this repo on 2026-12-17. Th
 workers, services, routers, scripts, tests and docs are in git history: `604b43c` is
 the last commit that has all of them (for example `git show 604b43c:app/momentum_worker.py`).
 
+The database schema was dropped afterwards by migration `0078_drop_alt_mom_tables`: every
+table, view and trigger function created by the ALT-MOM-era migrations 0037-0065, with the
+matching ORM models and SQL grant files (`ops/portable/observer.sql`,
+`scripts/validation_once_acl.sql`, `scripts/protected_legacy_acl.sql`). Older platform tables
+(`tickets`, `accounts`, `trading_gates`, `reservations`, ...) are kept because current code or
+foreign keys still use them. The data is in the pre-deploy dump taken before that migration
+ran (`~/.altoguarda/backups/pre-deploy-*.dump`).
+
 What was kept on purpose:
 
-- **Database tables.** No migration was written and nothing was dropped. The ALT-MOM-era
-  tables (momentum, standing, validation, pilot, ticket and similar) and their data are
-  still in PostgreSQL. `migrations/` is unchanged and the `setup_db.py` expected schema
-  version is unchanged.
-- **ORM models.** `app/models/*` is unchanged, including the ALT-MOM-era modules
-  (`momentum.py`, `momentum_risk.py`, `momentum_worker.py`, `native_ledger.py`,
-  `ranked_opening.py`, `ticket.py`, `strategy.py`, ...). They are only table definitions
-  now. Keeping them means `alembic revision --autogenerate` does not propose dropping
-  those tables. Dropping the tables needs a separate, explicitly approved migration.
-- **SQL grant files** that `ops/portable/init-db.sql` names (`scripts/standing_control_acl.sql`,
-  `scripts/standing_executor_acl.sql`, `scripts/validation_once_acl.sql`,
-  `scripts/protected_legacy_acl.sql`), and `ops/portable/fence.sql` / `observer.sql` /
-  `scanner.sql`, which migrations, deploy manifests and ORB code still reference.
 - **`app/standing_read_api.py`**, the reader pod's entry point. Despite the name, it is not
   ALT-MOM: it serves the intelligence export and `/health`, `/health/ready`. Its
   `/api/v1/paper-service` mount (ALT-MOM trading gates and validation epochs) was removed.

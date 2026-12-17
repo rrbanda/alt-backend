@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
-from sqlalchemy import Boolean, CheckConstraint, DateTime, String, UniqueConstraint
+from sqlalchemy import CheckConstraint, DateTime, String, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import Base
@@ -37,18 +37,3 @@ class TradingGate(Base):
     )
     updated_by: Mapped[str | None] = mapped_column(String(256), nullable=True)
 
-
-class TradingApproval(Base):
-    """API-controlled trading on/off gate. Absence of a row means approved (default)."""
-
-    __tablename__ = "trading_approval"
-
-    scope: Mapped[str] = mapped_column(String(256), primary_key=True)
-    approved: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
-    updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True),
-        nullable=False,
-        default=lambda: datetime.now(UTC),
-        onupdate=lambda: datetime.now(UTC),
-    )
-    updated_by: Mapped[str | None] = mapped_column(String(256), nullable=True)

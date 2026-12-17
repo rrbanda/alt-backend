@@ -1,8 +1,6 @@
 -- AR-004: Idempotent portable DB initialization.
 -- Run as postgres superuser AFTER alembic upgrade head, BEFORE starting any service.
 -- Creates all application roles and applies privilege grants.
--- observer.sql is excluded — it requires a commissioned risk epoch and must be
--- run separately after the account/epoch is provisioned.
 --
 -- Usage:
 --   psql -h <host> -U postgres -d observer -v executor_pass="<pw>" \
@@ -91,75 +89,28 @@ GRANT USAGE ON SCHEMA portable_fence TO alt_paper_executor;
 GRANT SELECT ON portable_fence.receipt,portable_fence.evidence TO alt_paper_executor;
 
 -- ── Control + reader grants (scripts/standing_control_acl.sql) ──────────────
+-- ALT-MOM-01 tables (momentum, standing, validation, pilot, ...) were dropped by
+-- migration 0078_drop_alt_mom_tables; their grants were removed with them.
 GRANT USAGE ON SCHEMA public TO alt_paper_control, alt_paper_reader;
-GRANT SELECT ON public.accounts, public.trading_gates, public.paper_validation_epochs,
-    public.momentum_run_positions TO alt_paper_control, alt_paper_reader;
-GRANT SELECT ON public.alerts, public.reservations, public.external_action_slots,
-    public.paper_auto_once TO alt_paper_control;
-GRANT SELECT, INSERT ON public.standing_sleeves, public.standing_grants, public.mandates,
-    public.audit_events, public.audit_chain_heads TO alt_paper_control;
-GRANT UPDATE (disabled_at) ON public.standing_grants TO alt_paper_control;
+GRANT SELECT ON public.accounts, public.trading_gates TO alt_paper_control, alt_paper_reader;
+GRANT SELECT ON public.alerts, public.reservations TO alt_paper_control;
+GRANT SELECT, INSERT ON public.mandates, public.audit_events, public.audit_chain_heads
+    TO alt_paper_control;
 GRANT UPDATE (latest_sequence,latest_hash,latest_event_id,updated_at) ON public.audit_chain_heads TO alt_paper_control;
 GRANT UPDATE (executor_lock) ON public.accounts TO alt_paper_control;
 GRANT INSERT, UPDATE (gate_status,updated_by) ON public.trading_gates TO alt_paper_control;
-GRANT INSERT, UPDATE (generation) ON public.paper_validation_epochs TO alt_paper_control;
-GRANT SELECT ON public.paper_validation_gates, public.paper_validation_tickets TO alt_paper_control;
-GRANT UPDATE (state) ON public.paper_validation_gates TO alt_paper_control;
-GRANT SELECT, INSERT ON public.paper_validation_stop_recovery TO alt_paper_control;
 GRANT USAGE ON SEQUENCE public.audit_events_id_seq, public.audit_chain_heads_id_seq,
     public.trading_gates_id_seq TO alt_paper_control;
 
 -- ── Executor grants (scripts/standing_executor_acl.sql) ─────────────────────
 GRANT USAGE ON SCHEMA public TO alt_paper_executor;
-GRANT SELECT ON public.accounts, public.trading_gates, public.paper_validation_epochs,
-    public.mandates, public.standing_grants, public.standing_sleeves, public.reservations,
-    public.external_action_slots, public.paper_validation_stop_recovery,
+GRANT SELECT ON public.accounts, public.trading_gates, public.mandates, public.reservations,
     public.strategy_activations, public.activation_runs, public.desk_scans,
-    public.momentum_writes, public.momentum_run_positions, public.momentum_ranked_openings,
     public.risk_snapshots TO alt_paper_executor;
 GRANT UPDATE (executor_lock) ON public.accounts, public.trading_gates TO alt_paper_executor;
-GRANT SELECT, INSERT ON public.paper_validation_gates, public.paper_validation_tickets,
-    public.standing_probes, public.standing_probe_samples, public.paper_validation_order_reads,
-    public.alerts TO alt_paper_executor;
-GRANT UPDATE (state) ON public.paper_validation_gates TO alt_paper_executor;
-GRANT UPDATE (client_id) ON public.paper_validation_tickets TO alt_paper_executor;
-GRANT USAGE ON SEQUENCE public.standing_probe_samples_seq_seq TO alt_paper_executor;
-GRANT SELECT, INSERT ON public.momentum_risk_reads, public.momentum_worker_observations,
-    public.momentum_oco_attempts TO alt_paper_executor;
-GRANT INSERT ON public.momentum_writes, public.momentum_run_positions,
-    public.momentum_ranked_openings, public.risk_snapshots TO alt_paper_executor;
-GRANT UPDATE (state,observation) ON public.momentum_run_positions TO alt_paper_executor;
-GRANT INSERT (alert_id,position_id), SELECT ON public.paper_executor_stops TO alt_paper_executor;
-GRANT SELECT, INSERT ON public.dated_trial_checks TO alt_paper_executor;
-GRANT INSERT(ticket,attempt,client_id,stage,outcome,http_status), SELECT(attempt)
-    ON public.paper_entry_diagnostics TO alt_paper_executor;
+GRANT SELECT, INSERT ON public.alerts TO alt_paper_executor;
+GRANT INSERT ON public.risk_snapshots TO alt_paper_executor;
 
 -- ── Reader API grants ────────────────────────────────────────────────────────
-GRANT SELECT ON public.standing_grants, public.mandates, public.standing_sleeves,
-    public.momentum_run_positions, public.momentum_writes, public.momentum_ranked_openings,
-    public.desk_scans, public.activation_runs, public.strategy_activations,
-    public.alerts, public.momentum_worker_observations TO alt_paper_reader;
-
--- ── Remaining ACL scripts ────────────────────────────────────────────────────
--- validation_once_acl.sql
-GRANT SELECT ON validation_once_reviews,validation_once_consents,validation_once_attempts
-    TO alt_paper_control,alt_paper_executor;
-GRANT INSERT(ref,native,desk,scope,body) ON validation_once_reviews TO alt_paper_control;
-GRANT INSERT(ref,native,host_uid) ON validation_once_consents TO alt_paper_control;
-GRANT INSERT(ref,client) ON validation_once_attempts TO alt_paper_executor;
-
--- protected_legacy_acl.sql
-GRANT SELECT(id) ON momentum_writes TO alt_paper_control;
-
--- trading_approval (migration 0064 grants SELECT to PUBLIC; INSERT/UPDATE by role)
-DO $$ BEGIN
-  IF EXISTS (SELECT FROM pg_tables WHERE schemaname='public' AND tablename='trading_approval') THEN
-    GRANT SELECT ON trading_approval TO PUBLIC;
-    IF EXISTS (SELECT FROM pg_roles WHERE rolname='alt_paper_reader') THEN
-      GRANT INSERT, UPDATE ON trading_approval TO alt_paper_reader;
-    END IF;
-    IF EXISTS (SELECT FROM pg_roles WHERE rolname='alt_paper_executor') THEN
-      GRANT INSERT, UPDATE ON trading_approval TO alt_paper_executor;
-    END IF;
-  END IF;
-END $$;
+GRANT SELECT ON public.mandates, public.desk_scans, public.activation_runs,
+    public.strategy_activations, public.alerts TO alt_paper_reader;
