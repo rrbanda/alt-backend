@@ -307,7 +307,7 @@ async def _restore_session_state_from_db(
                     # sell_types: which sell command types exist for the position. The
                     # broker fills are not stored, so the restored exit counter uses the
                     # same priority as classify_exit (EXIT > EMERGENCY_EXIT > STOP).
-                    text("""SELECT p.state, p.realized_pnl_usd,
+                    text("""SELECT p.state, p.realized_pnl_usd, p.actual_quantity,
                                    array_remove(array_agg(DISTINCT c.command_type)
                                      FILTER (WHERE c.command_type IN
                                        ('STOP', 'EXIT', 'EMERGENCY_EXIT', 'TARGET')),
@@ -315,7 +315,7 @@ async def _restore_session_state_from_db(
                             FROM orb_positions p
                             LEFT JOIN orb_commands c ON c.position_id = p.id
                             WHERE p.session_id=:sid AND p.state NOT IN ('CANDIDATE')
-                            GROUP BY p.id, p.state, p.realized_pnl_usd"""),
+                            GROUP BY p.id, p.state, p.realized_pnl_usd, p.actual_quantity"""),
                     {"sid": existing_sid},
                 )
             )
@@ -324,9 +324,12 @@ async def _restore_session_state_from_db(
         )
         for sr in stat_rows:
             sess.session_stats["attempted"] = sess.session_stats.get("attempted", 0) + 1
-            if sr["state"] in ("PROTECTED", "EXITING", "CLOSED"):
+            # An entry that never filled (e.g. a TTL-cancelled limit) closes with 0 shares:
+            # it is neither a fill nor an exit. actual_quantity = shares bought (set at close).
+            bought = int(sr.get("actual_quantity") or 0)
+            if sr["state"] in ("PROTECTED", "EXITING") or (sr["state"] == "CLOSED" and bought > 0):
                 sess.session_stats["filled"] = sess.session_stats.get("filled", 0) + 1
-            if sr["state"] == "CLOSED" and sr.get("realized_pnl_usd") is not None:
+            if sr["state"] == "CLOSED" and bought > 0 and sr.get("realized_pnl_usd") is not None:
                 pnl = Decimal(str(sr["realized_pnl_usd"]))
                 sess.session_stats["gross_pnl"] = sess.session_stats.get("gross_pnl", 0) + int(
                     round(pnl * 100)

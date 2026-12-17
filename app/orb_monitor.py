@@ -363,8 +363,10 @@ async def reconcile_position(
             # Exit counters (stopped / eod / emergency / target_hit / unknown) come from
             # which sell order actually filled, never from the P&L sign. "losses" counts every
             # losing close for the run_all_live_guards() circuit breaker, whatever the exit.
-            reason = classify_exit(sell_fills_by_type)
-            sess.session_stats[reason] = sess.session_stats.get(reason, 0) + 1
+            # An entry that never filled closes with no shares: no exit to count.
+            reason = classify_exit(sell_fills_by_type) if cum_buy_qty > 0 else "no_fill"
+            if cum_buy_qty > 0:
+                sess.session_stats[reason] = sess.session_stats.get(reason, 0) + 1
             if pnl_gross < 0:
                 sess.session_stats["losses"] = sess.session_stats.get("losses", 0) + 1
             logger.info(

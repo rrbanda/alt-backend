@@ -187,3 +187,25 @@ def test_circuit_breaker_reads_losses_counter() -> None:
 
     src = inspect.getsource(orb_entry)
     assert 'consecutive_losses=sess.session_stats.get("losses", 0)' in src
+
+
+@pytest.mark.asyncio
+async def test_unfilled_entry_close_counts_no_exit() -> None:
+    """2026-12-17 KMX: a limit entry that never filled (TTL cancel) closes with 0 shares.
+    It must not count as stopped / unknown / a loss."""
+    sess = _session()
+
+    async def acc(rows, pos_row, executor, sell_fills_by_type=None):
+        return (0, Decimal("0"), 0, Decimal("0"), True, False, None)
+
+    pos_row = {"symbol": "KMX", "broker_order_id": "b-entry", "state": "SUBMITTED",
+               "stop_order_id": None, "planned_stop_price": "52.20"}
+    with patch.object(orb_monitor, "_load_position_records",
+                      AsyncMock(return_value=([], pos_row))), \
+         patch.object(orb_monitor, "_adopt_bracket_legs", AsyncMock(return_value=False)), \
+         patch.object(orb_monitor, "_accumulate_fill_data", acc), \
+         patch.object(orb_monitor, "_process_position_close", AsyncMock(return_value=True)):
+        await orb_monitor.reconcile_position("p1", AsyncMock(), session=sess)
+    st = sess.session_stats
+    assert (st["stopped"], st["eod"], st["emergency"], st["losses"]) == (0, 0, 0, 0)
+    assert "unknown" not in st and "no_fill" not in st
