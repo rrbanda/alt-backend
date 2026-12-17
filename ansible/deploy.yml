@@ -42,9 +42,10 @@
     provenance_repo: rrbanda/alt-backend
     provenance_signer: rrbanda/alt-backend/.github/workflows/paper-release-signer.yml
     reader_provenance_signer: rrbanda/alt-backend/.github/workflows/build-reader.yml
-    # alt-agi images are not attested yet; turn on once alt-agi's CI attests them.
-    verify_agi_provenance: false
+    # alt-agi CI attests every pushed image since rrbanda/alt-agi 21911ed (build.yml on main).
+    verify_agi_provenance: true
     agi_provenance_repo: rrbanda/alt-agi
+    agi_provenance_signer: rrbanda/alt-agi/.github/workflows/build.yml
     paper_image: ""
     agi_image: ""
     reader_image: ""
@@ -103,7 +104,7 @@
         provenance_checks:
           - { image: "{{ paper_image }}",  repo: "{{ provenance_repo }}", signer: "{{ provenance_signer }}", enabled: true }
           - { image: "{{ reader_image }}", repo: "{{ provenance_repo }}", signer: "{{ reader_provenance_signer }}", enabled: true }
-          - { image: "{{ agi_image }}",    repo: "{{ agi_provenance_repo }}", signer: "",
+          - { image: "{{ agi_image }}",    repo: "{{ agi_provenance_repo }}", signer: "{{ agi_provenance_signer }}",
               enabled: "{{ verify_agi_provenance | bool and agi_image is not match('^localhost/') }}" }
       when: verify_provenance | bool
 
