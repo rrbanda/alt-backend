@@ -665,6 +665,22 @@ class IntelligenceConsumer:
             )
         return fallback
 
+    async def fetch_market_data_record(self, kind: str, session_date: str) -> dict[str, Any]:
+        """GET /v1/market-data/{eligibility|event-calendar}?session_date= (published path).
+
+        LOG-ONLY input (app/orb_event_risk_log.py): never used for gating or sizing.
+        ``live=true`` is never sent. Raises on transport/HTTP errors — the caller
+        (log_event_risk) bounds it with a timeout and fails open.
+        """
+        if kind not in ("eligibility", "event-calendar"):
+            raise ValueError(f"unsupported market-data record: {kind!r}")
+        if not self.api_configured:
+            raise RuntimeError("ALT_AGI_API_URL not configured")
+        body = await self._get(f"/v1/market-data/{kind}", {"session_date": session_date})
+        if not isinstance(body, dict):
+            raise ValueError(f"malformed {kind} response: {type(body).__name__}")
+        return body
+
 async def record_attribution(
     db_session: AsyncSession,
     *,

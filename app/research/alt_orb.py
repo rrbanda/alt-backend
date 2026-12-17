@@ -143,7 +143,10 @@ RULE_MANIFEST: dict[str, tuple[Any, ...]] = {
         "assesses only its premarket-scan symbols; ADV-fallback and full-universe names "
         "absent from the scan are unassessed and never excluded (fail open). A missing, stale, "
         "malformed or non-deterministic record means no exclusions (fail open). Toggle: "
-        "ALTOGUARDA_ORB_ELIGIBILITY_EXCLUSIONS; codes: ALTOGUARDA_ORB_ELIGIBILITY_HARD_REASONS.",
+        "ALTOGUARDA_ORB_ELIGIBILITY_EXCLUSIONS; codes: ALTOGUARDA_ORB_ELIGIBILITY_HARD_REASONS. "
+        "Recording (app/orb_event_risk_log.py, observe-only): each ineligible symbol is logged "
+        "INFO 'eligibility excluded (enforced)' when one of these codes applies and the toggle "
+        "is on, else WARNING 'would-block (log-only)'; event-calendar flags are log-only.",
     ),
     "max_names_per_sector": (
         6,

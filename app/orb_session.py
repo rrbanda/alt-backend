@@ -27,6 +27,7 @@ from app.database import async_session_factory as _sessions
 from app.execution.base import Executor
 from app.execution.intents import BreakoutCallback, ORBSessionState
 from app.metrics import orb_candidates
+from app.orb_event_risk_log import start_event_risk_log
 from app.orb_full_universe import (
     PREP_LATEST_START_ET,
     full_universe_enabled,
@@ -810,6 +811,13 @@ async def _build_fresh_universe(
     await _persist_session_and_scan(session_date, universe, scan_candidates, session=sess)
     await _persist_eligibility_stats(session=sess)
 
+    # Event-risk recording (alt-agi eligibility + event calendar): background, fail open;
+    # observe-only — exclusions above are the only eligibility enforcement.
+    start_event_risk_log(
+        session_date, "freeze_0925",
+        [str(u["symbol"]) for u in universe if u.get("symbol")] + sorted(sess.eligibility_dropped), session=sess,
+    )
+
     return universe, symbols_with_baseline, baseline
 
 
@@ -1011,6 +1019,11 @@ async def _session_or_collection_branch(
 
     # Post-freeze eligibility re-check (background; cancelled with background_tasks at EOD)
     start_eligibility_recheck(session_date, session=sess)
+    # Event-risk recording for the frozen candidates (background, observe-only)
+    start_event_risk_log(
+        session_date, "candidate_freeze",
+        [str(c["symbol"]) for c in sess.candidates if isinstance(c, dict) and c.get("symbol")], session=sess,
+    )
     finalized_at = _brk_ctx.finalized_at  # for return value and logging
     # (do NOT call stream.finalize_opening_range again — already done above)
 
