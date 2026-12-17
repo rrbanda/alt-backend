@@ -6,7 +6,11 @@ rrbanda/alt-backend containing exactly the catalog overrides, applied as a minim
 textual edit at the production locations in ``experiment_catalog.PROMOTION_MAP``, and
 posts the URL to ``/promotion-pr``. For PR_OPENED ones it syncs merged/closed state to
 ``/promotion-status``. Idempotent: an existing PR is found by its head branch
-``experiment/<id>`` (or the body marker) before anything is created.
+``experiment/<id>`` whose body carries the exact marker
+``<!-- alt-agi-experiment-id: <id> -->`` (no body search: body text is partly
+agent-written). Agent text (the hypothesis) is fenced in a code block with mentions,
+references and markers neutralised. An existing remote branch is never force-pushed
+over: reused if its tree is identical, otherwise a conflict.
 
 Unmapped parameters, drifted production values or non-matching patterns fail safe:
 nothing is pushed, the reason is logged and the exit code is non-zero.
@@ -34,15 +38,17 @@ from backtest.experiment_catalog import (
     current_values,
     plan_edits,
 )
-from backtest.experiment_runner import REPO_ROOT, AltAgiClient
+from backtest.experiment_runner import REPO_ROOT, SAFE_ID, AltAgiClient
 
 logger = logging.getLogger(__name__)
 
 TOKEN_ENV = "ALT_AGI_EXPERIMENT_PROMOTER_TOKEN"
 DEFAULT_GITHUB_REPO = "rrbanda/alt-backend"
 MARKER = "alt-agi-experiment-id"
-_SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
+_SAFE_ID = SAFE_ID  # one definition, shared with the runner (filesystem paths)
 _PR_URL = re.compile(r"https://github\.com/[^/\s]+/[^/\s]+/pull/\d+")
+_MARKER_RE = re.compile(r"<!-- " + re.escape(MARKER) + r": ([^\s<>]+) -->")
+_ZWSP = "\u200b"
 
 Runner = Callable[[Sequence[str], Path | None], str]
 
@@ -53,6 +59,31 @@ def run_cmd(cmd: Sequence[str], cwd: Path | None = None) -> str:
         raise RuntimeError(f"{cmd[0]} {cmd[1] if len(cmd) > 1 else ''} failed "
                            f"(exit {res.returncode}): {res.stderr.strip()[:500]}")
     return res.stdout
+
+
+def marker_line(experiment_id: str) -> str:
+    return f"<!-- {MARKER}: {experiment_id} -->"
+
+
+def body_has_marker(body: str | None, experiment_id: str) -> bool:
+    """True iff the body carries the exact marker for this id (exp-1 never matches
+    exp-10's marker)."""
+    return experiment_id in _MARKER_RE.findall(body or "")
+
+
+def neutralize(text: Any, limit: int = 4000) -> str:
+    """Agent-written text fenced in a code block that cannot ping, link or carry a
+    marker: @-mentions and #/GH- references get a zero-width space, HTML comments and
+    the experiment-id marker word are broken, and the fence is longer than any
+    backtick run in the text (so it cannot be closed early)."""
+    t = str(text or "").strip()[:limit] or "(none given)"
+    t = t.replace("<!--", "<" + _ZWSP + "!--").replace("@", "@" + _ZWSP)
+    t = re.sub(re.escape(MARKER), MARKER[:7] + _ZWSP + MARKER[7:], t, flags=re.IGNORECASE)
+    t = re.sub(r"#(?=[0-9A-Za-z])", "#" + _ZWSP, t)
+    t = re.sub(r"\b(GH)-(?=\d)", "\\1-" + _ZWSP, t, flags=re.IGNORECASE)
+    longest = max((len(m) for m in re.findall(r"`+", t)), default=0)
+    fence = "`" * max(3, longest + 1)
+    return f"{fence}text\n{t}\n{fence}"
 
 
 def branch_for(experiment_id: str) -> str:
@@ -122,7 +153,7 @@ def render_pr_body(item: dict[str, Any], edits: dict[str, str]) -> str:
     overrides = variant.get("overrides") or {}
     cur = item.get("current_values") or current_values()
     lines = [
-        f"<!-- {MARKER}: {exp_id} -->",
+        marker_line(exp_id),
         f"{MARKER}: {exp_id}",
         "",
         "Automated promotion PR from the alt-agi experiment loop. The experiment passed "
@@ -130,9 +161,9 @@ def render_pr_body(item: dict[str, Any], edits: dict[str, str]) -> str:
         "non-overlapping replication window. **Never merged by automation** — merging "
         "this PR is the promotion (alt-agi records PROMOTED); closing it records REJECTED.",
         "",
-        "## Hypothesis",
+        "## Hypothesis (agent-written; mentions, references and markers neutralised)",
         "",
-        str(item.get("hypothesis") or "_none given_"),
+        neutralize(item.get("hypothesis")),
         "",
         "## Change (production preset overrides)",
         "",
@@ -187,16 +218,21 @@ class Promoter:
         branch = branch_for(experiment_id)
         out = self.run(["gh", "pr", "list", "--repo", self.github_repo, "--head", branch,
                         "--state", "all", "--json", "url,state,body"], None)
-        prs = json.loads(out or "[]")
-        if not prs:
-            out = self.run(["gh", "pr", "list", "--repo", self.github_repo, "--state", "all",
-                            "--search", f'"{MARKER}: {experiment_id}" in:body',
-                            "--json", "url,state,body"], None)
-            prs = json.loads(out or "[]")
-        marker = f"{MARKER}: {experiment_id}"
-        for pr in prs:
-            if marker in (pr.get("body") or ""):
+        # Only the head branch is trusted, AND the body must carry the exact marker.
+        # No body-search fallback: body text is partly agent-written and GitHub search
+        # is fuzzy (exp-1 also finds exp-10), so a search hit could be spoofed.
+        for pr in json.loads(out or "[]"):
+            if body_has_marker(pr.get("body"), experiment_id):
                 return dict(pr)
+        return None
+
+    def _remote_branch_sha(self, branch: str) -> str | None:
+        out = self.run(["git", "-C", str(self.repo_dir), "ls-remote", "--heads", "origin",
+                        f"refs/heads/{branch}"], None)
+        for line in (out or "").splitlines():
+            sha, _, ref = line.partition("\t")
+            if ref.strip() == f"refs/heads/{branch}" and sha.strip():
+                return sha.strip()
         return None
 
     def pr_state(self, pr_url: str) -> str:
@@ -235,7 +271,23 @@ class Promoter:
             self.run(["git", "-C", str(wt), "commit", "-m", title, "-m",
                       f"{MARKER}: {exp_id}\n\nAutomated promotion of an alt-agi experiment "
                       "that passed primary + replication evaluation (BAR_MODELED)."], None)
-            self.run(["git", "-C", str(wt), "push", "--force", "-u", "origin", branch], None)
+            remote = self._remote_branch_sha(branch)
+            if remote is None:
+                # lease on "must not exist": never overwrites a branch created meanwhile
+                self.run(["git", "-C", str(wt), "push", f"--force-with-lease={branch}:",
+                          "-u", "origin", branch], None)
+            else:
+                # left by an earlier run (e.g. pushed, PR create failed): reuse it only
+                # if its tree is exactly ours, else it is a conflict for a human
+                self.run(["git", "-C", str(wt), "fetch", "origin", remote], None)
+                ours = self.run(["git", "-C", str(wt), "rev-parse", "HEAD^{tree}"],
+                                None).strip()
+                theirs = self.run(["git", "-C", str(wt), "rev-parse", f"{remote}^{{tree}}"],
+                                  None).strip()
+                if not ours or ours != theirs:
+                    raise PromotionError(
+                        f"remote branch {branch} exists with different content "
+                        f"({remote[:12]}); not overwriting — resolve by hand")
             out = self.run(["gh", "pr", "create", "--repo", self.github_repo, "--base", "main",
                             "--head", branch, "--title", title, "--body-file",
                             str(body_file)], wt)

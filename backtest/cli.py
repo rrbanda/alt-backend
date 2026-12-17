@@ -17,6 +17,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import logging
 import os
 import sys
@@ -737,7 +738,7 @@ def cmd_experiments(args: argparse.Namespace) -> int:
     from backtest.experiment_catalog import build_catalog  # noqa: PLC0415
 
     if args.print_catalog:
-        print(json.dumps(build_catalog(engine_ref=er.engine_ref()), indent=2))
+        print(json.dumps(build_catalog(engine_ref=er.describe_ref()), indent=2))
         return 0
     deps = er.RunnerDeps()
     now = deps.now()
@@ -749,7 +750,16 @@ def cmd_experiments(args: argparse.Namespace) -> int:
             os.nice(19)
         except OSError:
             pass
-    deadline = er.next_deadline(now, args.deadline_et, args.max_hours)
+    try:
+        deadline = er.next_deadline(now, args.deadline_et, args.max_hours,
+                                    deps.is_trading_day)
+    except ValueError as exc:
+        logger.error("--deadline-et: %s", exc)
+        return 2
+    if er.too_close_to_deadline(now, deadline):
+        logger.error("refusing to start: less than %d minutes before the deadline %s",
+                     er.MIN_RUN_MINUTES, deadline.isoformat())
+        return 2
     runs_dir = _experiments_runs_dir()
     logger.info("experiments: runs_dir=%s deadline=%s", runs_dir, deadline.isoformat())
 
@@ -762,9 +772,11 @@ def cmd_experiments(args: argparse.Namespace) -> int:
         claim = er.Claim(experiment_id="dry-run", claim_id="dry-run", phase="primary",
                          start=args.start, end=args.end, in_sample_end=ise, oos_start=oss,
                          overrides=overrides, catalog_version=None)
+        deps = dataclasses.replace(deps, engine_ref=er.describe_ref)  # local only
         catalog = build_catalog(engine_ref=deps.engine_ref())
         body = er.execute_claim(claim, runs_dir=runs_dir, deadline=deadline, deps=deps,
-                                catalog_version=catalog["catalog_version"])
+                                catalog_version=catalog["catalog_version"],
+                                require_clean=False)
         print(json.dumps(body, indent=2))
         return 0
 

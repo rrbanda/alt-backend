@@ -52,8 +52,10 @@ class ParamSpec:
     name: str
     type: str  # float | int | bool | enum | time_range|null
     description: str
-    min: float | int | None = None
-    max: float | int | None = None
+    # numeric types: inclusive bounds; time_range|null: earliest / latest "HH:MM"
+    min: float | int | str | None = None
+    max: float | int | str | None = None
+    max_minutes: int | None = None  # time_range|null only: longest allowed span
     choices: tuple[str, ...] | None = None
     # enum only: choice label → StrategyParams value
     choice_values: dict[str, Any] = field(default_factory=dict)
@@ -89,9 +91,11 @@ PARAM_SPECS: tuple[ParamSpec, ...] = (
     ParamSpec(
         "dead_zone", "time_range|null",
         "No new entries while the 1-min bar's ET open time is in [start, end). null = no "
-        "dead zone (production: removed from live 2026-12-01). Both times 09:35-15:55, "
-        "start < end, <= 120 minutes. Testable only: no live code path reads a dead zone, "
-        "so a passing result needs new entry-gate code (no automatic PR).",
+        "dead zone (production: removed from live 2026-12-01). Both times within "
+        "[min, max], start < end, at most max_minutes long. Testable only: no live code "
+        "path reads a dead zone, so a passing result needs new entry-gate code (no "
+        "automatic PR).",
+        min="09:35", max="15:55", max_minutes=MAX_DEAD_ZONE_MINUTES,
     ),
     ParamSpec(
         "entry_cutoff_min_before_close", "int",
@@ -102,14 +106,6 @@ PARAM_SPECS: tuple[ParamSpec, ...] = (
         "eod_exit_min_before_close", "int",
         "Flatten all positions N minutes before the close (exit at that bar's open).",
         min=5, max=30,
-    ),
-    ParamSpec(
-        "stop_mode", "enum",
-        "Initial stop: or_low = opening-range low (live); atr_fraction = 0.10*ATR14 below "
-        "the fill (alt_orb.stop_reference_price; the fraction itself is fixed). Promotion "
-        "needs order-path code (no automatic PR).",
-        choices=("or_low", "atr_fraction"),
-        choice_values={"or_low": "or_low", "atr_fraction": "atr_fraction"},
     ),
     ParamSpec(
         "profit_target_r", "enum",
@@ -123,28 +119,6 @@ PARAM_SPECS: tuple[ParamSpec, ...] = (
         "RULE_MANIFEST breakeven_at_r, checked by the monitor on the bid; the backtest "
         "triggers on the 1-min bar high).",
         choices=_BE_CHOICES, choice_values=_dec_choices(_BE_CHOICES),
-    ),
-    ParamSpec(
-        "risk_per_trade", "float",
-        "Planned stop-risk per trade as a fraction of equity (paper 1%).",
-        min=0.001, max=0.01,
-    ),
-    ParamSpec(
-        "max_symbol_notional_pct", "float",
-        "Max notional per symbol as a fraction of equity (one trade per symbol per day, so "
-        "the per-trade cap is modelled exactly).",
-        min=0.02, max=0.25,
-    ),
-    ParamSpec(
-        "liquidity_cap_pct", "float",
-        "Max shares as a fraction of the 09:30-09:35 share volume (backtest uses SIP "
-        "volume; live estimates full-market volume from IEX).",
-        min=0.0025, max=0.05,
-    ),
-    ParamSpec(
-        "min_quantity", "int",
-        "Skip trades whose final quantity is below this many shares.",
-        min=1, max=50,
     ),
 )
 SPECS_BY_NAME: dict[str, ParamSpec] = {s.name: s for s in PARAM_SPECS}
@@ -185,6 +159,11 @@ NOT_BACKTESTABLE: tuple[str, ...] = (
     "cumulative caps and intraday loss limits are not modelled",
     "stop_atr_fraction: engine uses the fixed 0.10 in alt_orb.stop_reference_price",
     "feed and cost model (commission/slippage): data and cost assumptions, not rules",
+    "stop_mode: not evaluated in R units — the stop defines 1R, so a different stop "
+    "changes the unit the primary metric (expectancy_r) is measured in",
+    "risk_per_trade, max_symbol_notional_pct, liquidity_cap_pct, min_quantity: not "
+    "evaluated in R units — position sizing scales P&L, not R per trade (caps and "
+    "minimums only drop or shrink trades)",
 )
 
 
@@ -263,6 +242,8 @@ def build_catalog(engine_ref: str = "unknown", base: RunConfig | None = None) ->
             entry["min"] = s.min
         if s.max is not None:
             entry["max"] = s.max
+        if s.max_minutes is not None:
+            entry["max_minutes"] = s.max_minutes
         if s.choices is not None:
             entry["choices"] = list(s.choices)
         params.append(entry)
@@ -321,17 +302,18 @@ def _check_value(spec: ParamSpec, v: Any) -> str | None:
                 or not all(isinstance(x, str) and _HHMM.match(x) for x in v)):
             return 'must be null or ["HH:MM","HH:MM"]'
         a, b = _minutes(v[0]), _minutes(v[1])
-        if not (_minutes("09:35") <= a < b <= _minutes("15:55")):
-            return "must satisfy 09:35 <= start < end <= 15:55"
-        if b - a > MAX_DEAD_ZONE_MINUTES:
-            return f"must span at most {MAX_DEAD_ZONE_MINUTES} minutes"
+        lo, hi = str(spec.min or "00:00"), str(spec.max or "23:59")
+        if not (_minutes(lo) <= a < b <= _minutes(hi)):
+            return f"must satisfy {lo} <= start < end <= {hi}"
+        if spec.max_minutes is not None and b - a > spec.max_minutes:
+            return f"must span at most {spec.max_minutes} minutes"
         return None
     else:  # pragma: no cover — catalog bug
         return f"unknown type {t}"
     # numeric bounds
-    if spec.min is not None and v < spec.min:
+    if isinstance(spec.min, (int, float)) and v < spec.min:
         return f"must be >= {spec.min}"
-    if spec.max is not None and v > spec.max:
+    if isinstance(spec.max, (int, float)) and v > spec.max:
         return f"must be <= {spec.max}"
     return None
 
@@ -416,7 +398,6 @@ class Promotion:
 
 
 _AO = "app/research/alt_orb.py"
-_PF = "app/research/orb_portfolio.py"
 
 
 def _rm(key: str, decimal: bool, multiline_open: bool = False) -> Location:
@@ -429,7 +410,13 @@ def _rm(key: str, decimal: bool, multiline_open: bool = False) -> Location:
 
 
 PROMOTION_MAP: dict[str, Promotion] = {
-    "rvol_min": Promotion((_rm("rvol_threshold", True),)),
+    # RULE_MANIFEST["rvol_threshold"] also drives the live premarket TradingView RVOL
+    # filter (orb_scan), orb_full_universe and the 09:35 freeze; the backtest models only
+    # the last of these, so a passing result cannot be promoted by a constant edit.
+    "rvol_min": Promotion(unmapped_reason=(
+        "RULE_MANIFEST rvol_threshold is shared with the unmodelled premarket "
+        "TradingView RVOL filter (app/orb_scan.py) and orb_full_universe; promoting "
+        "needs a separate freeze-only threshold")),
     "top_n": Promotion((
         _rm("candidate_count", False),
         Location("app/orb_or_collection.py", "top20 = candidates_raw[:N]",
@@ -443,33 +430,9 @@ PROMOTION_MAP: dict[str, Promotion] = {
     "breakeven_at_r": Promotion((Location(
         _AO, 'RULE_MANIFEST["breakeven_at_r"]',
         r'"breakeven_at_r":\s*\(\s*(?P<value>None|Decimal\("[^"]+"\)),'),)),
-    "risk_per_trade": Promotion((
-        Location(_PF, "RISK_PER_TRADE",
-                 r'(?m)^RISK_PER_TRADE = Decimal\("(?P<value>[^"]+)"\)'),
-        _rm("risk_per_trade_pct", True),
-    )),
-    "max_symbol_notional_pct": Promotion((
-        Location(_PF, "MAX_SYMBOL_NOTIONAL",
-                 r'(?m)^MAX_SYMBOL_NOTIONAL = Decimal\(\s*"(?P<value>[^"]+)"\s*\)'),
-        _rm("max_symbol_notional_pct", True, multiline_open=True),
-    )),
-    "liquidity_cap_pct": Promotion((
-        Location(_PF, "LIQUIDITY_CAP_PCT",
-                 r'(?m)^LIQUIDITY_CAP_PCT = Decimal\("(?P<value>[^"]+)"\)'),
-        _rm("liquidity_cap_pct", True),
-    )),
-    "min_quantity": Promotion((
-        Location("app/orb_entry.py", "_MIN_QUANTITY",
-                 r"(?m)^_MIN_QUANTITY = (?P<value>\d+)\b"),
-        Location("backtest/config.py", "production() min_quantity",
-                 r"min_quantity=(?P<value>\d+),"),
-    )),
     "dead_zone": Promotion(unmapped_reason=(
         "no live code path reads a dead zone (removed from live 2026-12-01); promoting "
         "needs new entry-gate code")),
-    "stop_mode": Promotion(unmapped_reason=(
-        "live stop is hard-coded alt_orb.stop_at_or_low in orb_or_collection.py; "
-        "switching modes needs order-path code")),
     "profit_target_r": Promotion(unmapped_reason=(
         "live exit_rule is stop_or_eod with no take-profit leg (orb_entry / "
         "execution.intents); a target needs order-path code")),

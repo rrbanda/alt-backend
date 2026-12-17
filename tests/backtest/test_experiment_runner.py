@@ -18,6 +18,7 @@ from backtest.experiment_catalog import build_catalog
 
 ET = er.ET
 NIGHT = datetime(2026, 12, 16, 20, 5, tzinfo=ET)  # Wednesday evening
+SHA = "0123456789abcdef0123456789abcdef01234567"
 
 
 def _trade(r: float, pnl: float) -> SimpleNamespace:
@@ -86,11 +87,77 @@ def test_quiet_hours() -> None:
     assert not er.in_quiet_hours(datetime(2026, 12, 19, 12, 0, tzinfo=ET), td)  # Saturday
 
 
+WEEKDAY = lambda d: d.weekday() < 5  # noqa: E731
+
+
 def test_next_deadline() -> None:
     assert er.next_deadline(NIGHT) == datetime(2026, 12, 17, 7, 0, tzinfo=ET)
     early = datetime(2026, 12, 17, 5, 0, tzinfo=ET)
     assert er.next_deadline(early) == datetime(2026, 12, 17, 7, 0, tzinfo=ET)
     assert er.next_deadline(NIGHT, max_hours=2) == NIGHT + timedelta(hours=2)
+
+
+def test_deadline_start_0715_is_capped_at_todays_0730() -> None:
+    """Launchd fires a missed job on wake at 07:15: next 07:00 is tomorrow, but the run
+    must stop before today's session (and then refuses: < 30 min left)."""
+    start = datetime(2026, 12, 17, 7, 15, tzinfo=ET)  # Thursday, trading day
+    dl = er.next_deadline(start, is_trading_day=WEEKDAY)
+    assert dl == datetime(2026, 12, 17, 7, 30, tzinfo=ET)
+    assert er.too_close_to_deadline(start, dl)
+
+
+def test_deadline_start_0650_keeps_0700_and_refuses() -> None:
+    start = datetime(2026, 12, 17, 6, 50, tzinfo=ET)
+    dl = er.next_deadline(start, is_trading_day=WEEKDAY)
+    assert dl == datetime(2026, 12, 17, 7, 0, tzinfo=ET)
+    assert er.too_close_to_deadline(start, dl)
+
+
+def test_deadline_weekend_and_holiday_starts() -> None:
+    sat = datetime(2026, 12, 19, 9, 0, tzinfo=ET)  # Saturday: not live hours
+    assert not er.in_quiet_hours(sat, WEEKDAY)
+    dl = er.next_deadline(sat, is_trading_day=WEEKDAY)
+    assert dl == datetime(2026, 12, 20, 7, 0, tzinfo=ET)  # Sunday 07:00 (no session)
+    # holiday (Christmas, Friday) with the real NYSE calendar
+    xmas = datetime(2026, 12, 25, 7, 15, tzinfo=ET)
+    assert not er.in_quiet_hours(xmas)
+    assert er.next_deadline(xmas) == datetime(2026, 12, 26, 7, 0, tzinfo=ET)
+    assert er.next_quiet_start(xmas) == datetime(2026, 12, 28, 7, 30, tzinfo=ET)
+    # a weekend-long --max-hours run is still capped at Monday 07:30
+    fri = datetime(2026, 12, 18, 20, 0, tzinfo=ET)
+    assert er.next_deadline(fri, "07:00", max_hours=100, is_trading_day=WEEKDAY) == \
+        datetime(2026, 12, 19, 7, 0, tzinfo=ET)
+    assert er.next_deadline(datetime(2026, 12, 19, 7, 5, tzinfo=ET), "07:00",
+                            is_trading_day=WEEKDAY) == datetime(2026, 12, 20, 7, 0,
+                                                                tzinfo=ET)
+
+
+@pytest.mark.parametrize("hhmm", ["07:30", "09:30", "16:14", "nonsense"])
+def test_deadline_inside_live_hours_rejected(hhmm: str) -> None:
+    with pytest.raises(ValueError):
+        er.next_deadline(NIGHT, hhmm)
+    assert er.parse_deadline_hhmm("16:15") and er.parse_deadline_hhmm("07:29")
+
+
+def test_run_once_refuses_with_less_than_30_minutes(tmp_path: Path) -> None:
+    start = datetime(2026, 12, 17, 7, 15, tzinfo=ET)
+    fake = FakeAltAgi(_claim_payload())
+    rc = er.run_once(fake.client(), runs_dir=tmp_path,
+                     deadline=er.next_deadline(start, is_trading_day=WEEKDAY),
+                     deps=_deps(FakeEngine(), now=start))
+    assert rc == 2 and fake.calls == []
+
+
+def test_arm_aborts_when_live_hours_reached_mid_run(tmp_path: Path) -> None:
+    """Even with a (bad) deadline beyond 07:30, the per-day check aborts at 07:30."""
+    clock = [datetime(2026, 12, 17, 7, 0, tzinfo=ET)]
+    eng = FakeEngine(clock=clock, tick=timedelta(minutes=10))
+    fake = FakeAltAgi(_claim_payload())
+    rc = er.run_once(fake.client(), runs_dir=tmp_path,
+                     deadline=datetime(2026, 12, 17, 12, 0, tzinfo=ET),
+                     deps=_deps(eng, now=clock))
+    assert rc == 1
+    assert "live hours" in fake.posted("runner-failure")[0]["error"]
 
 
 def test_split_dates_70_30() -> None:
@@ -135,11 +202,13 @@ def _claim_payload(overrides: dict[str, Any] | None = None, **kw: Any) -> dict[s
 class FakeAltAgi:
     claim: dict[str, Any] | None
     calls: list[tuple[str, str, Any]] = field(default_factory=list)
+    raw_paths: list[str] = field(default_factory=list)
 
     def handler(self, req: httpx.Request) -> httpx.Response:
         body = json.loads(req.content) if req.content else None
         assert req.headers["authorization"] == "Bearer s3cret"
         self.calls.append((req.method, req.url.path, body))
+        self.raw_paths.append(req.url.raw_path.decode())
         if req.url.path == "/v1/experiments/claim":
             return httpx.Response(204) if self.claim is None else httpx.Response(
                 200, json=self.claim)
@@ -179,14 +248,14 @@ class FakeEngine:
         return days
 
 
-def _deps(engine: Any, now: datetime | list[datetime] = NIGHT, ref: str = "abc123",
-          digest: str | None = "d1") -> er.RunnerDeps:
+def _deps(engine: Any, now: datetime | list[datetime] = NIGHT, ref: str = SHA,
+          digest: str | None = "d1", ref_fn: Any = None) -> er.RunnerDeps:
     clock = now if isinstance(now, list) else [now]
     return er.RunnerDeps(
         engine=engine,
         base_candidates=lambda d, p: [SimpleNamespace(symbol="AAA"), SimpleNamespace(symbol="BBB")],
         minute_symbols=lambda d: {"AAA"},
-        now=lambda: clock[0], engine_ref=lambda: ref, data_digest=lambda: digest,
+        now=lambda: clock[0], engine_ref=ref_fn or (lambda: ref), data_digest=lambda: digest,
         is_trading_day=lambda d: d.weekday() < 5,
     )
 
@@ -200,10 +269,10 @@ def test_runner_posts_result(tmp_path: Path) -> None:
     assert [c[1] for c in fake.calls] == [
         "/v1/experiments/catalog", "/v1/experiments/claim",
         "/v1/experiments/exp-1/runner-result"]
-    assert fake.calls[0][0] == "PUT" and fake.calls[0][2]["engine_ref"] == "abc123"
+    assert fake.calls[0][0] == "PUT" and fake.calls[0][2]["engine_ref"] == SHA
     body = fake.posted("runner-result")[0]
     assert body["claim_id"] == "clm-1" and body["phase"] == "replication"
-    assert body["label"] == "BAR_MODELED" and body["engine_ref"] == "abc123"
+    assert body["label"] == "BAR_MODELED" and body["engine_ref"] == SHA
     assert body["baseline_config_hash"] != body["variant_config_hash"]
     b, v = body["arms"]["baseline"], body["arms"]["variant"]
     assert b["full"]["n_trades"] == 10 and b["in_sample"]["n_trades"] == 6
@@ -266,10 +335,10 @@ def test_runner_posts_failure_on_engine_exception(tmp_path: Path) -> None:
 
 
 def test_runner_deadline_aborts_arm(tmp_path: Path) -> None:
-    clock = [datetime(2026, 12, 17, 6, 58, tzinfo=ET)]
-    eng = FakeEngine(clock=clock, tick=timedelta(minutes=1))
+    clock = [datetime(2026, 12, 17, 6, 20, tzinfo=ET)]
+    eng = FakeEngine(clock=clock, tick=timedelta(minutes=10))
     fake = FakeAltAgi(_claim_payload())
-    deadline = er.next_deadline(clock[0])  # 07:00 the same morning
+    deadline = er.next_deadline(clock[0], is_trading_day=WEEKDAY)  # 07:00 same morning
     rc = er.run_once(fake.client(), runs_dir=tmp_path, deadline=deadline,
                      deps=_deps(eng, now=clock))
     assert rc == 1
@@ -299,14 +368,104 @@ def test_baseline_cache_hit_and_window_keyed(tmp_path: Path) -> None:
     assert [r.name for r in eng.runs][-2:] == ["experiment-baseline", "experiment-variant"]
 
 
-def test_baseline_not_cached_when_engine_dirty(tmp_path: Path) -> None:
-    eng = FakeEngine()
-    deps = _deps(eng, ref="abc-dirty")
-    dl = er.next_deadline(NIGHT)
-    for _ in range(2):
-        er.run_once(FakeAltAgi(_claim_payload()).client(), runs_dir=tmp_path,
-                    deadline=dl, deps=deps)
-    assert [r.name for r in eng.runs].count("experiment-baseline") == 2
+def test_unclean_checkout_refuses_before_claim(tmp_path: Path) -> None:
+    def unclean() -> str:
+        raise er.UncleanCheckout("3 uncommitted/untracked paths")
+    eng, fake = FakeEngine(), FakeAltAgi(_claim_payload())
+    rc = er.run_once(fake.client(), runs_dir=tmp_path, deadline=er.next_deadline(NIGHT),
+                     deps=_deps(eng, ref_fn=unclean))
+    assert rc == 2 and fake.calls == [] and eng.runs == []
+
+
+@pytest.mark.parametrize("ref", ["abc123", SHA + "-dirty", "unknown", SHA.upper()])
+def test_non_sha_engine_ref_never_posts_a_result(tmp_path: Path, ref: str) -> None:
+    fake = FakeAltAgi(_claim_payload())
+    rc = er.run_once(fake.client(), runs_dir=tmp_path, deadline=er.next_deadline(NIGHT),
+                     deps=_deps(FakeEngine(), ref=ref))
+    assert rc == 1 and fake.posted("runner-result") == []
+    assert "not a clean 40-hex" in fake.posted("runner-failure")[0]["error"]
+
+
+def _git(repo: Path, *args: str) -> None:
+    import subprocess  # noqa: PLC0415
+    subprocess.run(["git", "-C", str(repo), "-c", "user.email=t@t", "-c", "user.name=t",
+                    *args], check=True, capture_output=True)
+
+
+def test_pinned_engine_ref_requires_clean_origin_main(tmp_path: Path) -> None:
+    origin, repo = tmp_path / "origin", tmp_path / "repo"
+    origin.mkdir()
+    _git(origin, "init", "-q", "-b", "main")
+    (origin / "f.txt").write_text("1\n")
+    _git(origin, "add", "f.txt")
+    _git(origin, "commit", "-qm", "init")
+    _git(tmp_path, "clone", "-q", str(origin), str(repo))
+    ref = er.pinned_engine_ref(repo)
+    assert len(ref) == 40 and all(c in "0123456789abcdef" for c in ref)
+    (repo / "f.txt").write_text("2\n")  # tracked modification
+    with pytest.raises(er.UncleanCheckout, match="uncommitted"):
+        er.pinned_engine_ref(repo)
+    _git(repo, "checkout", "-q", "f.txt")
+    (repo / "new.txt").write_text("x")  # untracked file
+    with pytest.raises(er.UncleanCheckout, match="uncommitted"):
+        er.pinned_engine_ref(repo)
+    (repo / "new.txt").unlink()
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "local")  # HEAD ahead of origin/main
+    with pytest.raises(er.UncleanCheckout, match="origin/main"):
+        er.pinned_engine_ref(repo)
+    with pytest.raises(er.UncleanCheckout):
+        er.pinned_engine_ref(tmp_path / "not-a-repo")
+    assert len(er.describe_ref(repo)) == 40  # clean, ahead of main: informational only
+
+
+def test_daily_arrays_cover_every_trading_day_identically(tmp_path: Path) -> None:
+    class GappyEngine(FakeEngine):
+        """Variant arm skips 2022-01-05 entirely (no candidates → no day result)."""
+
+        def __call__(self, config: Any, output_dir: Path, candidate_fn: Any = None) -> list[Any]:
+            days = super().__call__(config, output_dir, candidate_fn)
+            if config.name == "experiment-variant":
+                days = [d for d in days if d.date != "2022-01-05"]
+            return days
+
+    fake = FakeAltAgi(_claim_payload())
+    assert er.run_once(fake.client(), runs_dir=tmp_path, deadline=er.next_deadline(NIGHT),
+                       deps=_deps(GappyEngine())) == 0
+    body = fake.posted("runner-result")[0]
+    want = {"full": ["2022-01-03", "2022-01-04", "2022-01-05", "2022-01-06", "2022-01-07"],
+            "in_sample": ["2022-01-03", "2022-01-04", "2022-01-05"],
+            "out_of_sample": ["2022-01-06", "2022-01-07"]}
+    for seg, dates in want.items():
+        for arm in ("baseline", "variant"):
+            block = body["arms"][arm][seg]
+            daily = block["daily"]
+            assert [x["date"] for x in daily] == dates
+            assert sum(x["n"] for x in daily) == block["n_trades"]
+            assert sum(x["sum_r"] for x in daily) == pytest.approx(
+                block["n_trades"] * block["mean_r"], rel=1e-9)
+    var_full = body["arms"]["variant"]["full"]["daily"]
+    assert var_full[2] == {"date": "2022-01-05", "sum_r": 0.0, "n": 0}
+    assert body["arms"]["baseline"]["full"]["daily"][2]["n"] == 2
+
+
+def test_daily_series_rejects_trades_on_non_trading_days() -> None:
+    days = [_day("2022-01-08", 10000, [1.0])]  # Saturday
+    with pytest.raises(ValueError, match="non-trading"):
+        er.daily_series(days, date(2022, 1, 3), date(2022, 1, 9), lambda d: d.weekday() < 5)
+
+
+def test_baseline_digest_is_window_independent(tmp_path: Path) -> None:
+    from backtest.experiment_catalog import build_run_config  # noqa: PLC0415
+    a = build_run_config(None, date(2022, 1, 3), date(2022, 1, 7), "b")
+    b = build_run_config(None, date(2016, 1, 4), date(2019, 1, 3), "other")
+    v = build_run_config({"rvol_min": 2.0}, date(2022, 1, 3), date(2022, 1, 7), "v")
+    assert er.baseline_digest(a) == er.baseline_digest(b)
+    assert er.baseline_digest(a) != er.baseline_digest(v)
+    assert len(er.baseline_digest(a)) == 64
+    fake = FakeAltAgi(_claim_payload())
+    er.run_once(fake.client(), runs_dir=tmp_path, deadline=er.next_deadline(NIGHT),
+                deps=_deps(FakeEngine()))
+    assert fake.posted("runner-result")[0]["baseline_digest"] == er.baseline_digest(a)
 
 
 def test_client_rejects_missing_token() -> None:
@@ -321,3 +480,83 @@ def test_http_error_message_has_no_token() -> None:
     with pytest.raises(RuntimeError) as ei:
         c.claim()
     assert "403" in str(ei.value) and "s3cret" not in str(ei.value)
+
+
+@pytest.mark.parametrize("payload_patch,fragment", [
+    ({"experiment": {"experiment_id": "../../etc"}}, "path-safe"),
+    ({"phase": "../x"}, "unknown phase"),
+])
+def test_unsafe_id_or_phase_posts_failure_and_writes_nothing(
+        tmp_path: Path, payload_patch: dict[str, Any], fragment: str) -> None:
+    fake = FakeAltAgi(_claim_payload(**payload_patch))
+    eng = FakeEngine()
+    rc = er.run_once(fake.client(), runs_dir=tmp_path, deadline=er.next_deadline(NIGHT),
+                     deps=_deps(eng))
+    assert rc == 1 and eng.runs == []
+    fail = [(p, b) for m, p, b in fake.calls if p.endswith("runner-failure")]
+    assert fail and fragment in fail[0][1]["error"]
+    raw = [r for r in fake.raw_paths if r.endswith("runner-failure")][0]
+    assert "/../" not in raw  # id is one URL-quoted path segment, never traversal
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_claim_without_ids_is_logged_not_crashing(tmp_path: Path) -> None:
+    fake = FakeAltAgi({"experiment": {}, "window": {}})
+    rc = er.run_once(fake.client(), runs_dir=tmp_path, deadline=er.next_deadline(NIGHT),
+                     deps=_deps(FakeEngine()))
+    assert rc == 1 and fake.posted("runner-failure") == []
+
+
+class FlakyAltAgi(FakeAltAgi):
+    """runner-result raises a transport error while `down` is True."""
+
+    down: bool = True
+
+    def handler(self, req: httpx.Request) -> httpx.Response:
+        if req.url.path.endswith("runner-result") and self.down:
+            raise httpx.ConnectError("alt-agi down")
+        return super().handler(req)
+
+
+def test_result_persisted_during_outage_is_reposted_before_next_claim(
+        tmp_path: Path) -> None:
+    payload = _claim_payload(claim_expires_at="2026-12-17T20:05:00+00:00")
+    fake = FlakyAltAgi(payload)
+    dl = er.next_deadline(NIGHT)
+    assert er.run_once(fake.client(), runs_dir=tmp_path, deadline=dl,
+                       deps=_deps(FakeEngine())) == 1
+    pending = tmp_path / "exp-1" / "replication" / er.PENDING
+    assert pending.exists() and fake.posted("runner-failure") == []
+    # next night alt-agi is back: re-post first, then claim (nothing queued)
+    fake.down, fake.claim = False, None
+    fake.calls.clear()
+    assert er.run_once(fake.client(), runs_dir=tmp_path, deadline=dl,
+                       deps=_deps(FakeEngine())) == er.RC_IDLE
+    assert [c[1] for c in fake.calls] == [
+        "/v1/experiments/exp-1/runner-result", "/v1/experiments/catalog",
+        "/v1/experiments/claim"]
+    assert not pending.exists() and (pending.parent / er.POSTED).exists()
+
+
+def test_pending_result_still_unreachable_blocks_claim(tmp_path: Path) -> None:
+    fake = FlakyAltAgi(_claim_payload())
+    dl = er.next_deadline(NIGHT)
+    er.run_once(fake.client(), runs_dir=tmp_path, deadline=dl, deps=_deps(FakeEngine()))
+    fake.calls.clear()
+    assert er.run_once(fake.client(), runs_dir=tmp_path, deadline=dl,
+                       deps=_deps(FakeEngine())) == 2
+    assert fake.calls == []  # neither catalog nor claim while a result is pending
+    assert (tmp_path / "exp-1" / "replication" / er.PENDING).exists()
+
+
+def test_expired_pending_result_is_not_reposted(tmp_path: Path) -> None:
+    fake = FlakyAltAgi(_claim_payload(claim_expires_at="2026-12-17T02:00:00+00:00"))
+    dl = er.next_deadline(NIGHT)
+    er.run_once(fake.client(), runs_dir=tmp_path, deadline=dl, deps=_deps(FakeEngine()))
+    fake.down, fake.claim = False, None
+    fake.calls.clear()
+    later = NIGHT + timedelta(hours=2)  # 03:05 UTC, after the 02:00 UTC expiry
+    er.run_once(fake.client(), runs_dir=tmp_path, deadline=er.next_deadline(later),
+                deps=_deps(FakeEngine(), now=later))
+    assert fake.posted("runner-result") == []
+    assert (tmp_path / "exp-1" / "replication" / er.EXPIRED).exists()
