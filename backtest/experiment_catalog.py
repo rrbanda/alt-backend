@@ -186,6 +186,33 @@ NOT_BACKTESTABLE: tuple[str, ...] = (
 )
 
 
+# Baseline (production() preset) vs live worker mismatches, verified against origin/main.
+# Single source for the catalog's "fidelity" block; empty → status "matched".
+FIDELITY_GAPS: tuple[str, ...] = (
+    "entry: backtest fills a stop at the OR boundary (bar open on a gap through); live "
+    "uses a 60s confirm + bounded limit (OR_high + 0.025*ATR) and retest entries rest "
+    "at that limit up to 600s, never chasing",
+    "rs_filter / range_filter: True in production() but not applied by the engine; live "
+    "applies the SPY relative-strength check and is_range_valid",
+    "dead zone: backtest blocks entries 10:00-10:30 ET; live enforces no dead zone "
+    "(RULE_MANIFEST dead_zone_* unread)",
+    "entry cutoff (30 min) / EOD exit (15 min) are hard-coded in live orb_eod.py, not "
+    "read from RULE_MANIFEST (values currently equal)",
+    "macro_blackout: FOMC/CPI/NFP date sets cover only 2026-2027, so the blackout never "
+    "fires over the 2016-2023 cache",
+    "bear_regime_reduction: prefilter cache has no sma200 column, so the SPY<SMA200 "
+    "half-size haircut never applies",
+    "risk sizing: backtest sizes from OR_high (worst entry); live sizes from entry_limit "
+    "(OR_high + 0.025*ATR)",
+    "ETF floor sizing: live sizes ETF market orders at the worst plausible fill (last + "
+    "buffer); backtest sizes at OR_high",
+)
+
+
+def fidelity() -> dict[str, Any]:
+    gaps = list(FIDELITY_GAPS)
+    return {"status": "partial" if gaps else "matched", "gaps": gaps}
+
 # ---------------------------------------------------------------------------
 # Value conversion
 # ---------------------------------------------------------------------------
@@ -247,6 +274,7 @@ def build_catalog(engine_ref: str = "unknown", base: RunConfig | None = None) ->
         "data_window": dict(DATA_WINDOW),
         "params": params,
         "not_backtestable": list(NOT_BACKTESTABLE),
+        "fidelity": fidelity(),
     }
     doc["catalog_version"] = catalog_version(doc)
     doc["engine_ref"] = engine_ref
@@ -257,7 +285,7 @@ def catalog_version(doc: dict[str, Any]) -> str:
     """sha256 over the canonical catalog content (engine_ref excluded, so the version
     only changes when parameters, bounds, current values or caveats change)."""
     canon = {k: doc[k] for k in ("engine", "base_preset", "data_window", "params",
-                                 "not_backtestable")}
+                                 "not_backtestable", "fidelity") if k in doc}
     blob = json.dumps(canon, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(blob.encode()).hexdigest()
 

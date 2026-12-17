@@ -10,6 +10,7 @@ import pytest
 
 from backtest.config import StrategyParams, production
 from backtest.experiment_catalog import (
+    FIDELITY_GAPS,
     NOT_BACKTESTABLE,
     PARAM_SPECS,
     PROMOTION_MAP,
@@ -202,3 +203,17 @@ def test_plan_edits_fails_safe() -> None:
         plan_edits({"top_n": 10}, _reader(doubled))
     with pytest.raises(PromotionError, match="<= 20"):
         plan_edits({"top_n": 30}, _reader(files))
+
+
+def test_fidelity_block_from_single_source(monkeypatch: pytest.MonkeyPatch) -> None:
+    import backtest.experiment_catalog as ec
+    cat = build_catalog()
+    assert cat["fidelity"] == {"status": "partial", "gaps": list(FIDELITY_GAPS)}
+    assert len(FIDELITY_GAPS) == 8
+    for kw in ("retest", "rs_filter", "dead zone", "hard-coded", "2026-2027", "sma200",
+               "entry_limit", "ETF"):
+        assert any(kw in g for g in FIDELITY_GAPS), kw
+    monkeypatch.setattr(ec, "FIDELITY_GAPS", ())
+    matched = ec.build_catalog()
+    assert matched["fidelity"] == {"status": "matched", "gaps": []}
+    assert matched["catalog_version"] != cat["catalog_version"]  # fidelity is versioned
