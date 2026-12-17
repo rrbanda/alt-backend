@@ -317,7 +317,7 @@ async def test_fomc_gate_blocks_entries():
         cash=Decimal("100000"), buying_power=Decimal("400000"),
     )
     # FOMC day
-    sess = _make_session(session_date=date(2026, 12, 10))
+    sess = _make_session(session_date=date(2026, 12, 9))
     with patch("app.orb_risk.read_kill_switch", new_callable=AsyncMock) as mock_ks:
         from app.orb_risk import KillSwitch
         mock_ks.return_value = KillSwitch()
@@ -345,9 +345,9 @@ async def test_fomc_gate_allows_non_fomc_day():
 
 def test_fomc_dates_are_correct():
     """FOMC_ANNOUNCEMENT_DATES contains the right 2026 dates."""
-    assert date(2026, 1, 29) in FOMC_ANNOUNCEMENT_DATES
-    assert date(2026, 3, 19) in FOMC_ANNOUNCEMENT_DATES
-    assert date(2026, 12, 10) in FOMC_ANNOUNCEMENT_DATES
+    assert date(2026, 1, 28) in FOMC_ANNOUNCEMENT_DATES
+    assert date(2026, 3, 18) in FOMC_ANNOUNCEMENT_DATES
+    assert date(2026, 12, 9) in FOMC_ANNOUNCEMENT_DATES
     assert len([d for d in FOMC_ANNOUNCEMENT_DATES if d.year == 2026]) == 8
     # Non-FOMC days
     assert date(2026, 12, 15) not in FOMC_ANNOUNCEMENT_DATES
@@ -712,7 +712,7 @@ def test_macro_blackout_counts():
 
 def test_is_macro_blackout_day_returns_event_name():
     """is_macro_blackout_day returns the specific event name."""
-    assert is_macro_blackout_day(date(2026, 12, 10)) == "FOMC_ANNOUNCEMENT_DAY"
+    assert is_macro_blackout_day(date(2026, 12, 9)) == "FOMC_ANNOUNCEMENT_DAY"
     assert is_macro_blackout_day(date(2026, 2, 12)) == "CPI_RELEASE_DAY"
     assert is_macro_blackout_day(date(2026, 2, 6)) == "NFP_RELEASE_DAY"
     assert is_macro_blackout_day(date(2026, 12, 15)) is None

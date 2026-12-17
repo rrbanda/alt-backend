@@ -27,43 +27,46 @@ ET = ZoneInfo("America/New_York")
 # Update annually when the Fed publishes the following year's schedule:
 #   https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm
 FOMC_ANNOUNCEMENT_DATES: frozenset[date] = frozenset({
-    # 2026
-    date(2026, 1, 29),
-    date(2026, 3, 19),
-    date(2026, 5, 7),
-    date(2026, 6, 18),
-    date(2026, 7, 30),
-    date(2026, 9, 17),
-    date(2026, 10, 29),
-    date(2026, 12, 10),
-    # 2027 — verify against federalreserve.gov before the year begins
-    date(2027, 1, 29),
-    date(2027, 3, 18),
-    date(2027, 5, 6),
-    date(2027, 6, 17),
-    date(2027, 7, 29),
-    date(2027, 9, 16),
-    date(2027, 10, 28),
-    date(2027, 12, 15),
+    # 2026 — meetings Jan 27-28, Mar 17-18, Apr 28-29, Jun 16-17, Jul 28-29, Sep 15-16,
+    # Oct 27-28, Dec 8-9 (verified against federalreserve.gov 2026-12-17)
+    date(2026, 1, 28),
+    date(2026, 3, 18),
+    date(2026, 4, 29),
+    date(2026, 6, 17),
+    date(2026, 7, 29),
+    date(2026, 9, 16),
+    date(2026, 10, 28),
+    date(2026, 12, 9),
+    # 2027 — meetings Jan 26-27, Mar 16-17, Apr 27-28, Jun 8-9, Jul 27-28, Sep 14-15,
+    # Oct 26-27, Nov 16-17; no December meeting. Tentative until confirmed at the
+    # preceding meeting — re-check federalreserve.gov after each meeting.
+    date(2027, 1, 27),
+    date(2027, 3, 17),
+    date(2027, 4, 28),
+    date(2027, 6, 9),
+    date(2027, 7, 28),
+    date(2027, 9, 15),
+    date(2027, 10, 27),
+    date(2027, 11, 17),
 })
 
 
 
 # CPI release dates (8:30 AM ET — pre-market; ORB entry window opens into the volatility).
-# Source: https://www.bls.gov/schedule/news_release/cpi.htm
+# Source: https://www.bls.gov/schedule/news_release/cpi.htm (Nov 2026 onward verified 2026-12-17)
 CPI_RELEASE_DATES: frozenset[date] = frozenset({
     # 2026
     date(2026, 1, 14), date(2026, 2, 12), date(2026, 3, 11), date(2026, 4, 10),
     date(2026, 5, 13), date(2026, 6, 10), date(2026, 7, 15), date(2026, 8, 12),
-    date(2026, 9, 16), date(2026, 10, 14), date(2026, 11, 12), date(2026, 12, 10),
+    date(2026, 9, 16), date(2026, 10, 14), date(2026, 11, 10), date(2026, 12, 10),
     # 2027
-    date(2027, 1, 13), date(2027, 2, 10), date(2027, 3, 10), date(2027, 4, 14),
+    date(2027, 1, 13), date(2027, 2, 11), date(2027, 3, 10), date(2027, 4, 13),
     date(2027, 5, 12), date(2027, 6, 10), date(2027, 7, 14), date(2027, 8, 11),
-    date(2027, 9, 15), date(2027, 10, 13), date(2027, 11, 10), date(2027, 12, 10),
+    date(2027, 9, 14), date(2027, 10, 14), date(2027, 11, 10), date(2027, 12, 10),
 })
 
 # Non-Farm Payrolls release dates (8:30 AM ET, usually first Friday of the month).
-# Source: https://www.bls.gov/schedule/news_release/empsit.htm
+# Source: https://www.bls.gov/schedule/news_release/empsit.htm (Nov 2026 onward verified 2026-12-17)
 NFP_RELEASE_DATES: frozenset[date] = frozenset({
     # 2026
     date(2026, 1, 9), date(2026, 2, 6), date(2026, 3, 6), date(2026, 4, 3),
@@ -72,7 +75,7 @@ NFP_RELEASE_DATES: frozenset[date] = frozenset({
     # 2027
     date(2027, 1, 8), date(2027, 2, 5), date(2027, 3, 5), date(2027, 4, 2),
     date(2027, 5, 7), date(2027, 6, 4), date(2027, 7, 2), date(2027, 8, 6),
-    date(2027, 9, 3), date(2027, 10, 1), date(2027, 11, 5), date(2027, 12, 3),
+    date(2027, 9, 3), date(2027, 10, 8), date(2027, 11, 5), date(2027, 12, 3),
 })
 
 # All high-impact macro release dates combined.
