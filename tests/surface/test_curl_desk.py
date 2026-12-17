@@ -208,6 +208,7 @@ async def test_curl_desk(engine,tmp_path):
             events=await curl("/activity?decisionId="+did,"ActivityPage")
             assert [(e["kind"],e["resourceId"]) for e in events["items"]]==[("RESEARCH_REPLAY",did)]
             t=await curl("/threads","Thread",201,{"title":"Explain this plan","decisionId":did},"explain")
+            await asyncio.sleep(0.05)  # let the thread commit propagate across the connection pool (as above)
             answer=await curl("/threads/"+t["threadId"]+"/messages","Message",200,{"expectedRevision":t["revision"],"text":"Explain this decision"},"explain-plan")
             assert answer["citations"]==["/api/v1"+source]
         finally:

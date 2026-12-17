@@ -291,6 +291,7 @@ def test_drift_root_must_not_overlap_research_or_forward(tmp_path: Path,
 
 
 def test_cached_bars_need_no_credentials(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("pyarrow")  # parquet cache; CI unit job has no backtest extra
     monkeypatch.delenv("BACKTEST_DATA_DIR", raising=False)
     monkeypatch.setenv("FORWARD_DATA_DIR", str(tmp_path / "fwd"))
     calls: list[list[str]] = []
