@@ -90,7 +90,9 @@ def test_template_renders_six_secrets_with_scoped_tokens():
     assert set(secrets) == {
         "altoguarda-db-env", "altoguarda-api-env", "altoguarda-worker-env",
         "altoguarda-reader-env", "altoguarda-pgpassword-env", "altoguarda-agi-runtime-env",
+        "altoguarda-backup-env", "altoguarda-alerting",       # optional; empty by default
     }
+    assert secrets["altoguarda-backup-env"]["BACKUP_S3_BUCKET"] == ""   # disabled by default
     for secret, var in (("altoguarda-worker-env", "orb_worker"), ("altoguarda-api-env", "api"),
                         ("altoguarda-reader-env", "reader")):
         assert secrets[secret]["ALT_AGI_API_TOKEN"] == vault[f"vault_alt_agi_token_{var}"]
@@ -295,7 +297,10 @@ def test_recreate_decision_covers_files_configmaps_secrets_liveness_and_db_clien
     manifests = ("agi.yaml", "db.yaml", "services.yaml", "maintenance.yaml")
     text = "".join((ROOT / "kube" / f).read_text() for f in manifests)
     refs = set(re.findall(r"altoguarda-[a-z]+(?:-[a-z]+)*-env", text))
-    assert refs == {d["metadata"]["name"] for d in _render(_vault())}
+    rendered = {d["metadata"]["name"] for d in _render(_vault())}
+    assert refs <= rendered
+    # only the Kubernetes-only optional secrets are unreferenced by the podman pods
+    assert rendered - refs == {"altoguarda-backup-env", "altoguarda-alerting"}
 
 
 def test_backup_precedes_db_change_and_migrations():
@@ -322,18 +327,30 @@ def test_maintenance_pod_backs_up_and_runs_retention():
 
 def test_provenance_verified_in_preflight():
     doc = _play("deploy.yml")
-    t = _task(doc, "Verify paper image provenance (signed by paper-release-signer on main)")
+    t = _task(doc, "Verify image provenance")
     assert t in doc["pre_tasks"]
-    argv = t["ansible.builtin.command"]["argv"]
-    assert argv[:3] == ["gh", "attestation", "verify"] and "--signer-workflow" in argv
+    assert t["ansible.builtin.include_tasks"] == "tasks/verify_provenance.yml"
+    checks = {c["image"]: c for c in t["vars"]["provenance_checks"]}
+    assert checks["{{ paper_image }}"]["signer"] == "{{ provenance_signer }}"
+    assert checks["{{ reader_image }}"]["signer"] == "{{ reader_provenance_signer }}"
     assert doc["vars"]["provenance_signer"].endswith("/.github/workflows/paper-release-signer.yml")
-    r = _task(doc, "Verify reader image provenance (signed by build-reader on main)")
-    assert r in doc["pre_tasks"]
     assert doc["vars"]["reader_provenance_signer"].endswith("/.github/workflows/build-reader.yml")
     wf = yaml.safe_load((ROOT / ".github" / "workflows" / "build-reader.yml").read_text())
     steps = wf["jobs"]["build"]["steps"]
     att = next(st for st in steps if st.get("name") == "Attest build provenance")
     assert att["with"]["subject-digest"] == "${{ steps.build.outputs.digest }}"
+
+
+def test_provenance_tasks_use_temporary_registry_credentials():
+    """Reader/alt-agi packages are private: gh needs registry credentials, which must be
+    temporary, unlogged and always removed."""
+    tasks = yaml.safe_load((ANSIBLE / "tasks" / "verify_provenance.yml").read_text())
+    blk = tasks[0]
+    creds = next(t for t in blk["block"] if t["name"] == "Registry credentials from the gh login")
+    assert creds["no_log"] is True and creds["ansible.builtin.copy"]["mode"] == "0600"
+    verify = next(t for t in blk["block"] if t["name"] == "Verify image provenance")
+    assert verify["environment"]["DOCKER_CONFIG"] == "{{ ghcr_cfg.path }}"
+    assert blk["always"][0]["ansible.builtin.file"]["state"] == "absent"
 
 
 def test_stack_restarts_after_reboot():

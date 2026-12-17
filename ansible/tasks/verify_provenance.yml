@@ -1,0 +1,46 @@
+---
+# Verify signed build provenance of each image (gh attestation verify).
+#
+# Input: provenance_checks = [{image, repo, signer ("" = any workflow in repo), enabled}]
+#
+# `gh attestation verify oci://…` reads the image manifest from the registry. The reader
+# and alt-agi packages are private, and gh only reads Docker-style credentials, so a
+# temporary DOCKER_CONFIG is built from the operator's existing gh login (token never
+# logged, file mode 0600) and always deleted afterwards.
+- name: Provenance checks (temporary registry credentials, always removed)
+  block:
+    - name: Temporary registry-credentials directory
+      ansible.builtin.tempfile:
+        state: directory
+        suffix: .ghcr
+      register: ghcr_cfg
+      check_mode: false
+
+    - name: Registry credentials from the gh login
+      ansible.builtin.copy:
+        dest: "{{ ghcr_cfg.path }}/config.json"
+        mode: "0600"
+        content: >-
+          {{ {'auths': {'ghcr.io': {'auth': (lookup('pipe', 'gh api user --jq .login') ~ ':'
+              ~ lookup('pipe', 'gh auth token')) | b64encode}}} | to_json }}
+      no_log: true
+      check_mode: false
+
+    - name: Verify image provenance
+      ansible.builtin.command:
+        argv: "{{ ['gh', 'attestation', 'verify', 'oci://' + item.image, '--repo', item.repo]
+                  + (['--signer-workflow', item.signer] if item.signer else []) }}"
+      environment:
+        DOCKER_CONFIG: "{{ ghcr_cfg.path }}"
+      loop: "{{ provenance_checks | selectattr('enabled') | list }}"
+      loop_control:
+        label: "{{ item.image.split('@')[0] }}"
+      changed_when: false
+      check_mode: false
+  always:
+    - name: Remove temporary registry credentials
+      ansible.builtin.file:
+        path: "{{ ghcr_cfg.path }}"
+        state: absent
+      when: ghcr_cfg.path is defined
+      check_mode: false

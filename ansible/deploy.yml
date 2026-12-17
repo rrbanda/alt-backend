@@ -88,29 +88,16 @@
           Latest paper digest: gh api 'users/rrbanda/packages/container/alt-backend-paper/versions?per_page=1' --jq '.[0].name'
         quiet: true
 
-    # Only images built and signed by this repo's release workflow on main are deployable.
-    - name: Verify paper image provenance (signed by paper-release-signer on main)
-      ansible.builtin.command:
-        argv: [gh, attestation, verify, "oci://{{ paper_image }}",
-               --repo, "{{ provenance_repo }}", --signer-workflow, "{{ provenance_signer }}"]
-      changed_when: false
-      check_mode: false
+    # Only images built and signed by this repo's release workflows on main are deployable.
+    - name: Verify image provenance
+      ansible.builtin.include_tasks: tasks/verify_provenance.yml
+      vars:
+        provenance_checks:
+          - { image: "{{ paper_image }}",  repo: "{{ provenance_repo }}", signer: "{{ provenance_signer }}", enabled: true }
+          - { image: "{{ reader_image }}", repo: "{{ provenance_repo }}", signer: "{{ reader_provenance_signer }}", enabled: true }
+          - { image: "{{ agi_image }}",    repo: "{{ agi_provenance_repo }}", signer: "",
+              enabled: "{{ verify_agi_provenance | bool and agi_image is not match('^localhost/') }}" }
       when: verify_provenance | bool
-
-    - name: Verify reader image provenance (signed by build-reader on main)
-      ansible.builtin.command:
-        argv: [gh, attestation, verify, "oci://{{ reader_image }}",
-               --repo, "{{ provenance_repo }}", --signer-workflow, "{{ reader_provenance_signer }}"]
-      changed_when: false
-      check_mode: false
-      when: verify_provenance | bool
-
-    - name: Verify alt-agi image provenance
-      ansible.builtin.command:
-        argv: [gh, attestation, verify, "oci://{{ agi_image }}", --repo, "{{ agi_provenance_repo }}"]
-      changed_when: false
-      check_mode: false
-      when: verify_provenance | bool and verify_agi_provenance | bool and agi_image is not match('^localhost/')
 
     - name: Assert scoped alt-agi tokens are defined in the vault
       ansible.builtin.include_tasks: tasks/assert_agi_tokens.yml
