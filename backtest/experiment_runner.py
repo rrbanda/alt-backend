@@ -39,7 +39,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from datetime import time as dtime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -90,6 +90,36 @@ class DeadlineExceeded(Exception):
 
 class ClaimError(Exception):
     """The claim response could not be interpreted."""
+
+
+class ReasonedFailure(Exception):
+    """A failure with a machine-readable reason: the runner-failure ``error`` starts with
+    ``<reason>`` (and ``key=value`` details) so alt-agi can react without parsing prose."""
+    reason = "runner_error"
+
+    def __init__(self, message: str, **details: Any) -> None:
+        super().__init__(message)
+        self.details = details
+
+    def failure_text(self) -> str:
+        kv = " ".join(f"{k}={v}" for k, v in self.details.items())
+        return f"{self.reason}{(' ' + kv) if kv else ''}: {self}"
+
+
+class WindowTooLong(ReasonedFailure, DeadlineExceeded):
+    """The claim's window cannot finish within even a full night (20:05 → deadline), so
+    it would fail every night until its attempts run out."""
+    reason = "window_too_long"
+
+
+class EquityUnavailable(ReasonedFailure):
+    """The live paper account equity could not be read, or is invalid / stale."""
+    reason = "equity_unavailable"
+
+
+class EquityPinMissing(ReasonedFailure):
+    """A replication / forward run has no equity pinned by its primary."""
+    reason = "equity_pin_missing"
 
 
 class AltAgiHTTPError(RuntimeError):
@@ -195,6 +225,10 @@ class Claim:
     overrides: dict[str, Any]
     catalog_version: str | None
     raw: dict[str, Any] = field(default_factory=dict, repr=False)
+    # live paper account equity every arm is sized at (pinned per experiment; set by
+    # execute_claim before any engine run — compute_arms refuses a claim without it)
+    account_equity: Decimal | None = None
+    equity_note: str = ""
 
     @property
     def expires_at(self) -> datetime | None:
@@ -347,10 +381,13 @@ def data_manifest_digest(data_root: Path | None = None) -> str | None:
 
 
 def baseline_digest(cfg: RunConfig) -> str:
-    """sha256 of the baseline's effective StrategyParams (contract v1.3), independent of
-    the run window / name so primary and replication share it."""
-    blob = json.dumps(dataclasses.asdict(cfg.params), sort_keys=True, default=str,
-                      separators=(",", ":"))
+    """sha256 of the baseline's effective StrategyParams (contract v1.3) plus the sizing
+    equity and compounding flag (account scale), independent of the run window / name so
+    primary and replication share it — a replication sized at a different equity shows up
+    as "baseline changed" at alt-agi and fails closed."""
+    eff = {**dataclasses.asdict(cfg.params), "initial_equity": str(cfg.initial_equity),
+           "compounding": bool(cfg.compounding)}
+    blob = json.dumps(eff, sort_keys=True, default=str, separators=(",", ":"))
     return hashlib.sha256(blob.encode()).hexdigest()
 
 
@@ -457,8 +494,146 @@ def next_deadline(now: datetime, hhmm: str = "07:00", max_hours: float | None = 
     return dl
 
 
+NIGHTLY_START = dtime(20, 5)  # launchd start (ops/launchd), local = US/Eastern
+
+
+def full_night_seconds(now: datetime, deadline: datetime) -> float:
+    """The longest a claim could ever run: from the nightly 20:05 ET start to the
+    deadline's clock time (at least what is left tonight)."""
+    d = deadline.astimezone(ET)
+    start = datetime.combine(d.date() - timedelta(days=1), NIGHTLY_START, tzinfo=ET)
+    return max((d - start).total_seconds(), (deadline - now).total_seconds())
+
+
 def too_close_to_deadline(now: datetime, deadline: datetime) -> bool:
     return deadline - now < timedelta(minutes=MIN_RUN_MINUTES)
+
+
+# ---------------------------------------------------------------------------
+# Live account equity (account scale): source + per-experiment pin
+# ---------------------------------------------------------------------------
+#
+# Source: the alt-backend api pod's read-only GET /api/v1/live/account (127.0.0.1:18849 on
+# the deploy host). It proxies Alpaca's GET /v2/account — the account whose equity live
+# sizes from (orb_portfolio.effective_equity; no capital ceiling is configured). The runner
+# never talks to Alpaca itself and gets no new write power: the endpoint is read-only and
+# authenticated with the reader key (vault_agent_api_key, AGENT_API_KEY on the pods). The
+# reader export (/api/v1/intelligence-export) and alt-agi PORTFOLIO snapshots carry no
+# equity ("Account equity requires Alpaca API"), so they cannot serve.
+
+EQUITY_URL_ENV = "ALTOGUARDA_API_URL"            # default http://127.0.0.1:18849
+EQUITY_KEY_ENV = "ALTOGUARDA_API_READER_KEY"     # = vault_agent_api_key
+EQUITY_PATH = "/api/v1/live/account"
+EQUITY_MAX_AGE_TRADING_DAYS = 3
+EQUITY_PIN_DIR = "equity-pins"
+
+
+def _trading_days_between(a: date, b: date,
+                          is_trading_day: Callable[[date], bool]) -> int:
+    """Trading days in (a, b]."""
+    n, d = 0, a
+    while d < b:
+        d += timedelta(days=1)
+        n += int(is_trading_day(d))
+    return n
+
+
+def parse_account_equity(payload: Any, now: datetime,
+                         is_trading_day: Callable[[date], bool]) -> tuple[Decimal, str]:
+    """Validate a /api/v1/live/account body → (equity, as_of). Raises EquityUnavailable."""
+    if not isinstance(payload, dict):
+        raise EquityUnavailable("account response is not an object")
+    status = str(payload.get("status") or "")
+    if status and status != "ACTIVE":
+        raise EquityUnavailable(f"account status {status!r} is not ACTIVE")
+    try:
+        eq = Decimal(str(payload.get("equity")))
+    except (InvalidOperation, ValueError) as exc:
+        raise EquityUnavailable(f"equity {payload.get('equity')!r} is not a number") from exc
+    if not eq.is_finite() or eq <= 0:
+        raise EquityUnavailable(f"equity {eq} is not positive")
+    raw = payload.get("as_of")
+    try:
+        as_of = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise EquityUnavailable(f"as_of {raw!r} is not ISO-8601") from exc
+    if as_of.tzinfo is None:
+        raise EquityUnavailable(f"as_of {raw!r} has no timezone")
+    age = _trading_days_between(as_of.astimezone(ET).date(), now.astimezone(ET).date(),
+                                is_trading_day)
+    if age > EQUITY_MAX_AGE_TRADING_DAYS or as_of > now + timedelta(minutes=5):
+        raise EquityUnavailable(
+            f"account equity as_of {as_of.isoformat()} is stale ({age} trading days old; "
+            f"max {EQUITY_MAX_AGE_TRADING_DAYS})", age_trading_days=age)
+    return eq.quantize(Decimal("0.01")), as_of.isoformat()
+
+
+def fetch_live_equity(now: datetime, is_trading_day: Callable[[date], bool], *,
+                      transport: httpx.BaseTransport | None = None) -> tuple[Decimal, str]:
+    """Read the live paper account equity from the api pod (see the block comment)."""
+    key = os.environ.get(EQUITY_KEY_ENV, "").strip()
+    if not key:
+        raise EquityUnavailable(f"{EQUITY_KEY_ENV} is not set (the api pod's reader key)")
+    base = os.environ.get(EQUITY_URL_ENV, "http://127.0.0.1:18849").rstrip("/")
+    try:
+        with httpx.Client(timeout=15.0, transport=transport) as c:
+            r = c.get(base + EQUITY_PATH, headers={"Authorization": f"Bearer {key}"})
+    except httpx.HTTPError as exc:
+        raise EquityUnavailable(f"{base}{EQUITY_PATH} unreachable: "
+                                f"{type(exc).__name__}") from exc
+    if r.status_code != 200:
+        raise EquityUnavailable(f"{base}{EQUITY_PATH} answered HTTP {r.status_code}",
+                                http_status=r.status_code)
+    try:
+        payload = r.json()
+    except ValueError as exc:
+        raise EquityUnavailable("account response is not JSON") from exc
+    return parse_account_equity(payload, now, is_trading_day)
+
+
+def _default_pin_dir() -> Path:
+    state: Path = STATE_DIR
+    return state / EQUITY_PIN_DIR
+
+
+def _pin_path(pin_dir: Path, experiment_id: str) -> Path:
+    if not SAFE_ID.match(experiment_id):
+        raise ClaimError(f"unsafe experiment_id {experiment_id!r}")
+    return pin_dir / f"{experiment_id}.json"
+
+
+def load_equity_pin(pin_dir: Path, experiment_id: str) -> dict[str, Any] | None:
+    path = _pin_path(pin_dir, experiment_id)
+    if not path.exists():
+        return None
+    raw: dict[str, Any] = json.loads(path.read_text())
+    eq = Decimal(str(raw["equity"]))
+    if not eq.is_finite() or eq <= 0:
+        raise EquityPinMissing(f"equity pin {path} is invalid ({eq})")
+    return raw
+
+
+def resolve_account_equity(claim: Claim, *, pin_dir: Path, now: datetime,
+                           is_trading_day: Callable[[date], bool],
+                           fetch: Callable[[], tuple[Decimal, str]]) -> tuple[Decimal, str]:
+    """The equity this experiment is sized at: its pin when one exists (every phase), else
+    — primary only — the live equity now, pinned before any engine run. A replication or
+    forward run without a pin fails closed (never a silent $100k fallback)."""
+    pin = load_equity_pin(pin_dir, claim.experiment_id)
+    if pin is not None:
+        eq = Decimal(str(pin["equity"]))
+        return eq, (f"account equity {eq} pinned {pin.get('pinned_at')} (live as_of "
+                    f"{pin.get('as_of')}, {pin.get('source')}); compounding off")
+    if claim.phase != "primary":
+        raise EquityPinMissing(
+            f"no equity pinned for {claim.experiment_id} (its primary ran elsewhere or "
+            f"before equity pinning); the {claim.phase} cannot be sized like the primary")
+    eq, as_of = fetch()
+    rec = {"experiment_id": claim.experiment_id, "equity": str(eq), "as_of": as_of,
+           "source": f"api {EQUITY_PATH}", "pinned_at": now.isoformat(), "label": LABEL}
+    _write_json(_pin_path(pin_dir, claim.experiment_id), rec)
+    return eq, (f"account equity {eq} pinned {rec['pinned_at']} (live as_of {as_of}, "
+                f"{rec['source']}); compounding off")
 
 
 # ---------------------------------------------------------------------------
@@ -647,6 +822,10 @@ class RunnerDeps:
     # () = engine without brackets (one plain run, result provisional at alt-agi)
     corners: Callable[[Any], tuple[Corner, ...]] = \
         lambda overrides: corner_set(overrides, engine_features())
+    # account scale: live paper equity source and the per-experiment pin directory
+    fetch_equity: Callable[[datetime, Callable[[date], bool]], tuple[Decimal, str]] = \
+        fetch_live_equity
+    equity_pin_dir: Callable[[], Path] = lambda: _default_pin_dir()
 
 
 def _window_days(start: date, end: date, is_trading_day: Callable[[date], bool]) -> list[date]:
@@ -690,13 +869,18 @@ def compute_arms(claim: Claim, *, runs_dir: Path, deadline: datetime,
                          "conservative")
     run_corners: list[Corner | None] = list(corners) if corners else [None]
 
+    if claim.account_equity is None:
+        raise EquityPinMissing("claim has no account equity (account scale); refusing to "
+                               "size at a default equity")
+    equity = claim.account_equity
+
     def _cfgs(c: Corner | None) -> tuple[RunConfig, RunConfig]:
         mode = _v15_mode(c)
         corner = None if c is None or mode is not None else c
         return (build_run_config(None, claim.start, claim.end, "experiment-baseline", mode,
-                                 corner),
+                                 corner, account_equity=equity),
                 build_run_config(claim.overrides, claim.start, claim.end,
-                                 "experiment-variant", mode, corner))
+                                 "experiment-variant", mode, corner, account_equity=equity))
 
     def _key_name(c: Corner | None) -> str:
         return "plain" if c is None else c.name
@@ -731,6 +915,14 @@ def compute_arms(claim: Claim, *, runs_dir: Path, deadline: datetime,
         finish = deps.now() + timedelta(seconds=est)
         notes.append(f"estimate: {runs} engine runs x {len(days)} days at "
                      f"{rate.seconds_per_arm_day:.2f} s/arm-day = {est / 3600:.2f} h")
+        night = full_night_seconds(deps.now(), deadline)
+        if est > night:
+            raise WindowTooLong(
+                f"{runs} runs x {len(days)} days x {rate.seconds_per_arm_day:.2f} s/arm-day "
+                f"x {PROJECTION_SAFETY} cannot finish within a full night "
+                f"({night / 3600:.2f} h); shorten the window",
+                estimated_hours=f"{est / 3600:.2f}", available_hours=f"{night / 3600:.2f}",
+                runs=runs, days=len(days))
         if finish > deadline:
             raise DeadlineExceeded(
                 f"estimated finish {finish.isoformat()} ({runs} runs x {len(days)} days x "
@@ -805,6 +997,7 @@ def compute_arms(claim: Claim, *, runs_dir: Path, deadline: datetime,
         notes.append("ambiguity robustness unavailable: engine has no ambiguity_mode, only "
                      "arms posted")
     notes.append("data: Alpaca SIP bars (live RVOL is IEX)")
+    notes.append(claim.equity_note or f"account equity {equity}; compounding off")
     first = _key_name(run_corners[0])
     base_cfg, var_cfg = cfgs[first]
     part: dict[str, Any] = {
@@ -862,6 +1055,14 @@ def execute_claim(claim: Claim, *, runs_dir: Path, deadline: datetime,
     pinned at the primary's engine_ref (``deps.pinned_arms``) so both phases use the
     same engine code. ``require_clean=False`` is only for the local ``--dry-run``."""
     t0 = time.monotonic()
+    if claim.phase == "replication" and require_clean:
+        claim_pin(claim)  # the engine pin is checked before anything else
+    if claim.account_equity is None:
+        eq, note = resolve_account_equity(
+            claim, pin_dir=deps.equity_pin_dir(), now=deps.now(),
+            is_trading_day=deps.is_trading_day,
+            fetch=lambda: deps.fetch_equity(deps.now(), deps.is_trading_day))
+        claim = dataclasses.replace(claim, account_equity=eq, equity_note=note)
     if claim.phase == "replication" and require_clean:
         part = deps.pinned_arms(claim, runs_dir, deadline)
     else:
@@ -1005,7 +1206,10 @@ def _claim_request(claim: Claim, runs_dir: Path, deadline: datetime, sha: str) -
             "end": claim.end.isoformat(), "in_sample_end": claim.in_sample_end.isoformat(),
             "oos_start": claim.oos_start.isoformat(), "overrides": claim.overrides,
             "catalog_version": claim.catalog_version, "deadline": deadline.isoformat(),
-            "runs_dir": str(runs_dir.resolve()), "engine_ref": sha}
+            "runs_dir": str(runs_dir.resolve()), "engine_ref": sha,
+            "account_equity": (None if claim.account_equity is None
+                               else str(claim.account_equity)),
+            "equity_note": claim.equity_note}
 
 
 def run_pinned_arms(claim: Claim, runs_dir: Path, deadline: datetime, *,
@@ -1066,7 +1270,10 @@ def run_arm_request(request: Path, out: Path, deps: RunnerDeps | None = None) ->
                       in_sample_end=_d(req["in_sample_end"], "in_sample_end"),
                       oos_start=_d(req["oos_start"], "oos_start"),
                       overrides=dict(req["overrides"]),
-                      catalog_version=req.get("catalog_version"))
+                      catalog_version=req.get("catalog_version"),
+                      account_equity=(Decimal(str(req["account_equity"]))
+                                      if req.get("account_equity") else None),
+                      equity_note=str(req.get("equity_note") or ""))
         deps = dataclasses.replace(deps or RunnerDeps(), engine_ref=lambda: sha)
         part = compute_arms(claim, runs_dir=Path(req["runs_dir"]),
                             deadline=datetime.fromisoformat(req["deadline"]), deps=deps,
@@ -1187,7 +1394,9 @@ def run_once(client: AltAgiClient, *, runs_dir: Path, deadline: datetime,
                       catalog_version=catalog["catalog_version"])
     except Exception as exc:  # noqa: BLE001 — every failure is reported to alt-agi
         logger.exception("experiment %s failed", exp_id)
-        _report_failure(client, exp_id, claim_id, f"{type(exc).__name__}: {exc}")
+        text = (exc.failure_text() if isinstance(exc, ReasonedFailure)
+                else f"{type(exc).__name__}: {exc}")
+        _report_failure(client, exp_id, claim_id, text)
         return 1
     try:
         post_persisted(client, result_path(runs_dir, claim, PENDING))

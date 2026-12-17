@@ -613,6 +613,11 @@ def run_backtest(
 
         for d in days:
             day_result = DayResult(date=d.isoformat(), equity_start=equity, equity_end=equity)
+            # sizing equity: the running equity (compounding) or, with compounding off, the
+            # fixed initial equity every session (experiments pin it to the live account
+            # equity — live sizes today's trades from today's account, not from a
+            # simulated 2016-2023 equity path). Intraday P&L still feeds the live book.
+            size_eq = equity if config.compounding else config.initial_equity
 
             # Macro blackout: skip FOMC/CPI/NFP release days entirely
             if params.macro_blackout:
@@ -631,7 +636,7 @@ def run_backtest(
             gross_used_usd = Decimal("0")
             sym_used_usd: dict[str, Decimal] = {}
             # cash_free: for paper mode (max_leverage > 1) we don't track cash tightly
-            cash_free = equity  # simplification: full equity available as cash
+            cash_free = size_eq  # simplification: full equity available as cash
 
             candidates = (candidate_fn or build_candidates)(d, params)
             if not candidates:
@@ -662,7 +667,7 @@ def run_backtest(
                 spy_prior, _ = spy_regime(_spy_daily, d)
                 trades, counters, n_missing = _run_day_production(
                     config=config, d=d, candidates=candidates, all_bars=all_bars,
-                    equity_start=equity, bear_regime=bear_regime,
+                    equity_start=size_eq, bear_regime=bear_regime,
                     vix_stress_flag=(
                         params.vix_stress_reduction and vix_stress(_vixy_daily, d)
                     ),
@@ -725,7 +730,7 @@ def run_backtest(
 
                 sizing = allocate_params(
                     params=params,
-                    equity=equity,
+                    equity=size_eq,
                     cash_free=cash_free,
                     open_risk_usd=open_risk_usd,
                     symbol_used_usd=sym_used_usd.get(sym, Decimal("0")),

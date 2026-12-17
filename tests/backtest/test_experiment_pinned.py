@@ -208,7 +208,8 @@ def test_run_arm_request_computes_arms(tmp_path: Path, monkeypatch: pytest.Monke
         "oos_start": "2022-01-06", "overrides": {"rvol_min": 2.0},
         "catalog_version": cat["catalog_version"],
         "deadline": er.next_deadline(NIGHT).isoformat(), "runs_dir": str(tmp_path / "runs"),
-        "engine_ref": sha}))
+        "engine_ref": sha, "account_equity": "87654.32",
+        "equity_note": "account equity 87654.32 pinned (test)"}))
 
     def engine(config: Any, out_dir: Path, candidate_fn: Any = None) -> list[Any]:
         return [SimpleNamespace(date="2022-01-03", equity_start=100000, equity_end=100000,
@@ -223,6 +224,7 @@ def test_run_arm_request_computes_arms(tmp_path: Path, monkeypatch: pytest.Monke
     assert out["ok"] and out["engine_ref"] == sha and out["engine_digest"] == "e" * 64
     assert set(er.PART_KEYS) <= set(out)
     assert len(out["arms"]["baseline"]["full"]["daily"]) == 5
+    assert "account equity 87654.32 pinned (test)" in out["notes"]
     # the experiment-arm subprocess detects its own engine's ambiguity support (v1.5)
     from backtest.experiment_catalog import corner_set  # noqa: PLC0415
     corners = corner_set({"rvol_min": 2.0})

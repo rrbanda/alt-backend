@@ -423,37 +423,54 @@ def test_build_run_config_applies_corner() -> None:
 
 
 def test_fidelity_bracketed_engine_per_parameter(monkeypatch: pytest.MonkeyPatch) -> None:
+    """v1.6 engine + runner sizing at the pinned live equity: only the universe gap is
+    left and it blocks exactly the selection params."""
     _pin(monkeypatch, BRACKETED_ENGINE)
     cat = build_catalog()
     fid = cat["fidelity"]
     assert fid["status"] == "partial"
-    by_id = {g["id"]: g for g in fid["gaps"]}
-    assert set(by_id) == {"universe_selection", "account_scale"}
-    assert by_id["universe_selection"]["affects"] == ["rvol_min", "top_n", "min_open_price"]
-    assert by_id["account_scale"]["affects"] == "all"
-    # the bracketed / modelled differences are no longer gaps
+    assert [g["id"] for g in fid["gaps"]] == ["universe_selection"]
+    assert fid["gaps"][0]["affects"] == ["rvol_min", "top_n", "min_open_price"]
     text = " ".join(g["description"] for g in fid["gaps"])
-    for gone in ("queue position", "09:35:30", "exit intra-bar", "alt-agi sizing"):
+    for gone in ("queue position", "09:35:30", "exit intra-bar", "alt-agi sizing",
+                 "account scale"):
         assert gone not in text, gone
     assert all(len(g["description"]) <= 1000 for g in fid["gaps"])
-    # account_scale affects all -> no parameter is fidelity_ok yet
-    assert {p["name"]: p["fidelity_ok"] for p in cat["params"]} == {
-        p["name"]: False for p in cat["params"]}
     nb = " ".join(cat["not_backtestable"])
     assert PESS in nb and OPT in nb and PESS_TF in nb
     assert "daily_loss_limit_usd: modelled like live" in nb
+    assert "account scale: every arm is sized at the live paper account equity" in nb
     assert "no flatten model" not in nb
+    assert cat["required_corners"] == {
+        "always": [PESS, OPT],
+        "exit_params": ["breakeven_at_r", "eod_exit_min_before_close", "profit_target_r"],
+        "exit_params_add": [PESS_TF]}
 
 
-def test_fidelity_ok_without_the_account_scale_gap(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Once account scale is modelled, exactly the non-selection params are fidelity_ok."""
+def test_exit_and_timing_params_are_fidelity_ok(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pins the v1.6 result: with sizing at the pinned live equity no unbracketed gap
+    affects the exit / timing params; the universe gap blocks the selection params."""
     _pin(monkeypatch, BRACKETED_ENGINE)
-    monkeypatch.setattr(ec, "_GAPS_BRACKETED",
-                        tuple(g for g in ec._GAPS_BRACKETED if g[0] != "account_scale"))
     ok = {p["name"]: p["fidelity_ok"] for p in build_catalog()["params"]}
     assert ok == {"rvol_min": False, "top_n": False, "min_open_price": False,
                   "entry_cutoff_min_before_close": True, "eod_exit_min_before_close": True,
                   "profit_target_r": True, "breakeven_at_r": True}
+
+
+def test_required_corners_absent_without_brackets(monkeypatch: pytest.MonkeyPatch) -> None:
+    _pin(monkeypatch, LIVE_ENTRY_ENGINE)
+    assert "required_corners" not in build_catalog()
+
+
+def test_detection_warns_when_live_entry_exists_but_is_not_detected(
+        tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    root = _write_engine(tmp_path, live=True, modes=True, dead_zone=False)
+    (root / "live_entry.py").write_text("def simulate_entries_renamed(ctx):\n    return None\n")
+    with caplog.at_level("WARNING", logger="backtest.experiment_catalog"):
+        f = ec.detect_engine_features(root)
+    assert not f.live_entry
+    assert any("not detected" in r.getMessage() and "live_entry" in r.getMessage()
+               for r in caplog.records)
 
 
 def test_detect_bracketed_engine_needs_engine_support(tmp_path: Path) -> None:

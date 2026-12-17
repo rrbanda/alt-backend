@@ -41,6 +41,9 @@ ALT_AGI_API_URL=http://localhost:8090
 ALT_AGI_EXPERIMENT_RUNNER_TOKEN=...      # experiment-runner plaintext
 ALT_AGI_EXPERIMENT_PROMOTER_TOKEN=...    # experiment-promoter plaintext
 BACKTEST_DATA_DIR=/Users/<you>/workspace/alt-backend/backtest_data   # read-only cache
+# account scale: live paper equity, read-only, from the api pod (never Alpaca directly)
+ALTOGUARDA_API_URL=http://127.0.0.1:18849   # api pod hostPort (kube/services.yaml)
+ALTOGUARDA_API_READER_KEY=...               # = vault_agent_api_key (AGENT_API_KEY on the pods)
 # defaults: BACKTEST_RUNS_DIR=<runner worktree>/backtest_runs/experiments,
 # runner worktree ~/.altoguarda/experiment-runner/alt-backend, venv next to it
 # optional third step: alt-agi's issue filer
@@ -187,6 +190,23 @@ missing token, or the engine checkout is not clean at origin/main).
   `eod_exit_min_before_close`. The baseline cache is keyed per corner (shared across
   experiments). The production preset models the live daily-loss limit
   (`ALTOGUARDA_ORB_MAX_DAILY_LOSS_USD` default) exactly: entry block + flatten.
+- **Account scale (pinned live equity)**: every arm is sized at the live paper account
+  equity with compounding off. A primary reads it from the api pod's read-only
+  `GET /api/v1/live/account` (Alpaca `/v2/account` proxied by the pod; the runner never
+  calls Alpaca) and pins it in `$EXPERIMENT_STATE_DIR/equity-pins/<experiment_id>.json`
+  before any engine run; replications (and later forward runs) reuse the pin. The equity
+  and the compounding flag are part of `baseline_digest`, so a replication sized
+  differently is "baseline changed" at alt-agi. Missing key, unreachable pod, non-ACTIVE
+  account, non-positive equity or `as_of` older than 3 trading days → runner-failure
+  `equity_unavailable: ...`; a replication without a pin → `equity_pin_missing: ...`. There
+  is no $100k fallback. The pinned equity is in the result notes.
+- **Machine-readable failures**: runner-failure `error` starts with a reason token —
+  `window_too_long estimated_hours=H available_hours=A runs=R days=D: ...` when even a full
+  night (20:05 → deadline) cannot fit the claim, `equity_unavailable`,
+  `equity_pin_missing`. A claim that merely does not fit *tonight* stays a plain
+  `DeadlineExceeded` (retried).
+- **Required corners**: the catalog publishes `required_corners` (`always`,
+  `exit_params`, `exit_params_add`); alt-agi refuses a result missing any of them.
 - **Runtime budget**: measured 6.2 s per arm-day (one engine run over one trading day,
   production preset, nice 19, 2022 sample). A 3-year window (~756 trading days):
   2 corners = 2.6 h with cached baselines / 5.2 h cold; 3 corners (exit params) = 3.9 h /

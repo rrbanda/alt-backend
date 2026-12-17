@@ -137,7 +137,9 @@ class RunConfig:
     start: date
     end: date
     initial_equity: Decimal = Decimal("100000")
-    compounding: bool = True             # size off current equity (paper compounds — VERIFY)
+    # True: size off the running simulated equity (paper compounds — VERIFY); False: size
+    # every session off initial_equity (experiment runner: the pinned live account equity)
+    compounding: bool = True
     params: StrategyParams = field(default_factory=StrategyParams)
     costs: CostModel = field(default_factory=CostModel)
 

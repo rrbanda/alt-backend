@@ -32,6 +32,7 @@ import dataclasses
 import functools
 import hashlib
 import json
+import logging
 import math
 import re
 from dataclasses import dataclass, field
@@ -41,6 +42,8 @@ from pathlib import Path
 from typing import Any
 
 from backtest.config import RunConfig, StrategyParams, production
+
+logger = logging.getLogger(__name__)
 
 CATALOG_SCHEMA = "alt-backend-experiment-catalog/1"
 ENGINE = "alt-backend backtest"
@@ -252,6 +255,19 @@ def detect_engine_features(backtest_dir: Path = _BACKTEST_DIR) -> EngineFeatures
         and set(EXIT_ORDERS) <= set(_literal_tuple(_parse(backtest_dir / "fills.py"),
                                                    "EXIT_ORDERS"))
     )
+    # Detection is static (names in the sources). A rename must not silently downgrade a
+    # live-parity engine to legacy / arms-only results: warn whenever the live-parity
+    # module exists but a capability it should provide is not detected.
+    if (backtest_dir / "live_entry.py").exists():
+        missing = [n for n, ok in (("live_entry", live_entry), ("ambiguity_mode", ambiguity),
+                                   ("fidelity_brackets", brackets)) if not ok]
+        if missing:
+            logger.warning(
+                "engine feature detection: %s exists but %s not detected (static AST "
+                "check of engine.py / live_entry.py / fills.py / StrategyParams) — the "
+                "runner falls back to fewer corners / provisional results; check for a "
+                "renamed function, field or constant", backtest_dir / "live_entry.py",
+                ", ".join(missing))
     return EngineFeatures(ambiguity_mode=ambiguity, live_entry=live_entry,
                           dead_zone_modelled=dead_zone, fidelity_brackets=brackets)
 
@@ -350,6 +366,20 @@ def corner_set(overrides: Any = None, features: EngineFeatures | None = None,
     return ()
 
 
+def required_corners(features: EngineFeatures | None = None) -> dict[str, Any] | None:
+    """Catalog ``required_corners``: the corner names the runner always posts — ``always``
+    for every experiment, plus ``exit_params_add`` when an override is one of
+    ``exit_params``. alt-agi refuses a result missing any of them. None: engine without
+    brackets (v1.5 modes or plain arms; nothing required beyond the v1.5 rule)."""
+    f = features or engine_features()
+    if not f.fidelity_brackets:
+        return None
+    base = [c.name for c in corner_set({}, f)]
+    extra = [c.name for c in corner_set({next(iter(sorted(EXIT_PARAMS))): None}, f)
+             if c.name not in base]
+    return {"always": base, "exit_params": sorted(EXIT_PARAMS), "exit_params_add": extra}
+
+
 # ---------------------------------------------------------------------------
 # What may not be tuned, and why (verified against the code on origin/main)
 # ---------------------------------------------------------------------------
@@ -430,6 +460,11 @@ _NB_BRACKETS: tuple[str, ...] = (
     "ambiguity and the 09:35:30 arming instant (amb), touch vs through limit fills "
     "(fill), stop/target/breakeven/daily-loss-mark order inside a bar (exit), alt-agi "
     "active_paper sizing (agi). Mixed combinations are not enumerated",
+    "account scale: every arm is sized at the live paper account equity pinned at the "
+    "experiment's primary run (api pod GET /api/v1/live/account), compounding off; "
+    "replications reuse the pin (the equity is part of baseline_digest). Accepted "
+    "residual: live equity drift after the pin, bounded by the $500 daily loss limit per "
+    "session and identical in both arms",
     "accepted limitation — partial limit fills: not modelled; a fill in 'through' mode "
     "means price traded past the limit, and size is capped at 1% of the opening-range "
     "volume, while R per trade does not depend on the filled quantity",
@@ -546,20 +581,30 @@ _GAPS_COMMON: tuple[str, ...] = (
 #   candidate set in both arms; the population changes which trades the effect is averaged
 #   over (external validity), not the pairing, so they are not blocked by it.
 #
-# * account_scale — live sizes from the paper account's equity (or its capital ceiling),
-#   the backtest from a simulated $100k compounding equity; the live limits that are in
-#   absolute dollars / shares (the -$500 daily loss limit, now modelled, binds after about
-#   two full-risk stops at $100k and 0.25% risk; the 5-share minimum; the 1%-of-OR-volume
-#   share cap) therefore bind at different points than live. Every parameter that changes
-#   which trades are open or when they exit changes the dollar path the loss limit acts on,
-#   so the error enters every paired comparison -> affects "all". The live equity is a
-#   broker runtime value, not a code constant, so the engine can neither model nor bracket
-#   it; closing this gap needs the runner to size at the live account equity (pinned per
-#   experiment, non-compounding) — see the PR / ops notes.
+# * account scale -> modelled (not a gap): the runner sizes every arm at the live paper
+#   account equity, pinned per experiment at its primary run (the api pod's read-only
+#   GET /api/v1/live/account — the same Alpaca account equity live sizes from; no capital
+#   ceiling is configured, so effective_equity = account equity), with compounding off, so
+#   the absolute-dollar/share limits (-$500 daily loss, 5-share minimum, 1%-of-OR-volume
+#   cap) bind relative to live's real size. Residual (accepted, identical in both arms):
+#   the live equity drifts after the pin by the live P&L since then, at most the $500 daily
+#   loss limit per session (0.5% of a $100k account), and within a session the backtest
+#   book is marked like live (equity_start + realized + unrealized).
+#   Before: it affected "all" (every parameter changes the dollar path those limits see).
 #
 # * 09:35:30 OR finalization -> bracketed by amb (not a gap). alt-agi active_paper sizing
 #   -> bracketed by agi (it would otherwise affect "all": it changes quantities and so the
 #   dollar loss limit, the 5-share minimum and the portfolio-risk / notional caps).
+#   Re-verified against the deployed config (kube/configmap.yaml): ALT_AGI_CONSUMER_MODE=
+#   active_paper, ALT_AGI_DOUBTFUL_SIZING_ENABLED unset (code default False: the doubtful
+#   50% cut is log-only), predicted_return_pct log-only, so live's only active_paper
+#   effects are the direction/tail factors (clamped to [0.5, 1] by the regime floor) and
+#   the 85% heavy-deployment haircut — exactly the off / max_haircut range. Live keeps
+#   ALTOGUARDA_ORB_MAX_DAILY_LOSS_USD=500 (= the code default production() reads) and sets
+#   no capital ceiling (effective_equity = account equity).
+#
+# Hence fidelity_ok: entry_cutoff_min_before_close, eod_exit_min_before_close,
+# profit_target_r, breakeven_at_r. Not ok: rvol_min, top_n, min_open_price (universe).
 
 _GAPS_BRACKETED: tuple[tuple[str, str, Any], ...] = (
     ("universe_selection",
@@ -569,14 +614,6 @@ _GAPS_BRACKETED: tuple[tuple[str, str, Any], ...] = (
      "(rvol_min, top_n, min_open_price) add or drop names from a different population "
      "than live, so their paired delta is measured on the wrong marginal names",
      ("rvol_min", "top_n", "min_open_price")),
-    ("account_scale",
-     "account scale: live sizes from the paper account equity, the backtest from a "
-     "simulated $100k compounding equity; the absolute-dollar/share live limits (the "
-     "modelled -$500 daily loss limit, which binds after ~2 full-risk stops, the 5-share "
-     "minimum, the 1%-of-OR-volume share cap) bind at different points, and every "
-     "parameter changes the dollar path they act on. Not modellable from code (broker "
-     "runtime value); needs the runner to size at the pinned live equity",
-     "all"),
 )
 
 
@@ -678,6 +715,9 @@ def build_catalog(engine_ref: str = "unknown", base: RunConfig | None = None) ->
         "not_backtestable": list(not_backtestable()),
         "fidelity": fid,
     }
+    rc = required_corners()
+    if rc is not None:
+        doc["required_corners"] = rc
     doc["catalog_version"] = catalog_version(doc)
     doc["engine_ref"] = engine_ref
     return doc
@@ -687,7 +727,8 @@ def catalog_version(doc: dict[str, Any]) -> str:
     """sha256 over the canonical catalog content (engine_ref excluded, so the version
     only changes when parameters, bounds, current values or caveats change)."""
     canon = {k: doc[k] for k in ("engine", "base_preset", "data_window", "params",
-                                 "not_backtestable", "fidelity") if k in doc}
+                                 "not_backtestable", "fidelity", "required_corners")
+             if k in doc}
     blob = json.dumps(canon, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(blob.encode()).hexdigest()
 
@@ -788,6 +829,7 @@ def validate_overrides(
 def build_run_config(
     overrides: dict[str, Any] | None, start: date, end: date, name: str,
     ambiguity_mode: str | None = None, corner: Corner | None = None,
+    account_equity: Decimal | None = None,
 ) -> RunConfig:
     """production() over [start, end] with the validated overrides applied.
 
@@ -804,6 +846,11 @@ def build_run_config(
             raise ValueError("this engine's StrategyParams has no ambiguity_mode")
         base = dataclasses.replace(
             base, params=dataclasses.replace(base.params, ambiguity_mode=ambiguity_mode))
+    if account_equity is not None:
+        # size at the pinned live account equity, every session (no compounding)
+        if not (account_equity.is_finite() and account_equity > 0):
+            raise ValueError(f"account_equity must be a positive number, got {account_equity}")
+        base = dataclasses.replace(base, initial_equity=account_equity, compounding=False)
     if corner is not None:
         fields = {f.name for f in dataclasses.fields(base.params)}
         settings: dict[str, Any] = dict(corner.settings)
