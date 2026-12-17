@@ -171,7 +171,7 @@ def download_forward(start: date, end: date, *, client: Any,
     if not seed_assets(root, research_root):
         raise ForwardDataError("no asset list: the forward cache is seeded from the research "
                                "cache's assets.parquet (the trading API is never called)")
-    md = MarketDataOnly(client)
+    md: Any = MarketDataOnly(client)  # duck-typed AlpacaClient (get_bars only)
     manifest = Manifest(root / "manifest.json")
     if not manifest.is_complete("assets", "assets"):
         manifest.mark_complete("assets", "assets", extra={
