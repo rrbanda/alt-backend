@@ -25,12 +25,16 @@ jinja2 = pytest.importorskip("jinja2")
 ROOT = Path(__file__).resolve().parents[1]
 ANSIBLE = ROOT / "ansible"
 
-# These are repository-level checks of the deploy configuration (kube/, ansible/).
-# The paper-release signer runs the suite inside the built image, which intentionally
-# ships neither directory unless mounted — skip there rather than fail.
+# These are repository-level checks of the deploy configuration (kube/, ansible/, ops/).
+# The paper-release signer runs the suite inside the built image, which ships only part
+# of these trees (e.g. ops/ without ops/DEPLOYMENT.md) — skip there rather than fail.
+# Require every file the checks read, not just the directories.
+_DEPLOY_FILES = (ROOT / "ops" / "DEPLOYMENT.md", ANSIBLE / "vault" / "README.md",
+                 ROOT / "kube" / "README.md")
 pytestmark = pytest.mark.skipif(
-    not (ANSIBLE.is_dir() and (ROOT / "kube").is_dir() and (ROOT / "ops").is_dir()),
-    reason="deploy configuration (kube/, ansible/, ops/) is not part of the runtime image",
+    not (ANSIBLE.is_dir() and (ROOT / "kube").is_dir() and (ROOT / "ops").is_dir()
+         and all(f.is_file() for f in _DEPLOY_FILES)),
+    reason="deploy configuration (kube/, ansible/, ops/ docs) is not part of the runtime image",
 )
 ET = ZoneInfo("America/New_York")
 TOKEN_RE = r"^[A-Za-z0-9_-]{32,}$"
@@ -40,6 +44,7 @@ EXPECTED_SCOPES = {
     "alt-ui": ["read"], "hermes": ["write"], "operator": ["admin"],
     "issue-filer": ["write"], "experiment-runner": ["write"], "experiment-promoter": ["write"],
     "monitoring": ["write"],   # scrape /metrics + post /v1/ops/alerts/webhook (alt-agi confines it)
+    "db-maintenance": ["write"],  # posts backup/retention failures to /v1/ops/alerts/worker
 }
 # Least privilege: every account-scoped machine principal (incl. pipeline) is limited to
 # the paper environment. Unrestricted (no "environments" key): the human operator and the
@@ -47,6 +52,7 @@ EXPECTED_SCOPES = {
 EXPECTED_ENVIRONMENTS = {
     "pipeline": ["paper"], "orb-worker": ["paper"], "api": ["paper"], "reader": ["paper"],
     "alt-ui": ["paper"], "hermes": ["paper"], "issue-filer": ["paper"], "monitoring": ["paper"],
+    "db-maintenance": ["paper"],
 }
 # Host-side clients (launchd jobs, not pods): digest in ALT_AGI_API_TOKENS, plaintext only
 # in a 0600 host env file written by deploy.yml.
@@ -107,6 +113,7 @@ def test_template_renders_pod_secrets_with_scoped_tokens():
         "ghcr-pull",                                          # k8s image pull secret
         "altoguarda-hermes-env",
         "altoguarda-monitoring-env",                          # prometheus + alertmanager
+        "altoguarda-maintenance-env",                         # db-maintenance alert bearer
     }
     assert secrets["altoguarda-backup-env"]["BACKUP_S3_BUCKET"] == ""   # disabled by default
     for secret, var in (("altoguarda-worker-env", "orb_worker"), ("altoguarda-api-env", "api"),
@@ -994,7 +1001,8 @@ def test_monitoring_token_digest_in_alt_agi_plaintext_only_in_monitoring_secret(
         "scopes": ["write"], "environments": ["paper"]}
     assert secrets["altoguarda-monitoring-env"] == {"ALT_AGI_MONITORING_TOKEN": raw}
     holders = {n for n, d in secrets.items() if any(raw in str(v) for v in d.values())}
-    assert holders == {"altoguarda-monitoring-env"}
+    # altoguarda-alerting: the Kubernetes AlertmanagerConfig receiver bearer
+    assert holders == {"altoguarda-monitoring-env", "altoguarda-alerting"}
     # no other credential reaches the monitoring pods
     for name, value in vault.items():
         if name != "vault_alt_agi_token_monitoring":
@@ -1142,3 +1150,74 @@ def test_alert_webhook_guidance_points_at_alt_agi():
     for f in ("ops/DEPLOYMENT.md", "ansible/vault/README.md", "kube/README.md"):
         text = (ROOT / f).read_text()
         assert "host.containers.internal" not in text and "osascript" not in text, f
+
+
+# ── db-maintenance alerts + Kubernetes Alertmanager receiver ────────────────
+
+
+def _maintenance_pod() -> dict:
+    return next(d for d in yaml.safe_load_all((ROOT / "kube" / "maintenance.yaml").read_text())
+                if d and d.get("kind") == "Pod")
+
+
+def test_db_maintenance_alerts_authenticate_as_their_own_principal():
+    vault = _vault()
+    secrets = _by_name(_render(vault))
+    raw = vault["vault_alt_agi_token_db_maintenance"]
+    principals = {p["name"]: p for p in json.loads(
+        secrets["altoguarda-agi-runtime-env"]["ALT_AGI_API_TOKENS"])}
+    assert principals["db-maintenance"] == {
+        "name": "db-maintenance", "token_sha256": hashlib.sha256(raw.encode()).hexdigest(),
+        "scopes": ["write"], "environments": ["paper"]}
+    # plaintext only in the db-maintenance pod's secret
+    assert secrets["altoguarda-maintenance-env"] == {"ALT_AGI_ALERT_TOKEN": raw}
+    holders = {n for n, d in secrets.items() if any(raw in str(v) for v in d.values())}
+    assert holders == {"altoguarda-maintenance-env"}
+
+    c = _maintenance_pod()["spec"]["containers"][0]
+    script = c["command"][-1]
+    assert '--header "Authorization: Bearer $ALT_AGI_ALERT_TOKEN"' in script
+    env = {e["name"]: e for e in c["env"]}
+    assert env["ALT_AGI_ALERT_TOKEN"]["valueFrom"]["secretKeyRef"] == {
+        "name": "altoguarda-maintenance-env", "key": "ALT_AGI_ALERT_TOKEN"}
+    assert c["image"] == "docker.io/library/postgres:16-alpine"   # busybox wget: --header
+
+    cm = yaml.safe_load((ROOT / "kube" / "agi-configmap.yaml").read_text())["data"]
+    assert cm["ALT_AGI_WORKER_ALERT_PRINCIPALS"].split(",") == ["orb-worker", "db-maintenance"]
+    # not an agent / role principal (alt-agi startup checks reject overlaps)
+    assert "db-maintenance" not in cm["ALT_AGI_AGENT_PRINCIPALS"].split(",")
+    assert "db-maintenance" not in cm.get("ALT_AGI_MONITORING_PRINCIPALS", "monitoring").split(",")
+
+
+def test_template_fails_when_db_maintenance_token_is_missing():
+    vault = _vault()
+    del vault["vault_alt_agi_token_db_maintenance"]
+    with pytest.raises(jinja2.UndefinedError):
+        _render(vault)
+
+
+def test_k8s_alertmanager_receiver_is_the_alt_agi_webhook_not_the_worker_url():
+    vault = _vault() | {"vault_alert_webhook_url": "http://alt-agi:8090/v1/ops/alerts/worker"}
+    secrets = _by_name(_render(vault))
+    assert secrets["altoguarda-alerting"]["url"] == ""            # separate var, unset
+    assert secrets["altoguarda-alerting"]["token"] == vault["vault_alt_agi_token_monitoring"]
+    url = "http://alt-agi.altoguarda.svc:8090/v1/ops/alerts/webhook"
+    secrets = _by_name(_render(vault | {"vault_k8s_alertmanager_webhook_url": url}))
+    assert secrets["altoguarda-alerting"]["url"] == url
+    assert secrets["altoguarda-worker-env"]["ALTOGUARDA_ALERT_WEBHOOK_URL"].endswith("/alerts/worker")
+    cfg = yaml.safe_load((ROOT / "kube" / "k8s" / "components" / "monitoring"
+                          / "alertmanager-config.yaml").read_text())
+    hook = cfg["spec"]["receivers"][0]["webhookConfigs"][0]
+    assert hook["urlSecret"] == {"name": "altoguarda-alerting", "key": "url"}
+    assert hook["httpConfig"]["authorization"] == {
+        "type": "Bearer", "credentials": {"name": "altoguarda-alerting", "key": "token"}}
+
+
+def test_worker_alert_docs_are_current():
+    for f in ("ops/DEPLOYMENT.md", "ansible/vault/README.md"):
+        text = (ROOT / f).read_text()
+        assert "send no `Authorization`" not in text and "Neither sends an" not in text, f
+        assert "vault_alt_agi_token_db_maintenance" in text, f
+    dep = (ROOT / "ops" / "DEPLOYMENT.md").read_text()
+    assert "Alertmanager API is unauthenticated" in dep
+    assert "0a373c9" in dep and "0a373c9" in (ANSIBLE / "deploy.yml").read_text()
