@@ -30,10 +30,6 @@ class BotMode(StrEnum):
 class Settings(BaseSettings):
     HOLDING_STALENESS_WARNING_DAYS: int = Field(default=30, ge=1, le=365)
     WEALTH_COMPARISON_TTL_MINUTES: int = Field(default=15, ge=1, le=60)
-    HERMES_API_URL: str = ""
-    HERMES_MODEL: str = ""
-    HERMES_API_KEY: str = Field(default="", repr=False)
-    HERMES_TIMEOUT_SECONDS: float = Field(default=5, gt=0, le=30)
     model_config = SettingsConfigDict(
         env_file=".env", env_file_encoding="utf-8", extra="ignore", hide_input_in_errors=True
     )

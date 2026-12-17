@@ -51,7 +51,6 @@ from app.routers import (  # noqa: E402  — must import after structlog.configu
     audit_api,
     chat,
     controls,
-    decision_contexts,
     decision_replays,
     employer_plans,
     health,
@@ -156,7 +155,6 @@ def create_app() -> FastAPI:
     for router in [
         accounts.router,
         decision_replays.router,
-        decision_contexts.router,
         household.router,
         employer_plans.router,
         orders.router,
