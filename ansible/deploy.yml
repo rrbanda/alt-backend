@@ -70,12 +70,18 @@
     # Host-side alt-agi clients (launchd jobs, not pods): plaintext tokens from the vault,
     # written 0600 (alt-agi itself receives only the digests).
     alt_agi_host_url: http://127.0.0.1:8090
+    # The experiment runner pins live paper equity for account_scale sizing from the api
+    # pod's read-only GET /api/v1/live/account (hostPort 18849; never Alpaca directly). That
+    # endpoint authorizes AGENT_API_KEY, which altoguarda-api-env sets from vault_agent_api_key.
+    altoguarda_api_host_url: http://127.0.0.1:18849
     host_client_env_files:
       - path: "{{ lookup('env', 'HOME') }}/.config/alt-backend/experiment-runner.env"
         env:
           ALT_AGI_EXPERIMENT_RUNNER_TOKEN: "{{ vault_alt_agi_token_experiment_runner }}"
           ALT_AGI_EXPERIMENT_PROMOTER_TOKEN: "{{ vault_alt_agi_token_experiment_promoter }}"
           ALT_AGI_API_URL: "{{ alt_agi_host_url }}"
+          ALTOGUARDA_API_URL: "{{ altoguarda_api_host_url }}"
+          ALTOGUARDA_API_READER_KEY: "{{ vault_agent_api_key }}"
       - path: "{{ lookup('env', 'HOME') }}/.config/alt-agi/issue-filer.env"
         env:
           ALT_AGI_ISSUE_FILER_TOKEN: "{{ vault_alt_agi_token_issue_filer }}"

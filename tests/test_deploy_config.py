@@ -758,7 +758,9 @@ def test_host_client_env_files_are_templated_private_and_unlogged():
     files = doc["vars"]["host_client_env_files"]
     assert doc["vars"]["alt_agi_host_url"] == "http://127.0.0.1:8090"
     j = jinja2.Environment(undefined=jinja2.StrictUndefined)
+    assert doc["vars"]["altoguarda_api_host_url"] == "http://127.0.0.1:18849"
     ctx = {**vault, "alt_agi_host_url": doc["vars"]["alt_agi_host_url"],
+           "altoguarda_api_host_url": doc["vars"]["altoguarda_api_host_url"],
            "lookup": lambda kind, key: "/home/op" if (kind, key) == ("env", "HOME") else None}
 
     def render(v):
@@ -770,6 +772,9 @@ def test_host_client_env_files_are_templated_private_and_unlogged():
             "ALT_AGI_EXPERIMENT_RUNNER_TOKEN": _tok(vault, "experiment-runner"),
             "ALT_AGI_EXPERIMENT_PROMOTER_TOKEN": _tok(vault, "experiment-promoter"),
             "ALT_AGI_API_URL": "http://127.0.0.1:8090",
+            # account_scale equity pin: api pod GET /api/v1/live/account (AGENT_API_KEY)
+            "ALTOGUARDA_API_URL": "http://127.0.0.1:18849",
+            "ALTOGUARDA_API_READER_KEY": vault["vault_agent_api_key"],
         },
         "/home/op/.config/alt-agi/issue-filer.env": {
             "ALT_AGI_ISSUE_FILER_TOKEN": _tok(vault, "issue-filer"),
