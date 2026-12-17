@@ -84,22 +84,33 @@ def _calculate_entry_limit(
     submitted_limit = entry_limit
 
     if is_retest_entry and not is_etf_floor:
-        # Ask is above OR_high — shift limit to current ask + same ATR buffer
-        # so the order fills at market price rather than waiting for a retest.
-        atr_buffer = entry_limit - or_high  # = 0.025 × ATR by construction
-        submitted_limit = ask + atr_buffer
+        # Price already traded above the limit. Per RULE_MANIFEST entry_retest_ttl_seconds
+        # the order rests at OR_high + buffer and waits (600s TTL) for a pullback; it never
+        # chases the last print (that bought extended moves near the top with an OR-low
+        # stop, degrading every R multiple).
         logger.info(
-            "retest_limit_adjusted symbol=%s ask=%s original_limit=%s retest_limit=%s",
+            "retest_limit_resting symbol=%s last=%s limit=%s — waiting for pullback",
             sym,
             ask,
             entry_limit,
-            submitted_limit,
         )
 
     if is_etf_floor:
         logger.info("etf_market_order symbol=%s — market order (zero slippage risk on ETF)", sym)
 
     return submitted_limit
+
+
+def _worst_entry_price(
+    entry_limit: Decimal, or_high: Decimal, is_etf_floor: bool, last: Decimal
+) -> Decimal:
+    """Highest price the entry can plausibly fill at — the price sizing and the capital
+    reservation must use. A limit order cannot fill above its limit; an ETF market order
+    can fill above it, so allow the last print plus the same ATR buffer."""
+    if not is_etf_floor:
+        return entry_limit
+    buffer = max(Decimal("0"), entry_limit - or_high)
+    return max(entry_limit, last + buffer)
 
 
 def _check_entry_preconditions(
@@ -146,7 +157,8 @@ def _check_daily_loss_limit(realized_pnl: Decimal) -> str | None:
 
     Returns "DAILY_LOSS_LIMIT_REACHED" when the cumulative realized P&L for
     the session has hit or exceeded the configured maximum loss, None otherwise.
-    Fails open when the limit is misconfigured.
+    Config validation rejects a malformed limit at startup; if one still gets here the
+    gate fails closed (blocks entries) rather than silently disabling the limit.
     """
     max_loss_str = getattr(settings, "ALTOGUARDA_ORB_MAX_DAILY_LOSS_USD", "NONE")
     if not max_loss_str or max_loss_str == "NONE":
@@ -156,7 +168,8 @@ def _check_daily_loss_limit(realized_pnl: Decimal) -> str | None:
         if realized_pnl <= -abs(max_loss):
             return "DAILY_LOSS_LIMIT_REACHED"
     except Exception as exc:
-        logger.warning("daily_loss_limit_check_failed err=%s — failing open", exc)
+        logger.error("daily_loss_limit_check_failed err=%s — blocking entries", exc)
+        return "DAILY_LOSS_LIMIT_MISCONFIGURED"
     return None
 
 

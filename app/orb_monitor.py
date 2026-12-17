@@ -20,7 +20,7 @@ from sqlalchemy import text
 
 from app.database import async_session_factory as _sessions
 from app.execution.base import Executor
-from app.execution.intents import ExitIntent, ORBPositionState, ORBSessionState
+from app.execution.intents import ExitIntent, ORBPosition, ORBPositionState, ORBSessionState
 from app.metrics import orb_positions_open, orb_reconcile_errors, orb_session_pnl
 from app.orb_cleanup import _cancel_residual_order
 from app.orb_fills import (
@@ -227,6 +227,27 @@ async def _cover_oversold(
         logger.error("short_cover_rejected sym=%s qty=%d — MANUAL ACTION", sym, -held)
 
 
+def _pnl_fallback_prices(
+    pos_row: Any, avg_entry: Decimal, avg_exit: Decimal
+) -> tuple[Decimal, Decimal]:
+    """Conservative (entry, exit) when a fill price is missing: the higher of the known
+    entry and the plan, and the lower of the known exit and the protective stop."""
+
+    def _d(v: Any) -> Decimal:
+        try:
+            return Decimal(str(v)) if v not in (None, "") else Decimal("0")
+        except Exception:
+            return Decimal("0")
+
+    planned_entry = _d(pos_row.get("planned_entry_price"))
+    stop = _d(pos_row.get("actual_stop_price")) or _d(pos_row.get("planned_stop_price"))
+    entry = avg_entry if avg_entry > 0 else planned_entry
+    exit_ = avg_exit if avg_exit > 0 else stop
+    if avg_exit <= 0 and stop > 0 and entry > 0:
+        exit_ = min(stop, entry)
+    return entry, exit_
+
+
 async def reconcile_position(
     position_id: str,
     executor: Executor,
@@ -301,12 +322,18 @@ async def reconcile_position(
     )
 
     if remaining_shares == 0 and all_entries_terminal:
-        if not (avg_exit > 0 and avg_entry > 0):
-            logger.warning(
+        if cum_buy_qty > 0 and not (avg_exit > 0 and avg_entry > 0):
+            # Never book 0: the daily loss limit sums these. Fall back to the conservative
+            # known prices (planned entry, protective stop) so a missing price cannot hide
+            # a loss.
+            fb_entry, fb_exit = _pnl_fallback_prices(pos_row, avg_entry, avg_exit)
+            logger.error(
                 "pnl_missing_fill_price pos=%s sym=%s avg_entry=%s avg_exit=%s"
-                " buy_qty=%d sell_qty=%d — storing pnl=0, fill prices incomplete",
+                " buy_qty=%d sell_qty=%d — using conservative entry=%s exit=%s",
                 position_id[:8], sym, avg_entry, avg_exit, cum_buy_qty, cum_sell_qty,
+                fb_entry, fb_exit,
             )
+            avg_entry, avg_exit = fb_entry, fb_exit
         pnl_gross = (
             (avg_exit - avg_entry) * cum_buy_qty if avg_exit > 0 and avg_entry > 0 else Decimal("0")
         )
@@ -574,6 +601,15 @@ async def _poll_orders_fallback(
         await asyncio.sleep(5)
 
 
+async def _guarded_stale_sweep(sweep: Any, executor: Executor, sess: ORBSessionState) -> None:
+    try:
+        await sweep(executor, session=sess)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logger.warning("stale_entry_sweep_failed err=%s", exc)
+
+
 async def _periodic_reconciliation(
     executor: Executor,
     session: ORBSessionState | None = None,
@@ -590,6 +626,7 @@ async def _periodic_reconciliation(
     """
     sess = session if session is not None else _sess()
     _heartbeat_cycle = 0
+    _sweep_task: asyncio.Task[None] | None = None
     sess.last_recon_at = datetime.now(UTC)
     while True:
         try:
@@ -623,6 +660,15 @@ async def _periodic_reconciliation(
             orb_positions_open.set(
                 sum(1 for p in sess.active_positions.values() if not p.is_terminal())
             )
+            # Own task, never overlapping: confirming a cancel can take ~30 s per order and
+            # must not stall stop restoration for every other position.
+            if _heartbeat_cycle % 2 == 0 and (_sweep_task is None or _sweep_task.done()):
+                from app.orb_entry import cancel_stale_entries  # noqa: PLC0415
+
+                _sweep_task = asyncio.create_task(
+                    _guarded_stale_sweep(cancel_stale_entries, executor, sess),
+                    name="orb-stale-entry-sweep",
+                )
             for pid in active_pids:
                 try:
                     await reconcile_position(pid, executor, session=sess)
@@ -675,11 +721,16 @@ async def _periodic_reconciliation(
                         except Exception as _exc:
                             logger.warning("recovering_qty_lookup_failed pid=%s err=%s", pid[:8], _exc)
                         db_qty = int(db_qty_row or 0)
+                        # Restart the clock: escalate again only if still stuck later,
+                        # not every 30 s cycle.
+                        pos.recovering_since = datetime.now(UTC)
                         if db_qty > 0:
                             asyncio.create_task(
                                 _emergency_close(pid, pos.symbol, db_qty, executor, session=sess),
                                 name=f"recovering-emergency-{pid[:8]}",
                             )
+                        else:
+                            await _release_recovering_without_order(pid, pos, executor, sess)
 
                 # Stagger positions: spread DB round-trips across the 30s cycle
                 # to avoid N simultaneous sessions exhausting the connection pool.
@@ -689,6 +740,36 @@ async def _periodic_reconciliation(
             break
         except Exception as exc:
             logger.warning("periodic_reconciliation_loop_error err=%s", exc)
+
+
+async def _release_recovering_without_order(
+    pid: str, pos: ORBPosition, executor: Executor, sess: ORBSessionState
+) -> None:
+    """A zero-share RECOVERING position whose entry never reached the broker (timeout
+    before the POST landed) would otherwise hold its slot and reservation all day.
+    Release it only when the broker confirms no order exists for its client_order_id."""
+    try:
+        entry_os = await executor.get_order_state(pid)
+    except Exception as exc:
+        logger.warning("recovering_entry_lookup_failed pid=%s err=%s", pid[:8], exc)
+        return
+    if entry_os is not None:
+        return  # the order exists: reconcile_position adopts it
+    async with _sessions.begin() as db:
+        await db.execute(
+            text("""UPDATE orb_positions SET state='CANCELED', closed_at=now()
+                    WHERE id=:pid AND state='RECOVERING'
+                      AND coalesce(actual_quantity, 0) = 0"""),
+            {"pid": pid},
+        )
+        await db.execute(
+            text("""UPDATE orb_reservations SET state='RELEASED', released_at=now()
+                    WHERE position_id=:pid AND state!='RELEASED'"""),
+            {"pid": pid},
+        )
+    if not pos.is_terminal():
+        pos.transition(ORBPositionState.CANCELED)
+    logger.warning("recovering_released_no_broker_order pid=%s symbol=%s", pid[:8], pos.symbol)
 
 
 async def _resolve_exit_quantity(
@@ -862,7 +943,23 @@ async def _eod_submit_market_exit(
             sess.active_positions[position_id].transition(ORBPositionState.EXITING)
         logger.info("eod_exit_submitted symbol=%s qty=%d", sym, qty)
     except Exception as exc:
-        logger.error("eod_exit_failed symbol=%s err=%s", sym, exc)
+        # The stop was already cancelled. Undo the EXITING mark and EOD ownership so
+        # reconcile re-protects the shares with a stop now; the liquidation retry loops
+        # (ensure_flat_before_close / flatten-until-flat) re-attempt the exit.
+        logger.error("eod_exit_failed symbol=%s err=%s — restoring stop protection", sym, exc)
+        try:
+            async with _sessions.begin() as db:
+                await db.execute(
+                    text("UPDATE orb_positions SET state='PROTECTED' "
+                         "WHERE id=:pid AND state='EXITING'"),
+                    {"pid": position_id},
+                )
+        except Exception as db_exc:
+            logger.error("eod_exit_revert_failed symbol=%s err=%s", sym, db_exc)
+        mem = sess.active_positions.get(position_id)
+        if mem is not None:
+            mem.eod_exit_attempted = False
+        asyncio.create_task(reconcile_position(position_id, executor, session=sess))
 
 
 async def _eod_exit_one_position(

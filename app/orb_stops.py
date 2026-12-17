@@ -25,7 +25,7 @@ from app.execution.intents import (
     ORBSessionState,
     StopIntent,
 )
-from app.orb_risk import is_halted, mark_suspected_halt
+from app.orb_risk import halt_lifted_by_trading, is_halted, mark_suspected_halt
 from app.orb_utilities import (
     ORDER_TERMINAL_STATUSES,
     ORDER_WORKING_STATUSES,
@@ -38,6 +38,7 @@ logger = structlog.get_logger(__name__)
 
 _MAX_STOP_QTY_RETRIES = 3
 _HALT_POLL_SECONDS = 5
+_HALT_REVERIFY_SECONDS = 30
 _HALT_WAIT_MAX_SECONDS = 3600
 
 
@@ -186,6 +187,10 @@ async def _emergency_close(
             logger.warning("emergency_close_waiting_for_halt sym=%s", sym)
         await asyncio.sleep(_HALT_POLL_SECONDS)
         waited += _HALT_POLL_SECONDS
+        if waited % _HALT_REVERIFY_SECONDS == 0 and await halt_lifted_by_trading(
+            sess, sym, executor
+        ):
+            break
 
     held_by_others = False
     for attempt in range(3):
@@ -238,6 +243,11 @@ async def _emergency_close(
                     ),
                     {"pid": position_id},
                 )
+            # Mirror into memory: the RECOVERING watchdog (orb_monitor) only sees in-memory
+            # state, so without this it never backstopped a failed emergency sell.
+            _mem = sess.active_positions.get(position_id)
+            if _mem is not None and not _mem.is_terminal() and _mem.state != ORBPositionState.EXITING:
+                _mem.transition(ORBPositionState.RECOVERING)
             # Sell exactly min(held, qty) under the tracked id. The holding was re-checked
             # just above and the stop/target cancels were confirmed terminal, so this cannot
             # oversell; it also never sells unrelated shares of the same symbol.

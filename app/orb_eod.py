@@ -14,7 +14,7 @@ from app.execution.base import Executor
 from app.execution.intents import ORBSessionState
 from app.orb_monitor import _eod_exit_one_position
 from app.orb_or_collection import _fetch_intel_tiers_at_freeze
-from app.orb_utilities import _et, _wait_until
+from app.orb_utilities import ORDER_TERMINAL_STATUSES, _et, _wait_until
 
 logger = __import__("structlog").get_logger(__name__)
 
@@ -75,9 +75,31 @@ async def eod_liquidation(
 
         try:
             if state == "RESERVED":
-                # Allocation reserved but entry never submitted to broker (crashed between
-                # _insert_entry_to_db and _record_bracket_submission). Cancel in DB and
-                # release the reservation so capital is freed for the next session.
+                # Usually the entry never reached the broker — but a crash mid-POST can
+                # leave a live order behind a RESERVED row. Ask the broker (the
+                # client_order_id is the position id) before releasing anything.
+                try:
+                    _os = await executor.get_order_state(position_id)
+                except Exception as _exc:
+                    logger.error("eod_reserved_lookup_failed symbol=%s err=%s — left for the "
+                                 "next liquidation pass", sym, _exc)
+                    continue
+                if _os is not None:
+                    logger.error("eod_reserved_live_at_broker symbol=%s status=%s filled=%d — "
+                                 "adopting", sym, _os.status, _os.filled_qty)
+                    if _os.status not in ORDER_TERMINAL_STATUSES:
+                        await _eod_cancel_entry_order(sym, _os.broker_order_id, executor)
+                    async with _sessions.begin() as db:
+                        await db.execute(
+                            text("""UPDATE orb_positions SET state='RECOVERING',
+                                           broker_order_id=:bid
+                                    WHERE id=:pid AND state='RESERVED'"""),
+                            {"pid": position_id, "bid": _os.broker_order_id},
+                        )
+                    from app.orb_monitor import reconcile_position  # noqa: PLC0415
+
+                    await reconcile_position(position_id, executor, session=sess)
+                    continue
                 async with _sessions.begin() as db:
                     await db.execute(
                         text("UPDATE orb_positions SET state='CANCELED' WHERE id=:pid AND state='RESERVED'"),

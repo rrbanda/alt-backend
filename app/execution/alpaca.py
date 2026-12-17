@@ -366,8 +366,26 @@ class AlpacaExecutor(Executor):
         )
 
     async def cancel_order(self, broker_order_id: str) -> bool:
-        r = await self._client.delete(f"{self._base}/v2/orders/{broker_order_id}")
-        return r.status_code in (200, 204)
+        """Request a cancel. Retries rate limits, 5xx and transport errors (a single lost
+        DELETE used to leave an entry working all day). 404/422 = not cancelable (already
+        terminal) → False. True means the request was accepted, not that it is canceled."""
+        last_exc: Exception | None = None
+        for attempt in range(4):
+            try:
+                r = await self._client.delete(f"{self._base}/v2/orders/{broker_order_id}")
+            except httpx.TransportError as exc:
+                last_exc = exc
+            else:
+                if r.status_code in (200, 204):
+                    return True
+                if r.status_code != 429 and r.status_code < 500:
+                    return False
+                last_exc = None
+            if attempt < 3:
+                await asyncio.sleep(0.5 * 2**attempt)
+        if last_exc is not None:
+            raise last_exc
+        return False
 
     async def replace_stop(
         self, broker_order_id: str, stop_price: Decimal, client_order_id: str | None = None,

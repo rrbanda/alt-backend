@@ -115,6 +115,9 @@ def _compute_ranked_candidates(
                 "stop_reference": stop_ref,
                 "prior_close": u["prior_close"],
                 "vwap_or": vwap_or,
+                # Same flag the restore path derives from universe_source, so an ETF is
+                # ordered the same way before and after a restart.
+                "is_etf_floor": bool(u.get("is_etf_floor")),
             }
         )
         logger.debug(
@@ -373,8 +376,8 @@ async def _finalize_or_from_stream(
 ) -> None:
     """Finalize opening range data from the IEX WebSocket stream or REST fallback (F1).
 
-    prefer_batch=True (full-universe RVOL selection): the REST bars that ranked the
-    symbols are authoritative, so RVOL at finalize equals RVOL at selection.
+    REST bars are authoritative whenever available (always, not only for the full-universe
+    selection); prefer_batch is kept for call compatibility.
 
     Two-step process to ensure correct finalization:
     1. Call stream.finalize_opening_range() to move accumulator → finalized state.
@@ -407,10 +410,13 @@ async def _finalize_or_from_stream(
 
     if stream:
         for sym in symbols_with_baseline:
-            rest_snap = None
-            if prefer_batch or sym not in stream._accum:
-                rest_snap = _from_batch(sym)  # already fetched by _collect_or_rest_batch
-            if sym not in stream._accum and rest_snap is None:
+            # REST 1-min bars cover the whole 09:30-09:35 window and are always fetched
+            # first, so they are authoritative. The stream accumulator only starts at the
+            # first trade it sees: a websocket gap or a restart mid-window would give a
+            # narrowed range (false breakouts, stops too tight, RVOL understated). The
+            # stream is used only when no REST range can be obtained.
+            rest_snap = _from_batch(sym)  # already fetched by _collect_or_rest_batch
+            if rest_snap is None:
                 try:
                     rest_snap = await fetch_rest_opening_range(
                         sym,

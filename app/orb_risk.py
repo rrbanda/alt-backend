@@ -81,8 +81,12 @@ async def read_kill_switch(max_age: float = KILL_SWITCH_MAX_AGE_SECONDS) -> Kill
             reason=str(row["reason"] or ""),
         )
         if row
-        else KillSwitch()
+        # Migration 0076 seeds the singleton row; its absence means a broken or tampered
+        # database, so entries fail closed (positions are still managed).
+        else KillSwitch(entries_halted=True, reason="KILL_SWITCH_ROW_MISSING")
     )
+    if row is None:
+        logger.error("kill_switch_row_missing — blocking new entries")
     _kill_cache = (now, ks)
     return ks
 
@@ -90,6 +94,22 @@ async def read_kill_switch(max_age: float = KILL_SWITCH_MAX_AGE_SECONDS) -> Kill
 def _reset_kill_cache() -> None:
     global _kill_cache
     _kill_cache = None
+
+
+# ── Process fence ─────────────────────────────────────────────────────────────
+
+_trading_fenced = False
+
+
+def fence_trading() -> None:
+    """Called when the single-instance lock is lost: no new entry may reach the broker
+    from this process, including tasks already past their own checks."""
+    global _trading_fenced
+    _trading_fenced = True
+
+
+def trading_fenced() -> bool:
+    return _trading_fenced
 
 
 # ── Halts ─────────────────────────────────────────────────────────────────────
@@ -101,6 +121,40 @@ def is_halted(sess: ORBSessionState, sym: str) -> bool:
         return True
     since = sess.suspected_halts.get(sym)
     return since is not None and datetime.now(UTC) - since < SUSPECTED_HALT_TTL
+
+
+HALT_RESUME_PRINT_MARGIN = timedelta(seconds=5)
+
+
+async def halt_lifted_by_trading(sess: ORBSessionState, sym: str, executor: Executor) -> bool:
+    """Re-verify a halt against the tape: a fresh print means trading has resumed.
+
+    Guards against a missed resume message (stream gap), which would otherwise park an
+    emergency close behind a halt that ended long ago.
+    """
+    from app.orb_signal import _parse_alpaca_ts  # noqa: PLC0415
+
+    if not is_halted(sess, sym):
+        return True
+    started = sess.halt_started_at.get(sym) or sess.suspected_halts.get(sym)
+    if started is None:
+        return False  # unknown start: a pre-halt print cannot be told apart from a resume
+    try:
+        tr = await executor.get_latest_trade(sym, sess.resolved_feed or "iex")
+        ts = _parse_alpaca_ts(str(tr.get("t") or ""))
+        price = Decimal(str(tr.get("p", 0) or 0))
+    except Exception:
+        return False
+    # Only a print AFTER the halt began proves trading resumed; the last pre-halt print
+    # stays "fresh" for a minute and must not clear the halt.
+    if price <= 0 or ts <= started + HALT_RESUME_PRINT_MARGIN:
+        return False
+    logger.warning("halt_cleared_by_post_halt_trade sym=%s price=%s trade_ts=%s halt_start=%s"
+                   " — resume message missed", sym, price, ts.isoformat(), started.isoformat())
+    sess.halted_symbols.discard(sym)
+    sess.halt_started_at.pop(sym, None)
+    sess.suspected_halts.pop(sym, None)
+    return True
 
 
 def mark_suspected_halt(sess: ORBSessionState, sym: str) -> None:
@@ -117,10 +171,12 @@ async def on_trading_status(
     if code in HALT_STATUS_CODES:
         if sym not in sess.halted_symbols:
             logger.warning("trading_halt sym=%s code=%s", sym, code)
+            sess.halt_started_at[sym] = datetime.now(UTC)
         sess.halted_symbols.add(sym)
         return
     if code in RESUME_STATUS_CODES and (sym in sess.halted_symbols or sym in sess.suspected_halts):
         sess.halted_symbols.discard(sym)
+        sess.halt_started_at.pop(sym, None)
         sess.suspected_halts.pop(sym, None)
         logger.warning("trading_resumed sym=%s — re-checking protection", sym)
         from app.orb_monitor import reconcile_position
@@ -160,6 +216,9 @@ async def check_entry_allowed(
         return _macro_event
     if sess.entries_halt_reason:
         return sess.entries_halt_reason
+    if sess.risk_degraded_reason:
+        # Loss-limit inputs are stale: fail closed until they flow again.
+        return sess.risk_degraded_reason
     ks = await read_kill_switch()
     if ks.entries_halted or ks.flatten_requested:
         return "KILL_SWITCH"
@@ -183,10 +242,15 @@ def session_pnl(sess: ORBSessionState) -> Decimal:
     return sess.realized_pnl + sess.unrealized_pnl
 
 
-def daily_loss_breached(sess: ORBSessionState) -> bool:
+def daily_loss_breached(sess: ORBSessionState, realized_only: bool = False) -> bool:
+    """realized_only: the unrealized figure could not be refreshed. It may still contain
+    losses that have since been realized (a stop filled), so adding it would count them
+    twice and could trigger a false, sticky flatten."""
     from app.orb_signal import _check_daily_loss_limit
 
-    return _check_daily_loss_limit(session_pnl(sess)) is not None
+    pnl = sess.realized_pnl if realized_only else session_pnl(sess)
+    # Only a real breach flattens; a misconfigured limit blocks entries via the gate.
+    return _check_daily_loss_limit(pnl) == "DAILY_LOSS_LIMIT_REACHED"
 
 
 # ── Flatten ───────────────────────────────────────────────────────────────────
@@ -207,8 +271,52 @@ async def flatten_session(executor: Executor, sess: ORBSessionState, reason: str
         "session_flatten reason=%s realized=%s unrealized=%s",
         reason, sess.realized_pnl, sess.unrealized_pnl,
     )
+    from app.alerting import notify  # noqa: PLC0415
+
+    # Alert in the background: a slow webhook must not delay the liquidation.
+    async def _send_alert() -> None:
+        await notify("session_flatten", f"flattening all positions: {reason}",
+                     realized=sess.realized_pnl, unrealized=sess.unrealized_pnl)
+
+    _alert = asyncio.create_task(_send_alert(), name="orb-flatten-alert")
+    sess.background_tasks.add(_alert)
+    _alert.add_done_callback(sess.background_tasks.discard)
     if sess.session_id:
-        await eod_liquidation(sess.session_id, executor, session=sess)
+        try:
+            await eod_liquidation(sess.session_id, executor, session=sess)
+        finally:
+            # A flatten, once decided, completes: keep liquidating until flat even if the
+            # trigger clears (P&L recovers, operator resets the flag) — a failed exit must
+            # not leave a position without a stop until EOD.
+            if sess.flatten_task is None or sess.flatten_task.done():
+                sess.flatten_task = asyncio.create_task(
+                    _flatten_until_flat(executor, sess), name="orb-flatten-until-flat")
+                sess.background_tasks.add(sess.flatten_task)
+                sess.flatten_task.add_done_callback(sess.background_tasks.discard)
+
+
+FLATTEN_RETRY_SECONDS = 45
+
+
+async def _flatten_until_flat(executor: Executor, sess: ORBSessionState) -> None:
+    from app.orb_eod import _still_held_positions, eod_liquidation  # noqa: PLC0415
+
+    while True:
+        await asyncio.sleep(FLATTEN_RETRY_SECONDS)
+        try:
+            still = await _still_held_positions(sess.session_id, executor, session=sess)
+        except Exception as exc:
+            logger.warning("flatten_verify_failed err=%r — retrying", exc)
+            continue
+        if not still:
+            logger.info("flatten_complete — no strategy position held")
+            return
+        logger.error("flatten_not_complete positions=%s — retrying liquidation",
+                     [(s, q) for _, s, q in still])
+        try:
+            await eod_liquidation(sess.session_id, executor, session=sess)
+        except Exception as exc:
+            logger.error("flatten_retry_failed err=%r", exc)
 
 
 # ── Monitor loop ──────────────────────────────────────────────────────────────
@@ -225,15 +333,57 @@ async def _refresh_unrealized(executor: Executor, sess: ORBSessionState) -> list
     return positions
 
 
+UNREALIZED_STALE_SECONDS = 60
+RISK_TICK_FAILURES_BEFORE_BLOCK = 3
+
+
+async def _set_risk_degraded(sess: ORBSessionState, reason: str) -> None:
+    from app.alerting import notify  # noqa: PLC0415
+
+    if reason not in sess.risk_degraded:
+        sess.risk_degraded.add(reason)
+        sess.risk_degraded_reason = ",".join(sorted(sess.risk_degraded))
+        logger.error("risk_degraded reason=%s — new entries blocked until risk data recovers",
+                     reason)
+        await notify("risk_degraded", f"new entries blocked: {reason}")
+
+
+def _clear_risk_degraded(sess: ORBSessionState, reason: str) -> None:
+    """Clear one degraded reason; entries stay blocked while any other remains."""
+    if reason in sess.risk_degraded:
+        sess.risk_degraded.discard(reason)
+        sess.risk_degraded_reason = ",".join(sorted(sess.risk_degraded))
+        logger.warning("risk_recovered reason=%s remaining=%s", reason,
+                       sess.risk_degraded_reason or "none")
+
+
 async def risk_tick(executor: Executor, sess: ORBSessionState) -> None:
-    """One evaluation of the kill switch and the daily loss limit."""
+    """One evaluation of the kill switch and the daily loss limit.
+
+    The unrealized refresh can fail (broker outage); the realized part of the limit is
+    still evaluated, and stale unrealized data blocks new entries (fail closed) instead
+    of silently disabling the limit.
+    """
     ks = await read_kill_switch(max_age=0)
-    positions = await _refresh_unrealized(executor, sess)
+    try:
+        positions = await _refresh_unrealized(executor, sess)
+        sess.unrealized_fresh_at = datetime.now(UTC)
+        unrealized_ok = True
+        _clear_risk_degraded(sess, "RISK_DATA_STALE")
+    except Exception as exc:
+        positions = []
+        unrealized_ok = False
+        fresh = sess.unrealized_fresh_at
+        age = (datetime.now(UTC) - fresh).total_seconds() if fresh else float("inf")
+        logger.warning("unrealized_refresh_failed err=%s age=%.0fs — evaluating realized P&L",
+                       exc, age)
+        if age > UNREALIZED_STALE_SECONDS:
+            await _set_risk_degraded(sess, "RISK_DATA_STALE")
 
     reason: str | None = None
     if ks.flatten_requested:
         reason = f"KILL_SWITCH_FLATTEN:{ks.reason[:40]}" if ks.reason else "KILL_SWITCH_FLATTEN"
-    elif daily_loss_breached(sess):
+    elif daily_loss_breached(sess, realized_only=not unrealized_ok):
         reason = "DAILY_LOSS_LIMIT_FLATTEN"
     if reason is None:
         return
@@ -349,10 +499,16 @@ async def risk_monitor_loop(executor: Executor, sess: ORBSessionState) -> None:
             tick += 1
             try:
                 await risk_tick(executor, sess)
+                sess.risk_tick_failures = 0
+                _clear_risk_degraded(sess, "RISK_MONITOR_FAILING")
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                logger.warning("risk_tick_failed err=%s", exc)
+                sess.risk_tick_failures += 1
+                logger.error("risk_tick_failed err=%s consecutive=%d", exc,
+                             sess.risk_tick_failures)
+                if sess.risk_tick_failures >= RISK_TICK_FAILURES_BEFORE_BLOCK:
+                    await _set_risk_degraded(sess, "RISK_MONITOR_FAILING")
             if tick % SWEEP_EVERY_TICKS == 0:
                 try:
                     await intraday_sweep(executor, sess)

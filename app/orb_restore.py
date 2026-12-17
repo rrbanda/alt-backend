@@ -134,19 +134,47 @@ async def _reconcile_broker_state(
             logger.warning("reconcile_failed symbol=%s err=%s", p["symbol"], exc)
 
 
+RESERVED_LOOKUP_ATTEMPTS = 5
+RESERVED_LOOKUP_RETRY_SECONDS = 10
+
+
 async def _resolve_reserved_after_restart(
-    position_id: str, sym: str, executor: Executor, sess: ORBSessionState
+    position_id: str, sym: str, executor: Executor, sess: ORBSessionState,
+    _in_retry: bool = False,
+    _pre_blocked: bool | None = None,
 ) -> None:
     """A RESERVED row means the process died around submit_entry. Ask the broker.
 
     Order found → RECOVERING (reconcile adopts it via the deterministic client_order_id).
     No order → CANCELED and the reservation is released so the symbol can re-arm.
     """
-    try:
-        os = await executor.get_order_state(position_id)
-    except Exception as exc:
-        logger.warning("restart_reserved_lookup_failed symbol=%s err=%s — left RESERVED", sym, exc)
-        return
+    # Whether the symbol was already blocked for another reason (e.g. an earlier closed
+    # attempt) — only a block added here may be released here.
+    pre_blocked = (sym in sess.session_entries) if _pre_blocked is None else _pre_blocked
+    os = None
+    for attempt in range(RESERVED_LOOKUP_ATTEMPTS if _in_retry else 1):
+        try:
+            os = await executor.get_order_state(position_id)
+            break
+        except Exception as exc:
+            # The entry may be live at the broker (crash mid-POST). Block the symbol so a
+            # new breakout cannot submit a second entry, and keep asking.
+            sess.session_entries.add(sym)
+            logger.warning("restart_reserved_lookup_failed symbol=%s attempt=%d err=%s",
+                           sym, attempt + 1, exc)
+            if _in_retry and attempt + 1 == RESERVED_LOOKUP_ATTEMPTS:
+                logger.error("restart_reserved_unresolved symbol=%s — symbol stays blocked; "
+                             "EOD re-checks the broker before releasing it", sym)
+                return
+            if not _in_retry:
+                # Retry in the background: startup (stream start) must not wait on this.
+                sess.reserved_retry_tasks.add(asyncio.create_task(
+                    _resolve_reserved_after_restart(position_id, sym, executor, sess,
+                                                    _in_retry=True, _pre_blocked=pre_blocked),
+                    name=f"reserved-retry-{position_id[:8]}",
+                ))
+                return
+            await asyncio.sleep(RESERVED_LOOKUP_RETRY_SECONDS)
     async with _sessions.begin() as db:
         if os is not None:
             await db.execute(
@@ -179,6 +207,9 @@ async def _resolve_reserved_after_restart(
         logger.info("restart_reserved_never_submitted symbol=%s — canceled", sym)
         if pos is not None:
             pos.transition(ORBPositionState.CANCELED)
+        # Release only the block a failed lookup set above.
+        if not pre_blocked:
+            sess.session_entries.discard(sym)
 
 
 async def _restore_session_state_from_db(

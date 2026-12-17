@@ -35,7 +35,14 @@ from app.orb_persist_entry import (
     _persist_signal_rejection,
     _record_bracket_submission,
 )
-from app.orb_risk import check_entry_allowed, is_halted, mark_suspected_halt, session_pnl
+from app.orb_risk import (
+    check_entry_allowed,
+    is_halted,
+    mark_suspected_halt,
+    read_kill_switch,
+    session_pnl,
+    trading_fenced,
+)
 from app.orb_signal import (
     _calculate_entry_limit,
     _check_daily_loss_limit,
@@ -44,10 +51,12 @@ from app.orb_signal import (
     _fetch_and_classify_quote,
     _latest_trade_price,
     _query_live_exposure,
+    _worst_entry_price,
 )
 from app.orb_universe import is_sector_allowed
 from app.orb_utilities import (
     ORDER_DEAD_STATUSES,
+    ORDER_WORKING_STATUSES,
     REJECT_HALTED,
     _position_id,
     classify_broker_rejection,
@@ -427,14 +436,18 @@ async def _compute_entry_allocation(
     """
     open_risk, gross_used, sym_used = await _query_live_exposure(db, session_id, sym)
 
-    # M7: Broker cash doesn't reflect RESERVED positions (no order placed at broker yet).
-    # Deduct their notional so q_cash doesn't over-allocate when RESERVED slots are queued.
+    # M7: Broker cash only drops when an entry FILLS — not for reserved slots nor for buy
+    # orders still working. Deduct the unfilled notional of every non-terminal position so
+    # q_cash cannot over-allocate against cash already promised to open entry orders.
     _reserved_rows = (
         (
             await db.execute(
-                text("""SELECT planned_entry_price, planned_quantity
+                text("""SELECT planned_entry_price,
+                               GREATEST(planned_quantity - coalesce(actual_quantity, 0), 0)
+                                   AS planned_quantity
                         FROM orb_positions
-                        WHERE session_id=:sid AND state='RESERVED'"""),
+                        WHERE session_id=:sid
+                          AND state IN ('RESERVED','SUBMITTED','RECOVERING','PROTECTED')"""),
                 {"sid": session_id},
             )
         )
@@ -752,9 +765,9 @@ async def process_breakout_signal(
         await _persist_signal_rejection(session_id, candidate, trigger_price, trigger_time, "INVALID_QUOTE")
         return
     _is_retest_entry, _order_type, ask = _quote_result
-    # Resolve the price actually submitted BEFORE sizing: retest entries go in at
-    # ask + buffer (above entry_limit), and sizing from entry_limit understated the
-    # per-share risk to the stop, so retests carried more risk than the budget allows.
+    # Resolve the submitted price and the worst plausible fill BEFORE sizing: an ETF market
+    # order can fill above entry_limit, and sizing/reserving at entry_limit would understate
+    # both per-share risk and the capital used.
     _submitted_limit = _calculate_entry_limit(
         entry_limit=entry_limit,
         or_high=candidate["or_high"],
@@ -762,6 +775,10 @@ async def process_breakout_signal(
         is_retest_entry=_is_retest_entry,
         ask=ask,
         sym=sym,
+    )
+    _worst_entry = max(
+        _submitted_limit,
+        _worst_entry_price(entry_limit, candidate["or_high"], bool(_is_etf_floor), ask),
     )
 
     # Use rearm attempt count so each retry gets a fresh DB slot.
@@ -771,13 +788,17 @@ async def process_breakout_signal(
 
     async with _sessions.begin() as db:
         # Serialize concurrent signals with per-session advisory lock
-        locked = await db.scalar(
-            text("SELECT pg_try_advisory_xact_lock(hashtext(:key))"),
-            {"key": f"orb-entry:{session_id}"},
-        )
-        if not locked:
-            logger.warning("signal_lock_contention symbol=%s", sym)
-            return
+        # Blocking (bounded) wait: a busy lock means another signal is mid-allocation, and
+        # dropping this one silently lost valid trades. lock_timeout bounds the wait.
+        await db.execute(text("SET LOCAL lock_timeout = '10s'"))
+        try:
+            await db.execute(
+                text("SELECT pg_advisory_xact_lock(hashtext(:key))"),
+                {"key": f"orb-entry:{session_id}"},
+            )
+        except Exception as _lock_exc:
+            logger.error("signal_lock_timeout symbol=%s err=%s — signal dropped", sym, _lock_exc)
+            raise
 
         # Idempotency: reject if already in progress
         existing = await db.scalar(
@@ -793,7 +814,7 @@ async def process_breakout_signal(
             db=db,
             session_id=session_id,
             sym=sym,
-            entry_limit=max(entry_limit, _submitted_limit),  # worst entry = what we submit
+            entry_limit=_worst_entry,  # worst plausible fill, not the nominal limit
             stop_ref=stop_ref,
             candidate=candidate,
             account=account,
@@ -868,7 +889,7 @@ async def process_breakout_signal(
             candidate=candidate,
             trigger_price=trigger_price,
             trigger_time=trigger_time,
-            entry_limit=entry_limit,
+            entry_limit=_worst_entry,  # planned price + reservation = the sizing price
             stop_ref=stop_ref,
             planned_risk=planned_risk,
             actual_qty=_actual_qty,
@@ -944,6 +965,25 @@ async def process_breakout_signal(
                 _upd_exc,
             )
 
+    # Last gate before the broker. The risk gate ran before several awaits (quote fetch,
+    # allocation transaction); a kill switch, loss-limit flatten or entry-window close in
+    # between must still stop this order — flatten cannot cancel an in-flight entry.
+    _late_block = (
+        ("WORKER_LOCK_LOST" if trading_fenced() else None)
+        or sess.entries_halt_reason
+        or sess.risk_degraded_reason
+        or (None if sess.new_entries_open else "ENTRY_WINDOW_CLOSED")
+    )
+    if not _late_block:
+        _ks = await read_kill_switch(max_age=0)
+        if _ks.entries_halted or _ks.flatten_requested:
+            _late_block = "KILL_SWITCH"
+    if not _late_block and is_halted(sess, sym):
+        _late_block = "SYMBOL_HALTED"
+    if _late_block:
+        await _abort_entry_before_submit(position_id, sym, _late_block, sess)
+        return
+
     await _submit_bracket_with_recovery(
         position_id=position_id,
         sym=sym,
@@ -956,6 +996,35 @@ async def process_breakout_signal(
         executor=executor,
         sess=sess,
     )
+
+
+async def _abort_entry_before_submit(
+    position_id: str, sym: str, reason: str, sess: ORBSessionState
+) -> None:
+    """Cancel an accepted-but-unsent entry (nothing reached the broker)."""
+    logger.warning("entry_aborted_before_submit symbol=%s reason=%s", sym, reason)
+    try:
+        async with _sessions.begin() as db:
+            await db.execute(
+                text("""UPDATE orb_positions SET state='CANCELED', closed_at=now()
+                        WHERE id=:pid AND state IN ('RESERVED','SUBMITTED')"""),
+                {"pid": position_id},
+            )
+            await db.execute(
+                text("""UPDATE orb_reservations SET state='RELEASED', released_at=now()
+                        WHERE position_id=:pid AND state!='RELEASED'"""),
+                {"pid": position_id},
+            )
+    except Exception as exc:  # EOD cancels leftover RESERVED rows
+        logger.error("entry_abort_persist_failed symbol=%s err=%s", sym, exc)
+    pos = sess.active_positions.get(position_id)
+    if pos is not None:
+        pos.transition(ORBPositionState.CANCELED)
+    sess.session_entries.discard(sym)
+    # Next attempt needs a fresh position id: this one now has a CANCELED row, and reusing
+    # it would make every later signal a "duplicate" (symbol silently blacklisted).
+    sess.session_rearm_count[sym] = sess.session_rearm_count.get(sym, 0) + 1
+    sess.session_stats["aborted_before_submit"] = sess.session_stats.get("aborted_before_submit", 0) + 1
 
 
 async def _poll_cancel_until_terminal(
@@ -1006,9 +1075,12 @@ async def _poll_cancel_until_terminal(
                     # Fully canceled with no fill — release reservation
                     async with _sessions.begin() as db:
                         await db.execute(
+                            # OTO entries are PROTECTED in the DB from submission,
+                            # so match both states (zero shares only).
                             text("""UPDATE orb_positions
                                     SET state='CANCELED', closed_at=now()
-                                    WHERE id=:pid AND state='SUBMITTED'"""),
+                                    WHERE id=:pid AND state IN ('SUBMITTED','PROTECTED')
+                                      AND coalesce(actual_quantity, 0) = 0"""),
                             {"pid": position_id},
                         )
                         await db.execute(
@@ -1017,8 +1089,11 @@ async def _poll_cancel_until_terminal(
                                     WHERE position_id=:pid"""),
                             {"pid": position_id},
                         )
-                    if position_id in sess.active_positions:
-                        sess.active_positions[position_id].transition(ORBPositionState.CANCELED)
+                    _mem = sess.active_positions.get(position_id)
+                    # The trade-update path may already have closed it (zero shares);
+                    # re-arm either way so the outcome does not depend on who won the race.
+                    if _mem is not None and not _mem.is_terminal():
+                        _mem.transition(ORBPositionState.CANCELED)
                     logger.info(
                         "entry_canceled_confirmed symbol=%s broker_id=%s", sym, broker_order_id[:8]
                     )
@@ -1083,11 +1158,6 @@ async def _cancel_if_unfilled(
         logger.info(
             "bracket_entry_unfilled_ttl symbol=%s — cancelling OCA entry order (no fill)", sym
         )
-        try:
-            await executor.cancel_order(broker_order_id)
-        except Exception as exc:
-            logger.warning("bracket_ttl_cancel_failed symbol=%s err=%s", sym, exc)
-        return
     else:
         return
 
@@ -1100,7 +1170,58 @@ async def _cancel_if_unfilled(
                 broker_order_id[:8],
             )
     except Exception as exc:
+        # Still confirm below: the order may be terminal anyway, and if it is still working
+        # the periodic stale-entry sweep re-issues the cancel.
         logger.warning("cancel_request_failed symbol=%s err=%s", sym, exc)
-        return
 
     await _poll_cancel_until_terminal(position_id, broker_order_id, sym, executor, sess)
+
+
+STALE_ENTRY_GRACE_SECONDS = 60
+
+
+async def cancel_stale_entries(executor: Executor, session: ORBSessionState | None = None) -> None:
+    """Backstop for the TTL timer: cancel any zero-fill entry still working past the
+    longest TTL. A lost cancel, a crashed timer task or a missed 'canceled' event must not
+    leave a stale limit working for the rest of the day (or close a dead row late)."""
+    sess = session if session is not None else _sess()
+    if not sess.session_id:
+        return
+    max_age = int(alt_orb.RULE_MANIFEST["entry_retest_ttl_seconds"][0]) + STALE_ENTRY_GRACE_SECONDS
+    async with _sessions() as db:
+        rows = (
+            (
+                await db.execute(
+                    text("""SELECT id, symbol, broker_order_id FROM orb_positions
+                            WHERE session_id=:sid
+                              AND state IN ('SUBMITTED','PROTECTED')
+                              AND coalesce(actual_quantity, 0) = 0
+                              AND broker_order_id IS NOT NULL
+                              AND submitted_at < now() - make_interval(secs => :age)"""),
+                    {"sid": sess.session_id, "age": max_age},
+                )
+            )
+            .mappings()
+            .all()
+        )
+    for r in rows:
+        pid, sym, oid = str(r["id"]), str(r["symbol"]), str(r["broker_order_id"])
+        try:
+            os = await executor.get_order_state_by_broker_id(oid)
+        except Exception as exc:
+            logger.warning("stale_entry_lookup_failed symbol=%s err=%s", sym, exc)
+            continue
+        if os is None or os.filled_qty > 0:
+            continue  # unknown, or has shares: reconcile_position owns it
+        if os.status in ORDER_DEAD_STATUSES:
+            await _poll_cancel_until_terminal(pid, oid, sym, executor, sess)  # closes the row
+            continue
+        if os.status in ORDER_WORKING_STATUSES:
+            logger.error("stale_entry_working symbol=%s broker_id=%s status=%s — cancelling",
+                         sym, oid[:8], os.status)
+            try:
+                await executor.cancel_order(oid)
+            except Exception as exc:
+                logger.warning("stale_entry_cancel_failed symbol=%s err=%s", sym, exc)
+                continue
+            await _poll_cancel_until_terminal(pid, oid, sym, executor, sess)

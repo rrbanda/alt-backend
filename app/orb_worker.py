@@ -464,6 +464,9 @@ async def main() -> None:
     try:
         done, _ = await asyncio.wait({trading, watchdog}, return_when=asyncio.FIRST_COMPLETED)
         if watchdog in done:
+            from app.orb_risk import fence_trading  # noqa: PLC0415
+
+            fence_trading()  # before anything awaits: in-flight entry tasks see it
             trading.cancel()
             logger.critical(
                 "worker_lock_lost — stopping trading immediately; exiting so the "

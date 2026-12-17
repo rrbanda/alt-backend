@@ -48,7 +48,7 @@ def test_entry_limit_normal_entry():
 
 
 def test_entry_limit_retest_entry():
-    """Retest entry: ask > entry_limit → submitted_limit shifts up to ask + atr_buffer."""
+    """Retest entry: last > entry_limit → the order rests at entry_limit (never chases)."""
     result_limit = _calculate_entry_limit(
         entry_limit=Decimal("100.00"),
         or_high=Decimal("99.75"),
@@ -56,7 +56,7 @@ def test_entry_limit_retest_entry():
         is_retest_entry=True,
         ask=Decimal("100.50"),
     )
-    assert result_limit == Decimal("100.75")
+    assert result_limit == Decimal("100.00")
 
 
 def test_entry_limit_etf_floor_no_retest_shift():

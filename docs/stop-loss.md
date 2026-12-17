@@ -86,3 +86,23 @@ two stops can sell the same shares twice, which opens a short.
 | Leftover shares from a prior session | Closed at the next startup if the account is dedicated (`ALTOGUARDA_ORB_ACCOUNT_DEDICATED=true`, the default). On a shared account they are alerted, never sold. Shorts are always covered, because the strategy is long-only. |
 
 Alerts go to `vault_alert_webhook_url` (see `ops/DEPLOYMENT.md`).
+
+## Risk controls and entry safety (2026-12-16 audit)
+
+| Failure mode | Behaviour |
+|---|---|
+| Broker position data unavailable | Realized P&L is still checked against the daily loss limit. If unrealized P&L is older than 60 s, new entries are blocked (`RISK_DATA_STALE`) until data flows again. |
+| Risk monitor itself failing | After 3 consecutive failed ticks, new entries are blocked (`RISK_MONITOR_FAILING`). Cleared on the next good tick. Alert `risk_degraded`. |
+| Malformed `ALTOGUARDA_ORB_MAX_DAILY_LOSS_USD` | The worker refuses to start. `NONE` disables the limit explicitly. |
+| `orb_controls` row missing | New entries are blocked (`KILL_SWITCH_ROW_MISSING`). Open positions are still managed. |
+| Kill switch, flatten, halt or window close while an entry is in flight | A last gate runs right before the broker call and aborts the entry (row CANCELED, reservation released). |
+| Worker lock lost | The process is fenced: no entry reaches the broker, even from tasks already past their checks. |
+| Flatten exit fails | The position returns to PROTECTED, so reconcile re-places the stop. The flatten loop retries every 45 s until the account is flat. Alert `session_flatten`. |
+| Missing fill price at close | P&L is booked from conservative prices (planned entry, protective stop), never 0. |
+| Halt resume message missed | A fresh trade print clears the halt (re-checked every 30 s while an emergency close waits). |
+| Price above the limit at submit ("retest") | The order rests at OR high + buffer for 600 s waiting for a pullback. It never chases the last print. |
+| ETF market orders | Sized and reserved at `max(limit, last + buffer)`, the worst plausible fill. |
+| Cash | Broker cash drops only on fills, so the unfilled notional of every working entry is deducted before sizing. |
+| TTL cancel lost (429, network, crashed task) | `cancel_order` retries 429/5xx. A 60 s sweep cancels any zero-fill entry still working past 660 s and closes dead rows. |
+| Restart with a RESERVED row and the broker unreachable | The symbol is blocked (no second entry) and the lookup retries in the background. EOD asks the broker before cancelling a RESERVED row. |
+| Opening range | REST 1-minute bars are authoritative. The stream accumulator, which starts at the first trade it sees, is a fallback only. |

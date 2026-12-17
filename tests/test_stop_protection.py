@@ -328,14 +328,15 @@ async def test_close_cancels_residual_stop_even_when_not_tracked_in_memory():
 # ── 7. Sizing uses the price actually submitted ─────────────────────────────────────
 
 
-def test_retest_entries_are_sized_from_the_submitted_limit():
+def test_entries_are_sized_and_reserved_at_the_worst_plausible_fill():
     from app import orb_entry
 
     src = inspect.getsource(orb_entry.process_breakout_signal)
-    calc = src.index("_submitted_limit = _calculate_entry_limit(")
+    calc = src.index("_worst_entry = max(")
     alloc = src.index("_compute_entry_allocation(")
     assert calc < alloc                                 # resolved before sizing
-    assert "entry_limit=max(entry_limit, _submitted_limit)" in src
+    assert "entry_limit=_worst_entry,  # worst plausible fill" in src
+    assert "entry_limit=_worst_entry,  # planned price + reservation" in src
 
 
 # ── 8. Shared accounts: never sell untracked long shares ────────────────────────────
@@ -350,3 +351,20 @@ async def test_shared_account_orphan_long_is_alerted_not_sold(monkeypatch):
     from app import orb_cleanup
 
     assert "orphan_long_not_sold" in inspect.getsource(orb_cleanup)
+
+
+async def test_emergency_close_marks_position_recovering_in_memory():
+    """The RECOVERING watchdog only sees in-memory state; the DB-only update meant it never
+    backstopped a failed emergency sell."""
+    sess = _sess(_pos(state=ORBPositionState.PROTECTED))
+    executor = AsyncMock()
+    executor.get_symbol_holding.return_value = 100
+    executor.get_order_state.return_value = None
+    executor.get_order_state_by_broker_id.return_value = _os("canceled")
+    factory, db = _db_factory()
+    db.execute = AsyncMock(return_value=MagicMock(mappings=lambda: MagicMock(all=lambda: [])))
+    with patch.object(orb_stops, "_sessions", factory), \
+         patch.object(orb_stops.asyncio, "sleep", AsyncMock()), \
+         patch.object(orb_stops, "reconcile_position", AsyncMock()):
+        await orb_stops._emergency_close("p1", "NVDA", 100, executor, session=sess)
+    assert sess.active_positions["p1"].state == ORBPositionState.RECOVERING

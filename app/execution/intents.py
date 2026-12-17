@@ -159,6 +159,7 @@ class ORBSessionState:
     # Risk controls
     halted_symbols: set[str] = field(default_factory=set)  # trading halt / LULD pause active
     suspected_halts: dict[str, datetime] = field(default_factory=dict)  # from broker rejections
+    halt_started_at: dict[str, datetime] = field(default_factory=dict)  # status-feed halts
     entries_halt_reason: str | None = None  # set once entries are blocked for the session
     unrealized_pnl: Decimal = Decimal("0")  # broker-reported, ORB symbols only
     last_flatten_at: datetime | None = None
@@ -184,6 +185,14 @@ class ORBSessionState:
     partial_entry_cancels: set[str] = field(default_factory=set)
     # Positions whose emergency close was exhausted this session (bounded retries).
     emergency_exhausted: set[str] = field(default_factory=set)
+    # Background loop that keeps liquidating after a mid-session flatten until flat.
+    flatten_task: asyncio.Task | None = None  # type: ignore[type-arg]
+    # Non-sticky entry block while risk inputs are stale/failing (fail closed).
+    risk_degraded_reason: str = ""  # derived from risk_degraded (joined); "" = healthy
+    risk_degraded: set[str] = field(default_factory=set)
+    unrealized_fresh_at: datetime | None = None
+    risk_tick_failures: int = 0
+    reserved_retry_tasks: set[asyncio.Task[None]] = field(default_factory=set)
 
     def reset(self) -> None:
         """Clear all mutable state for a new session. Call at session start."""
@@ -221,11 +230,22 @@ class ORBSessionState:
         self.eligibility_dropped.clear()
         self.partial_entry_cancels.clear()
         self.emergency_exhausted.clear()
+        if self.flatten_task is not None and not self.flatten_task.done():
+            self.flatten_task.cancel()
+        self.flatten_task = None
+        self.risk_degraded_reason = ""
+        self.risk_degraded = set()
+        self.unrealized_fresh_at = None
+        self.risk_tick_failures = 0
+        for _t in self.reserved_retry_tasks:
+            _t.cancel()
+        self.reserved_retry_tasks = set()
         self.attribution_tasks.clear()
         self.processed_fill_ids.clear()
         self.short_cover_attempted.clear()
         self.halted_symbols.clear()
         self.suspected_halts.clear()
+        self.halt_started_at.clear()
         self.entries_halt_reason = None
         self.unrealized_pnl = Decimal("0")
         self.last_flatten_at = None

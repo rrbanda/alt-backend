@@ -215,6 +215,22 @@ class Settings(BaseSettings):
             return v.strip().lower() == "true"  # exact "true" only per §17
         return bool(v)
 
+    @field_validator("ALTOGUARDA_ORB_MAX_DAILY_LOSS_USD", mode="after")
+    @classmethod
+    def validate_daily_loss(cls, v: str) -> str:
+        # A typo here used to disable the loss limit silently. Refuse to start instead.
+        if v.strip().upper() == "NONE":
+            return "NONE"
+        try:
+            amount = Decimal(v.strip())
+        except Exception as exc:
+            raise ValueError(
+                f"ALTOGUARDA_ORB_MAX_DAILY_LOSS_USD={v!r} is not a number or NONE"
+            ) from exc
+        if not amount.is_finite() or amount <= 0:
+            raise ValueError(f"ALTOGUARDA_ORB_MAX_DAILY_LOSS_USD={v!r} must be > 0 or NONE")
+        return str(amount)
+
     @field_validator("PAPER_AUTO_APPROVE", mode="before")
     @classmethod
     def validate_paper_auto_approve(cls, v: object) -> bool:

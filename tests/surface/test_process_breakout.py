@@ -30,9 +30,9 @@ def test_normal_entry_submitted_limit_unchanged():
     assert _price("100.00", "99.50", "99.80") == Decimal("100.00")
 
 
-def test_retest_entry_shifts_limit_to_ask():
-    # atr_buffer = 100.00 - 99.50 = 0.50; submitted = 100.60 + 0.50
-    assert _price("100.00", "99.50", "100.60", retest=True) == Decimal("101.10")
+def test_retest_entry_rests_at_entry_limit():
+    # Never chase the last print: an 8% extended stock would otherwise fill near the top.
+    assert _price("100.00", "99.50", "108.00", retest=True) == Decimal("100.00")
 
 
 def test_retest_etf_floor_ignores_retest_shift():

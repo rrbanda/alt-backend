@@ -150,13 +150,13 @@ def test_entry_limit_normal_entry():
     ) == Decimal("100.00")
 
 
-def test_entry_limit_retest_shifts_limit():
+def test_entry_limit_retest_rests_at_limit():
     from app.orb_entry import _calculate_entry_limit
-    # atr_buffer = 100.00 - 99.75 = 0.25; submitted = ask + 0.25 = 101.25
+    # RULE_MANIFEST entry_retest_ttl_seconds: rest at OR_high + buffer, wait for pullback.
     assert _calculate_entry_limit(
         entry_limit=Decimal("100.00"), or_high=Decimal("99.75"),
         is_etf_floor=False, is_retest_entry=True, ask=Decimal("101.00"),
-    ) == Decimal("101.25")
+    ) == Decimal("100.00")
 
 
 def test_entry_limit_etf_floor_no_retest_shift():
