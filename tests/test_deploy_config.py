@@ -29,8 +29,8 @@ ANSIBLE = ROOT / "ansible"
 # The paper-release signer runs the suite inside the built image, which intentionally
 # ships neither directory unless mounted — skip there rather than fail.
 pytestmark = pytest.mark.skipif(
-    not (ANSIBLE.is_dir() and (ROOT / "kube").is_dir()),
-    reason="deploy configuration (kube/, ansible/) is not part of the runtime image",
+    not (ANSIBLE.is_dir() and (ROOT / "kube").is_dir() and (ROOT / "ops").is_dir()),
+    reason="deploy configuration (kube/, ansible/, ops/) is not part of the runtime image",
 )
 ET = ZoneInfo("America/New_York")
 TOKEN_RE = r"^[A-Za-z0-9_-]{32,}$"
