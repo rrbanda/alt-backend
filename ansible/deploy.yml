@@ -3,8 +3,8 @@
 #
 # Idempotent: re-running with the same inputs changes nothing. A pod group is
 # recreated only when its rendered manifest, configmap or secrets changed, or it
-# is not running. Data volumes (altoguarda-paper-data, alt-agi-data) are never
-# removed. Nothing is torn down up front: every check that can fail (market hours,
+# is not running. Data volumes (altoguarda-paper-data, alt-agi-data, hermes-data) are
+# never removed. Nothing is torn down up front: every check that can fail (market hours,
 # inputs, vault, image pulls) runs before the first pod is touched.
 #
 # Usage (images pinned by digest; read them from GHCR after CI publishes):
@@ -12,7 +12,8 @@
 #     --vault-password-file ~/.altoguarda-vault-pass \
 #     -e paper_image=ghcr.io/rrbanda/alt-backend-paper@sha256:<digest> \
 #     -e agi_image=ghcr.io/rrbanda/alt-agi@sha256:<digest> \
-#     -e reader_image=ghcr.io/rrbanda/alt-backend-reader@sha256:<digest>
+#     -e reader_image=ghcr.io/rrbanda/alt-backend-reader@sha256:<digest> \
+#     -e hermes_image=docker.io/nousresearch/hermes-agent@sha256:<digest>
 #
 # Optional:
 #   -e force_market_hours=true   deploy inside 07:30-16:15 ET (restarts orb-worker!)
@@ -47,10 +48,11 @@
     paper_image: ""
     agi_image: ""
     reader_image: ""
+    hermes_image: ""   # third-party (Nous Research): the digest pin is the control
     force_market_hours: false
     force_recreate: false
     digest_re: '^[a-z0-9.-]+(:[0-9]+)?/[a-z0-9._/-]+@sha256:[0-9a-f]{64}$'
-    stack_pods: [alt-agi, db, api, orb-worker, alt-backend-reader, db-maintenance]
+    stack_pods: [alt-agi, db, api, orb-worker, alt-backend-reader, db-maintenance, hermes]
     # Deploy units: kube source → rendered per-pod file(s). `split` sources hold several
     # Pods; each becomes its own file so it can be recreated alone.
     units:
@@ -58,8 +60,12 @@
       - { name: db,             src: db.yaml,          configmap: configmap.yaml,     networks: [altoguarda-paper] }
       - { name: services,       src: services.yaml,    configmap: configmap.yaml,     networks: [altoguarda-paper, intelligence-bridge], split: true }
       - { name: db-maintenance, src: maintenance.yaml, configmap: "",                 networks: [altoguarda-paper] }
+      # Agent tier: bridge network only (no published port); alt-agi reaches http://hermes:8642.
+      - { name: hermes,         src: hermes.yaml,      configmap: hermes-configmap.yaml, networks: [intelligence-bridge] }
     # Pods holding DB connections: recreated whenever db is.
     db_clients: [api, orb-worker, alt-backend-reader]
+    # Pods that discover alt-agi's MCP tools at startup: recreated whenever alt-agi is.
+    agi_clients: [hermes]
 
   vars_files:
     - vault/secrets.yml   # AES256 encrypted — the single source of credentials
@@ -81,10 +87,12 @@
           - paper_image is match(digest_re)
           - reader_image is match(digest_re)
           - agi_image is match(digest_re) or agi_image is match('^localhost/')
+          - hermes_image is match(digest_re)
         fail_msg: >-
           Pin images by digest: -e paper_image=ghcr.io/rrbanda/alt-backend-paper@sha256:<digest>
           -e reader_image=ghcr.io/rrbanda/alt-backend-reader@sha256:<digest>
-          -e agi_image=ghcr.io/rrbanda/alt-agi@sha256:<digest> (or a localhost/ image for agi).
+          -e agi_image=ghcr.io/rrbanda/alt-agi@sha256:<digest> (or a localhost/ image for agi)
+          -e hermes_image=docker.io/nousresearch/hermes-agent@sha256:<digest>.
           Latest paper digest: gh api 'users/rrbanda/packages/container/alt-backend-paper/versions?per_page=1' --jq '.[0].name'
         quiet: true
 
@@ -102,6 +110,9 @@
     - name: Assert scoped alt-agi tokens are defined in the vault
       ansible.builtin.include_tasks: tasks/assert_agi_tokens.yml
 
+    - name: Assert Hermes credentials are defined in the vault
+      ansible.builtin.include_tasks: tasks/assert_hermes_vault.yml
+
     - name: Ensure the Podman machine is running
       ansible.builtin.script: "{{ playbook_dir }}/ensure_podman_running.sh"
       register: podman_up
@@ -113,7 +124,7 @@
         name: "{{ item }}"
         state: present
         force: false
-      loop: "{{ [paper_image, reader_image] + ([] if agi_image is match('^localhost/') else [agi_image]) }}"
+      loop: "{{ [paper_image, reader_image, hermes_image] + ([] if agi_image is match('^localhost/') else [agi_image]) }}"
 
     - name: Check local alt-agi image exists
       containers.podman.podman_image_info:
@@ -235,6 +246,7 @@
                   | replace('AGI_IMAGE_PLACEHOLDER', agi_image)
                   | replace('PAPER_IMAGE_PLACEHOLDER', paper_image)
                   | replace('READER_IMAGE_PLACEHOLDER', reader_image)
+                  | replace('HERMES_IMAGE_PLACEHOLDER', hermes_image)
                   | replace('BACKUP_DIR_PLACEHOLDER', backup_dir)
                   | from_yaml_all | select | list -%}
           {%-   if u.split | default(false) -%}
@@ -266,7 +278,8 @@
 
     # A pod is recreated when its manifest, its configmap, or any pod secret it
     # references (secretKeyRef names, read from the spec itself) changed, or it is
-    # not running. A db restart also recreates the pods holding DB connections.
+    # not running. A db restart also recreates the pods holding DB connections; an
+    # alt-agi restart also recreates the agent (it discovers the MCP tools at startup).
     - name: Decide which pods to recreate
       ansible.builtin.set_fact:
         running: "{{ pod_info.pods | selectattr('State', 'equalto', 'Running') | map(attribute='Name') | list }}"
@@ -286,6 +299,9 @@
           {%- endfor -%}
           {%- if 'db' in out -%}
           {%-   for p in db_clients if p not in out -%}{%- set _ = out.append(p) -%}{%- endfor -%}
+          {%- endif -%}
+          {%- if 'alt-agi' in out -%}
+          {%-   for p in agi_clients if p not in out -%}{%- set _ = out.append(p) -%}{%- endfor -%}
           {%- endif -%}
           {{ out }}
 
@@ -388,7 +404,28 @@
       delay: 4
       check_mode: false
 
-    # ── 5. db-maintenance (nightly backup, weekly retention) ─────────────────
+    # ── 5. Agent tier (Hermes): after alt-agi (its MCP server) is healthy ─────
+    # Placed after the trading pods so an agent problem never delays them.
+    - name: Recreate hermes
+      ansible.builtin.command:
+        cmd: "{{ lookup('ansible.builtin.template', 'templates/kube-play.j2', template_vars={'pod': 'hermes'}) | trim }}"
+      when: "'hermes' in recreate"
+
+    # No host port: probe /health from inside the container with the image's Python.
+    - name: Wait for hermes health
+      containers.podman.podman_container_exec:
+        name: hermes-hermes
+        argv: [/opt/hermes/.venv/bin/python3, -c,
+               "import sys,urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8642/health', timeout=4).status == 200 else 1)"]
+      register: hermes_health
+      until: hermes_health.rc == 0
+      retries: 40
+      delay: 5
+      changed_when: false
+      check_mode: false
+      when: not ansible_check_mode or 'hermes' in running
+
+    # ── 6. db-maintenance (nightly backup, weekly retention) ─────────────────
     - name: Recreate db-maintenance
       ansible.builtin.command:
         cmd: "{{ lookup('ansible.builtin.template', 'templates/kube-play.j2', template_vars={'pod': 'db-maintenance'}) | trim }}"
@@ -509,6 +546,7 @@
           - running_images.stdout is search('orb-worker-orb-worker ' + (paper_image | regex_escape))
           - running_images.stdout is search('api-api ' + (paper_image | regex_escape))
           - running_images.stdout is search('alt-agi-alt-agi ' + (agi_image | regex_escape))
+          - running_images.stdout is search('hermes-hermes ' + (hermes_image | regex_escape))
         fail_msg: "A pod is not running the pinned image:\n{{ running_images.stdout }}"
         quiet: true
       when: not ansible_check_mode
@@ -528,7 +566,7 @@
         mode: "0600"
         line: >-
           {{ lookup('pipe', 'date -u +%Y-%m-%dT%H:%M:%SZ') }}
-          paper={{ paper_image }} agi={{ agi_image }} reader={{ reader_image }}
+          paper={{ paper_image }} agi={{ agi_image }} reader={{ reader_image }} hermes={{ hermes_image }}
           schema={{ schema.stdout | default('?') }}
           recreated={{ recreate | join(',') }}
           backup={{ pre_deploy_backup.stdout | default('none') }}
@@ -540,6 +578,7 @@
           - "paper:    {{ paper_image }}"
           - "alt-agi:  {{ agi_image }}"
           - "reader:   {{ reader_image }}"
+          - "hermes:   {{ hermes_image }}"
           - "schema:   {{ schema.stdout | default('?') }}"
           - "recreated: {{ recreate | join(', ') or 'nothing' }}"
           - "pre-deploy backup: {{ pre_deploy_backup.stdout | default('not needed') }}"

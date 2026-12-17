@@ -37,7 +37,7 @@ changing anything, if any is missing or is not a URL-safe token matching
 | `vault_alt_agi_token_api` | `api` | read | api `ALT_AGI_API_TOKEN` | `alt-agi-token-api` |
 | `vault_alt_agi_token_reader` | `reader` | read | reader `ALT_AGI_API_TOKEN` | `alt-agi-token-reader` |
 | `vault_alt_agi_token_alt_ui` | `alt-ui` | read | alt-ui (browser, configured by hand) | `alt-agi-token-alt-ui` |
-| `vault_alt_agi_token_hermes` | `hermes` | write | Hermes / alt-agi MCP server (configured by hand) | `alt-agi-token-hermes` |
+| `vault_alt_agi_token_hermes` | `hermes` | write | hermes pod `ALT_AGI_HERMES_TOKEN` (alt-agi MCP server) | `alt-agi-token-hermes` |
 | `vault_alt_agi_token_operator` | `operator` | admin | humans only — never injected into a pod | `alt-agi-token-operator` |
 
 alt-agi itself receives only the SHA-256 digests (`ALT_AGI_API_TOKENS`, built by
@@ -53,8 +53,8 @@ print(secrets.token_urlsafe(32))'`), add it with `ansible-vault edit`, and add i
 `deploy.yml`. It rewrites `alt-agi-token-<name>` and the digest list, and recreates the
 pods that use them. Then hand the new token to that consumer (alt-ui, Hermes, operator).
 
-The 6 `altoguarda-*-env` secrets (db-env, api-env, worker-env, reader-env,
-pgpassword-env, agi-runtime-env) are rendered from the vault by `deploy.yml` in memory
+The 7 `altoguarda-*-env` secrets (db-env, api-env, worker-env, reader-env,
+pgpassword-env, agi-runtime-env, hermes-env) are rendered from the vault by `deploy.yml` in memory
 and rewritten only when their content changes.
 
 ### Optional
@@ -63,6 +63,47 @@ and rewritten only when their content changes.
 |---|---|
 | `vault_alert_webhook_url` | Critical-event webhook (Slack-compatible JSON): session crash, lost worker lock, stale reconciliation, failed backup/retention. Unset or empty disables it. Delivered only in `altoguarda-worker-env`, so changing it recreates orb-worker and db-maintenance, never the database. |
 | `vault_backup_s3_*` | Off-host backup upload (see `ops/DEPLOYMENT.md`). Unset disables it. |
+
+### Hermes (agent tier) credentials
+
+The Hermes pod (`kube/hermes.yaml`) needs four more variables. `deploy.yml` checks them
+in its preflight, before it changes anything, and prints only the variable names:
+
+| Ansible variable | What it is | Format | Delivered to |
+|---|---|---|---|
+| `vault_hermes_api_server_key` | Hermes API server bearer key | `^[A-Za-z0-9_-]{32,}$` | hermes `API_SERVER_KEY` **and** alt-agi `ALT_AGI_AGENT_API_KEY` (same value) |
+| `vault_llm_base_url` | OpenAI-compatible LLM endpoint for Hermes | `https://…` (no spaces) | hermes `LLM_BASE_URL` |
+| `vault_llm_model` | Model id at that endpoint | no spaces | hermes `LLM_MODEL` |
+| `vault_llm_api_key` | API key for that endpoint | no spaces | hermes `LLM_API_KEY` |
+
+Hermes also receives `vault_alt_agi_token_hermes` as `ALT_AGI_HERMES_TOKEN`, the
+write-scoped token it sends to alt-agi's `/mcp`. All of these values go into pod secret
+`altoguarda-hermes-env`, and the gateway key also goes into
+`altoguarda-agi-runtime-env`. Changing a value recreates only the pods that use it.
+
+Add them (one time):
+
+```bash
+# 1. Generate the gateway key (do not echo it anywhere else)
+python3 -c 'import secrets; print(secrets.token_urlsafe(32))'
+
+# 2. Open the vault and append the four lines, then save and quit the editor
+ansible-vault edit --vault-password-file ~/.altoguarda-vault-pass ansible/vault/secrets.yml
+#   vault_hermes_api_server_key: "<generated value>"
+#   vault_llm_base_url: "https://<openai-compatible-endpoint>/v1"
+#   vault_llm_model: "<model-id>"
+#   vault_llm_api_key: "<provider api key>"
+
+# 3. Check that the names are present (prints names, not values)
+ansible-vault view --vault-password-file ~/.altoguarda-vault-pass ansible/vault/secrets.yml \
+  | grep -oE '^vault_(hermes_api_server_key|llm_base_url|llm_model|llm_api_key):'
+
+# 4. Deploy (adds -e hermes_image=…@sha256:…), see ops/DEPLOYMENT.md
+```
+
+**Rotate the gateway key:** replace `vault_hermes_api_server_key` and re-run
+`deploy.yml`. hermes and alt-agi are both recreated with the new value. No hand-off is
+needed.
 
 ## Vault password
 
@@ -82,7 +123,8 @@ ansible-vault edit \
 ansible-playbook -i ansible/inventory.ini ansible/deploy.yml \
   --vault-password-file ~/.altoguarda-vault-pass \
   -e paper_image=ghcr.io/rrbanda/alt-backend-paper@sha256:<digest> \
-  -e agi_image=ghcr.io/rrbanda/alt-agi@sha256:<digest>
+  -e agi_image=ghcr.io/rrbanda/alt-agi@sha256:<digest> \
+  -e hermes_image=docker.io/nousresearch/hermes-agent@sha256:<digest>
 ```
 
 ## Adding a new secret

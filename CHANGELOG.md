@@ -9,6 +9,19 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+**Deploy — Hermes agent tier pod (alt-agi agent tier ON in every deployment)**
+
+- `kube/hermes.yaml` + `kube/hermes-configmap.yaml`: Hermes gateway (`gateway run`) pinned
+  by digest (`-e hermes_image=…@sha256:…`), reachable only on `intelligence-bridge` as
+  `http://hermes:8642` (no host port), state on the `hermes-data` volume, exec liveness probe.
+- alt-agi configmap enables the tier (`ALT_AGI_AGENT_URL`, `ALT_AGI_MCP_ENABLED`,
+  `ALT_AGI_AGENT_PRINCIPALS`, `ALT_AGI_AGENT_REQUIRED`, `ALT_AGI_PIPELINE_ENVIRONMENTS`);
+  `ALT_AGI_AGENT_API_KEY` comes from the vault. New vault variables:
+  `vault_hermes_api_server_key`, `vault_llm_base_url`, `vault_llm_model`, `vault_llm_api_key`
+  (validated in preflight).
+
 ### Changed
 
 **Deploy — one idempotent path: `ansible/deploy.yml`**
