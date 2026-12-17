@@ -360,13 +360,13 @@ async def _close_prior_session_residuals(executor: Executor, today: date) -> Non
                 if qty == 0:
                     continue
                 if qty > 0 and not settings.ALTOGUARDA_ORB_ACCOUNT_DEDICATED:
-                    from app.alerting import notify  # noqa: PLC0415
+                    from app.alerting import fire  # noqa: PLC0415
 
                     logger.critical(
                         "orphan_long_not_sold symbol=%s qty=%d — shared account "
                         "(ALTOGUARDA_ORB_ACCOUNT_DEDICATED=false); review manually", sym, qty,
                     )
-                    await notify("orphan_long", f"{sym}: {qty} untracked shares in an ORB "
+                    fire("orphan_long", f"{sym}: {qty} untracked shares in an ORB "
                                  "symbol (shared account — not sold)", symbol=sym, qty=qty)
                     continue
                 try:
@@ -385,9 +385,9 @@ async def _close_prior_session_residuals(executor: Executor, today: date) -> Non
                         # lets Alpaca handle direction automatically.
                         await executor.close_position(sym)
                     logger.warning("orphan_position_closed symbol=%s qty=%d", sym, qty)
-                    from app.alerting import notify  # noqa: PLC0415
+                    from app.alerting import fire  # noqa: PLC0415
 
-                    await notify("orphan_closed", f"{sym}: closed {qty} untracked shares left "
+                    fire("orphan_closed", f"{sym}: closed {qty} untracked shares left "
                                  "from a prior session", severity="warning", symbol=sym, qty=qty)
                 except Exception as exc:
                     logger.error("orphan_position_close_failed symbol=%s err=%s", sym, exc)

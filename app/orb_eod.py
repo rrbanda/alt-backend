@@ -215,7 +215,7 @@ async def ensure_flat_before_close(
     alert: after the close a market order only queues for the next open, and the day
     stop has already been cancelled, so the position would sit overnight unprotected.
     """
-    from app.alerting import notify  # noqa: PLC0415
+    from app.alerting import fire  # noqa: PLC0415
 
     sess = session if session is not None else _sess()
     deadline = session_close - EOD_FINAL_MARGIN
@@ -242,7 +242,7 @@ async def ensure_flat_before_close(
             "EOD_NOT_FLAT symbol=%s pid=%s strategy_qty=%s — position will be held overnight "
             "without a stop unless closed manually", sym, pid[:8], qty,
         )
-    await notify("eod_not_flat", "strategy positions still held at the close: "
+    fire("eod_not_flat", "strategy positions still held at the close: "
                  + ", ".join(f"{s}({q})" for _, s, q in still))
 
 
@@ -306,7 +306,7 @@ async def _session_eod_phase(
     # the exit id chain (a dead earlier exit gets a fresh id). After the close the order
     # queues for the next open — the alert matters more than the order.
     try:
-        from app.alerting import notify  # noqa: PLC0415
+        from app.alerting import fire  # noqa: PLC0415
         from app.execution.intents import ExitIntent  # noqa: PLC0415
         from app.orb_stops import usable_client_id  # noqa: PLC0415
 
@@ -319,18 +319,18 @@ async def _session_eod_phase(
                 sym, remaining, held,
             )
             if qty <= 0:
-                await notify("residual_after_close", f"{sym}: strategy quantity unknown; "
+                fire("residual_after_close", f"{sym}: strategy quantity unknown; "
                              "close manually", symbol=sym)
                 continue
             try:
                 cid = await usable_client_id(f"exit:{pid}", executor)
                 await executor.submit_exit(ExitIntent(symbol=sym, quantity=qty, client_order_id=cid))
                 logger.error("residual_exit_queued symbol=%s qty=%d (fills at next open)", sym, qty)
-                await notify("residual_after_close", f"{sym}: {qty} shares held after the close; "
+                fire("residual_after_close", f"{sym}: {qty} shares held after the close; "
                              "exit queued for the next open", symbol=sym, qty=qty)
             except Exception as close_exc:
                 logger.critical("residual_exit_failed symbol=%s err=%s", sym, close_exc)
-                await notify("residual_exit_failed", f"{sym}: could not queue exit: {close_exc!r}",
+                fire("residual_exit_failed", f"{sym}: could not queue exit: {close_exc!r}",
                              symbol=sym)
     except Exception as exc:
         logger.warning("post_session_reconcile_error err=%s", exc)

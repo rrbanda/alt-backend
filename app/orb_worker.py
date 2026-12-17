@@ -359,7 +359,7 @@ def _worker_health_status() -> str | None:
 
 async def _health_heartbeat(path: Path = HEALTH_FILE) -> None:
     """Refresh the liveness file and heartbeat metric while the worker loop is responsive."""
-    from app.alerting import notify  # noqa: PLC0415
+    from app.alerting import fire  # noqa: PLC0415
     from app.metrics import orb_worker_heartbeat  # noqa: PLC0415
 
     while True:
@@ -367,7 +367,7 @@ async def _health_heartbeat(path: Path = HEALTH_FILE) -> None:
         if status is None:
             logger.error("health_stale — periodic reconciliation has not run for >%ds",
                          RECON_STALE_SECONDS)
-            await notify("health_stale", f"reconciliation has not run for >{RECON_STALE_SECONDS}s "
+            fire("health_stale", f"reconciliation has not run for >{RECON_STALE_SECONDS}s "
                          "during a session; positions may be unmonitored")
         else:
             orb_worker_heartbeat.set(datetime.now(UTC).timestamp())
@@ -477,6 +477,8 @@ async def main() -> None:
             )
             await asyncio.gather(trading, return_exceptions=True)
             orb_worker_lock_held.set(0)
+            # Awaited (not fire): the process exits right after, so a background
+            # delivery could be lost; trading is already stopped, nothing waits on it.
             await notify("worker_lock_lost", "single-instance lock lost; trading stopped, "
                          "worker exiting for restart")
             watchdog.result()  # raises WorkerLockLost → non-zero exit
@@ -570,7 +572,7 @@ async def _main_loop() -> None:
                 await _sleep_until(prep_time)
                 continue
 
-            from app.alerting import notify  # noqa: PLC0415
+            from app.alerting import fire  # noqa: PLC0415
             from app.metrics import orb_market_session_active, orb_session_errors  # noqa: PLC0415
 
             orb_market_session_active.set(1)
@@ -579,7 +581,7 @@ async def _main_loop() -> None:
             except Exception as exc:
                 logger.exception("session_error date=%s", today)
                 orb_session_errors.inc()
-                await notify("session_error", f"trading session crashed: {exc!r}", date=today)
+                fire("session_error", f"trading session crashed: {exc!r}", date=today)
             finally:
                 orb_market_session_active.set(0)
 

@@ -266,14 +266,14 @@ async def _emergency_close(
             return
         except Exception as exc:
             logger.error("emergency_close_failed symbol=%s attempt=%d err=%s", sym, attempt, exc)
-    from app.alerting import notify  # noqa: PLC0415
+    from app.alerting import fire  # noqa: PLC0415
 
     sess.emergency_exhausted.add(position_id)
     logger.critical(
         "EMERGENCY_CLOSE_EXHAUSTED symbol=%s pid=%s qty=%d — position may be held without a "
         "stop; MANUAL ACTION (not retried again this session)", sym, position_id[:8], qty,
     )
-    await notify("emergency_close_failed", f"{sym}: emergency close failed 3 times; "
+    fire("emergency_close_failed", f"{sym}: emergency close failed 3 times; "
                  "position may be unprotected — manual action", symbol=sym, qty=qty)
 
 
