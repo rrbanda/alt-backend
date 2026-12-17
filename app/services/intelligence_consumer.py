@@ -393,8 +393,9 @@ class IntelligenceConsumer:
                 continue
             model_id = item.get("model_id", "")
             if model_id == "deterministic":
-                _cache[cache_key] = (_now_utc(), item)
-                return item
+                record: dict[str, Any] = item
+                _cache[cache_key] = (_now_utc(), record)
+                return record
             logger.info(
                 "intel_advisory_ranking_ignored snapshot=%s model_id=%s intelligence_id=%s",
                 candidate_snapshot_id, model_id or "<missing>", item.get("intelligence_id"),
