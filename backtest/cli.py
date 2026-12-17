@@ -12,6 +12,7 @@ Usage:
         --variants baseline,worker_current --slippage-per-share 0.01
     python -m backtest.cli experiments --once [--deadline-et 07:00] [--dry-run ...]
     python -m backtest.cli experiments-promote
+    python -m backtest.cli drift [--date YYYY-MM-DD] [--out PATH] [--max-minutes 20]
 """
 
 from __future__ import annotations
@@ -531,6 +532,20 @@ def _build_parser() -> argparse.ArgumentParser:
     rp.add_argument("--repo-dir", default=None,
                     help="Local alt-backend clone used for the temporary worktree")
 
+    dr = sub.add_parser("drift",
+                        help="Backtest-vs-live drift report for one live session (read-only)")
+    dr.add_argument("--date", type=_parse_date, default=None, metavar="YYYY-MM-DD",
+                    help="Session date (default: the latest completed live session)")
+    dr.add_argument("--out", type=Path, default=None,
+                    help="Report path (default: $BACKTEST_RUNS_DIR/drift/<date>.json, else "
+                         "~/.altoguarda/experiment-runner/drift/<date>.json)")
+    dr.add_argument("--equity", default=None,
+                    help="Sizing equity (default: live account equity minus P&L since D)")
+    dr.add_argument("--scope", default=None,
+                    help="orb_sessions.scope (default: $ALTOGUARDA_DRIFT_SCOPE, else newest)")
+    dr.add_argument("--max-minutes", type=float, default=20.0,
+                    help="Abort after this many minutes (exit 1, no report)")
+
     # Stage 3+ placeholders
     for cmd in ("ablation", "holdout"):
         p = sub.add_parser(cmd, help=f"[Stage 3] {cmd}")
@@ -944,6 +959,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "experiment-arm":
         from backtest.experiment_runner import run_arm_request  # noqa: PLC0415
         return run_arm_request(args.request, args.out)
+    if args.command == "drift":
+        from decimal import Decimal  # noqa: PLC0415
+
+        from backtest.drift import run as run_drift  # noqa: PLC0415
+        return run_drift(d=args.date, out=args.out,
+                         equity=Decimal(args.equity) if args.equity else None,
+                         scope=args.scope, max_minutes=args.max_minutes)
     if args.command in ("ablation", "holdout"):
         logger.error("'%s' is not yet implemented (stage 3)", args.command)
         return 1

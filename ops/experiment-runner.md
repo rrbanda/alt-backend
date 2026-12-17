@@ -46,6 +46,8 @@ ALTOGUARDA_API_URL=http://127.0.0.1:18849   # api pod hostPort (kube/services.ya
 ALTOGUARDA_API_READER_KEY=...               # = vault_agent_api_key (AGENT_API_KEY on the pods)
 # defaults: BACKTEST_RUNS_DIR=<runner worktree>/backtest_runs/experiments,
 # runner worktree ~/.altoguarda/experiment-runner/alt-backend, venv next to it
+# drift monitor (read-only DB DSN; see "Backtest-vs-live drift monitor")
+# ALTOGUARDA_DRIFT_DATABASE_URL=postgresql://alt_paper_reader:...@127.0.0.1:<port>/observer
 # optional third step: alt-agi's issue filer
 # ALT_AGI_FILE_AGENT_ISSUES=/Users/<you>/alt-agi/scripts/file_agent_issues.py
 ```
@@ -305,7 +307,7 @@ pushed and the item is retried each night until a human handles it or alt-agi re
 
 ## Forward confirmation and reversals (contract v1.7)
 
-Nightly order (`ops/experiment-nightly.sh`): re-post pending results
+Nightly order (`ops/experiment-nightly.sh`): drift monitor (`drift`, see below) → re-post pending results
 (`experiments --repost-only`) → forward claims (`experiments --phases forward`) →
 experiment claims (`experiments --once`, phases primary/replication/forward) →
 promotions (`experiments-promote`) → reversals (`experiments-revert`) → issue filer.
@@ -345,3 +347,88 @@ promotions (`experiments-promote`) → reversals (`experiments-revert`) → issu
   REVERTED, closed → MONITORING. Lookup uses the head branch + exact marker only; an OPEN or
   MERGED PR is reused, and PRs closed unmerged belong to earlier cycles. A remote branch
   with different content is never force-pushed: delete it by hand. Nothing is ever merged.
+
+## Backtest-vs-live drift monitor
+
+How faithfully does the engine reproduce the live paper session? Every night, before the
+experiment steps, `ops/experiment-nightly.sh` runs
+
+```sh
+python -m backtest.cli drift --max-minutes 20             # latest completed session
+python -m backtest.cli drift --date 2026-12-17 [--out PATH] [--equity N] [--scope S]
+```
+
+(`backtest/drift.py`). It reads live session D from PostgreSQL inside a READ ONLY
+transaction, replays D through the engine's live-entry path (`production()` params,
+`ambiguity_mode` conservative AND optimistic) and writes
+`$BACKTEST_RUNS_DIR/drift/<D>.json` (nightly: `<runner worktree>/backtest_runs/experiments/drift/`;
+`~/.altoguarda/experiment-runner/drift/` when `BACKTEST_RUNS_DIR` is unset), atomically.
+It is deterministic computation on the host only: no LLM, nothing in the api or worker
+pods, no order path imported (pinned by `tests/backtest/test_drift.py`). Exit codes: 0
+report written or a documented skip, 1 failure (incl. the 20 min bound), 2 refused
+(07:30–16:15 ET on a NYSE trading day). The nightly folds it into the worst exit code and
+always continues with the next step.
+
+**Universe isolated by design.** The replay universe is the frozen 09:35 list live traded,
+`orb_opening_ranges` for the session (OR OHLC, OR volume, `liquidity_volume` for the
+liquidity cap, RVOL, rank, is_bullish, ATR14), plus `orb_universe.prior_close` (RS check;
+SPY's is the benchmark) and `source = 'etf_floor'` (SPY/QQQ market orders). Regime flags
+come from `orb_sessions.session_stats` (`spy_below_sma200`, `vix_stress`). So the report
+measures entry and exit logic only; universe selection is a separately tracked gap.
+`input_mismatches` lists candidates whose stored entry_limit / stop differ from what the
+engine derives.
+
+**Metrics** (per mode under `modes`; top-level `metrics` = conservative):
+
+| Metric | Definition |
+|---|---|
+| entered | live: an `orb_positions` row exists (filled or not); sim: the engine placed an order (filled, or cancelled by TTL / loss flatten) |
+| `decision_parity` | symbols whose entered flag matches / U, where U = live-entered ∪ sim-entered ∪ symbols live rejected with a trigger (`orb_signals` without a position). `null` when U is empty |
+| `entry_match_rate` | filled on both sides / filled on either side (`null` if none) |
+| `exit_reason_match_rate` | over both-filled symbols, live `classify_exit` reason == sim reason (STOP/BREAKEVEN → stopped, EOD/EOD_DATA_GAP/DAILY_LOSS_FLATTEN → eod) |
+| per symbol | entry both / live_only / sim_only / neither, `entry_time_delta_min` (sim fill bar start − live `filled_at`), `entry_price_delta_bps`, exit reasons, P&L delta |
+| `pnl_live`, `pnl_sim_conservative`, `pnl_sim_optimistic` | live `realized_pnl_usd` (gross) vs sim gross P&L (sim net, with the cost model, is `modes.<m>.pnl_sim_net`) |
+| `pnl_gap` | `pnl_sim_conservative − pnl_live` (positive = the backtest is more optimistic) |
+
+**Target:** `decision_parity ≥ 0.95` is healthy (`metrics.healthy`). A parity drop means
+the entry state machine no longer matches live: investigate before trusting any
+backtest-driven decision. P&L gaps are expected to be non-zero (bar model, queue
+position). `engine_digest` (over the day's bar file digest, `inputs.data_digest`) and
+`inputs.live_digest` (sha256 of the live extraction, stored in the report under `live`)
+make a report reproducible. `backtest/drift.py` is not in the engine digest closure.
+
+**Inputs and wiring.**
+
+- `ALTOGUARDA_DRIFT_DATABASE_URL` (required; without it the step logs and skips with
+  exit 0): a read-only DSN, e.g.
+  `postgresql://alt_paper_reader:<vault_reader_db_password>@127.0.0.1:<port>/observer`.
+  `alt_paper_reader` already has `SELECT` on every table (`ops/portable/setup_db.py`); the
+  tool also forces `default_transaction_read_only` and a READ ONLY transaction. The db pod
+  publishes no host port today (`kube/db.yaml`), so the deploy must add a loopback-only
+  `hostPort` (`hostIP: 127.0.0.1`) for 5432 and write the DSN into `experiment-runner.env`
+  via `host_client_env_files` in `ansible/deploy.yml` (`ALTOGUARDA_DRIFT_DATABASE_URL:
+  "postgresql://alt_paper_reader:{{ vault_reader_db_password }}@127.0.0.1:<port>/observer"`).
+  Optional `ALTOGUARDA_DRIFT_SCOPE` picks an `orb_sessions.scope` (default: newest row).
+- Bars: 1-minute SIP bars of D (`adjustment=raw`, 09:30–16:00 ET) for the candidates +
+  SPY, via the market-data-only client (`ALPACA_KEY_ID` / `ALPACA_SECRET_KEY`, already in
+  `experiment-runner.env`) into `DRIFT_DATA_DIR` (default `~/.altoguarda/drift_data/`),
+  append-only per day. That root may not overlap `BACKTEST_DATA_DIR` or `FORWARD_DATA_DIR`
+  (adding files under the forward root would change the forward arms' data digest). No
+  keys and bars missing → `status: "no_market_data"` report (live side only), exit 0.
+- Equity: the live account equity now (`ALTOGUARDA_API_URL` + `ALTOGUARDA_API_READER_KEY`,
+  as for the runner) minus the realized P&L of every position of a session on/after D, i.e.
+  the session's start equity when nothing else moved the account. `--equity` overrides;
+  with neither, 100 000 and `equity.source = "default"` (decisions still compare,
+  quantities and P&L do not).
+
+**Known gaps** (why parity is not 1.0 by construction):
+
+- universe: isolated by design (frozen live list); selection drift is not measured here;
+- bars: live triggers on the IEX stream, the replay uses SIP 1-minute bars; a crossing or
+  confirmation that happened on IEX prints may not appear the same in SIP bars, and the
+  intra-bar order is bracketed by the two ambiguity modes;
+- queue position / partial fills: a touch of the limit fills in the sim (`fill_mode
+  touch`); live may not fill (e.g. KMX 2026-12-17: unfilled live, filled in the sim);
+- live `filled_at` is stamped at submission, so entry time deltas are within one bar;
+- sizing: the replay runs `agi_sizing off` (live runs alt-agi `active_paper`
+  multipliers) with code-default risk settings; live env overrides are not read.
