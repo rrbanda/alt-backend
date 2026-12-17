@@ -10,8 +10,10 @@ All guards fail-closed: any exception → block the trade and log.
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from datetime import datetime
 from decimal import Decimal
+from typing import Any
 
 logger = logging.getLogger(__name__)
 
@@ -174,14 +176,15 @@ def run_all_live_guards(
     if equity <= 0:
         return "ZERO_EQUITY_GUARD: Account equity is zero or negative — trading halted"
 
-    for check_fn, args in [
+    checks: list[tuple[Callable[..., str | None], tuple[Any, ...]]] = [
         (check_market_hours, (now_et,)),
         (check_pdt_compliance, (equity, daytrades_last_5_days)),
         (check_position_size, (planned_notional, equity, True)),
         (check_min_order_value, (planned_notional,)),
         (check_circuit_breaker, (consecutive_losses, session_realized_pnl, equity)),
-    ]:
-        reason = check_fn(*args)  # type: ignore[call-arg]
+    ]
+    for check_fn, args in checks:
+        reason = check_fn(*args)
         if reason:
             logger.warning(
                 "live_guard_blocked reason=%s equity=%.2f notional=%.2f",

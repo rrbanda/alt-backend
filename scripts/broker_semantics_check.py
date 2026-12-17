@@ -67,6 +67,13 @@ def main(argv: list[str] | None = None) -> int:
     if not b.c.get("/v2/clock").json().get("is_open"):
         raise SystemExit("market is closed — run during regular hours")
     sym = a.symbol.upper()
+    # Never touch anything the strategy (or a person) manages: the account must hold no
+    # position and no open order in the test symbol, so cleanup only affects our share.
+    if b.c.get(f"/v2/positions/{sym}").status_code != 404:
+        raise SystemExit(f"refusing: the account already holds {sym}")
+    open_orders = b.c.get("/v2/orders", params={"status": "open", "symbols": sym}).json()
+    if open_orders:
+        raise SystemExit(f"refusing: {len(open_orders)} open order(s) already exist in {sym}")
     results: list[tuple[str, bool, str]] = []
     created: list[str] = []
     tag = uuid.uuid4().hex[:10]

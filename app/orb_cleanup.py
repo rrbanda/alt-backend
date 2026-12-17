@@ -259,7 +259,25 @@ async def _close_one_residual_position(p: Any, executor: Executor) -> None:
     remaining = await strategy_remaining_shares(position_id, executor)
     if remaining is not None:
         if remaining <= 0:
-            logger.info("residual_skip symbol=%s — position flat by its fills", sym)
+            # Flat by its own fills (e.g. a RESERVED/zero-fill row from a crashed session,
+            # or an exit that filled unseen). Close the row and free its reservation, or it
+            # stays open forever because shares of the symbol are held for another reason.
+            logger.info("residual_close_flat symbol=%s session=%s — position flat by its "
+                        "fills; closing row", sym, session_date)
+            async with _sessions.begin() as db:
+                await db.execute(
+                    text("""UPDATE orb_positions
+                            SET state = CASE WHEN coalesce(actual_quantity, 0) = 0
+                                             THEN 'CANCELED' ELSE 'CLOSED' END,
+                                closed_at = coalesce(closed_at, now())
+                            WHERE id=:pid AND state NOT IN ('CLOSED','CANCELED','REJECTED')"""),
+                    {"pid": position_id},
+                )
+                await db.execute(
+                    text("""UPDATE orb_reservations SET state='RELEASED', released_at=now()
+                            WHERE position_id=:pid AND state!='RELEASED'"""),
+                    {"pid": position_id},
+                )
             return
         qty = min(qty, remaining)
 

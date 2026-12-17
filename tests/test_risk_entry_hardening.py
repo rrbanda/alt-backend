@@ -558,3 +558,27 @@ async def test_flatten_alert_does_not_delay_liquidation():
         await orb_risk.flatten_session(AsyncMock(), sess, "TEST")
         await asyncio.sleep(0.1)
     assert order == ["liquidate", "alert"]
+
+
+# ── Prior-session cleanup: rows flat by their own fills are closed, not leaked ──────
+
+
+async def test_prior_session_row_flat_by_fills_is_closed_and_released():
+    """A RESERVED/zero-fill row from a crashed session whose symbol is still held (by
+    another position) was skipped forever — open row, held reservation."""
+    from app import orb_cleanup
+
+    factory, db = _db_factory()
+    executor = AsyncMock()
+    executor.get_symbol_holding.return_value = 50      # shares held for another reason
+    row = {"symbol": "NVDA", "id": "p-old", "session": date(2026, 12, 15),
+           "actual_quantity": None, "planned_quantity": 20, "stop_order_id": None}
+    with patch.object(orb_cleanup, "_sessions", factory), \
+         patch.object(orb_cleanup, "_cancel_residual_stop_and_target", AsyncMock()), \
+         patch("app.orb_monitor.strategy_remaining_shares", AsyncMock(return_value=0)), \
+         patch.object(orb_cleanup, "_submit_residual_exit", AsyncMock()) as exit_:
+        await orb_cleanup._close_one_residual_position(row, executor)
+    exit_.assert_not_awaited()                           # never sells the other shares
+    sql = _sql(db)
+    assert any("THEN 'CANCELED' ELSE 'CLOSED'" in q for q in sql)
+    assert any("orb_reservations" in q and "RELEASED" in q for q in sql)

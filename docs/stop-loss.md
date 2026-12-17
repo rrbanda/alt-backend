@@ -106,3 +106,24 @@ Alerts go to `vault_alert_webhook_url` (see `ops/DEPLOYMENT.md`).
 | TTL cancel lost (429, network, crashed task) | `cancel_order` retries 429/5xx. A 60 s sweep cancels any zero-fill entry still working past 660 s and closes dead rows. |
 | Restart with a RESERVED row and the broker unreachable | The symbol is blocked (no second entry) and the lookup retries in the background. EOD asks the broker before cancelling a RESERVED row. |
 | Opening range | REST 1-minute bars are authoritative. The stream accumulator, which starts at the first trade it sees, is a fallback only. |
+| Prior-session row flat by its own fills (e.g. RESERVED after a crash) | Startup cleanup closes the row (CANCELED if it never filled) and releases its reservation. It never sells shares of the symbol held for another reason. |
+
+## Decision: gap-through-stop risk (no extra sizing reserve)
+
+A stop-market order guarantees the exit but not the price. A gap or halt reopen can fill below the stop, so a single trade can lose more than its 0.25% risk budget. Live sizing deliberately does **not** add an ATR-based gap reserve:
+
+- **The backtest already prices it in.** `backtest/fills.py` fills stops at `min(stop, bar open) − slippage`. Live sizing reads the same constants (`orb_portfolio`, `COST_RESERVE_PER_SHARE = $0.01` = one exit tick). Adding a reserve live would make live sizing differ from the validated backtest without evidence that it helps.
+- **The tail is bounded structurally, not by sizing:**
+  - `MAX_SYMBOL_NOTIONAL = 10%` of equity caps any one name. Even a 20% gap through the stop costs at most about 2% of equity.
+  - The daily loss limit (realized + unrealized, checked every 15 s, fail-closed) flattens the session.
+  - `MAX_PORTFOLIO_RISK = 2%` caps the aggregate planned risk.
+- **Revisit only with evidence.** If live stop fills show average slippage beyond one tick (compare the `orb_commands` STOP price with the fill price), raise `COST_RESERVE_PER_SHARE` in `orb_portfolio`. That changes the backtest identically, so the two stay comparable.
+
+## Verifying broker semantics
+
+The order-path tests mock Alpaca as its documentation describes. `scripts/broker_semantics_check.py` checks that documentation against the real paper broker:
+- It needs `--i-understand-this-places-paper-orders`.
+- It refuses a non-paper URL, a closed market, a symbol the account already holds, or a symbol with open orders.
+- It trades one share and always cleans up.
+
+Run it during regular hours with a liquid symbol ORB is not trading, before a release that changes order handling.
