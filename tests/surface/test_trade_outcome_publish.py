@@ -22,7 +22,7 @@ _ROWS = [
         "actual_quantity": 10,
         "actual_avg_entry": 140.0,
         "actual_stop_price": 138.0,
-        "close_reason": "EOD",
+        "sell_types": ["EXIT", "STOP"],
     },
 ]
 
@@ -97,3 +97,45 @@ async def test_trade_outcome_replay_409_is_non_fatal():
 async def test_no_closed_trades_publishes_nothing():
     client = await _publish(rows=[])
     client.post.assert_not_awaited()
+
+
+async def test_close_reason_comes_from_sell_commands():
+    client = await _publish()
+    trade = client.post.call_args.kwargs["json"]["payload"]["closed_trades"][0]
+    assert trade["close_reason"] == "eod"
+
+
+async def test_db_error_is_logged_at_error_not_swallowed(caplog):
+    """2026-12-17: the query selected a non-existent close_reason column; the exception
+    was logged at DEBUG and no TRADE_OUTCOME ever reached alt-agi."""
+    from app import orb_eod
+
+    sess = ORBSessionState(session_id="sess-abc", session_date=SESSION_DATE)
+    broken = MagicMock()
+    broken.__aenter__ = AsyncMock(side_effect=RuntimeError('column "close_reason" does not exist'))
+    broken.__aexit__ = AsyncMock(return_value=False)
+    err = MagicMock()
+    with patch.object(orb_eod.settings, "ALT_AGI_API_URL", "http://alt-agi:8090", create=True), \
+         patch("app.orb_eod._sessions", MagicMock(return_value=broken)), \
+         patch.object(orb_eod.logger, "error", err):
+        await orb_eod._publish_trade_outcome(SESSION_DATE, sess)
+    assert err.called and "trade_outcome_publish_error" in err.call_args.args[0]
+
+
+def test_publish_query_selects_only_existing_orb_positions_columns():
+    """Regression: every p.<column> the publish query reads must exist in orb_positions
+    (schema: migrations/versions/0066_orb_schema.py; no later migration adds columns)."""
+    import inspect
+    import re
+    from pathlib import Path
+
+    from app import orb_eod
+
+    mig = Path(__file__).resolve().parents[2] / "migrations" / "versions" / "0066_orb_schema.py"
+    block = mig.read_text().split('"orb_positions",', 1)[1].split("op.create_index", 1)[0]
+    columns = set(re.findall(r'sa\.Column\("(\w+)"', block))
+    assert {"symbol", "state", "actual_quantity", "realized_pnl_usd"} <= columns
+    src = inspect.getsource(orb_eod._publish_trade_outcome)
+    used = set(re.findall(r"\bp\.(\w+)", src))
+    assert used and used <= columns, sorted(used - columns)
+    assert "close_reason" not in columns
