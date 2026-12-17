@@ -12,6 +12,9 @@ import pytest
 from backtest import download
 from backtest.cache import Manifest, write_parquet
 
+# Parquet I/O needs the optional `backtest` extra; CI's unit job installs without it.
+pytest.importorskip("pyarrow")
+
 
 class FakeClient:
     def get_bars(self, symbols: list[str], **kw: Any) -> dict[str, list[dict[str, Any]]]:
