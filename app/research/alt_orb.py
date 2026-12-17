@@ -16,7 +16,7 @@ import json
 from collections.abc import Sequence
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import ROUND_DOWN, Decimal, localcontext
-from typing import Any
+from typing import Any, cast
 
 import pytz
 
@@ -33,7 +33,7 @@ PUBLISHED_RULE = "PUBLISHED_RULE"
 ALT_ADAPTATION = "ALT_ADAPTATION"
 UNVERIFIED = "UNVERIFIED"
 
-RULE_MANIFEST: dict[str, tuple] = {
+RULE_MANIFEST: dict[str, tuple[Any, ...]] = {
     "opening_range_minutes": (5, PUBLISHED_RULE, "09:30-09:35 ET"),
     "rvol_threshold": (
         Decimal("1.0"),
@@ -207,7 +207,7 @@ _ENTRY_CUTOFF_DELTA = timedelta(minutes=30)
 _EOD_LIQUIDATION_DELTA = timedelta(minutes=15)
 
 
-def config() -> dict:
+def config() -> dict[str, Any]:
     """Return the immutable strategy configuration dict with a canonical sha256 digest.
 
     The digest covers all strategy parameters so it can be persisted alongside every
@@ -245,7 +245,7 @@ def tick_round_down(price: Decimal) -> Decimal:
     return price.quantize(tick, rounding=ROUND_DOWN)
 
 
-def atr14(bars: Sequence) -> Decimal:
+def atr14(bars: Sequence[Any]) -> Decimal:
     """Wilder ATR(14) using true-range formula.
 
     TR = max(high - low, |high - prev_close|, |low - prev_close|)
@@ -281,7 +281,7 @@ def atr14(bars: Sequence) -> Decimal:
     return value
 
 
-def opening_range(observations: Sequence) -> dict | None:
+def opening_range(observations: Sequence[Any]) -> dict[str, Any] | None:
     """Aggregate opening-range observations into an OR snapshot.
 
     Accepts either:
@@ -377,7 +377,7 @@ def rvol(current_vol: int, baseline_vols: Sequence[int | None]) -> Decimal | Non
         return Decimal(str(current_vol)) / mean_vol
 
 
-def rank_candidates(candidates: list[dict]) -> list[dict]:
+def rank_candidates(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Filter and rank candidates by RVOL.
 
     Input: list of dicts with keys 'symbol' (str), 'asset_id' (str), 'rvol' (Decimal | None).
@@ -455,7 +455,7 @@ def stop_reference_price(worst_entry: Decimal, atr: Decimal) -> Decimal:
 
 
 def is_entry_eligible(
-    or_snapshot: dict,
+    or_snapshot: dict[str, Any],
     now: datetime,
     session_close: datetime,
     finalized_at: datetime,
@@ -614,7 +614,7 @@ if __name__ == "__main__":
     from types import SimpleNamespace
 
     UTC = UTC
-    failures = []
+    failures: list[str] = []
 
     def check(label: str, expr: bool) -> None:
         if not expr:
@@ -671,7 +671,7 @@ if __name__ == "__main__":
         volume=2000,
         timestamp=datetime(2024, 1, 2, 14, 31, 0, tzinfo=UTC),
     )  # 09:31 ET
-    or_snap = opening_range([b1, b2])
+    or_snap = cast(dict[str, Any], opening_range([b1, b2]))
     check("or_open from first bar", or_snap["or_open"] == Decimal("10"))
     check("or_close from last bar", or_snap["or_close"] == Decimal("11"))
     check("or_high max", or_snap["or_high"] == Decimal("12"))

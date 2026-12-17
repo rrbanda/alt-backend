@@ -28,11 +28,14 @@ import json
 import logging
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 
 from app.config import settings
+
+if TYPE_CHECKING:
+    from sqlalchemy.ext.asyncio import AsyncSession
 
 logger = logging.getLogger(__name__)
 
@@ -60,7 +63,7 @@ def resolve_gate_threshold(raw: object) -> float:
         return DEFAULT_GATE_THRESHOLD
     return value
 
-_cache: dict[str, tuple[datetime, Any]] = {}
+_cache: dict[str, tuple[datetime, dict[str, Any] | None]] = {}
 _CACHE_TTL_SECONDS = 300
 
 
@@ -68,7 +71,7 @@ def _now_utc() -> datetime:
     return datetime.now(UTC)
 
 
-def _is_operational(record: dict) -> bool:
+def _is_operational(record: dict[str, Any]) -> bool:
     """True if the intelligence record is applicable for candidate classification."""
     if record.get("status") != "COMPLETE":
         return False
@@ -315,7 +318,7 @@ class IntelligenceConsumer:
             h["Authorization"] = f"Bearer {self._token}"
         return h
 
-    async def _get(self, path: str, params: dict | None = None) -> Any:
+    async def _get(self, path: str, params: dict[str, Any] | None = None) -> Any:
         url = f"{self._base}{path}"
         timeout = float(getattr(settings, "ALT_AGI_REQUEST_TIMEOUT_SECONDS", 5.0) or 5.0)
         try:
@@ -335,7 +338,7 @@ class IntelligenceConsumer:
         candidate_snapshot_id: str,
         strategy_id: str | None = None,
         session_date: str | None = None,
-    ) -> dict | None:
+    ) -> dict[str, Any] | None:
         """Retrieve applicable CandidateRanking for the given snapshot.
 
         Returns the ranking record dict or None if unavailable or expired.
@@ -374,6 +377,7 @@ class IntelligenceConsumer:
         # advisory: logged for attribution, never used for gating or sizing, until a
         # validated experiment promotes them. (alt-agi reserves model_id="deterministic"
         # for its pipeline principal, so this cannot be claimed by another writer.)
+        item: dict[str, Any]
         for item in result.get("items", []):
             if not _is_operational(item):
                 continue
@@ -401,8 +405,8 @@ class IntelligenceConsumer:
 
     def get_candidate_tiers(
         self,
-        candidates: list[dict],
-        ranking_record: dict | None,
+        candidates: list[dict[str, Any]],
+        ranking_record: dict[str, Any] | None,
         threshold: float = DEFAULT_GATE_THRESHOLD,
     ) -> dict[str, str]:
         """Classify each candidate as 'approved', 'doubtful', or 'unranked'.
@@ -472,8 +476,8 @@ class IntelligenceConsumer:
 
     def get_ranking_details(
         self,
-        ranking_record: dict | None,
-    ) -> dict[str, dict]:
+        ranking_record: dict[str, Any] | None,
+    ) -> dict[str, dict[str, Any]]:
         """Extract per-symbol predicted_return_pct and risk_estimate_pct from rankings.
 
         Returns {symbol: {"predicted_return_pct": float|None, "risk_estimate_pct": float|None,
@@ -489,7 +493,7 @@ class IntelligenceConsumer:
             except Exception:
                 return {}
         rankings = typed.get("rankings", []) if isinstance(typed, dict) else []
-        details: dict[str, dict] = {}
+        details: dict[str, dict[str, Any]] = {}
         for rec in rankings:
             sym = rec.get("symbol")
             if sym:
@@ -501,7 +505,7 @@ class IntelligenceConsumer:
         return details
 
     @staticmethod
-    def get_model_tier(ranking_record: dict | None) -> str:
+    def get_model_tier(ranking_record: dict[str, Any] | None) -> str:
         """Return 'agent' if Hermes/LLM ran, 'deterministic' otherwise."""
         if not ranking_record:
             return "deterministic"
@@ -511,7 +515,7 @@ class IntelligenceConsumer:
     async def fetch_market_regime(
         self,
         strategy_id: str | None = None,
-    ) -> dict | None:
+    ) -> dict[str, Any] | None:
         """Fetch the deterministic MarketRegimeAssessment from alt-agi.
 
         Returns the typed_output dict with direction, tail_scenarios, etc.
@@ -661,7 +665,7 @@ class IntelligenceConsumer:
         return fallback
 
 async def record_attribution(
-    db_session,
+    db_session: AsyncSession,
     *,
     session_id: str,
     signal_id: str | None,

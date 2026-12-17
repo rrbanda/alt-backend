@@ -52,6 +52,11 @@ jobs:
           python -m mypy app/orb_*.py \
             app/execution/ \
             app/metrics.py \
+            app/alerting.py \
+            app/services/intelligence_consumer.py \
+            app/brokers/orb_stream.py \
+            app/research/alt_orb.py \
+            app/research/orb_portfolio.py \
             app/routers/live.py \
             app/routers/health.py \
             --ignore-missing-imports

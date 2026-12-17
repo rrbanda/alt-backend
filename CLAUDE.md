@@ -126,8 +126,8 @@ python -m pytest -q \
   --ignore=tests/test_intelligence_export_integration.py \
   -k "not (worker_and_exporter or content_digest_covers or attribution_readable)"
 
-# Type check — all 16 ORB modules
-python -m mypy app/orb_*.py --ignore-missing-imports
+# Type check — ORB modules and everything they depend on (same set as CI)
+python -m mypy app/orb_*.py app/execution/ app/metrics.py app/alerting.py app/services/intelligence_consumer.py app/brokers/orb_stream.py app/research/alt_orb.py app/research/orb_portfolio.py --ignore-missing-imports
 
 # Lint
 python -m ruff check app/
@@ -166,7 +166,7 @@ Patching only `app.orb_worker._sessions` will hit the real DB in other modules a
 
 Every commit must pass:
 - `python -m ruff check app/` — zero errors
-- `python -m mypy app/orb_*.py --ignore-missing-imports` — zero errors
+- `python -m mypy app/orb_*.py app/execution/ app/metrics.py app/alerting.py app/services/intelligence_consumer.py app/brokers/orb_stream.py app/research/alt_orb.py app/research/orb_portfolio.py --ignore-missing-imports` — zero errors
 - `python -m pytest -q ...` — 896+ tests passing
 
 CI also enforces coverage ≥ 60% on `app/` (ORB modules exceed 72%).

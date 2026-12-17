@@ -7,6 +7,43 @@ prometheus_client is not installed.
 
 from __future__ import annotations
 
+from typing import Any, Protocol, Self
+
+
+class _CounterLike(Protocol):
+    def labels(self, *labelvalues: Any, **labelkwargs: Any) -> Self: ...
+    def inc(self, amount: float = 1) -> None: ...
+
+
+class _GaugeLike(Protocol):
+    def labels(self, *labelvalues: Any, **labelkwargs: Any) -> Self: ...
+    def inc(self, amount: float = 1) -> None: ...
+    def dec(self, amount: float = 1) -> None: ...
+    def set(self, value: float) -> None: ...
+
+
+class _HistogramLike(Protocol):
+    def labels(self, *labelvalues: Any, **labelkwargs: Any) -> Self: ...
+    def observe(self, amount: float) -> None: ...
+
+
+# Declared up front so both the prometheus_client branch and the no-op
+# fallback type-check whether or not prometheus_client is importable.
+orb_orders_submitted: _CounterLike
+orb_fills: _CounterLike
+orb_orders_failed: _CounterLike
+orb_reconcile_errors: _CounterLike
+orb_positions_open: _GaugeLike
+orb_session_pnl: _GaugeLike
+orb_candidates: _GaugeLike
+orb_entry_latency: _HistogramLike
+orb_worker_heartbeat: _GaugeLike
+orb_worker_lock_held: _GaugeLike
+orb_market_session_active: _GaugeLike
+orb_session_errors: _CounterLike
+orb_intel_fetch_failures: _CounterLike
+METRICS_AVAILABLE: bool
+
 try:
     from prometheus_client import Counter, Gauge, Histogram
 
@@ -84,7 +121,7 @@ except ImportError:
     # can call .inc()/.set()/.observe() without conditional checks everywhere.
 
     class _Noop:
-        def labels(self, **_: object) -> _Noop:
+        def labels(self, *_: object, **__: object) -> _Noop:
             return self
 
         def inc(self, *_: object, **__: object) -> None: ...
@@ -92,18 +129,18 @@ except ImportError:
         def observe(self, *_: object, **__: object) -> None: ...
         def dec(self, *_: object, **__: object) -> None: ...
 
-    orb_orders_submitted = _Noop()  # type: ignore[assignment]
-    orb_fills = _Noop()  # type: ignore[assignment]
-    orb_orders_failed = _Noop()  # type: ignore[assignment]
-    orb_reconcile_errors = _Noop()  # type: ignore[assignment]
-    orb_positions_open = _Noop()  # type: ignore[assignment]
-    orb_worker_heartbeat = _Noop()  # type: ignore[assignment]
-    orb_worker_lock_held = _Noop()  # type: ignore[assignment]
-    orb_market_session_active = _Noop()  # type: ignore[assignment]
-    orb_session_errors = _Noop()  # type: ignore[assignment]
-    orb_intel_fetch_failures = _Noop()  # type: ignore[assignment]
-    orb_session_pnl = _Noop()  # type: ignore[assignment]
-    orb_candidates = _Noop()  # type: ignore[assignment]
-    orb_entry_latency = _Noop()  # type: ignore[assignment]
+    orb_orders_submitted = _Noop()
+    orb_fills = _Noop()
+    orb_orders_failed = _Noop()
+    orb_reconcile_errors = _Noop()
+    orb_positions_open = _Noop()
+    orb_worker_heartbeat = _Noop()
+    orb_worker_lock_held = _Noop()
+    orb_market_session_active = _Noop()
+    orb_session_errors = _Noop()
+    orb_intel_fetch_failures = _Noop()
+    orb_session_pnl = _Noop()
+    orb_candidates = _Noop()
+    orb_entry_latency = _Noop()
 
     METRICS_AVAILABLE = False

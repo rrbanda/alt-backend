@@ -11,10 +11,13 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time
 from decimal import Decimal, InvalidOperation
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
 
 import httpx
+
+if TYPE_CHECKING:
+    from websockets.asyncio.client import ClientConnection
 
 ET = ZoneInfo("America/New_York")
 IEX_WS_URL = "wss://stream.data.alpaca.markets/v2/iex"
@@ -109,14 +112,14 @@ class ORBStream:
         self.status_feed_available: bool | None = None  # None until the reply arrives
 
         # Per-session state — reset by reset_session()
-        self._accum: dict[str, dict] = {}  # live accumulator during OR window
+        self._accum: dict[str, dict[str, Any]] = {}  # live accumulator during OR window
         self._finalized: dict[str, OROpeningRange] = {}  # frozen after finalize
         self._prev_price: dict[str, Decimal | None] = {}
         self._armed: dict[str, bool] = {}  # True = crossing detector active
         self._session_entries: set[str] = set()  # symbols with accepted entries
 
         self._connected: bool = False
-        self._ws = None  # active websockets connection
+        self._ws: ClientConnection | None = None  # active websockets connection
         self._stop_event = asyncio.Event()
 
     # ------------------------------------------------------------------
@@ -201,7 +204,7 @@ class ORBStream:
                     break
                 await self._handle_messages(raw)
 
-    async def _handle_messages(self, raw: str) -> None:
+    async def _handle_messages(self, raw: str | bytes) -> None:
         try:
             messages = json.loads(raw)
         except (json.JSONDecodeError, ValueError) as exc:
@@ -247,7 +250,7 @@ class ORBStream:
         except Exception as exc:
             logger.error("ORBStream: on_status callback error for %s: %s", symbol, exc)
 
-    async def _handle_trade(self, t: dict) -> None:
+    async def _handle_trade(self, t: dict[str, Any]) -> None:
         symbol = t.get("S", "")
         if not symbol or symbol not in self._symbols:
             return
@@ -484,7 +487,7 @@ async def fetch_rest_opening_range(
         "APCA-API-KEY-ID": api_key,
         "APCA-API-SECRET-KEY": api_secret,
     }
-    params = {
+    params: dict[str, str | int] = {
         "symbols": symbol,
         "timeframe": "1Min",
         "start": start.isoformat(),

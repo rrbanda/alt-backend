@@ -231,7 +231,7 @@ if __name__ == "__main__":
     PASS = 0
     FAIL = 0
 
-    def check(label: str, got, expected) -> None:
+    def check(label: str, got: object, expected: object) -> None:
         global PASS, FAIL
         if got == expected:
             print(f"  PASS  {label}")
