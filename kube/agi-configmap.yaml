@@ -41,3 +41,15 @@ data:
   ALT_AGI_AGENT_PRINCIPALS: "hermes"
   ALT_AGI_AGENT_REQUIRED: "true"
   ALT_AGI_PIPELINE_ENVIRONMENTS: "paper"
+
+  # Automatic escalation of agent findings: alt-agi holds no GitHub token; the host-side
+  # issue filer (launchd, principal issue-filer) files eligible findings via gh. Only
+  # findings about public records (the tracker may be a public repo); at most 3 a day.
+  ALT_AGI_ISSUE_FILER_PRINCIPALS: "issue-filer"
+  ALT_AGI_AGENT_AUTO_ESCALATE_SEVERITIES: "blocker,high"
+  ALT_AGI_AGENT_AUTO_ESCALATE_ENVIRONMENTS: "public"
+  ALT_AGI_AGENT_MAX_ESCALATIONS_PER_DAY: "3"
+  # Experiment loop: host-side backtest runner and promoter (launchd, not pods).
+  ALT_AGI_EXPERIMENT_RUNNER_PRINCIPALS: "experiment-runner"
+  ALT_AGI_EXPERIMENT_PROMOTER_PRINCIPALS: "experiment-promoter"
+  # ALT_AGI_AGENT_SCHEDULE deliberately unset: alt-agi's default post-close schedule applies.

@@ -107,6 +107,7 @@ data:
             - get_portfolio_analytics
             - list_experiments
             - get_experiment
+            - get_experiment_catalog
             - get_market_data
             - calc
             - publish_advisory_analysis
@@ -141,7 +142,7 @@ data:
     terminal:
       backend: docker
 
-    # Expose the ~18 altagi MCP tools directly. With Hermes' default "auto" tool search the
+    # Expose the ~19 altagi MCP tools directly. With Hermes' default "auto" tool search the
     # tools were hidden behind tool_search/tool_describe/tool_call; in a live session-debrief
     # (2026-12-17) the model batched calls through tool_call with malformed JSON 9 times
     # (990k tokens, 10 min) before publishing. Quoted: bare `off` is YAML false.

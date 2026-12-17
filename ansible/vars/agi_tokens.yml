@@ -3,6 +3,7 @@
 # name → vault variable (defined in ansible/vault/secrets.yml, see ansible/vault/README.md).
 # deploy.yml registers each as podman secret alt-agi-token-<name> and
 # templates/kube-secrets.yml.j2 builds ALT_AGI_API_TOKENS (SHA-256 digests + scopes).
+# Host-side clients (issue-filer, experiment-*) also get a 0600 env file on the host.
 agi_token_vars:
   pipeline:   vault_alt_agi_token_pipeline     # write — alt-agi's own deterministic pipeline
   orb-worker: vault_alt_agi_token_orb_worker   # write — reads intel, publishes TRADE_OUTCOME
@@ -11,3 +12,8 @@ agi_token_vars:
   alt-ui:     vault_alt_agi_token_alt_ui       # read — browser-exposed
   hermes:     vault_alt_agi_token_hermes       # write — agent via the alt-agi MCP server
   operator:   vault_alt_agi_token_operator     # admin — humans only; not injected into pods
+  # Host-side clients (launchd jobs on the Mac, not pods): alt-agi gets only their digests;
+  # deploy.yml writes the plaintexts to the host env files in host_client_env_files.
+  issue-filer:         vault_alt_agi_token_issue_filer          # write — files agent escalations as GitHub issues
+  experiment-runner:   vault_alt_agi_token_experiment_runner    # write — alt-backend backtest runner (experiment loop)
+  experiment-promoter: vault_alt_agi_token_experiment_promoter  # write — records promotion PRs (experiment loop)

@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import os
 import re
 from datetime import datetime
 from pathlib import Path
@@ -37,13 +38,18 @@ TOKEN_RE = r"^[A-Za-z0-9_-]{32,}$"
 EXPECTED_SCOPES = {
     "pipeline": ["write"], "orb-worker": ["write"], "api": ["read"], "reader": ["read"],
     "alt-ui": ["read"], "hermes": ["write"], "operator": ["admin"],
+    "issue-filer": ["write"], "experiment-runner": ["write"], "experiment-promoter": ["write"],
 }
-# Least privilege: every machine principal (incl. pipeline) is limited to the paper
-# environment; only the human operator is unrestricted (no "environments" key).
+# Least privilege: every account-scoped machine principal (incl. pipeline) is limited to
+# the paper environment. Unrestricted (no "environments" key): the human operator and the
+# experiment-loop principals (experiments are research data, not account-scoped).
 EXPECTED_ENVIRONMENTS = {
     "pipeline": ["paper"], "orb-worker": ["paper"], "api": ["paper"], "reader": ["paper"],
-    "alt-ui": ["paper"], "hermes": ["paper"],
+    "alt-ui": ["paper"], "hermes": ["paper"], "issue-filer": ["paper"],
 }
+# Host-side clients (launchd jobs, not pods): digest in ALT_AGI_API_TOKENS, plaintext only
+# in a 0600 host env file written by deploy.yml.
+HOST_CLIENTS = ("issue-filer", "experiment-runner", "experiment-promoter")
 
 
 def _vault() -> dict[str, str]:
@@ -670,6 +676,7 @@ def test_hermes_profile_tool_allowlist_matches_alt_agi_mcp_tools():
         "list_experiments", "get_experiment", "get_market_data", "calc",
         "publish_advisory_analysis", "publish_session_debrief", "publish_execution_analysis",
         "create_experiment", "publish_experiment_result", "report_no_op",
+        "get_experiment_catalog",
     }
     assert "connect_timeout" not in cm["data"]["config.yaml"]
     assert profile["_config_version"] == 59   # Hermes v1.0.5 (hermes_image pin)
@@ -686,3 +693,135 @@ def test_hermes_profile_exposes_only_altagi_tools_and_no_local_shell():
     assert {"terminal", "code_execution", "file", "browser", "web", "skills", "vision", "todo"} <= disabled
     # tools exposed directly, no tool_search/tool_call bridge (string "off", not YAML false)
     assert profile["tools"]["tool_search"]["enabled"] == "off"
+
+
+# ── autonomy loop: host-side principals + configmap ─────────────────────────
+
+
+def _tok(vault: dict[str, str], name: str) -> str:
+    return vault[f"vault_alt_agi_token_{name.replace('-', '_')}"]
+
+
+def test_host_client_tokens_reach_pods_only_as_digests():
+    vault = _vault()
+    secrets = _by_name(_render(vault))
+    principals = {p["name"]: p for p in json.loads(
+        secrets["altoguarda-agi-runtime-env"]["ALT_AGI_API_TOKENS"])}
+    for name in HOST_CLIENTS:
+        raw = _tok(vault, name)
+        assert principals[name]["token_sha256"] == hashlib.sha256(raw.encode()).hexdigest()
+        assert principals[name]["scopes"] == ["write"]
+        for secret, data in secrets.items():          # no plaintext in any pod secret
+            assert all(raw not in str(v) for v in data.values()), (name, secret)
+    assert principals["issue-filer"]["environments"] == ["paper"]
+    assert "environments" not in principals["experiment-runner"]
+    assert "environments" not in principals["experiment-promoter"]
+    # never an agent or a deterministic producer
+    rt = secrets["altoguarda-agi-runtime-env"]
+    assert rt["ALT_AGI_DETERMINISTIC_PRODUCERS"] == "pipeline"
+
+
+@pytest.mark.parametrize("name", HOST_CLIENTS)
+def test_template_fails_when_a_host_client_token_is_missing(name):
+    vault = _vault()
+    del vault[f"vault_alt_agi_token_{name.replace('-', '_')}"]
+    with pytest.raises(jinja2.UndefinedError):
+        _render(vault)
+
+
+def test_assert_task_covers_host_client_vault_vars():
+    token_vars = yaml.safe_load((ANSIBLE / "vars" / "agi_tokens.yml").read_text())["agi_token_vars"]
+    for name, var in (("issue-filer", "vault_alt_agi_token_issue_filer"),
+                      ("experiment-runner", "vault_alt_agi_token_experiment_runner"),
+                      ("experiment-promoter", "vault_alt_agi_token_experiment_promoter")):
+        assert token_vars[name] == var
+    task = yaml.safe_load((ANSIBLE / "tasks" / "assert_agi_tokens.yml").read_text())[0]
+    assert task["loop"] == "{{ agi_token_vars | dict2items }}"   # every entry is asserted
+    that = task["ansible.builtin.assert"]["that"]
+    assert any(TOKEN_RE in c for c in that)
+    readme = (ANSIBLE / "vault" / "README.md").read_text()
+    for var in token_vars.values():
+        assert f"`{var}`" in readme, var
+
+
+def _render_host_env(item: dict) -> str:
+    doc = _play("deploy.yml")
+    task = _task(doc, "Host client env files (alt-agi tokens for launchd jobs)")
+    tpl = task["ansible.builtin.copy"]["content"]
+    env = jinja2.Environment(trim_blocks=True, undefined=jinja2.StrictUndefined)
+    return env.from_string(tpl).render(item=item)
+
+
+def test_host_client_env_files_are_templated_private_and_unlogged():
+    doc = _play("deploy.yml")
+    vault = _vault()
+    files = doc["vars"]["host_client_env_files"]
+    assert doc["vars"]["alt_agi_host_url"] == "http://127.0.0.1:8090"
+    j = jinja2.Environment(undefined=jinja2.StrictUndefined)
+    ctx = {**vault, "alt_agi_host_url": doc["vars"]["alt_agi_host_url"],
+           "lookup": lambda kind, key: "/home/op" if (kind, key) == ("env", "HOME") else None}
+
+    def render(v):
+        return j.from_string(v).render(**ctx)
+
+    rendered = {render(f["path"]): {k: render(v) for k, v in f["env"].items()} for f in files}
+    assert rendered == {
+        "/home/op/.config/alt-backend/experiment-runner.env": {
+            "ALT_AGI_EXPERIMENT_RUNNER_TOKEN": _tok(vault, "experiment-runner"),
+            "ALT_AGI_EXPERIMENT_PROMOTER_TOKEN": _tok(vault, "experiment-promoter"),
+            "ALT_AGI_API_URL": "http://127.0.0.1:8090",
+        },
+        "/home/op/.config/alt-agi/issue-filer.env": {
+            "ALT_AGI_ISSUE_FILER_TOKEN": _tok(vault, "issue-filer"),
+            "ALT_AGI_URL": "http://127.0.0.1:8090",
+        },
+    }
+    # file content: one KEY=value line per entry, nothing else
+    for path, env in rendered.items():
+        body = _render_host_env({"path": path, "env": env})
+        assert body.splitlines() == [f"{k}={v}" for k, v in env.items()], path
+
+    task = _task(doc, "Host client env files (alt-agi tokens for launchd jobs)")
+    assert task["no_log"] is True and task["diff"] is False
+    copy = task["ansible.builtin.copy"]
+    assert copy["mode"] == "0600"
+    assert "force" not in copy                    # default: rewritten only on content change
+    assert task["loop_control"]["label"] == "{{ item.path }}"   # path only, never values
+    dirs = _task(doc, "Host client config directories")
+    assert dirs["ansible.builtin.file"]["mode"] == "0700"
+    assert dirs["ansible.builtin.file"]["state"] == "directory"
+    # written in tasks (after preflight), not in pre_tasks
+    assert task["name"] not in [t["name"] for t in doc["pre_tasks"]]
+
+
+def test_alt_agi_configmap_autonomy_loop_settings():
+    data = yaml.safe_load((ROOT / "kube" / "agi-configmap.yaml").read_text())["data"]
+    assert data["ALT_AGI_ISSUE_FILER_PRINCIPALS"] == "issue-filer"
+    assert data["ALT_AGI_EXPERIMENT_RUNNER_PRINCIPALS"] == "experiment-runner"
+    assert data["ALT_AGI_EXPERIMENT_PROMOTER_PRINCIPALS"] == "experiment-promoter"
+    assert data["ALT_AGI_AGENT_AUTO_ESCALATE_SEVERITIES"] == "blocker,high"
+    assert data["ALT_AGI_AGENT_AUTO_ESCALATE_ENVIRONMENTS"] == "public"
+    assert data["ALT_AGI_AGENT_MAX_ESCALATIONS_PER_DAY"] == "3"
+    # unset → alt-agi's default schedule; if ever pinned it must be the full schedule
+    if "ALT_AGI_AGENT_SCHEDULE" in data:
+        assert data["ALT_AGI_AGENT_SCHEDULE"] == (
+            "session-debrief@16:15,regime-review@16:20,catalyst-review@16:25,"
+            "pipeline-audit@16:30,strategy-optimization@16:40")
+    # configmap principal names are real ALT_AGI_API_TOKENS entries
+    names = {p["name"] for p in json.loads(
+        _by_name(_render(_vault()))["altoguarda-agi-runtime-env"]["ALT_AGI_API_TOKENS"])}
+    for key in ("ALT_AGI_ISSUE_FILER_PRINCIPALS", "ALT_AGI_EXPERIMENT_RUNNER_PRINCIPALS",
+                "ALT_AGI_EXPERIMENT_PROMOTER_PRINCIPALS", "ALT_AGI_AGENT_PRINCIPALS"):
+        assert set(data[key].split(",")) <= names, key
+
+
+# Canonical profile in the alt-agi repo: $ALT_AGI_REPO, else a sibling checkout.
+_ALT_AGI_PROFILE = (Path(os.environ.get("ALT_AGI_REPO") or ROOT.parent / "alt-agi")
+                    / "agent-profiles" / "hermes" / "altagi" / "config.yaml")
+
+
+@pytest.mark.skipif(not _ALT_AGI_PROFILE.is_file(),
+                    reason="alt-agi checkout not found (set ALT_AGI_REPO)")
+def test_hermes_configmap_mirrors_alt_agi_profile_exactly():
+    cm = next(d for d in yaml.safe_load_all((ROOT / "kube" / "hermes-configmap.yaml").read_text()) if d)
+    assert cm["data"]["config.yaml"] == _ALT_AGI_PROFILE.read_text()

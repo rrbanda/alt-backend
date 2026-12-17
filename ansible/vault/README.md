@@ -7,7 +7,7 @@ Ansible Vault encrypted secrets for the altoguarda trading stack.
 Encrypted with AES256 (`ansible-vault`, vault ID: default).  
 Safe to commit — the vault password is stored separately.
 
-Contains the 7 base secrets required for ORB deployment (plus the 7 scoped alt-agi
+Contains the 7 base secrets required for ORB deployment (plus the 10 scoped alt-agi
 tokens described below):
 
 | Ansible variable | Podman secret registered |
@@ -39,11 +39,35 @@ changing anything, if any is missing or is not a URL-safe token matching
 | `vault_alt_agi_token_alt_ui` | `alt-ui` | read | alt-ui (browser, configured by hand) | `alt-agi-token-alt-ui` |
 | `vault_alt_agi_token_hermes` | `hermes` | write | hermes pod `ALT_AGI_HERMES_TOKEN` (alt-agi MCP server) | `alt-agi-token-hermes` |
 | `vault_alt_agi_token_operator` | `operator` | admin | humans only — never injected into a pod | `alt-agi-token-operator` |
+| `vault_alt_agi_token_issue_filer` | `issue-filer` (environments `paper`) | write | host file `~/.config/alt-agi/issue-filer.env` (`ALT_AGI_ISSUE_FILER_TOKEN`) — launchd issue filer, not a pod | `alt-agi-token-issue-filer` |
+| `vault_alt_agi_token_experiment_runner` | `experiment-runner` | write | host file `~/.config/alt-backend/experiment-runner.env` (`ALT_AGI_EXPERIMENT_RUNNER_TOKEN`) — launchd backtest runner | `alt-agi-token-experiment-runner` |
+| `vault_alt_agi_token_experiment_promoter` | `experiment-promoter` | write | host file `~/.config/alt-backend/experiment-runner.env` (`ALT_AGI_EXPERIMENT_PROMOTER_TOKEN`) — launchd promoter | `alt-agi-token-experiment-promoter` |
 
 alt-agi itself receives only the SHA-256 digests (`ALT_AGI_API_TOKENS`, built by
 `templates/kube-secrets.yml.j2`) plus `ALT_AGI_DETERMINISTIC_PRODUCERS=pipeline`.
-All seven are already in the vault (copied from the podman secrets on 2026-12-16, same
-values, so alt-ui and Hermes did not need reconfiguring).
+The first seven are already in the vault (copied from the podman secrets on 2026-12-16,
+same values, so alt-ui and Hermes did not need reconfiguring).
+
+**Host-side clients (autonomy loop).** `issue-filer`, `experiment-runner` and
+`experiment-promoter` are launchd jobs on the Mac, not pods. alt-agi receives only their
+digests (and `ALT_AGI_ISSUE_FILER_PRINCIPALS` / `ALT_AGI_EXPERIMENT_RUNNER_PRINCIPALS` /
+`ALT_AGI_EXPERIMENT_PROMOTER_PRINCIPALS` in `kube/agi-configmap.yaml`). `deploy.yml`
+writes the plaintexts, mode `0600` (directories `0700`, `no_log`, rewritten only when the
+content changes), to:
+
+- `~/.config/alt-backend/experiment-runner.env` — `ALT_AGI_EXPERIMENT_RUNNER_TOKEN`,
+  `ALT_AGI_EXPERIMENT_PROMOTER_TOKEN`, `ALT_AGI_API_URL=http://127.0.0.1:8090`
+- `~/.config/alt-agi/issue-filer.env` — `ALT_AGI_ISSUE_FILER_TOKEN`,
+  `ALT_AGI_URL=http://127.0.0.1:8090`
+
+Add the three values once (one `python3 -c 'import secrets; print(secrets.token_urlsafe(32))'`
+each) with `ansible-vault edit`:
+
+```
+vault_alt_agi_token_issue_filer: "<generated>"
+vault_alt_agi_token_experiment_runner: "<generated>"
+vault_alt_agi_token_experiment_promoter: "<generated>"
+```
 
 To add a new principal, generate a value (`python3 -c 'import secrets;
 print(secrets.token_urlsafe(32))'`), add it with `ansible-vault edit`, and add it to
@@ -51,7 +75,8 @@ print(secrets.token_urlsafe(32))'`), add it with `ansible-vault edit`, and add i
 
 **Rotate one principal:** replace its value with `ansible-vault edit` and re-run
 `deploy.yml`. It rewrites `alt-agi-token-<name>` and the digest list, and recreates the
-pods that use them. Then hand the new token to that consumer (alt-ui, Hermes, operator).
+pods that use them. Then hand the new token to that consumer (alt-ui, Hermes, operator); the host client
+env files are rewritten by `deploy.yml` itself.
 
 The 7 `altoguarda-*-env` secrets (db-env, api-env, worker-env, reader-env,
 pgpassword-env, agi-runtime-env, hermes-env) are rendered from the vault by `deploy.yml` in memory
