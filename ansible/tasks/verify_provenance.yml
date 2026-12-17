@@ -14,6 +14,7 @@
         state: directory
         suffix: .ghcr
       register: ghcr_cfg
+      changed_when: false        # transient bookkeeping, not a change to the system
       check_mode: false
 
     - name: Registry credentials from the gh login
@@ -24,6 +25,7 @@
           {{ {'auths': {'ghcr.io': {'auth': (lookup('pipe', 'gh api user --jq .login') ~ ':'
               ~ lookup('pipe', 'gh auth token')) | b64encode}}} | to_json }}
       no_log: true
+      changed_when: false
       check_mode: false
 
     - name: Verify image provenance
@@ -43,4 +45,5 @@
         path: "{{ ghcr_cfg.path }}"
         state: absent
       when: ghcr_cfg.path is defined
+      changed_when: false
       check_mode: false

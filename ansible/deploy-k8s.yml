@@ -106,11 +106,20 @@
         state: directory
         mode: "0700"
 
+    # Server-side apply always prints "serverside-applied"; diff first so a no-op run
+    # reports no change.
+    - name: Namespace differs from the cluster?
+      ansible.builtin.command:
+        argv: "{{ kubectl + ['diff', '--server-side', '--field-manager=altoguarda-deploy', '-f', k8s_dir + '/base/namespace.yaml'] }}"
+      register: ns_diff
+      changed_when: false
+      failed_when: ns_diff.rc > 1
+      check_mode: false
+
     - name: Namespace
       ansible.builtin.command:
         argv: "{{ kubectl + ['apply', '--server-side', '--field-manager=altoguarda-deploy', '-f', k8s_dir + '/base/namespace.yaml'] }}"
-      register: ns_apply
-      changed_when: "'serverside-applied' in ns_apply.stdout and 'unchanged' not in ns_apply.stdout"
+      when: ns_diff.rc == 1
 
     # ── Credentials (vault → Secrets, in memory) ─────────────────────────────
     - name: Render secrets from the vault
