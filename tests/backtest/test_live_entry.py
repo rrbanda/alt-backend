@@ -1,0 +1,381 @@
+"""Synthetic minute-bar scenarios for the live-parity entry model (backtest/live_entry.py)
+and the production day loop (engine._run_day_production)."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
+from typing import Any
+from zoneinfo import ZoneInfo
+
+import pytest
+
+from backtest.config import CostModel, production
+from backtest.live_entry import (
+    DayContext,
+    EntryCandidate,
+    EntryFillEvent,
+    SizingDecision,
+    simulate_entries,
+    spy_regime,
+    vix_stress,
+)
+
+ET = ZoneInfo("America/New_York")
+D = date(2024, 3, 5)  # Tuesday, EST (UTC-5)
+OR_HIGH = Decimal("50.00")
+OR_LOW = Decimal("49.00")
+ATR = Decimal("2.00")  # entry_limit = 50 + 0.025*2 = 50.05
+LIMIT = Decimal("50.05")
+
+
+def et(h: int, m: int, s: int = 0) -> datetime:
+    return datetime(D.year, D.month, D.day, h, 0, s, tzinfo=ET) + timedelta(minutes=m)
+
+
+def bar(h: int, m: int, o: str, hi: str, lo: str, c: str, sym: str = "XYZ") -> dict[str, Any]:
+    ts = et(h, m).astimezone(UTC).isoformat().replace("+00:00", "Z")
+    return {"ts": ts, "symbol": sym, "open": Decimal(o), "high": Decimal(hi),
+            "low": Decimal(lo), "close": Decimal(c), "volume": 1000}
+
+
+def flat(h: int, m: int, px: str = "49.80", sym: str = "XYZ") -> dict[str, Any]:
+    return bar(h, m, px, px, px, px, sym)
+
+
+def cand(**kw: Any) -> EntryCandidate:
+    base: dict[str, Any] = dict(
+        symbol="XYZ", or_high=OR_HIGH, or_low=OR_LOW, atr14=ATR, is_bullish=True,
+        is_etf_floor=False, prior_close=Decimal("48.00"), entry_limit=LIMIT,
+        stop_reference=OR_LOW,
+    )
+    base.update(kw)
+    return EntryCandidate(**base)
+
+
+def ctx(**kw: Any) -> DayContext:
+    close = et(16, 0)
+    base: dict[str, Any] = dict(
+        session_close=close, finalized_at=et(9, 35, 30), entry_cutoff=close - timedelta(minutes=30),
+        first_bar=et(9, 35), spy_prior_close=None, rs_filter=False,
+        rs_tolerance=Decimal("0.005"), entry_ttl_seconds=60, retest_ttl_seconds=600,
+    )
+    base.update(kw)
+    return DayContext(**base)
+
+
+class Recorder:
+    def __init__(self, qty: int = 100, rejection: str | None = None) -> None:
+        self.qty, self.rejection = qty, rejection
+        self.orders: list[tuple[datetime, Decimal, int]] = []
+        self.cancels: list[datetime] = []
+        self.fills: list[EntryFillEvent] = []
+        self.rejects: list[tuple[datetime, str]] = []
+        self.sizer_calls: list[tuple[datetime, Decimal]] = []
+
+    def sizer(
+        self, c: EntryCandidate, t: datetime, worst: Decimal, stop: Decimal
+    ) -> SizingDecision:
+        self.sizer_calls.append((t, worst))
+        if self.rejection:
+            return SizingDecision(0, Decimal("0"), self.rejection)
+        return SizingDecision(self.qty, (worst - stop) * self.qty)
+
+    def run(self, bars: list[dict[str, Any]], c: EntryCandidate | None = None,
+            spy: list[dict[str, Any]] | None = None, **ctx_kw: Any) -> Any:
+        from backtest.live_entry import parse_ts  # noqa: PLC0415
+        spy_bars = {parse_ts(b["ts"]): b for b in (spy or [])}
+        return simulate_entries(
+            [c or cand()], {"XYZ": bars}, spy_bars, ctx(**ctx_kw), self.sizer,
+            lambda cc, t, w, q, r: self.orders.append((t, w, q)),
+            lambda cc, t: self.cancels.append(t),
+            self.fills.append,
+            lambda s, t, why: self.rejects.append((t, why)),
+        )
+
+
+def test_breakout_confirm_then_marketable_limit_fills_next_bar() -> None:
+    bars = [flat(9, 35), bar(9, 36, "49.90", "50.10", "49.90", "50.02"),   # crossing
+            bar(9, 37, "50.02", "50.04", "50.00", "50.03"),               # confirm: 50.03 > OR_high
+            bar(9, 38, "50.04", "50.20", "50.01", "50.15")]               # order rests from 09:38
+    r = Recorder()
+    k = r.run(bars)
+    assert k.crossings == 1 and k.orders_breakout == 1
+    assert r.orders[0][0] == et(9, 38)            # decided at end of the confirm bar
+    assert r.orders[0][1] == LIMIT                # sized at entry_limit, not OR_high
+    assert r.fills[0].fill_price == Decimal("50.04")  # min(limit, open)
+    assert r.fills[0].entry_type == "breakout"
+
+
+def test_retest_rests_at_limit_and_fills_on_pullback_within_600s() -> None:
+    bars = [flat(9, 35), bar(9, 36, "49.90", "50.60", "49.90", "50.50"),
+            bar(9, 37, "50.50", "50.80", "50.40", "50.70")]  # confirm 50.70 > limit -> retest
+    bars += [bar(9, 38 + i, "50.70", "50.90", "50.30", "50.60") for i in range(5)]
+    bars.append(bar(9, 43, "50.40", "50.45", "50.02", "50.10"))  # low <= 50.05 -> fill
+    r = Recorder()
+    k = r.run(bars)
+    assert k.orders_retest == 1
+    ev = r.fills[0]
+    assert ev.entry_type == "retest" and ev.fill_price == LIMIT  # never chases above limit
+    assert ev.fill_bar["ts"].startswith("2024-03-05T14:43")
+
+
+def test_retest_gap_down_through_limit_fills_at_open() -> None:
+    bars = [flat(9, 35), bar(9, 36, "49.90", "50.60", "49.90", "50.50"),
+            bar(9, 37, "50.50", "50.80", "50.40", "50.70"),
+            bar(9, 38, "49.95", "50.00", "49.80", "49.90")]
+    r = Recorder()
+    r.run(bars)
+    assert r.fills[0].fill_price == Decimal("49.95")
+
+
+def test_retest_never_returns_expires_and_rearms_once() -> None:
+    bars = [flat(9, 35), bar(9, 36, "49.90", "50.60", "49.90", "50.50"),
+            bar(9, 37, "50.50", "50.80", "50.40", "50.70")]
+    bars += [bar(9, 38 + i, "50.70", "50.90", "50.30", "50.60") for i in range(10)]
+    bars += [flat(9, 48, "49.90"), bar(9, 49, "49.90", "50.60", "49.90", "50.50"),
+             bar(9, 50, "50.50", "50.80", "50.40", "50.70")]
+    bars += [bar(9, 51 + i, "50.70", "50.90", "50.30", "50.60") for i in range(10)]
+    bars += [flat(10, 1, "49.90"), bar(10, 2, "49.90", "50.60", "49.90", "50.50"),
+             bar(10, 3, "50.50", "50.80", "50.40", "50.70")]
+    r = Recorder()
+    k = r.run(bars)
+    assert r.fills == []
+    assert r.cancels == [et(9, 48), et(10, 1)]      # placed + 600 s
+    assert k.ttl_expired == 2 and k.rearms == 1
+    assert len(r.orders) == 2                        # third crossing ignored: blacklisted
+
+
+def test_breakout_ttl_is_60s() -> None:
+    bars = [flat(9, 35), bar(9, 36, "49.90", "50.10", "49.90", "50.02"),
+            bar(9, 37, "50.02", "50.04", "50.00", "50.03"),
+            bar(9, 38, "50.10", "50.20", "50.06", "50.15"),   # never <= 50.05
+            bar(9, 39, "50.00", "50.00", "49.95", "49.99")]   # after TTL
+    r = Recorder()
+    r.run(bars)
+    assert r.fills == [] and r.cancels == [et(9, 39)]
+
+
+def test_false_breakout_rejected_then_later_crossing_trades() -> None:
+    bars = [flat(9, 35), bar(9, 36, "49.90", "50.10", "49.90", "50.02"),
+            bar(9, 37, "50.02", "50.04", "49.80", "49.85"),   # confirm fails
+            flat(9, 38, "49.85"), bar(9, 39, "49.90", "50.10", "49.90", "50.02"),
+            bar(9, 40, "50.02", "50.04", "50.00", "50.03"),
+            bar(9, 41, "50.03", "50.06", "50.00", "50.05")]
+    r = Recorder()
+    k = r.run(bars)
+    assert (et(9, 38), "CANDLE_CLOSE_REJECTED") in r.rejects
+    assert k.crossings == 2 and len(r.fills) == 1
+
+
+def test_crossing_during_confirmation_is_ignored() -> None:
+    bars = [flat(9, 35), bar(9, 36, "49.90", "50.10", "49.90", "49.95"),
+            bar(9, 37, "49.95", "50.10", "49.90", "50.02")]  # armed again + crosses, but pending
+    r = Recorder()
+    k = r.run(bars)
+    assert k.crossings == 1
+
+
+def test_relative_weakness_rejects() -> None:
+    bars = [flat(9, 35), bar(9, 36, "49.90", "50.10", "49.90", "50.02"),
+            bar(9, 37, "50.02", "50.04", "50.00", "50.03")]
+    # stock +4.2 % from 48.00; SPY +5 % at the confirm instant -> lagging by > 0.5 %
+    spy = [bar(9, 37, "420", "420", "420", "420", "SPY")]
+    r = Recorder()
+    k = r.run(bars, spy=spy, rs_filter=True, spy_prior_close=Decimal("400"))
+    assert k.rs_rejected == 1 and r.orders == []
+    r2 = Recorder()
+    r2.run(bars, spy=spy, rs_filter=True, spy_prior_close=Decimal("405"))  # SPY +3.7 %
+    assert len(r2.orders) == 1
+
+
+def test_bearish_or_rejected_at_entry() -> None:
+    bars = [flat(9, 35), bar(9, 36, "49.90", "50.10", "49.90", "50.02"),
+            bar(9, 37, "50.02", "50.04", "50.00", "50.03")]
+    r = Recorder()
+    r.run(bars, c=cand(is_bullish=False))
+    assert r.rejects == [(et(9, 38), "BEARISH_OR_DOJI")] and r.sizer_calls == []
+
+
+def test_no_crossing_after_entry_cutoff() -> None:
+    bars = [flat(9, 35)] + [flat(15, 29, "49.90"),
+                            bar(15, 30, "49.90", "50.10", "49.90", "50.02"),
+                            bar(15, 31, "50.02", "50.04", "50.00", "50.03")]
+    r = Recorder()
+    k = r.run(bars)
+    assert k.crossings == 0 and r.orders == []
+
+
+def test_confirmation_landing_on_cutoff_expires() -> None:
+    bars = [flat(9, 35), bar(15, 28, "49.90", "50.10", "49.90", "50.02"),
+            bar(15, 29, "50.02", "50.04", "50.00", "50.03")]
+    r = Recorder()
+    r.run(bars)
+    assert r.orders == [] and r.sizer_calls == []
+
+
+def test_sizing_rejection_leaves_symbol_armed_for_a_later_signal() -> None:
+    bars = [flat(9, 35), bar(9, 36, "49.90", "50.10", "49.90", "50.02"),
+            bar(9, 37, "50.02", "50.04", "50.00", "50.03")]
+    r = Recorder(rejection="MAX_OPEN_POSITIONS")
+    k = r.run(bars)
+    assert k.sizing_rejected == 1 and (et(9, 38), "MAX_OPEN_POSITIONS") in r.rejects
+
+
+def test_etf_floor_market_order_sized_at_last_plus_buffer() -> None:
+    bars = [flat(9, 35), bar(9, 36, "49.90", "50.60", "49.90", "50.50"),
+            bar(9, 37, "50.50", "50.80", "50.40", "50.70"),
+            bar(9, 38, "50.72", "50.90", "50.60", "50.80")]
+    r = Recorder()
+    k = r.run(bars, c=cand(is_etf_floor=True))
+    assert k.orders_etf_market == 1
+    # worst = max(limit, last + (limit - OR_high)) = 50.70 + 0.05
+    assert r.orders[0][1] == Decimal("50.75")
+    assert r.fills[0].fill_price == Decimal("50.72")  # open, zero slippage in this ctx
+
+
+def test_decisions_use_only_bars_before_decision_time() -> None:
+    """Changing the decision bar (and later bars) cannot change the decision itself."""
+    base = [flat(9, 35), bar(9, 36, "49.90", "50.10", "49.90", "50.02"),
+            bar(9, 37, "50.02", "50.04", "50.00", "50.03")]
+    a, b = Recorder(), Recorder()
+    a.run(base + [bar(9, 38, "50.04", "50.20", "50.01", "50.15")])
+    b.run(base + [bar(9, 38, "40.00", "60.00", "39.00", "41.00")])
+    assert a.sizer_calls == b.sizer_calls and a.orders == b.orders
+
+
+# ---------------------------------------------------------------------------
+# Point-in-time regime inputs
+# ---------------------------------------------------------------------------
+
+
+def test_spy_regime_point_in_time_and_live_window() -> None:
+    days = [date(2023, 1, 1) + timedelta(days=i) for i in range(400)]
+    series = [(d, 100.0 + i * 0.1) for i, d in enumerate(days)]  # rising -> above SMA
+    d = date(2024, 1, 20)
+    prior, below = spy_regime(series, d)
+    assert prior == dict(series)[d - timedelta(days=1)] and below is False
+    crash = series + [(d, 1.0)]  # a value ON the session date must not leak in
+    assert spy_regime(crash, d) == (prior, below)
+    falling = [(dd, 500.0 - i) for i, (dd, _) in enumerate(series)]
+    assert spy_regime(falling, d)[1] is True
+    # fewer than 200 closes in the 310-day window -> live leaves below=False
+    assert spy_regime(falling[:150], days[149] + timedelta(days=1))[1] is False
+
+
+def test_vix_stress_uses_last_two_closes_in_5_day_window() -> None:
+    s = [(date(2024, 3, 1), 20.0), (date(2024, 3, 4), 21.5)]   # +7.5 %
+    assert vix_stress(s, date(2024, 3, 5)) is True
+    calm = [(date(2024, 3, 1), 20.0), (date(2024, 3, 4), 20.5)]
+    assert vix_stress(calm, date(2024, 3, 5)) is False
+    assert vix_stress(s, date(2024, 3, 12)) is False  # outside the 5-day lookback
+
+
+# ---------------------------------------------------------------------------
+# Production day loop: live sizing on a concurrent book
+# ---------------------------------------------------------------------------
+
+
+def _engine_cand(sym: str, rank: int, **kw: Any) -> Any:
+    from backtest.universe import Candidate  # noqa: PLC0415
+    base: dict[str, Any] = dict(
+        symbol=sym, side="long", rvol=Decimal("3"), rvol_rank=rank, atr14=ATR,
+        or_open=Decimal("49.20"), or_high=OR_HIGH, or_low=OR_LOW, or_close=Decimal("49.90"),
+        or_volume=10_000_000, prior_close=Decimal("48.00"), is_bullish=True,
+    )
+    base.update(kw)
+    return Candidate(**base)
+
+
+def _breakout_day(sym: str) -> list[dict[str, Any]]:
+    bars = [flat(9, 35, sym=sym), bar(9, 36, "49.90", "50.10", "49.90", "50.02", sym),
+            bar(9, 37, "50.02", "50.04", "50.00", "50.03", sym),
+            bar(9, 38, "50.04", "50.20", "50.01", "50.15", sym)]
+    bars += [bar(9, 39 + i, "50.15", "50.30", "50.10", "50.20", sym) for i in range(20)]
+    bars += [bar(15, 45, "51.00", "51.00", "51.00", "51.00", sym)]
+    return bars
+
+
+def _run_day(cfg: Any, cands: list[Any], bars: list[dict[str, Any]], **kw: Any) -> Any:
+    from backtest.engine import _run_day_production  # noqa: PLC0415
+    rejects: list[tuple[str, str, str]] = []
+    args: dict[str, Any] = dict(
+        config=cfg, d=D, candidates=cands, all_bars=bars, equity_start=Decimal("100000"),
+        bear_regime=False, vix_stress_flag=False, spy_prior_close=None,
+        reject=lambda s, t, r: rejects.append((s, t, r)),
+    )
+    args.update(kw)
+    trades, counters, missing = _run_day_production(**args)
+    return trades, counters, rejects
+
+
+def _cfg(**params: Any) -> Any:
+    cfg = production(start=D, end=D)
+    zero = CostModel(commission_per_share=Decimal("0"), commission_min_per_order=Decimal("0"),
+                     sec_fee_rate=Decimal("0"), taf_per_share_sold=Decimal("0"),
+                     taf_max_per_trade=Decimal("0"), slippage_ticks_entry=0,
+                     slippage_ticks_exit=0)
+    return replace(cfg, params=replace(cfg.params, **params), costs=zero)
+
+
+def test_production_day_sizes_like_live_allocate_from_entry_limit() -> None:
+    from app.research.orb_portfolio import allocate  # noqa: PLC0415
+    trades, _, _ = _run_day(_cfg(), [_engine_cand("AAA", 1)], _breakout_day("AAA"))
+    assert len(trades) == 1
+    t = trades[0]
+    live = allocate(equity=Decimal("100000"), cash_free=Decimal("100000"),
+                    open_risk_usd=Decimal("0"), symbol_used_usd=Decimal("0"),
+                    gross_used_usd=Decimal("0"), worst_entry_price=LIMIT,
+                    stop_price=OR_LOW, or_volume=10_000_000)
+    assert t.qty == live.quantity
+    assert t.exit_reason == "EOD" and t.exit_price == "51.00"
+    assert t.entry_type == "breakout" and t.entry_price == "50.04"
+
+
+def test_production_day_book_is_concurrent() -> None:
+    """Two simultaneous signals: the second is sized against the first's open risk and
+    notional (live reads them from orb_positions), so q_portfolio binds."""
+    cfg = _cfg(max_portfolio_risk=Decimal("0.004"))  # room for 1.6 trades of 0.25 %
+    bars = _breakout_day("AAA") + _breakout_day("BBB")
+    trades, _, _ = _run_day(cfg, [_engine_cand("AAA", 1), _engine_cand("BBB", 2)], bars)
+    assert [t.symbol for t in trades] == ["AAA", "BBB"]
+    assert trades[1].qty < trades[0].qty and trades[1].binding_constraint == "q_portfolio"
+
+
+def test_production_day_bear_regime_uses_live_compute_entry_size() -> None:
+    from app.orb_entry import compute_entry_size  # noqa: PLC0415
+    base, _, _ = _run_day(_cfg(), [_engine_cand("AAA", 1)], _breakout_day("AAA"))
+    bear, _, _ = _run_day(_cfg(), [_engine_cand("AAA", 1)], _breakout_day("AAA"),
+                          bear_regime=True, vix_stress_flag=True)
+    q = base[0].qty
+    es = compute_entry_size(
+        base_qty=q, base_planned_risk=(LIMIT - OR_LOW) * q, risk_budget=None,
+        gate_active=False, intel_tier="unranked", spy_below_sma200=True, vix_stress=True,
+        agi_direction_multiplier=1.0, agi_tail_multiplier=1.0, predicted_return_pct=None,
+        intel_model_tier="", open_positions=0, max_open_positions=20,
+    )
+    assert bear[0].qty == es.quantity == q // 2  # min'd, not multiplied
+
+
+def test_production_day_max_open_positions() -> None:
+    bars = _breakout_day("AAA") + _breakout_day("BBB")
+    trades, counters, rejects = _run_day(
+        _cfg(max_open_positions=1), [_engine_cand("AAA", 1), _engine_cand("BBB", 2)], bars)
+    assert [t.symbol for t in trades] == ["AAA"]
+    assert ("BBB", "MAX_OPEN_POSITIONS") in {(s, r) for s, _, r in rejects}
+
+
+def test_production_day_missing_bars_counted() -> None:
+    trades, _, rejects = _run_day(_cfg(), [_engine_cand("NOPE", 1)], _breakout_day("AAA"))
+    assert trades == [] and rejects[0][2] == "MISSING_BARS"
+
+
+@pytest.mark.parametrize("d,event", [
+    (date(2022, 6, 15), "FOMC_ANNOUNCEMENT_DAY"),
+    (date(2022, 9, 13), "CPI_RELEASE_DAY"),
+    (date(2022, 7, 8), "NFP_RELEASE_DAY"),
+])
+def test_engine_blackout_uses_historical_dates(d: date, event: str) -> None:
+    from backtest.macro_calendar import macro_blackout_event  # noqa: PLC0415
+    assert macro_blackout_event(d) == event
