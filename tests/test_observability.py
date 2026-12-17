@@ -22,7 +22,7 @@ def _metric_names() -> set[str]:
 def test_alert_rules_only_reference_metrics_that_exist():
     """The old ORBWorkerSilent rule used orb_session_last_active_at, which never existed,
     so the alert could never fire."""
-    doc = yaml.safe_load((ROOT / "kube" / "alerts" / "orb-alerts.yaml").read_text())
+    doc = yaml.safe_load((ROOT / "kube" / "k8s" / "components" / "monitoring" / "orb-alerts.yaml").read_text())
     defined = _metric_names()
     exported = defined | {f"{n}_total" for n in defined} | {f"{n}_bucket" for n in defined}
     for group in doc["spec"]["groups"]:
@@ -32,7 +32,7 @@ def test_alert_rules_only_reference_metrics_that_exist():
 
 
 def test_positions_alert_is_gated_on_session_not_wall_clock():
-    doc = yaml.safe_load((ROOT / "kube" / "alerts" / "orb-alerts.yaml").read_text())
+    doc = yaml.safe_load((ROOT / "kube" / "k8s" / "components" / "monitoring" / "orb-alerts.yaml").read_text())
     rules = {r["alert"]: r for g in doc["spec"]["groups"] for r in g["rules"]}
     expr = rules["ORBPositionsOpenOutsideSession"]["expr"]
     assert "orb_market_session_active == 0" in expr
