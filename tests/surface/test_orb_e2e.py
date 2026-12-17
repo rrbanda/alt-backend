@@ -308,7 +308,7 @@ def test_live_flag_permanently_blocked():
     from pydantic import ValidationError
     with pytest.raises((ValidationError, ValueError)):
         from app.config import Settings
-        s = Settings(ALTOGUARDA_LIVE_EXECUTION_ENABLED=True)
+        Settings(ALTOGUARDA_LIVE_EXECUTION_ENABLED=True)
         # validator should raise
 
 
@@ -351,9 +351,9 @@ def test_eod_uses_actual_not_planned_qty_logic():
     # actual_quantity must appear; planned_quantity should NOT be used as a fallback for sells
     assert "actual_quantity" in src
     # planned_quantity as direct sell qty is the bad pattern
-    lines_with_planned = [l for l in src.splitlines()
-                          if "planned_quantity" in l and "qty" in l.lower()
-                          and "sell" not in l.lower() and "#" not in l[:l.index("planned_quantity")]]
+    lines_with_planned = [ln for ln in src.splitlines()
+                          if "planned_quantity" in ln and "qty" in ln.lower()
+                          and "sell" not in ln.lower() and "#" not in ln[:ln.index("planned_quantity")]]
     assert len(lines_with_planned) == 0, (
         "eod_liquidation must not use planned_quantity directly as sell qty: " +
         str(lines_with_planned))
@@ -364,7 +364,6 @@ def test_handle_fill_fetches_order_from_broker():
     # handle_fill now delegates to reconcile_position for authoritative cumulative state
     import app.orb_monitor as orb_monitor
     fill_src = inspect.getsource(orb_monitor.handle_fill)
-    recon_src = inspect.getsource(orb_monitor.reconcile_position)
     # _accumulate_fill_data handles the actual broker fetch (extracted helper)
     accum_src = inspect.getsource(orb_monitor._accumulate_fill_data)
     assert "reconcile_position" in fill_src, "handle_fill must route to reconcile_position"

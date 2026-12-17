@@ -15,8 +15,11 @@ with the actually submitted quantity.
 from __future__ import annotations
 
 import asyncio
+
+# ── Test DB and constants ─────────────────────────────────────────────────────
+import os
 import uuid
-from datetime import datetime, timezone, timedelta
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from unittest.mock import AsyncMock, MagicMock
 
@@ -24,18 +27,15 @@ import httpx
 import pytest
 import pytest_asyncio
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-# ── Test DB and constants ─────────────────────────────────────────────────────
-
-import os
 TEST_DB = os.environ.get(
     "TEST_DATABASE_URL",
     "postgresql+asyncpg://orbtest:orbtest-only@127.0.0.1:15432/orb_test"
 )
 SESSION_ID = "test-session-01"
 CONFIG_DIGEST = "test-config-digest-abc123"
-FROZEN_AT = datetime(2026, 11, 28, 14, 35, 0, tzinfo=timezone.utc)
+FROZEN_AT = datetime(2026, 11, 28, 14, 35, 0, tzinfo=UTC)
 
 # AAPL candidate from the seeded test data (atr14=2.10, rvol=3.2, rank=1)
 CANDIDATE = {
@@ -65,8 +65,8 @@ ACCOUNT = {
     "position_value": Decimal("0"),
 }
 
-TRIGGER_TIME = datetime(2026, 11, 28, 14, 36, 0, tzinfo=timezone.utc)
-SESSION_CLOSE = datetime(2026, 11, 28, 21, 0, 0, tzinfo=timezone.utc)
+TRIGGER_TIME = datetime(2026, 11, 28, 14, 36, 0, tzinfo=UTC)
+SESSION_CLOSE = datetime(2026, 11, 28, 21, 0, 0, tzinfo=UTC)
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -174,11 +174,11 @@ async def _run_signal(mode: str, ranking_record=None) -> tuple[dict, dict]:
     Patches app.orb_worker._sessions to use the test PostgreSQL database.
     Returns (broker_post_kwargs, mock_client).
     """
+    from sqlalchemy.ext.asyncio import create_async_engine
+
     import app.orb_worker as worker
-    import app.database as app_db
     from app.services.intelligence_consumer import IntelligenceConsumer
     from app.services.orb_snapshot import candidate_snap_id
-    from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
 
     # Patch the worker's session factory to use the test DB
     test_engine = create_async_engine(TEST_DB, echo=False)
@@ -225,20 +225,26 @@ async def _run_signal(mode: str, ranking_record=None) -> tuple[dict, dict]:
 
     # Trigger price must be <= entry_limit for eligibility
     trigger = ENTRY_LIMIT - Decimal("0.01")
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     now_str = now.isoformat()
     # finalized_at must be before trigger_time (signal arrives after freeze)
     finalized_at = now - timedelta(minutes=5)
 
     # Build self-contained mock (closures capture local vars correctly)
     def _make_pos_404():
-        r = MagicMock(); r.status_code = 404; return r
+        r = MagicMock()
+        r.status_code = 404
+        return r
     def _make_quote():
-        r = MagicMock(); r.status_code = 200; r.raise_for_status = MagicMock()
+        r = MagicMock()
+        r.status_code = 200
+        r.raise_for_status = MagicMock()
         r.json.return_value = {"quote": {"ap": str(ENTRY_LIMIT - Decimal("0.01")), "t": now_str}}
         return r
     def _make_order():
-        r = MagicMock(); r.status_code = 200; r.raise_for_status = MagicMock()
+        r = MagicMock()
+        r.status_code = 200
+        r.raise_for_status = MagicMock()
         r.json.return_value = {"id": f"order-{uuid.uuid4().hex[:8]}", "status": "accepted"}
         return r
 
@@ -247,9 +253,13 @@ async def _run_signal(mode: str, ranking_record=None) -> tuple[dict, dict]:
     _order = _make_order()
 
     async def _smart_get(url, *args, **kwargs):
-        if "/positions/" in url: return _pos
-        if "/quotes/latest" in url: return _quote
-        m = MagicMock(); m.status_code = 200; return m
+        if "/positions/" in url:
+            return _pos
+        if "/quotes/latest" in url:
+            return _quote
+        m = MagicMock()
+        m.status_code = 200
+        return m
 
     async def _smart_post(url, *args, **kwargs):
         return _order
@@ -301,7 +311,7 @@ async def test_disabled_submits_baseline_103(clean_db, engine):
     actual_qty = int(broker_req.get("qty", 0))
 
     # Verify actual qty is the baseline allocation
-    from app.research.orb_portfolio import allocate, RISK_PER_TRADE
+    from app.research.orb_portfolio import allocate
     baseline = allocate(
         equity=ACCOUNT["equity"], cash_free=ACCOUNT["cash"],
         open_risk_usd=Decimal("0"), symbol_used_usd=Decimal("0"), gross_used_usd=Decimal("0"),

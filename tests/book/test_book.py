@@ -7,8 +7,6 @@ from __future__ import annotations
 
 from decimal import Decimal
 
-import pytest
-
 
 def test_unknown_classification_is_not_cash():
     """H3: UNKNOWN classification must stay UNKNOWN — never coerced to 0 or cash."""

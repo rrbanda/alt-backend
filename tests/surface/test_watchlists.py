@@ -3,10 +3,9 @@ No network — Alpaca calls are mocked.
 """
 from __future__ import annotations
 
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
-
 
 # ---------------------------------------------------------------------------
 # Shared Alpaca response shapes
@@ -74,6 +73,7 @@ async def test_watchlist_get_returns_symbols():
 @pytest.mark.asyncio
 async def test_watchlist_get_invalid_id_rejected():
     from fastapi import HTTPException
+
     from app.brokers.alpaca_paper import watchlist_get
 
     with pytest.raises(HTTPException) as exc_info:
@@ -102,6 +102,7 @@ async def test_watchlist_create_success():
 @pytest.mark.asyncio
 async def test_watchlist_create_invalid_symbol_rejected():
     from fastapi import HTTPException
+
     from app.brokers.alpaca_paper import watchlist_create
 
     with pytest.raises(HTTPException) as exc_info:
@@ -112,6 +113,7 @@ async def test_watchlist_create_invalid_symbol_rejected():
 @pytest.mark.asyncio
 async def test_watchlist_create_too_many_symbols():
     from fastapi import HTTPException
+
     from app.brokers.alpaca_paper import watchlist_create
 
     symbols = [f"SY{i:02d}" for i in range(51)]
@@ -201,6 +203,7 @@ async def test_watchlist_sync_updates_when_found():
 @pytest.mark.asyncio
 async def test_watchlist_sync_invalid_name_rejected():
     from fastapi import HTTPException
+
     from app.brokers.alpaca_paper import watchlist_sync
 
     with pytest.raises(HTTPException) as exc_info:

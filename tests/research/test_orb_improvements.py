@@ -9,10 +9,8 @@ from app.research.alt_orb import (
     RULE_MANIFEST,
     is_range_valid,
     stop_at_or_low,
-    tick_round_down,
 )
 from app.research.orb_portfolio import MAX_SYMBOL_NOTIONAL, allocate, q_symbol
-
 
 # ── RULE_MANIFEST changes ────────────────────────────────────────────────────
 

@@ -9,8 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from app.execution.intents import ORBPosition, ORBPositionState, ORBSessionState, TERMINAL_STATES
-
+from app.execution.intents import TERMINAL_STATES, ORBPosition, ORBPositionState, ORBSessionState
 
 # ---------------------------------------------------------------------------
 # Helpers

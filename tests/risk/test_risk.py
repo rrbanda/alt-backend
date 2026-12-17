@@ -11,8 +11,6 @@ from __future__ import annotations
 
 from decimal import Decimal
 
-import pytest
-
 from app.services.risk_service import (
     check_sector_capacity,
     compute_notional,

@@ -128,7 +128,7 @@ python -m pytest -q \
 python -m mypy app/orb_*.py app/execution/ app/metrics.py app/alerting.py app/services/intelligence_consumer.py app/brokers/orb_stream.py app/research/alt_orb.py app/research/orb_portfolio.py --ignore-missing-imports
 
 # Lint
-python -m ruff check app/
+python -m ruff check app/ tests/ backtest/ scripts/ ops/
 ```
 
 Integration tests need `TEST_DATABASE_URL` (see `docs/testing-guide.md`).
@@ -163,7 +163,7 @@ Patching only `app.orb_worker._sessions` will hit the real DB in other modules a
 ## CI requirements
 
 Every commit must pass:
-- `python -m ruff check app/` — zero errors
+- `python -m ruff check app/ tests/ backtest/ scripts/ ops/` — zero errors
 - `python -m mypy app/orb_*.py app/execution/ app/metrics.py app/alerting.py app/services/intelligence_consumer.py app/brokers/orb_stream.py app/research/alt_orb.py app/research/orb_portfolio.py --ignore-missing-imports` — zero errors
 - `python -m pytest -q ...` — 896+ tests passing
 

@@ -608,7 +608,7 @@ async def test_command_before_position_violates_fk(db):
     """orb_commands with nonexistent position_id fails FK constraint."""
     from sqlalchemy.exc import IntegrityError
     session_date = date(2024, 1, 13)
-    sid = await _insert_session(db, session_date)
+    await _insert_session(db, session_date)
     cmd_id = hashlib.sha256(b"cmd-bad-fk").hexdigest()[:32]
     fake_pid = "c" * 32
 

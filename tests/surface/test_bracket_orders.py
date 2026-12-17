@@ -16,7 +16,6 @@ import pytest
 
 from app.execution.intents import BuyIntent, StopIntent, SubmittedOrder, TargetIntent
 
-
 # ---------------------------------------------------------------------------
 # Intent dataclass tests
 # ---------------------------------------------------------------------------
@@ -223,7 +222,6 @@ async def test_submit_bracket_fetches_legs_when_missing_from_response():
     _submit_bracket_with_recovery must call get_order_state_by_broker_id to recover the
     stop leg so that the STOP command is inserted and reconcile skips re-placement."""
     from datetime import date
-    from unittest.mock import patch
 
     from app.execution.intents import ORBPosition, ORBPositionState, ORBSessionState
 

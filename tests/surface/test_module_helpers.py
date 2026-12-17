@@ -5,14 +5,13 @@ that have zero or minimal test coverage after the module split.
 """
 from __future__ import annotations
 
-from datetime import date, datetime, UTC
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from app.execution.intents import ORBPosition, ORBPositionState, ORBSessionState
-
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -105,8 +104,9 @@ def test_update_active_quantity_updates_in_memory():
 
 
 def test_update_active_quantity_is_async():
-    from app.orb_monitor import _update_active_position_quantity
     import inspect
+
+    from app.orb_monitor import _update_active_position_quantity
     assert inspect.iscoroutinefunction(_update_active_position_quantity)
 
 
@@ -117,8 +117,8 @@ def test_update_active_quantity_is_async():
 @pytest.mark.asyncio
 async def test_handle_fill_routes_to_reconcile():
     """handle_fill must call reconcile_position for the matched position."""
-    from app.orb_monitor import handle_fill
     import app.orb_worker as _ow
+    from app.orb_monitor import handle_fill
 
     sess = _make_session()
     pos = _make_pos(state=ORBPositionState.SUBMITTED)
@@ -157,8 +157,8 @@ async def test_handle_fill_routes_to_reconcile():
 @pytest.mark.asyncio
 async def test_handle_order_terminal_calls_reconcile():
     """_handle_order_terminal routes to reconcile_position."""
-    from app.orb_monitor import _handle_order_terminal
     import app.orb_worker as _ow
+    from app.orb_monitor import _handle_order_terminal
 
     sess = _make_session()
     sess.active_positions["pid-001"] = _make_pos(
@@ -264,8 +264,8 @@ def test_compute_ranked_candidates_no_baseline():
 @pytest.mark.asyncio
 async def test_persist_signal_rejection_does_not_raise_on_db_error():
     """_persist_signal_rejection must absorb DB errors (non-fatal)."""
-    from app.orb_entry import _persist_signal_rejection
     import app.orb_worker as _ow
+    from app.orb_entry import _persist_signal_rejection
 
     sess = _make_session()
     candidate = {"symbol": "SPY", "or_high": Decimal("738"), "asset_id": "spy"}
@@ -289,8 +289,8 @@ async def test_persist_signal_rejection_does_not_raise_on_db_error():
 @pytest.mark.asyncio
 async def test_session_post_cleanup_clears_pending_confirmations():
     """_session_post_cleanup cancels all pending confirmation tasks."""
-    from app.orb_eod import _session_post_cleanup
     import app.orb_worker as _ow
+    from app.orb_eod import _session_post_cleanup
 
     sess = _make_session()
     mock_task = AsyncMock()
@@ -322,8 +322,8 @@ async def test_session_post_cleanup_clears_pending_confirmations():
 @pytest.mark.asyncio
 async def test_restore_session_state_populates_candidates():
     """_restore_session_state_from_db populates candidates and active_positions."""
-    from app.orb_restore import _restore_session_state_from_db
     import app.orb_worker as _ow
+    from app.orb_restore import _restore_session_state_from_db
 
     sess = _make_session()
     # Mock DB returning one candidate and one position
@@ -372,8 +372,8 @@ async def test_restore_session_state_populates_candidates():
 @pytest.mark.asyncio
 async def test_restore_actual_prices_from_db():
     """actual_avg_entry and actual_stop_price must be restored on F9 so breakeven check works."""
-    from app.orb_restore import _restore_session_state_from_db
     import app.orb_worker as _ow
+    from app.orb_restore import _restore_session_state_from_db
 
     sess = _make_session()
     mock_db = AsyncMock()
@@ -417,10 +417,10 @@ async def test_restore_actual_prices_from_db():
 @pytest.mark.asyncio
 async def test_read_cached_baseline_returns_empty_on_no_data():
     """_read_cached_baseline returns {} when table has no rows."""
-    from app.orb_universe import _read_cached_baseline
     from datetime import date
-    from contextlib import asynccontextmanager
-    from unittest.mock import MagicMock, AsyncMock
+    from unittest.mock import AsyncMock, MagicMock
+
+    from app.orb_universe import _read_cached_baseline
 
     mock_result = MagicMock()
     mock_result.mappings.return_value.all.return_value = []
@@ -440,9 +440,10 @@ async def test_read_cached_baseline_returns_empty_on_no_data():
 @pytest.mark.asyncio
 async def test_read_cached_baseline_groups_by_symbol():
     """_read_cached_baseline correctly groups rows by symbol."""
-    from app.orb_universe import _read_cached_baseline
     from datetime import date
-    from unittest.mock import MagicMock, AsyncMock
+    from unittest.mock import AsyncMock, MagicMock
+
+    from app.orb_universe import _read_cached_baseline
 
     rows = [
         {"symbol": "SPY", "session": date(2026, 12, 1), "opening_volume": 1000000},
@@ -480,10 +481,10 @@ async def test_write_baseline_cache_no_op_on_empty():
 @pytest.mark.asyncio
 async def test_write_baseline_cache_calls_insert():
     """_write_baseline_cache issues INSERT ... ON CONFLICT DO NOTHING."""
-    from app.orb_universe import _write_baseline_cache
     from datetime import date
-    from contextlib import asynccontextmanager
-    from unittest.mock import MagicMock, AsyncMock
+    from unittest.mock import AsyncMock, MagicMock
+
+    from app.orb_universe import _write_baseline_cache
 
     mock_db = MagicMock()
     mock_db.execute = AsyncMock()
@@ -506,8 +507,9 @@ async def test_write_baseline_cache_calls_insert():
 @pytest.mark.asyncio
 async def test_fetch_or_baseline_uses_cache_when_14_sessions_available():
     """fetch_or_baseline skips Alpaca when cache has 14+ sessions for a symbol."""
-    from app.orb_universe import fetch_or_baseline
     from datetime import date, timedelta
+
+    from app.orb_universe import fetch_or_baseline
 
     # Build 14 cached sessions for SPY
     base = date(2026, 11, 1)
@@ -529,9 +531,10 @@ async def test_fetch_or_baseline_uses_cache_when_14_sessions_available():
 @pytest.mark.asyncio
 async def test_fetch_or_baseline_fetches_from_alpaca_when_cache_miss():
     """fetch_or_baseline calls Alpaca when symbol has fewer than 14 cached sessions."""
-    from app.orb_universe import fetch_or_baseline
     from datetime import date, datetime, time
     from zoneinfo import ZoneInfo
+
+    from app.orb_universe import fetch_or_baseline
 
     ET = ZoneInfo("America/New_York")
 

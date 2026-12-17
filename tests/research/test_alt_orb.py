@@ -1,16 +1,15 @@
 """Tests for app/research/alt_orb.py — ALT-ORB-01 signal module."""
 
-import hashlib
-from datetime import date, datetime, timezone, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal as D
 from types import SimpleNamespace
 
 import pytest
 
 from app.research.alt_orb import (
+    FEED_IEX,
     ID,
     VERSION,
-    FEED_IEX,
     atr14,
     config,
     entry_cutoff_time,
@@ -26,7 +25,7 @@ from app.research.alt_orb import (
     tick_round_down,
 )
 
-UTC = timezone.utc
+UTC = UTC
 
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
@@ -163,9 +162,9 @@ def test_atr14_wilder_smoothing_converges():
     prev_close = D("100")
     for _ in range(30):
         h = prev_close + D(str(round(random.uniform(0.5, 2.0), 2)))
-        l = prev_close - D(str(round(random.uniform(0.5, 2.0), 2)))
-        c = (h + l) / 2
-        bars.append(_daily_bar(str(h), str(l), str(c)))
+        lo = prev_close - D(str(round(random.uniform(0.5, 2.0), 2)))
+        c = (h + lo) / 2
+        bars.append(_daily_bar(str(h), str(lo), str(c)))
         prev_close = c
     result = atr14(bars)
     assert result > 0

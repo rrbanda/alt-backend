@@ -4,7 +4,6 @@ WP07 decision surface tests — covers U1, U2, ENTRY-1, liveness.
 
 from __future__ import annotations
 
-import pytest
 from fastapi.testclient import TestClient
 
 from app.main import create_app

@@ -24,8 +24,6 @@ async def test_curl_desk(engine,tmp_path):
     signer=Ed25519PrivateKey.generate()
     pk=signer.public_key().public_bytes_raw().hex()
     spec = yaml.safe_load(raw)
-    from datetime import date
-    from sqlalchemy.ext.asyncio import async_sessionmaker
     secret = secrets.token_urlsafe(40)
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -47,7 +45,8 @@ async def test_curl_desk(engine,tmp_path):
                     "--config", "-", "-w", "\n%{http_code}", f"http://127.0.0.1:{port}/api/v1{path}"]
             if body is not None:
                 args.extend(["--json", json.dumps(body)])
-            if method:args.extend(["-X",method])
+            if method:
+                args.extend(["-X",method])
             if key:
                 args.extend(["-H", f"Idempotency-Key: {key}"])
             sub = await asyncio.create_subprocess_exec(*args, stdin=-1, stdout=-1)
@@ -129,7 +128,7 @@ async def test_curl_desk(engine,tmp_path):
             assert receipt["exchangeStatus"]=="NOT_REQUESTED" and receipt["eligiblePayroll"] is None
             # H1/H3: use HTTP-enrolled IRA and taxable accounts, including confirmed
             # statements; the earlier unrelated 401(k) is outside this mandate.
-            from datetime import datetime,UTC,timedelta
+            from datetime import UTC, datetime, timedelta
             today=datetime.now(UTC).date()
             async def brokerage(alias,typ):
                 return (await curl("/accounts","Account",201,dict(alias=alias,accountType=typ,
@@ -144,7 +143,8 @@ async def test_curl_desk(engine,tmp_path):
                            rows=[dict(fundId=f"f{i}",units="1",valueUsd=v,assetClass=k,change="UPSERT")
                                  for i,(k,v) in enumerate(rows)])
                 src=dict(terms,costBasisPerUnitUsd={r["fundId"]:"1" for r in terms["rows"]})
-                if planning:src["iraPlanning"]=planning
+                if planning:
+                    src["iraPlanning"]=planning
                 path=f"/accounts/{account}"
                 doc=await curl(path+"/evidence","EvidenceHandle",201,dict(sourceType="STATEMENT",sourceDate=when.isoformat(),
                     filename="statement.json",mediaType="application/json",contentBase64=base64.b64encode(json.dumps(src).encode()).decode()),key)
@@ -163,7 +163,7 @@ async def test_curl_desk(engine,tmp_path):
                 return await curl("/household/plans","WealthPlan",201,request,key),request
             plan,request=await propose("compare-ira")
             assert plan["feasible"] and plan["taxableSalesUsd"]=="0"
-            assert [(l["accountId"],l["instrumentId"],l["valueUsd"]) for l in plan["legs"]]==[(ira,"E","6838.3"),(ira,"B","82171.25")]
+            assert [(leg["accountId"],leg["instrumentId"],leg["valueUsd"]) for leg in plan["legs"]]==[(ira,"E","6838.3"),(ira,"B","82171.25")]
             assert plan==await curl("/household/plans/"+plan["planId"],"WealthPlan")
             assert plan==await curl("/household/plans","WealthPlan",201,request,"compare-ira")
             await confirm_statement(taxable,[("UNKNOWN","315028"),*rows[1:]],today,"tax-s2",tax_snap["snapshotId"])

@@ -7,8 +7,8 @@ Verifies:
 - Baseline decision is preserved identically in all modes
 """
 import pytest
-from app.services.intelligence_consumer import IntelligenceConsumer, _is_operational
 
+from app.services.intelligence_consumer import IntelligenceConsumer, _is_operational
 
 # ── _is_operational ───────────────────────────────────────────────────────────
 
@@ -150,6 +150,7 @@ def _rank_rec(rid: str, model_id: str, snap: str = "snap-1") -> dict:
 ])
 async def test_deterministic_ranking_is_decision_of_record(items, expected):
     from unittest.mock import AsyncMock
+
     from app.services import intelligence_consumer as ic
 
     ic._cache.clear()

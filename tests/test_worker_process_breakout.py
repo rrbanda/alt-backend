@@ -21,32 +21,28 @@ Cases:
 """
 from __future__ import annotations
 
-import asyncio
-import hashlib
-import json
-import uuid
-from datetime import datetime, timezone, timedelta
+# Test PostgreSQL (orb-test-pg) — has the full ORB schema from migration 0066 + 0067
+import os
+from datetime import UTC, datetime
 from decimal import Decimal
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 import pytest_asyncio
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
+from sqlalchemy.ext.asyncio import create_async_engine
 
-from app.research.orb_portfolio import allocate, RISK_PER_TRADE
-from app.services.orb_snapshot import candidate_snap_id, candidate_content_digest
+from app.research.orb_portfolio import allocate
 from app.services.intelligence_consumer import IntelligenceConsumer, _is_operational
+from app.services.orb_snapshot import candidate_content_digest, candidate_snap_id
 
-# Test PostgreSQL (orb-test-pg) — has the full ORB schema from migration 0066 + 0067
-import os
 TEST_DB = os.environ.get(
     "TEST_DATABASE_URL",
     "postgresql+asyncpg://orbtest:orbtest-only@127.0.0.1:15432/orb_test"
 )
 SESSION_ID = "test-session-01"
 CONFIG_DIGEST = "test-config-digest-abc123"
-FROZEN_AT = datetime(2026, 11, 28, 14, 35, 0, tzinfo=timezone.utc)
+FROZEN_AT = datetime(2026, 11, 28, 14, 35, 0, tzinfo=UTC)
 
 EQUITY = Decimal("100000")
 CASH_FREE = Decimal("100000")
@@ -241,11 +237,11 @@ def test_case_c_malformed_typed_output_all_unranked():
 @pytest.mark.asyncio
 async def test_case_d_attribution_failure_does_not_abort():
     """Case D: attribution persistence failure must not propagate to caller."""
-    from app.orb_entry import _persist_attribution_safe
-    from app.execution.intents import ORBSessionState
     from datetime import date
-    from unittest.mock import patch
+
     import app.orb_worker as _ow
+    from app.execution.intents import ORBSessionState
+    from app.orb_entry import _persist_attribution_safe
 
     # _persist_attribution_safe calls _sess() internally — provide a session
     mock_sess = ORBSessionState(session_id="nonexistent-session", session_date=date.today())
@@ -291,7 +287,7 @@ async def test_attribution_readable_by_reader_role(engine):
                     142, null, 142, 'GATE_APPROVED', 'approved'
                 )
             """),
-            {"id": test_id, "sid": SESSION_ID, "ts": datetime.now(timezone.utc)},
+            {"id": test_id, "sid": SESSION_ID, "ts": datetime.now(UTC)},
         )
 
     async with engine.connect() as conn:

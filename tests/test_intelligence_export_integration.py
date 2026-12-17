@@ -5,10 +5,10 @@ Requires orb-test-pg running on 127.0.0.1:15432 with seeded test data
 """
 import hashlib
 import json
+import os
 
 import pytest
 
-import os
 TEST_DB = os.environ.get(
     "TEST_DATABASE_URL",
     "postgresql+asyncpg://orbtest:orbtest-only@127.0.0.1:15432/orb_test",

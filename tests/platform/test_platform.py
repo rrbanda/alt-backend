@@ -9,20 +9,16 @@ from production code.
 
 from __future__ import annotations
 
-import asyncio
 import os
 from decimal import Decimal
-from unittest.mock import MagicMock, patch
 
 import pytest
-import pytest_asyncio
 from fastapi.testclient import TestClient
 from sqlalchemy import func, select, text
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.config import Settings, TradingMode
-from app.database import Base, async_session_factory, engine
 from app.main import create_app
 from app.models.audit import AuditChainHead, AuditEvent
 from app.models.gate import TradingGate

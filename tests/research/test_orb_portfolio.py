@@ -6,11 +6,6 @@ import pytest
 
 from app.research.orb_portfolio import (
     COST_RESERVE_PER_SHARE,
-    FIXED_ENTRY_COST,
-    LIQUIDITY_CAP_PCT,
-    MAX_PORTFOLIO_RISK,
-    MAX_SYMBOL_NOTIONAL,
-    RISK_PER_TRADE,
     AllocationResult,
     allocate,
     effective_equity,
@@ -22,7 +17,6 @@ from app.research.orb_portfolio import (
     q_trade,
     risk_per_share,
 )
-
 
 # ── effective_equity() ───────────────────────────────────────────────────────
 
@@ -345,7 +339,7 @@ def test_allocate_capital_ceiling():
 
 def test_allocate_multiple_stocks_open_risk_reduces_q_portfolio():
     """Second position: open_risk from first reduces portfolio budget."""
-    r1 = _base_alloc()
+    _base_alloc()  # first position (its risk is passed to the second as open_risk_usd)
     # r1.quantity = 50 at 10% cap; risk consumed = 50 * 0.51 = 25.5 USD
     r2 = _base_alloc(open_risk_usd=D("25.5"), symbol_used_usd=D("2500"))
     # q_symbol now 0 (at cap), so we expect 0

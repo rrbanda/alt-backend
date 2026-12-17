@@ -383,7 +383,6 @@ def test_invalid_bracket_values_rejected():
 def test_breakeven_stop_rounds_like_live_stop_tick():
     """Live moves the stop to orb_stops._stop_tick(avg_entry): rounded UP to the tick."""
     from app.orb_stops import _stop_tick  # noqa: PLC0415
-
     from backtest.fills import breakeven_stop  # noqa: PLC0415
     for px in ("100.004", "100.00", "50.0451", "0.50005", "12.3456"):
         assert breakeven_stop(Decimal(px)) == _stop_tick(Decimal(px)), px

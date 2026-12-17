@@ -9,7 +9,6 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
-
 # ---------------------------------------------------------------------------
 # /market/instruments/{id}/bars — timeframe param
 # ---------------------------------------------------------------------------
@@ -50,8 +49,9 @@ _MOCK_INTRADAY_BARS_RESPONSE = {
 @pytest.mark.asyncio
 async def test_list_bars_default_timeframe():
     """Daily bars are returned with default timeframe=1Day."""
-    from app.routers.market import list_bars
     from unittest.mock import MagicMock
+
+    from app.routers.market import list_bars
 
     mock_user = MagicMock()
     with patch("app.services.alpaca_market.bars", new=AsyncMock(return_value=_MOCK_BARS_RESPONSE)):
@@ -69,8 +69,9 @@ async def test_list_bars_default_timeframe():
 @pytest.mark.asyncio
 async def test_list_bars_intraday_timeframe():
     """1H timeframe is passed through to the service."""
-    from app.routers.market import list_bars
     from unittest.mock import MagicMock
+
+    from app.routers.market import list_bars
 
     mock_user = MagicMock()
     with patch(
@@ -111,8 +112,9 @@ _MOCK_MOST_ACTIVES_RESPONSE = {
 
 @pytest.mark.asyncio
 async def test_get_market_movers_gainers():
-    from app.routers.market import get_market_movers
     from unittest.mock import MagicMock
+
+    from app.routers.market import get_market_movers
 
     mock_user = MagicMock()
     with patch(
@@ -129,8 +131,9 @@ async def test_get_market_movers_gainers():
 
 @pytest.mark.asyncio
 async def test_get_market_movers_most_actives():
-    from app.routers.market import get_market_movers
     from unittest.mock import MagicMock
+
+    from app.routers.market import get_market_movers
 
     mock_user = MagicMock()
     with patch(

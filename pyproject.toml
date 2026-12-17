@@ -95,6 +95,11 @@ select = ["E", "F", "I", "UP"]
 "app/orb_signal.py" = ["E501"]
 "app/orb_persist_entry.py" = ["E501"]
 "app/brokers/ibkr_gateway.py" = ["E501"]
+# Tests, research and ops scripts: fixtures, payloads and SQL make long lines the norm.
+"tests/**/*.py" = ["E501"]
+"backtest/*.py" = ["E501"]
+"scripts/*.py" = ["E501"]
+"ops/**/*.py" = ["E501"]
 
 [tool.mypy]
 explicit_package_bases = true

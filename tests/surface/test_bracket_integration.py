@@ -10,16 +10,14 @@ from __future__ import annotations
 
 import hashlib
 import json
-from datetime import UTC, date, datetime, time
+from datetime import date
 from decimal import Decimal
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from sqlalchemy import text
 
-from app.execution.intents import BuyIntent, SubmittedOrder
 from app.research import alt_orb
-
 
 # ---------------------------------------------------------------------------
 # Helpers — reuse pattern from test_orb_worker.py
@@ -236,8 +234,9 @@ async def test_reconcile_skips_stop_when_bracket_command_exists(db):
     mock_executor.submit_stop = AsyncMock()
 
     # Provide a mock _session so _sess() doesn't fail
-    from app.execution.intents import ORBPosition, ORBPositionState, ORBSessionState
     from contextlib import asynccontextmanager
+
+    from app.execution.intents import ORBPosition, ORBPositionState, ORBSessionState
 
     mock_session = ORBSessionState(session_id=sid, session_date=session_date)
     mock_session.active_positions[pid] = ORBPosition(
