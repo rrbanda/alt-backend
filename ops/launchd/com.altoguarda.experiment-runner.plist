@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  TEMPLATE — not installed. Nightly alt-agi experiment loop (see ops/experiment-runner.md).
+  launchd StartCalendarInterval uses the Mac's LOCAL time; this Mac runs on US/Eastern,
+  so 20:05 here = 20:05 ET. If the host timezone changes, adjust Hour/Minute.
+  Replace /Users/CHANGE_ME with the real home directory before installing.
+  No secrets in this file: tokens live in ~/.config/alt-backend/experiment-runner.env.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.altoguarda.experiment-runner</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>/Users/CHANGE_ME/workspace/alt-backend/ops/experiment-nightly.sh</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    <key>ALT_BACKEND_REPO_DIR</key>
+    <string>/Users/CHANGE_ME/workspace/alt-backend</string>
+    <key>EXPERIMENT_ENV_FILE</key>
+    <string>/Users/CHANGE_ME/.config/alt-backend/experiment-runner.env</string>
+  </dict>
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Hour</key>
+    <integer>20</integer>
+    <key>Minute</key>
+    <integer>5</integer>
+  </dict>
+  <key>LowPriorityIO</key>
+  <true/>
+  <key>Nice</key>
+  <integer>19</integer>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>StandardOutPath</key>
+  <string>/Users/CHANGE_ME/Library/Logs/alt-backend-experiments.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/CHANGE_ME/Library/Logs/alt-backend-experiments.log</string>
+</dict>
+</plist>
