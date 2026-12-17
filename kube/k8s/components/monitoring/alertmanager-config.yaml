@@ -1,0 +1,19 @@
+# Routes this namespace's alerts to the same webhook the app uses for critical events
+# (vault_alert_webhook_url → Secret altoguarda-alerting, key url, created by
+# ansible/deploy-k8s.yml). Critical alerts repeat every hour until resolved.
+apiVersion: monitoring.coreos.com/v1alpha1
+kind: AlertmanagerConfig
+metadata:
+  name: altoguarda
+  labels: {app.kubernetes.io/part-of: altoguarda}
+spec:
+  route:
+    receiver: webhook
+    groupBy: [alertname]
+    groupWait: 30s
+    repeatInterval: 1h
+  receivers:
+    - name: webhook
+      webhookConfigs:
+        - urlSecret: {name: altoguarda-alerting, key: url}
+          sendResolved: true

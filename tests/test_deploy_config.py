@@ -371,7 +371,8 @@ def test_recreate_decision_covers_files_configmaps_secrets_liveness_and_db_clien
     rendered = {d["metadata"]["name"] for d in _render(_vault())}
     assert refs <= rendered
     # only the Kubernetes-only optional secrets are unreferenced by the podman pods
-    assert rendered - refs == {"altoguarda-backup-env", "altoguarda-alerting", "ghcr-pull"}
+    # (altoguarda-backup-env is used by the db-maintenance offsite sidecar)
+    assert rendered - refs == {"altoguarda-alerting", "ghcr-pull"}
 
 
 def test_backup_precedes_db_change_and_migrations():

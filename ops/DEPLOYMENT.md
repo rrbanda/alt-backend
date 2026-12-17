@@ -1,8 +1,18 @@
 # ALT-ORB-01 Deployment
 
-This is the authoritative deployment reference. There is **one** deploy path:
-`ansible/deploy.yml`, run by an operator against an image that CI has already
-built and published to GHCR. CI never deploys.
+This is the authoritative deployment reference. There is **one** deploy path per
+platform, both run by an operator against images CI has already built and published
+to GHCR. CI never deploys.
+
+| Platform | Playbook | Manifests |
+|---|---|---|
+| Podman host (Linux VM, or a Mac with a Podman VM) | `ansible/deploy.yml` | `kube/*.yaml` (run as pods) |
+| Kubernetes | `ansible/deploy-k8s.yml` | `kube/k8s/` (generated from `kube/*.yaml`) |
+
+Both share the same guarantees: preflight before any change, pinned and signed images,
+credentials only from the encrypted vault, a backup before migrations, idempotent
+converge, and post-deploy verification. Every service, including the Hermes agent,
+runs in its own container (its own pod on Podman, its own Deployment on Kubernetes).
 
 ---
 
@@ -183,6 +193,79 @@ the order path. The orb-worker never waits for it.
 
 Live execution is permanently disabled: `ALTOGUARDA_LIVE_EXECUTION_ENABLED=true`
 raises `ValueError` at config load.
+
+---
+
+## Kubernetes
+
+```bash
+ansible-playbook -i ansible/inventory.ini ansible/deploy-k8s.yml \
+  --vault-password-file ~/.altoguarda-vault-pass \
+  -e kube_context=<context> \
+  -e paper_image=ghcr.io/rrbanda/alt-backend-paper@sha256:<digest> \
+  -e reader_image=ghcr.io/rrbanda/alt-backend-reader@sha256:<digest> \
+  -e agi_image=ghcr.io/rrbanda/alt-agi@sha256:<digest> \
+  -e hermes_image=docker.io/nousresearch/hermes-agent@sha256:<digest>
+```
+
+Use the tagged multi-arch **index** digest for each GHCR image, i.e. the package
+version that has tags. Per-platform manifests are not attested.
+
+- **Manifests:**
+  - `kube/k8s/base/generated.yaml` is produced from the Podman pod specs by
+    `python scripts/gen_k8s.py`. A test fails if it is stale, so the two platforms
+    cannot drift. Never edit it by hand.
+  - Each pod becomes a single-replica `Recreate` Deployment plus a Service with the
+    pod's hostname.
+  - Every pod gets `enableServiceLinks: false`, the `RuntimeDefault` seccomp profile
+    and the `ghcr-pull` pull secret.
+- **Kubernetes-only objects** (`kube/k8s/base/`):
+  - the namespace (Pod Security `baseline` enforced, `restricted` warned);
+  - default-deny NetworkPolicies with explicit allows (see the header of
+    `networkpolicies.yaml`);
+  - the `orb-db-backup` CronJob (daily 22:30 UTC) and `orb-db-retention` CronJob
+    (Sundays 22:45 UTC);
+  - the `altoguarda-backups` volume claim;
+  - an orb-worker PodDisruptionBudget, so node drains are deliberate and happen
+    off-hours.
+- **What the play does:**
+  - It renders a temporary overlay in `~/.altoguarda/k8s/<context>/` that pins the
+    digests. It adds a secret-hash annotation per Deployment, so a rotated credential
+    rolls exactly the pods that use it.
+  - It applies only when `kubectl diff` reports a change.
+  - Before any change to db or api, it runs the backup CronJob as a one-off job.
+  - It waits for every rollout, then verifies images, worker metrics and the schema.
+- **Private images:** the reader and alt-agi packages are private.
+  - Set `vault_registry_username` / `vault_registry_token` (a token with
+    `read:packages`); they become the `ghcr-pull` Secret.
+  - Provenance checks use a temporary credential built from the operator's `gh`
+    login, deleted after use.
+- **Monitoring** (optional; needs the Prometheus Operator): `-e enable_monitoring=true`
+  adds ServiceMonitors for orb-worker (`:9108`) and api, the alert rules and an
+  AlertmanagerConfig that posts to `vault_alert_webhook_url`.
+- **Single worker:** the orb-worker also holds a Postgres advisory lock. A second
+  worker (rollout overlap, stuck pod) waits instead of trading, and a worker that
+  loses the lock stops trading and exits.
+
+## Alerting
+
+- **Without Prometheus:** set `vault_alert_webhook_url` (Slack-compatible). The worker
+  posts critical events: session crash, lost worker lock, stale reconciliation. The
+  db-maintenance pod / backup job posts failed backups and failed retention runs.
+- **With Prometheus:** scrape orb-worker on `:9108` (Podman host: `127.0.0.1:18852`)
+  and api on `:8000`. The rules live in
+  `kube/k8s/components/monitoring/orb-alerts.yaml`.
+
+## Off-host backups
+
+Set `vault_backup_s3_bucket` (plus `vault_backup_s3_access_key_id`,
+`vault_backup_s3_secret_access_key`, and optionally `vault_backup_s3_endpoint`,
+`vault_backup_s3_region` and `vault_backup_s3_prefix`) for any S3-compatible store.
+
+- **Podman:** the db-maintenance pod's `offsite` sidecar syncs the dumps every 10
+  minutes.
+- **Kubernetes:** the backup job uploads each new dump.
+- **Unset:** backups stay local only.
 
 ---
 

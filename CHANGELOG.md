@@ -11,6 +11,33 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+**Kubernetes deployment (`ansible/deploy-k8s.yml`, `kube/k8s/`)**
+
+- **Generated from one source:** `scripts/gen_k8s.py` converts the Podman pod specs
+  into single-replica `Recreate` Deployments and Services. A test fails on drift.
+- **Kubernetes-only objects:**
+  - the namespace with Pod Security labels;
+  - default-deny NetworkPolicies, verified on a real cluster (allowed paths open,
+    denied ones refused);
+  - backup and retention CronJobs, with a bounded wait for the network policy to
+    apply;
+  - the orb-worker PodDisruptionBudget;
+  - an optional monitoring component (ServiceMonitors, alert rules,
+    AlertmanagerConfig).
+- **Playbook guarantees, same as Podman:**
+  - preflight before any change;
+  - pinned digests and signed provenance;
+  - credentials from the vault, with a secret-hash annotation so a rotated
+    credential rolls exactly the affected pods;
+  - apply only when `kubectl diff` reports a change;
+  - a pre-change backup job;
+  - verified rollouts, images, worker metrics and schema.
+- **Hermes:** the agent runs in its own container on both platforms (its own pod /
+  Deployment, volume, Service and policies), enforced by tests.
+- **Off-host backups:** optional S3 copies (`vault_backup_s3_*`), via a sidecar on
+  Podman and the backup job on Kubernetes.
+
+
 **Deploy — Hermes agent tier pod (alt-agi agent tier ON in every deployment)**
 
 - `kube/hermes.yaml` + `kube/hermes-configmap.yaml`: Hermes gateway (`gateway run`) pinned

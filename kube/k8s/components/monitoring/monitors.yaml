@@ -1,0 +1,19 @@
+# Prometheus scrape targets. The worker serves its own registry (orb_* metrics);
+# the api serves http_* metrics.
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: orb-worker
+  labels: {app.kubernetes.io/part-of: altoguarda}
+spec:
+  selector: {matchLabels: {app.kubernetes.io/name: orb-worker}}
+  endpoints: [{port: metrics, path: /metrics, interval: 30s}]
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: api
+  labels: {app.kubernetes.io/part-of: altoguarda}
+spec:
+  selector: {matchLabels: {app.kubernetes.io/name: api}}
+  endpoints: [{port: p8000, path: /metrics, interval: 30s}]

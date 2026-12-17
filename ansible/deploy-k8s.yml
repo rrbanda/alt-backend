@@ -1,0 +1,337 @@
+---
+# Deploy / converge the altoguarda paper stack on Kubernetes. The Kubernetes counterpart
+# of ansible/deploy.yml (podman hosts), with the same guarantees:
+#
+# - Preflight before any change: market-hours guard, pinned digests, signed provenance,
+#   vault tokens, cluster access.
+# - Credentials only from the encrypted vault, rendered in memory, applied with kubectl.
+#   A changed Secret rolls exactly the deployments that reference it (secret-hash
+#   annotation per deployment).
+# - Idempotent: objects are applied only when `kubectl diff` reports a difference; a
+#   repeat run with the same inputs changes nothing.
+# - A verified backup job runs before any change to db or api (api's setup-db init
+#   container runs migrations); the run fails unless a backup is < 26 h old.
+# - Verifies rollouts, pinned images, worker metrics and the schema version.
+#
+# Usage (from a machine with kubectl access to the cluster):
+#   ansible-playbook -i ansible/inventory.ini ansible/deploy-k8s.yml \
+#     --vault-password-file ~/.altoguarda-vault-pass \
+#     -e kube_context=<context> \
+#     -e paper_image=ghcr.io/rrbanda/alt-backend-paper@sha256:<digest> \
+#     -e reader_image=ghcr.io/rrbanda/alt-backend-reader@sha256:<digest> \
+#     -e agi_image=ghcr.io/rrbanda/alt-agi@sha256:<digest> \
+#     -e hermes_image=docker.io/nousresearch/hermes-agent@sha256:<digest>
+#
+# Optional: -e enable_monitoring=true (Prometheus Operator CRDs required),
+#           -e force_market_hours=true, -e verify_provenance=false (avoid), --check.
+
+- name: Converge altoguarda on Kubernetes
+  hosts: mac
+  gather_facts: false
+
+  vars:
+    repo_dir: "{{ playbook_dir }}/.."
+    k8s_dir: "{{ repo_dir }}/kube/k8s"
+    # NOT named `namespace`: that would shadow Jinja's namespace() used by the secrets template.
+    k8s_namespace: altoguarda
+    kube_context: ""
+    paper_image: ""
+    reader_image: ""
+    agi_image: ""
+    hermes_image: ""   # third-party (Nous Research): the digest pin is the control
+    enable_monitoring: false
+    force_market_hours: false
+    verify_provenance: true
+    verify_agi_provenance: false
+    provenance_repo: rrbanda/alt-backend
+    provenance_signer: rrbanda/alt-backend/.github/workflows/paper-release-signer.yml
+    reader_provenance_signer: rrbanda/alt-backend/.github/workflows/build-reader.yml
+    agi_provenance_repo: rrbanda/alt-agi
+    digest_re: '^[a-z0-9.-]+(:[0-9]+)?/[a-z0-9._/-]+@sha256:[0-9a-f]{64}$'
+    deployments: [alt-agi, db, api, orb-worker, alt-backend-reader, hermes]
+    kubectl: "{{ ['kubectl'] + (['--context', kube_context] if kube_context else []) }}"
+    kn: "{{ kubectl + ['-n', k8s_namespace] }}"
+    state_dir: "{{ lookup('env', 'HOME') }}/.altoguarda/k8s/{{ kube_context | default('current', true) }}"
+
+  vars_files:
+    - vault/secrets.yml
+    - vars/agi_tokens.yml
+
+  pre_tasks:
+    - name: Refuse to deploy during market hours (NYSE calendar)
+      ansible.builtin.command:
+        argv: >-
+          {{ ['python3', repo_dir + '/scripts/deploy_window_guard.py']
+             + (['--force'] if force_market_hours | bool else []) }}
+      changed_when: false
+      check_mode: false
+
+    - name: Require images pinned by digest (Kubernetes cannot use local images)
+      ansible.builtin.assert:
+        that:
+          - paper_image is match(digest_re)
+          - reader_image is match(digest_re)
+          - agi_image is match(digest_re)
+          - hermes_image is match(digest_re)
+        fail_msg: Pin paper_image, reader_image, agi_image and hermes_image as <registry>/<repo>@sha256:<digest>.
+        quiet: true
+
+    - name: Verify image provenance
+      ansible.builtin.include_tasks: tasks/verify_provenance.yml
+      vars:
+        provenance_checks:
+          - { image: "{{ paper_image }}",  repo: "{{ provenance_repo }}", signer: "{{ provenance_signer }}", enabled: true }
+          - { image: "{{ reader_image }}", repo: "{{ provenance_repo }}", signer: "{{ reader_provenance_signer }}", enabled: true }
+          - { image: "{{ agi_image }}",    repo: "{{ agi_provenance_repo }}", signer: "", enabled: "{{ verify_agi_provenance | bool }}" }
+      when: verify_provenance | bool
+
+    - name: Assert scoped alt-agi tokens are defined in the vault
+      ansible.builtin.include_tasks: tasks/assert_agi_tokens.yml
+
+    - name: Assert Hermes vault variables
+      ansible.builtin.include_tasks: tasks/assert_hermes_vault.yml
+
+    - name: Cluster reachable and permitted
+      ansible.builtin.command:
+        argv: "{{ kubectl + ['auth', 'can-i', 'create', 'deployments', '-n', k8s_namespace] }}"
+      register: can_i
+      changed_when: false
+      check_mode: false
+      failed_when: can_i.stdout | trim != 'yes'
+
+  tasks:
+    - name: State directory (per cluster context)
+      ansible.builtin.file:
+        path: "{{ state_dir }}"
+        state: directory
+        mode: "0700"
+
+    - name: Namespace
+      ansible.builtin.command:
+        argv: "{{ kubectl + ['apply', '--server-side', '--field-manager=altoguarda-deploy', '-f', k8s_dir + '/base/namespace.yaml'] }}"
+      register: ns_apply
+      changed_when: "'serverside-applied' in ns_apply.stdout and 'unchanged' not in ns_apply.stdout"
+
+    # ── Credentials (vault → Secrets, in memory) ─────────────────────────────
+    - name: Render secrets from the vault
+      ansible.builtin.set_fact:
+        secret_docs: "{{ lookup('ansible.builtin.template', 'templates/kube-secrets.yml.j2') | from_yaml_all | list }}"
+      no_log: true
+
+    - name: Secrets differ from the cluster?
+      ansible.builtin.command:
+        argv: "{{ kn + ['diff', '--server-side', '--field-manager=altoguarda-deploy', '-f', '-'] }}"
+        stdin: "{{ secret_docs | map('to_nice_yaml', indent=2, sort_keys=true) | join('---\n') }}"
+      register: secrets_diff
+      changed_when: false
+      failed_when: secrets_diff.rc > 1
+      check_mode: false
+      no_log: true
+
+    - name: Apply secrets
+      ansible.builtin.command:
+        argv: "{{ kn + ['apply', '--server-side', '--field-manager=altoguarda-deploy', '-f', '-'] }}"
+        stdin: "{{ secret_docs | map('to_nice_yaml', indent=2, sort_keys=true) | join('---\n') }}"
+      when: secrets_diff.rc == 1
+      no_log: true
+
+    # ── Overlay: pinned digests + per-deployment secret hashes ───────────────
+    - name: Compute per-deployment secret hashes
+      ansible.builtin.set_fact:
+        secret_hashes: >-
+          {%- set by_name = {} -%}
+          {%- for d in secret_docs -%}{%- set _ = by_name.update({d.metadata.name: d | to_json}) -%}{%- endfor -%}
+          {%- set gen = lookup('file', k8s_dir + '/base/generated.yaml') | from_yaml_all | select | list -%}
+          {%- set out = {} -%}
+          {%- for dep in gen if dep.kind == 'Deployment' -%}
+          {%-   set refs = dep | to_json | regex_findall('"name": "(altoguarda-[a-z-]+-env)"') | unique | sort -%}
+          {%-   set blob = refs | map('extract', by_name) | join('|') -%}
+          {%-   set _ = out.update({dep.metadata.name: blob | hash('sha256')}) -%}
+          {%- endfor -%}
+          {{ out }}
+      no_log: true
+
+    - name: Write overlay
+      ansible.builtin.copy:
+        dest: "{{ state_dir }}/kustomization.yaml"
+        mode: "0600"
+        content: |
+          apiVersion: kustomize.config.k8s.io/v1beta1
+          kind: Kustomization
+          resources:
+            - {{ ((k8s_dir | realpath) ~ '/base') | relpath(state_dir | realpath) }}   # kustomize rejects absolute paths
+          {% if enable_monitoring | bool %}
+          components:
+            - {{ ((k8s_dir | realpath) ~ '/components/monitoring') | relpath(state_dir | realpath) }}
+          {% endif %}
+          images:
+            - name: PAPER_IMAGE_PLACEHOLDER
+              newName: {{ paper_image.split('@')[0] }}
+              digest: {{ paper_image.split('@')[1] }}
+            - name: READER_IMAGE_PLACEHOLDER
+              newName: {{ reader_image.split('@')[0] }}
+              digest: {{ reader_image.split('@')[1] }}
+            - name: AGI_IMAGE_PLACEHOLDER
+              newName: {{ agi_image.split('@')[0] }}
+              digest: {{ agi_image.split('@')[1] }}
+            - name: HERMES_IMAGE_PLACEHOLDER
+              newName: {{ hermes_image.split('@')[0] }}
+              digest: {{ hermes_image.split('@')[1] }}
+          patches:
+          {% for name, h in secret_hashes.items() %}
+            - target: {kind: Deployment, name: {{ name }}}
+              patch: |-
+                - op: add
+                  path: /spec/template/metadata/annotations
+                  value: {"altoguarda/secrets-hash": "{{ h }}"}
+          {% endfor %}
+
+    - name: Render manifests
+      ansible.builtin.command:
+        argv: "{{ kubectl + ['kustomize', state_dir] }}"
+      register: rendered
+      changed_when: false
+      check_mode: false
+
+    - name: Keep the rendered manifests (audit trail)
+      ansible.builtin.copy:
+        dest: "{{ state_dir }}/rendered.yaml"
+        content: "{{ rendered.stdout }}\n"
+        mode: "0600"
+
+    # ── Plan ─────────────────────────────────────────────────────────────────
+    - name: Diff against the cluster
+      ansible.builtin.command:
+        argv: "{{ kubectl + ['diff', '--server-side', '--field-manager=altoguarda-deploy', '-f', state_dir + '/rendered.yaml'] }}"
+      register: plan
+      changed_when: false
+      failed_when: plan.rc > 1
+      check_mode: false
+
+    - name: Objects that will change
+      ansible.builtin.set_fact:
+        changed_objects: "{{ plan.stdout | regex_findall('diff -u -N \\S+/[a-z0-9.]+\\.([A-Za-z]+)\\.[a-z0-9-]+\\.([a-z0-9.-]+) ') | map('join', '/') | list }}"
+
+    - name: Plan
+      ansible.builtin.debug:
+        msg:
+          - "secrets changed:  {{ secrets_diff.rc == 1 }}"
+          - "objects changing: {{ changed_objects | join(', ') or 'nothing — already converged' }}"
+
+    # ── Backup before db/api change (migrations) ─────────────────────────────
+    - name: Existing database?
+      ansible.builtin.command:
+        argv: "{{ kn + ['get', 'deployment', 'db', 'cronjob', 'orb-db-backup', '-o', 'name'] }}"
+      register: db_exists
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Pre-deploy backup job
+      ansible.builtin.shell:
+        cmd: >
+          set -euo pipefail;
+          job="pre-deploy-$(date -u +%Y%m%d%H%M%S)";
+          {{ kn | join(' ') }} create job "$job" --from=cronjob/orb-db-backup;
+          {{ kn | join(' ') }} wait --for=condition=complete "job/$job" --timeout=15m;
+          echo "$job"
+        executable: /bin/bash
+      register: pre_deploy_backup
+      when: >-
+        db_exists.rc == 0
+        and (changed_objects | select('match', '^Deployment/(db|api)$') | list | length > 0)
+
+    # ── Apply ────────────────────────────────────────────────────────────────
+    - name: Apply
+      ansible.builtin.command:
+        argv: "{{ kubectl + ['apply', '--server-side', '--force-conflicts', '--field-manager=altoguarda-deploy', '-f', state_dir + '/rendered.yaml'] }}"
+      when: plan.rc == 1
+
+    - name: Wait for rollouts
+      ansible.builtin.command:
+        argv: "{{ kn + ['rollout', 'status', 'deployment/' + item, '--timeout=10m'] }}"
+      loop: "{{ deployments }}"
+      changed_when: false
+      check_mode: false
+
+    # ── Verify ───────────────────────────────────────────────────────────────
+    - name: Running images
+      ansible.builtin.command:
+        argv: "{{ kn + ['get', 'deployment', '-o', 'jsonpath={range .items[*]}{.metadata.name}={.spec.template.spec.containers[0].image}{\"\\n\"}{end}'] }}"
+      register: images
+      changed_when: false
+      check_mode: false
+
+    - name: Assert deployments run the pinned images
+      ansible.builtin.assert:
+        that:
+          - ('orb-worker=' + paper_image) in images.stdout_lines
+          - ('api=' + paper_image) in images.stdout_lines
+          - ('alt-backend-reader=' + reader_image) in images.stdout_lines
+          - ('alt-agi=' + agi_image) in images.stdout_lines
+          - ('hermes=' + hermes_image) in images.stdout_lines
+        fail_msg: "{{ images.stdout }}"
+        quiet: true
+      when: not ansible_check_mode
+
+    - name: Worker exports its metrics
+      ansible.builtin.command:
+        argv: "{{ kn + ['exec', 'deploy/orb-worker', '-c', 'orb-worker', '--', 'python', '-c',
+                       \"import urllib.request;print(urllib.request.urlopen('http://127.0.0.1:9108/metrics',timeout=5).read().decode())\"] }}"
+      register: worker_metrics
+      until: worker_metrics.rc == 0 and 'orb_worker_heartbeat_timestamp_seconds' in worker_metrics.stdout
+      retries: 20
+      delay: 6
+      changed_when: false
+      check_mode: false
+
+    - name: Schema version
+      ansible.builtin.command:
+        argv: "{{ kn + ['exec', 'deploy/db', '--', 'sh', '-c',
+                       'PGPASSWORD=\"$POSTGRES_PASSWORD\" psql -h 127.0.0.1 -U postgres -d observer -XAtc \"SELECT version_num FROM alembic_version\"'] }}"
+      register: schema
+      changed_when: false
+      check_mode: false
+
+    - name: Last successful backup (CronJob status)
+      ansible.builtin.command:
+        argv: "{{ kn + ['get', 'cronjob', 'orb-db-backup', '-o', 'jsonpath={.status.lastSuccessfulTime}'] }}"
+      register: last_backup
+      changed_when: false
+      check_mode: false
+
+    - name: Take a backup now if none succeeded in the last 26 h
+      ansible.builtin.shell:
+        cmd: >
+          set -euo pipefail;
+          job="backup-gate-$(date -u +%Y%m%d%H%M%S)";
+          {{ kn | join(' ') }} create job "$job" --from=cronjob/orb-db-backup;
+          {{ kn | join(' ') }} wait --for=condition=complete "job/$job" --timeout=15m
+        executable: /bin/bash
+      when:
+        - not ansible_check_mode
+        - pre_deploy_backup is skipped
+        - (last_backup.stdout | length == 0) or
+          ((now(utc=true) - (last_backup.stdout | to_datetime('%Y-%m-%dT%H:%M:%SZ'))).total_seconds() > 93600)
+
+    - name: Record the deploy (only when something changed)
+      ansible.builtin.lineinfile:
+        path: "{{ state_dir }}/history.log"
+        create: true
+        mode: "0600"
+        line: >-
+          {{ lookup('pipe', 'date -u +%Y-%m-%dT%H:%M:%SZ') }} paper={{ paper_image }}
+          reader={{ reader_image }} agi={{ agi_image }} schema={{ schema.stdout | default('?') }}
+          changed={{ changed_objects | join(',') }} secrets_changed={{ secrets_diff.rc == 1 }}
+      when: plan.rc == 1 or secrets_diff.rc == 1
+
+    - name: Summary
+      ansible.builtin.debug:
+        msg:
+          - "context:  {{ kube_context or '(current)' }}  namespace: {{ k8s_namespace }}"
+          - "paper:    {{ paper_image }}"
+          - "reader:   {{ reader_image }}"
+          - "alt-agi:  {{ agi_image }}"
+          - "hermes:   {{ hermes_image }}"
+          - "schema:   {{ schema.stdout | default('?') }}"
+          - "changed:  {{ changed_objects | join(', ') or 'nothing' }}"

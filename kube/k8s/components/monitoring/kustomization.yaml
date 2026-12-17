@@ -1,0 +1,8 @@
+# Optional: requires the Prometheus Operator CRDs (kube-prometheus-stack).
+# Enable with `-e enable_monitoring=true` on ansible/deploy-k8s.yml.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - monitors.yaml
+  - orb-alerts.yaml
+  - alertmanager-config.yaml

@@ -1,6 +1,9 @@
 # kube/ — pod manifests for the paper trading stack
 
-These are Kubernetes-compatible manifests that `podman kube play` runs. They are deployed
+These are the single source of truth for both platforms. On Podman,
+`ansible/deploy.yml` runs them as pods. For Kubernetes, `scripts/gen_k8s.py` converts
+them into `k8s/base/generated.yaml` (Deployments + Services), which
+`ansible/deploy-k8s.yml` deploys. These are Kubernetes-compatible manifests that `podman kube play` runs. They are deployed
 **only** by `ansible/deploy.yml`, which renders the image placeholders, splits them
 into one normalized file per pod, stores the pod secrets and recreates only the pods
 that changed. How to deploy:

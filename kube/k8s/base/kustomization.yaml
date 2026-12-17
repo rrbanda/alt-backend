@@ -1,0 +1,13 @@
+# ALT-ORB-01 paper stack on Kubernetes. Deployed by ansible/deploy-k8s.yml, which
+# builds a temporary overlay on top of this base that pins image digests and adds
+# per-deployment secret-hash annotations (so a changed Secret rolls its pods).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: altoguarda
+resources:
+  - namespace.yaml
+  - generated.yaml        # from kube/*.yaml via scripts/gen_k8s.py
+  - backups-pvc.yaml
+  - cronjobs.yaml
+  - pdb.yaml
+  - networkpolicies.yaml

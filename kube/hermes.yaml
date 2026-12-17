@@ -83,6 +83,12 @@ spec:
 
     securityContext:
       allowPrivilegeEscalation: false
+      # Minimal set for the image's s6-overlay init (it starts as root and drops to the
+      # hermes user). Dropping ALL without these makes the container exit at boot;
+      # verified 2026-12-17 against the pinned v1.0.5 digest.
+      capabilities:
+        drop: [ALL]
+        add: [CHOWN, DAC_OVERRIDE, FOWNER, SETUID, SETGID, KILL]
 
   volumes:
   - name: data

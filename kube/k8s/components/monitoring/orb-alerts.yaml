@@ -7,7 +7,7 @@
 #   api         :8000/metrics  — http_* request metrics
 #   kube-state-metrics         — backup CronJob status (kube_cronjob_*, kube_job_*)
 #
-# Routing: CRITICAL → page, WARNING → chat. See kube/k8s/base/alertmanager-config.yaml.
+# Routing: alertmanager-config.yaml in this component (webhook from the altoguarda-alerting Secret).
 apiVersion: monitoring.coreos.com/v1
 kind: PrometheusRule
 metadata:

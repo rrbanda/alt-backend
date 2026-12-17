@@ -1,0 +1,119 @@
+# Kubernetes replacement for the podman db-maintenance pod (kube/maintenance.yaml).
+#
+# orb-db-backup     daily 22:30 UTC (after the session): verified pg_dump -Fc to the
+#                   altoguarda-backups PVC, 14-day rotation, optional S3 upload.
+#                   ansible/deploy-k8s.yml also runs it as a one-off job before any
+#                   change to db or api (api's setup-db init container runs migrations).
+# orb-db-retention  Sundays 22:45 UTC: orb_archive_old_sessions(90).
+# Alerts: ORBBackupStale / ORBBackupJobFailed (kube/alerts/orb-alerts.yaml).
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: orb-db-backup
+  labels: {app.kubernetes.io/name: orb-db-backup, app.kubernetes.io/part-of: altoguarda}
+spec:
+  schedule: "30 22 * * *"
+  timeZone: Etc/UTC
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 1800
+      template:
+        metadata:
+          labels: {app.kubernetes.io/name: orb-db-backup, app.kubernetes.io/part-of: altoguarda,
+                   altoguarda/db-client: "true"}
+        spec:
+          restartPolicy: Never
+          enableServiceLinks: false
+          initContainers:
+            # 1. Dump + verify into the PVC.
+            - name: dump
+              image: docker.io/library/postgres:16-alpine
+              command:
+                - sh
+                - -ec
+                - |
+                  # NetworkPolicy rules for a new pod IP are programmed asynchronously;
+                  # wait (bounded) instead of failing on the first refused connection.
+                  i=0; until pg_isready -d "$DATABASE_URL" -t 3 >/dev/null 2>&1; do
+                    i=$((i+1)); [ "$i" -ge 40 ] && { echo "db unreachable"; exit 1; }; sleep 3; done
+                  ts=$(date -u +%Y%m%dT%H%M%SZ)
+                  out="/backups/${BACKUP_PREFIX:-observer}-$ts.dump"
+                  pg_dump -Fc --no-owner "$DATABASE_URL" -f "$out.partial"
+                  pg_restore --list "$out.partial" > /dev/null
+                  mv "$out.partial" "$out"
+                  echo "$out" > /backups/LATEST
+                  date -u +%s > /backups/LAST_SUCCESS
+                  echo "backup ok $out ($(du -h "$out" | cut -f1))"
+                  find /backups -maxdepth 1 -name 'observer-*.dump' -mtime +"$BACKUP_KEEP_DAYS" -print -delete | sed 's/^/pruned /'
+              env:
+                - name: DATABASE_URL
+                  valueFrom: {secretKeyRef: {name: altoguarda-db-env, key: POSTGRES_URL}}
+                - name: BACKUP_KEEP_DAYS
+                  value: "14"
+              volumeMounts: [{name: backups, mountPath: /backups}]
+              securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL], add: [CHOWN, DAC_OVERRIDE, FOWNER]}}
+          containers:
+            # 2. Off-cluster copy when configured (S3-compatible); a no-op otherwise.
+            - name: upload
+              image: docker.io/amazon/aws-cli:2.22.0
+              command:
+                - sh
+                - -ec
+                - |
+                  if [ -z "${BACKUP_S3_BUCKET:-}" ]; then echo "S3 upload not configured — local copy only"; exit 0; fi
+                  f=$(cat /backups/LATEST)
+                  aws ${BACKUP_S3_ENDPOINT:+--endpoint-url "$BACKUP_S3_ENDPOINT"} s3 cp "$f" "s3://$BACKUP_S3_BUCKET/${BACKUP_S3_PREFIX:-altoguarda}/$(basename "$f")"
+                  echo "uploaded $(basename "$f")"
+              envFrom:
+                - secretRef: {name: altoguarda-backup-env, optional: true}
+              volumeMounts: [{name: backups, mountPath: /backups, readOnly: true}]
+              securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: false, capabilities: {drop: [ALL]}}
+          volumes:
+            - name: backups
+              persistentVolumeClaim: {claimName: altoguarda-backups}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: orb-db-retention
+  labels: {app.kubernetes.io/name: orb-db-retention, app.kubernetes.io/part-of: altoguarda}
+spec:
+  schedule: "45 22 * * 0"
+  timeZone: Etc/UTC
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 1800
+      template:
+        metadata:
+          labels: {app.kubernetes.io/name: orb-db-retention, app.kubernetes.io/part-of: altoguarda,
+                   altoguarda/db-client: "true"}
+        spec:
+          restartPolicy: Never
+          enableServiceLinks: false
+          containers:
+            - name: retention
+              image: docker.io/library/postgres:16-alpine
+              command:
+                - sh
+                - -ec
+                - |
+                  # NetworkPolicy rules for a new pod IP are programmed asynchronously;
+                  # wait (bounded) instead of failing on the first refused connection.
+                  i=0; until pg_isready -d "$DATABASE_URL" -t 3 >/dev/null 2>&1; do
+                    i=$((i+1)); [ "$i" -ge 40 ] && { echo "db unreachable"; exit 1; }; sleep 3; done
+                  psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -XAt \
+                    -c "SELECT * FROM orb_archive_old_sessions(90);" \
+                    -c "SELECT * FROM orb_retention_summary;"
+              env:
+                - name: DATABASE_URL
+                  valueFrom: {secretKeyRef: {name: altoguarda-db-env, key: POSTGRES_URL}}
+              securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}

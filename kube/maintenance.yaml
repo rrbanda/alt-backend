@@ -7,6 +7,7 @@
 #   daily  22:30  pg_dump -Fc observer → /backups/observer-<UTC timestamp>.dump
 #                 keep BACKUP_KEEP_DAYS days; /backups/LAST_SUCCESS records the last good run
 #   Sunday 22:30  after the backup: SELECT * FROM orb_archive_old_sessions(RETENTION_DAYS)
+#   offsite       optional sidecar: aws s3 sync of the dumps every 10 min (vault_backup_s3_*)
 # On start it takes a backup immediately if none succeeded in the last 24 h.
 #
 # /backups is a host directory (BACKUP_DIR_PLACEHOLDER, ~/.altoguarda/backups by
@@ -98,6 +99,36 @@ spec:
         limits:
           cpu: 500m
           memory: 256Mi
+    # Off-host copies (optional): sync dumps to S3-compatible storage every 10 min when
+    # vault_backup_s3_bucket is set (Secret altoguarda-backup-env); idle otherwise.
+    - name: offsite
+      image: docker.io/amazon/aws-cli:2.22.0
+      command:
+        - sh
+        - -c
+        - |
+          if [ -z "${BACKUP_S3_BUCKET:-}" ]; then
+            echo "offsite backup not configured (vault_backup_s3_bucket) — idle"; exec sleep infinity
+          fi
+          while true; do
+            aws ${BACKUP_S3_ENDPOINT:+--endpoint-url "$BACKUP_S3_ENDPOINT"} s3 sync /backups \
+              "s3://$BACKUP_S3_BUCKET/${BACKUP_S3_PREFIX:-altoguarda}/" \
+              --exclude '*' --include 'observer-*.dump' --include 'pre-deploy-*.dump' --no-progress \
+              && echo "$(date -u +%FT%TZ) offsite sync ok" || echo "$(date -u +%FT%TZ) OFFSITE SYNC FAILED"
+            sleep 600
+          done
+      envFrom:
+        - secretRef:
+            name: altoguarda-backup-env
+            optional: true
+      volumeMounts:
+        - name: backups
+          mountPath: /backups
+          readOnly: true
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: [ALL]
   volumes:
     - name: backups
       hostPath:
