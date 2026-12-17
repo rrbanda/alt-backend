@@ -653,3 +653,22 @@ def test_alt_agi_configmap_enables_the_agent_tier():
     assert data["ALT_AGI_AGENT_REQUIRED"] == "true"
     assert data["ALT_AGI_PIPELINE_ENVIRONMENTS"] == "paper"
     assert "ALT_AGI_AGENT_API_KEY" not in data                 # secret, not configmap
+
+
+def test_hermes_profile_tool_allowlist_matches_alt_agi_mcp_tools():
+    """Mirror of alt-agi agent-profiles/hermes/altagi/config.yaml tools.include (alt-agi
+    asserts its copy equals mcp_server TOOL_NAMES). A missing tool means runs that need
+    it can never verify (e.g. report_no_op for legitimate no-op runs)."""
+    cm = next(d for d in yaml.safe_load_all((ROOT / "kube" / "hermes-configmap.yaml").read_text()) if d)
+    profile = yaml.safe_load(cm["data"]["config.yaml"])
+    include = profile["mcp_servers"]["altagi"]["tools"]["include"]
+    assert len(include) == len(set(include))
+    assert set(include) == {
+        "get_session_summary", "list_intelligence", "get_intelligence", "list_snapshots",
+        "get_snapshot", "get_performance", "get_execution_analytics", "get_portfolio_analytics",
+        "list_experiments", "get_experiment", "get_market_data", "calc",
+        "publish_advisory_analysis", "publish_session_debrief", "publish_execution_analysis",
+        "create_experiment", "publish_experiment_result", "report_no_op",
+    }
+    assert "connect_timeout" not in cm["data"]["config.yaml"]
+    assert profile["_config_version"] == 59   # Hermes v1.0.5 (hermes_image pin)
