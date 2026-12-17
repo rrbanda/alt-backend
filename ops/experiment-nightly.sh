@@ -1,5 +1,7 @@
 #!/bin/sh
-# Nightly experiment loop (template — invoked by ops/launchd/com.altoguarda.experiment-runner.plist).
+# Nightly experiment loop. Run from the pinned runner worktree by ops/experiment-bootstrap.sh
+# (installed to ~/.altoguarda/experiment-runner/bin/ by ops/install-experiment-runner.sh;
+# launchd runs that installed copy, never a script in a working copy).
 #   0. refresh a DEDICATED runner worktree pinned to origin/main (never a working copy)
 #      and refuse to continue unless it is clean and HEAD == origin/main
 #   1. run at most one queued alt-agi experiment (backtest, nice'd, aborts at 07:00 ET)

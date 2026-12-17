@@ -8,7 +8,10 @@ Flow per invocation (contract /tmp/experiment-loop-contract.md v1 + v1.1):
 
 The engine must be a clean checkout at origin/main (ops/experiment-nightly.sh keeps a
 dedicated worktree; ``pinned_engine_ref`` re-checks before anything is claimed) and
-``engine_ref`` is its full 40-hex sha. The runner never decides a verdict; alt-agi
+``engine_ref`` is its full 40-hex sha (provenance only). ``engine_digest`` (contract v1.4,
+backtest/engine_digest.py) pins the code + environment + data that produce the numbers;
+alt-agi compares it across primary and replication, and the baseline cache is keyed by
+(engine_digest, baseline_digest, window). The runner never decides a verdict; alt-agi
 computes p-values, deltas and verdicts.
 Results are BAR_MODELED. Never writes BACKTEST_DATA_DIR; runs go under
 BACKTEST_RUNS_DIR (default backtest_runs/experiments/).
@@ -39,6 +42,7 @@ from zoneinfo import ZoneInfo
 import httpx
 
 from backtest.config import RunConfig, config_hash
+from backtest.engine_digest import engine_digest as compute_engine_digest
 from backtest.experiment_catalog import build_catalog, build_run_config, validate_overrides
 
 logger = logging.getLogger(__name__)
@@ -73,6 +77,19 @@ class AltAgiHTTPError(RuntimeError):
     def __init__(self, message: str, status: int) -> None:
         super().__init__(message)
         self.status = status
+
+    @property
+    def definitive(self) -> bool:
+        """A 4xx other than 408/429: alt-agi rejected the request itself. 5xx, 408 and
+        429 are transient — retry later, never drop the result."""
+        return 400 <= self.status < 500 and self.status not in (408, 429)
+
+
+def is_transient(exc: BaseException) -> bool:
+    """Network error, timeout, 5xx, 408 or 429 → keep the result pending and re-post."""
+    if isinstance(exc, httpx.TransportError):
+        return True
+    return isinstance(exc, AltAgiHTTPError) and not exc.definitive
 
 
 def _p(experiment_id: str) -> str:
@@ -181,7 +198,8 @@ def split_dates(start: date, end: date, in_sample_frac: float = 0.7) -> tuple[da
     days = trading_days(start, end)
     if len(days) < 2:
         raise ClaimError(f"window {start}..{end} has fewer than 2 trading days")
-    k = min(max(1, int(round(len(days) * in_sample_frac))), len(days) - 1)
+    # int() (floor) exactly like alt-agi's split, so both sides agree on the boundary
+    k = min(max(1, int(len(days) * in_sample_frac)), len(days) - 1)
     return days[k - 1], days[k]
 
 
@@ -344,6 +362,7 @@ def arm_metrics(day_results: list[Any], claim: Claim,
 
 
 _SHA40 = re.compile(r"^[0-9a-f]{40}$")
+_SHA64 = re.compile(r"^[0-9a-f]{64}$")
 
 
 class UncleanCheckout(Exception):
@@ -411,10 +430,13 @@ def baseline_digest(cfg: RunConfig) -> str:
     return hashlib.sha256(blob.encode()).hexdigest()
 
 
-def baseline_cache_key(cfg: RunConfig, ref: str, data_digest: str) -> str:
-    blob = json.dumps({"config_hash": config_hash(cfg), "start": cfg.start.isoformat(),
-                       "end": cfg.end.isoformat(), "engine_ref": ref,
-                       "data_manifest": data_digest}, sort_keys=True)
+def baseline_cache_key(cfg: RunConfig, engine_digest: str) -> str:
+    """Contract v1.4: (engine_digest, baseline_digest, window). The engine digest already
+    covers the code, environment and data manifest; engine_ref is deliberately absent so
+    an unrelated commit on main does not invalidate the cache."""
+    blob = json.dumps({"engine_digest": engine_digest, "baseline_digest": baseline_digest(cfg),
+                       "start": cfg.start.isoformat(), "end": cfg.end.isoformat()},
+                      sort_keys=True)
     return hashlib.sha256(blob.encode()).hexdigest()
 
 
@@ -578,6 +600,7 @@ class RunnerDeps:
     now: Callable[[], datetime] = lambda: datetime.now(ET)
     engine_ref: Callable[[], str] = pinned_engine_ref
     data_digest: Callable[[], str | None] = data_manifest_digest
+    engine_digest: Callable[[str | None], str] = compute_engine_digest
     is_trading_day: Callable[[date], bool] = _is_trading_day
 
 
@@ -600,11 +623,14 @@ def execute_claim(claim: Claim, *, runs_dir: Path, deadline: datetime,
     if require_clean and not _SHA40.match(ref):
         raise UncleanCheckout(f"engine_ref {ref!r} is not a clean 40-hex git sha")
     digest = deps.data_digest()
+    edigest = deps.engine_digest(digest)
+    if not _SHA64.match(edigest):
+        raise ValueError(f"engine_digest {edigest!r} is not 64 hex")
     notes: list[str] = []
 
-    # baseline (cached)
+    # baseline (cached by engine_digest + baseline_digest + window)
     cacheable = digest is not None and bool(_SHA40.match(ref))
-    key = baseline_cache_key(base_cfg, ref, digest or "none")
+    key = baseline_cache_key(base_cfg, edigest)
     bdir = runs_dir / "baselines" / key[:24]
     cache_file = bdir / "days.json"
     if cacheable and cache_file.exists():
@@ -626,7 +652,9 @@ def execute_claim(claim: Claim, *, runs_dir: Path, deadline: datetime,
         if cacheable:
             _write_json(bdir / "meta.json", {
                 "config_hash": config_hash(base_cfg), "start": claim.start.isoformat(),
-                "end": claim.end.isoformat(), "engine_ref": ref, "data_manifest": digest,
+                "end": claim.end.isoformat(), "engine_digest": edigest,
+                "baseline_digest": baseline_digest(base_cfg), "engine_ref": ref,
+                "data_manifest": digest,
                 "candidates": base_stats.candidates,
                 "missing_minute_bars": base_stats.missing_minute_bars, "label": LABEL})
             _write_json(cache_file, _dump_days(base_days))
@@ -649,6 +677,7 @@ def execute_claim(claim: Claim, *, runs_dir: Path, deadline: datetime,
         "claim_id": claim.claim_id,
         "phase": claim.phase,
         "engine_ref": ref,
+        "engine_digest": edigest,
         "catalog_version": catalog_version,
         "baseline_config_hash": config_hash(base_cfg),
         "variant_config_hash": config_hash(var_cfg),
@@ -682,13 +711,15 @@ def result_path(runs_dir: Path, claim: Claim, name: str) -> Path:
 
 
 def post_persisted(client: AltAgiClient, pending: Path) -> None:
-    """POST one persisted result; on success rename it to runner-result.json, on an
-    HTTP rejection to .rejected.json. Transport errors propagate (file stays pending)."""
+    """POST one persisted result; on success rename it to runner-result.json, on a
+    definitive rejection (4xx other than 408/429) to .rejected.json. Transient errors
+    (network, timeout, 5xx, 408, 429) propagate and the file stays pending."""
     env = json.loads(pending.read_text())
     try:
         client.post_result(str(env["experiment_id"]), env["body"])
-    except AltAgiHTTPError:
-        os.replace(pending, pending.with_name(REJECTED))
+    except AltAgiHTTPError as exc:
+        if exc.definitive:
+            os.replace(pending, pending.with_name(REJECTED))
         raise
     os.replace(pending, pending.with_name(POSTED))
 
@@ -696,8 +727,9 @@ def post_persisted(client: AltAgiClient, pending: Path) -> None:
 def repost_pending(client: AltAgiClient, runs_dir: Path, now: datetime) -> int:
     """Re-post results persisted while alt-agi was unreachable (unexpired claims only).
 
-    Returns how many were posted. Raises httpx.TransportError if alt-agi is still
-    unreachable — the caller must not claim new work then.
+    Returns how many were posted. Raises (httpx.TransportError, or AltAgiHTTPError with
+    a transient status) if alt-agi is still unreachable or overloaded — the caller must
+    not claim new work then.
     """
     posted = 0
     for pending in sorted(runs_dir.glob(f"*/*/{PENDING}")):
@@ -719,6 +751,8 @@ def repost_pending(client: AltAgiClient, runs_dir: Path, now: datetime) -> int:
         try:
             post_persisted(client, pending)
         except AltAgiHTTPError as exc:
+            if not exc.definitive:
+                raise
             logger.error("persisted result for %s/%s rejected: %s", exp_id, phase, exc)
             continue
         logger.info("re-posted persisted result for %s/%s", exp_id, phase)
@@ -751,7 +785,7 @@ def run_once(client: AltAgiClient, *, runs_dir: Path, deadline: datetime,
         return 2
     try:
         repost_pending(client, runs_dir, now)
-    except httpx.TransportError as exc:
+    except (httpx.TransportError, AltAgiHTTPError) as exc:
         logger.error("alt-agi unreachable with pending results; not claiming: %s", exc)
         return 2
     catalog = build_catalog(engine_ref=ref)
@@ -773,11 +807,12 @@ def run_once(client: AltAgiClient, *, runs_dir: Path, deadline: datetime,
         return 1
     try:
         post_persisted(client, result_path(runs_dir, claim, PENDING))
-    except httpx.TransportError as exc:
-        logger.error("alt-agi unreachable; result for %s kept for re-post: %s",
-                     claim.experiment_id, exc)
-        return 1
-    except Exception as exc:  # noqa: BLE001 — rejected result → runner-failure
+    except Exception as exc:  # noqa: BLE001 — classified below
+        if is_transient(exc):
+            logger.error("alt-agi unavailable; result for %s kept pending for re-post: %s",
+                         claim.experiment_id, exc)
+            return 1
+        # definitive 4xx (file already renamed .rejected) or a local error → runner-failure
         logger.exception("result for %s rejected", claim.experiment_id)
         _report_failure(client, exp_id, claim_id, f"result rejected: {exc}")
         return 1

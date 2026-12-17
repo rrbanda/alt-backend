@@ -4,7 +4,10 @@
   TEMPLATE — not installed. Nightly alt-agi experiment loop (see ops/experiment-runner.md).
   launchd StartCalendarInterval uses the Mac's LOCAL time; this Mac runs on US/Eastern,
   so 20:05 here = 20:05 ET. If the host timezone changes, adjust Hour/Minute.
-  Replace /Users/CHANGE_ME with the real home directory before installing.
+  Render with ops/install-experiment-runner.sh (replaces /Users/CHANGE_ME, installs the
+  bootstrap to ~/.altoguarda/experiment-runner/bin/). It never runs a script from the main
+  working copy: the installed bootstrap refreshes the pinned runner worktree to origin/main
+  and execs ops/experiment-nightly.sh from there.
   No secrets in this file: tokens live in ~/.config/alt-backend/experiment-runner.env.
 -->
 <plist version="1.0">
@@ -14,7 +17,7 @@
   <key>ProgramArguments</key>
   <array>
     <string>/bin/sh</string>
-    <string>/Users/CHANGE_ME/workspace/alt-backend/ops/experiment-nightly.sh</string>
+    <string>/Users/CHANGE_ME/.altoguarda/experiment-runner/bin/experiment-bootstrap.sh</string>
   </array>
   <key>EnvironmentVariables</key>
   <dict>

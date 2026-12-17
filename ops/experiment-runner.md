@@ -4,14 +4,17 @@ Agent-proposed strategy experiments are queued in alt-agi, run here as determini
 backtests, evaluated by alt-agi against pre-registered thresholds (primary window, then a
 non-overlapping replication window), and a passing experiment ends as an **open PR** on
 this repo. Nothing is merged or applied to the worker automatically. Contract:
-alt-agi `experiment-loop-contract` v1 + v1.1 + v1.2 + v1.3.
+alt-agi `experiment-loop-contract` v1 + v1.1 + v1.2 + v1.3 + v1.4.
 
 | Piece | File |
 |---|---|
 | Parameter catalog (allowlist, bounds, `not_backtestable`, promotion map) | `backtest/experiment_catalog.py` |
 | Runner (catalog publish, claim, baseline/variant, metrics, result/failure) | `backtest/experiment_runner.py` |
 | Promoter (PRs for PROMOTABLE experiments, PR-state sync) | `backtest/experiment_promoter.py` |
-| Nightly wrapper | `ops/experiment-nightly.sh` |
+| Engine code digest (contract v1.4) | `backtest/engine_digest.py` |
+| Nightly wrapper (runs from the pinned worktree) | `ops/experiment-nightly.sh` |
+| launchd entry point (installed copy) | `ops/experiment-bootstrap.sh` |
+| Installer (copies bootstrap, renders plist; never loads it) | `ops/install-experiment-runner.sh` |
 | launchd template (not installed) | `ops/launchd/com.altoguarda.experiment-runner.plist` |
 
 ## Principals (alt-agi `ALT_AGI_API_TOKENS`)
@@ -49,10 +52,18 @@ BACKTEST_DATA_DIR=/Users/<you>/workspace/alt-backend/backtest_data   # read-only
 Install the nightly job (optional, opt-in):
 
 ```sh
-sed "s#/Users/CHANGE_ME#$HOME#g" ops/launchd/com.altoguarda.experiment-runner.plist \
-  > ~/Library/LaunchAgents/com.altoguarda.experiment-runner.plist
+sh ops/install-experiment-runner.sh     # from a checkout of origin/main
+cp ~/.altoguarda/experiment-runner/com.altoguarda.experiment-runner.plist ~/Library/LaunchAgents/
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.altoguarda.experiment-runner.plist
 ```
+
+launchd never runs a script from the main working copy. The installer copies
+`ops/experiment-bootstrap.sh` to `~/.altoguarda/experiment-runner/bin/` and renders the
+plist to point there. Each night the bootstrap only refreshes the pinned runner worktree
+(`git fetch` + `git checkout --detach origin/main`, created from the main clone's object
+store if missing) and then `exec`s `ops/experiment-nightly.sh` **from that pinned tree**,
+so the nightly logic is always the merged origin/main version. Re-run the installer only
+when the bootstrap or plist template changes.
 
 launchd fires at 20:05 **local** time; this Mac runs on US/Eastern. Uninstall with
 `launchctl bootout gui/$(id -u)/com.altoguarda.experiment-runner`.
@@ -72,7 +83,29 @@ working copy. `ops/experiment-nightly.sh` keeps a **dedicated worktree**
   `uv pip install -e`), so no `uv.lock`/`.venv` appears in `git status`.
 
 The runner re-checks the same conditions (`pinned_engine_ref`) before publishing the
-catalog or claiming, and posts `engine_ref` = the full 40-hex sha (never `-dirty`).
+catalog or claiming, and posts `engine_ref` = the full 40-hex sha (never `-dirty`) for
+provenance only.
+
+### `engine_digest` (contract v1.4)
+
+origin/main moves almost daily, so `engine_ref` cannot be the replication / cache key.
+Every runner-result also carries `engine_digest` (64 hex, `backtest/engine_digest.py`):
+sha256 over sorted `"<repo-relative path>\0<sha256(file)>\n"` lines for every repo-local
+module reachable from the engine entry points (`backtest.engine`, `backtest.universe`,
+`backtest.experiment_catalog`) — backtest/ modules and the app/ modules they import,
+plus the parent package `__init__.py` files — followed by `uv.lock` (or `absent`), a
+fingerprint of the interpreter's installed distributions (`name==version` + Python
+major.minor; the lockfile is not tracked) and the data manifest digest (or `none`).
+Excluded: `experiment_runner.py`, `experiment_promoter.py`, `cli.py`, `engine_digest.py`.
+The module walk is static (every `import` / `from … import` in a module, including
+function-level ones and literal `importlib.import_module(...)`, resolved against the repo
+and followed transitively) because the engine imports lazily — a `sys.modules` walk after
+importing the entry points would miss e.g. `universe → app.research.alt_orb`. New engine
+modules (`backtest/live_entry.py`, `backtest/macro_calendar.py`) are included as soon as
+anything in the closure imports them. Editing docs/, app/routers/ or the runner does not
+change the digest; editing any engine module, uv.lock, the environment or the data does.
+alt-agi requires primary and replication to report the same `engine_digest` and
+`baseline_digest`.
 `BACKTEST_DATA_DIR` stays on the shared read-only cache (default
 `$ALT_BACKEND_REPO_DIR/backtest_data`). `--print-catalog` / `--dry-run` work from any
 checkout (local output only, never posted).
@@ -105,8 +138,10 @@ missing token, or the engine checkout is not clean at origin/main).
   posted.
 - **Outage-safe results**: a result is persisted as
   `<runs>/<id>/<phase>/runner-result.pending.json` before posting; if alt-agi is
-  unreachable it is re-posted (unexpired claims only) before anything new is claimed,
-  and no new claim is made while one is still pending.
+  unreachable, times out or answers 5xx / 408 / 429 it stays pending and is re-posted
+  (unexpired claims only) before anything new is claimed; no new claim is made while one
+  is still pending. Only a definitive 4xx (not 408/429) renames it
+  `runner-result.rejected.json` and posts runner-failure.
 - **Path-safe claims**: experiment ids must match `[A-Za-z0-9][A-Za-z0-9._-]{0,99}`
   and phase must be `primary`/`replication` before anything touches the filesystem;
   a bad claim is reported via runner-failure (id URL-quoted).
@@ -128,8 +163,8 @@ missing token, or the engine checkout is not clean at origin/main).
    `dataclasses.replace(production().params, **overrides)`. Both use the same data and
    candidate builder.
 4. Baseline results are cached under `BACKTEST_RUNS_DIR/baselines/<key>/` keyed by
-   (config_hash, window, engine_ref = git sha, sha256 of `backtest_data/manifest.json`).
-   Not cached when there is no manifest.
+   (engine_digest, baseline_digest, window) — not engine_ref, so an unrelated commit on
+   main keeps the cache. Not cached when there is no data manifest.
 5. Metrics per arm for full / in-sample / out-of-sample from the claim's split dates:
    n_trades, mean_r, std_r, hit_ratio, expectancy_r, profit_factor (capped at 1000 when
    there are no losses), sharpe (daily, rf=0), max_drawdown (negative fraction), total_return.

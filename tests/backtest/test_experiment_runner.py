@@ -19,6 +19,7 @@ from backtest.experiment_catalog import build_catalog
 ET = er.ET
 NIGHT = datetime(2026, 12, 16, 20, 5, tzinfo=ET)  # Wednesday evening
 SHA = "0123456789abcdef0123456789abcdef01234567"
+EDIGEST = "e" * 64
 
 
 def _trade(r: float, pnl: float) -> SimpleNamespace:
@@ -165,6 +166,17 @@ def test_split_dates_70_30() -> None:
     assert (ise, oss) == (date(2022, 1, 11), date(2022, 1, 12))
 
 
+@pytest.mark.parametrize(("start", "end", "ise", "oss"), [
+    # 5 trading days: 3.5 → int() 3 (round() would give 4)
+    (date(2022, 1, 3), date(2022, 1, 7), date(2022, 1, 5), date(2022, 1, 6)),
+    # 8 trading days: 5.6 → int() 5 (round() would give 6)
+    (date(2022, 1, 3), date(2022, 1, 12), date(2022, 1, 7), date(2022, 1, 10)),
+])
+def test_split_dates_floors_like_alt_agi(start: date, end: date, ise: date,
+                                         oss: date) -> None:
+    assert er.split_dates(start, end) == (ise, oss)
+
+
 def test_parse_claim_v11_and_fallbacks() -> None:
     c = er.parse_claim(_claim_payload())
     assert (c.experiment_id, c.claim_id, c.phase) == ("exp-1", "clm-1", "replication")
@@ -249,14 +261,15 @@ class FakeEngine:
 
 
 def _deps(engine: Any, now: datetime | list[datetime] = NIGHT, ref: str = SHA,
-          digest: str | None = "d1", ref_fn: Any = None) -> er.RunnerDeps:
+          digest: str | None = "d1", ref_fn: Any = None,
+          edigest: str = EDIGEST) -> er.RunnerDeps:
     clock = now if isinstance(now, list) else [now]
     return er.RunnerDeps(
         engine=engine,
         base_candidates=lambda d, p: [SimpleNamespace(symbol="AAA"), SimpleNamespace(symbol="BBB")],
         minute_symbols=lambda d: {"AAA"},
         now=lambda: clock[0], engine_ref=ref_fn or (lambda: ref), data_digest=lambda: digest,
-        is_trading_day=lambda d: d.weekday() < 5,
+        engine_digest=lambda data: edigest, is_trading_day=lambda d: d.weekday() < 5,
     )
 
 
@@ -273,6 +286,7 @@ def test_runner_posts_result(tmp_path: Path) -> None:
     body = fake.posted("runner-result")[0]
     assert body["claim_id"] == "clm-1" and body["phase"] == "replication"
     assert body["label"] == "BAR_MODELED" and body["engine_ref"] == SHA
+    assert body["engine_digest"] == EDIGEST
     assert body["baseline_config_hash"] != body["variant_config_hash"]
     b, v = body["arms"]["baseline"], body["arms"]["variant"]
     assert b["full"]["n_trades"] == 10 and b["in_sample"]["n_trades"] == 6
@@ -560,3 +574,88 @@ def test_expired_pending_result_is_not_reposted(tmp_path: Path) -> None:
                 deps=_deps(FakeEngine(), now=later))
     assert fake.posted("runner-result") == []
     assert (tmp_path / "exp-1" / "replication" / er.EXPIRED).exists()
+
+
+def test_baseline_cache_keyed_by_engine_digest_not_engine_ref(tmp_path: Path) -> None:
+    eng = FakeEngine()
+    dl = er.next_deadline(NIGHT)
+    assert er.run_once(FakeAltAgi(_claim_payload()).client(), runs_dir=tmp_path, deadline=dl,
+                       deps=_deps(eng)) == 0
+    # main moved (new engine_ref) but the engine code did not: cache hit
+    fake = FakeAltAgi(_claim_payload())
+    assert er.run_once(fake.client(), runs_dir=tmp_path, deadline=dl,
+                       deps=_deps(eng, ref="f" * 40)) == 0
+    assert any("baseline cache hit" in n for n in fake.posted("runner-result")[0]["notes"])
+    assert [r.name for r in eng.runs].count("experiment-baseline") == 1
+    # engine code changed: baseline recomputed
+    fake = FakeAltAgi(_claim_payload())
+    er.run_once(fake.client(), runs_dir=tmp_path, deadline=dl,
+                deps=_deps(eng, edigest="a" * 64))
+    assert [r.name for r in eng.runs].count("experiment-baseline") == 2
+    assert fake.posted("runner-result")[0]["engine_digest"] == "a" * 64
+
+
+def test_invalid_engine_digest_posts_failure(tmp_path: Path) -> None:
+    fake = FakeAltAgi(_claim_payload())
+    rc = er.run_once(fake.client(), runs_dir=tmp_path, deadline=er.next_deadline(NIGHT),
+                     deps=_deps(FakeEngine(), edigest="nope"))
+    assert rc == 1 and fake.posted("runner-result") == []
+    assert "engine_digest" in fake.posted("runner-failure")[0]["error"]
+
+
+@dataclass
+class StatusAltAgi(FakeAltAgi):
+    """runner-result answers `status` while it is set."""
+
+    status: int | None = 503
+
+    def handler(self, req: httpx.Request) -> httpx.Response:
+        if req.url.path.endswith("runner-result") and self.status is not None:
+            self.calls.append((req.method, req.url.path, json.loads(req.content)))
+            return httpx.Response(self.status, json={"detail": "x"})
+        return super().handler(req)
+
+
+@pytest.mark.parametrize("status", [500, 502, 503, 408, 429])
+def test_transient_http_error_keeps_result_pending(tmp_path: Path, status: int) -> None:
+    payload = _claim_payload(claim_expires_at="2026-12-17T20:05:00+00:00")
+    fake = StatusAltAgi(payload, status=status)
+    dl = er.next_deadline(NIGHT)
+    assert er.run_once(fake.client(), runs_dir=tmp_path, deadline=dl,
+                       deps=_deps(FakeEngine())) == 1
+    pending = tmp_path / "exp-1" / "replication" / er.PENDING
+    assert pending.exists() and not (pending.parent / er.REJECTED).exists()
+    assert fake.posted("runner-failure") == []
+    # still failing on the next night: no new claim
+    fake.calls.clear()
+    assert er.run_once(fake.client(), runs_dir=tmp_path, deadline=dl,
+                       deps=_deps(FakeEngine())) == 2
+    assert [c[1] for c in fake.calls] == ["/v1/experiments/exp-1/runner-result"]
+    assert pending.exists()
+    # recovered: re-posted, then claim
+    fake.status, fake.claim = None, None
+    fake.calls.clear()
+    assert er.run_once(fake.client(), runs_dir=tmp_path, deadline=dl,
+                       deps=_deps(FakeEngine())) == er.RC_IDLE
+    assert not pending.exists() and (pending.parent / er.POSTED).exists()
+
+
+@pytest.mark.parametrize("status", [400, 409, 422])
+def test_definitive_4xx_rejects_result_and_posts_failure(tmp_path: Path, status: int) -> None:
+    fake = StatusAltAgi(_claim_payload(), status=status)
+    assert er.run_once(fake.client(), runs_dir=tmp_path, deadline=er.next_deadline(NIGHT),
+                       deps=_deps(FakeEngine())) == 1
+    d = tmp_path / "exp-1" / "replication"
+    assert (d / er.REJECTED).exists() and not (d / er.PENDING).exists()
+    assert "result rejected" in fake.posted("runner-failure")[0]["error"]
+
+
+def test_repost_definitive_4xx_rejects_and_continues(tmp_path: Path) -> None:
+    payload = _claim_payload(claim_expires_at="2026-12-17T20:05:00+00:00")
+    fake = FlakyAltAgi(payload)
+    dl = er.next_deadline(NIGHT)
+    er.run_once(fake.client(), runs_dir=tmp_path, deadline=dl, deps=_deps(FakeEngine()))
+    status_fake = StatusAltAgi(None, status=422)
+    assert er.run_once(status_fake.client(), runs_dir=tmp_path, deadline=dl,
+                       deps=_deps(FakeEngine())) == er.RC_IDLE
+    assert (tmp_path / "exp-1" / "replication" / er.REJECTED).exists()
