@@ -289,11 +289,19 @@ async def _publish_trade_outcome(
             })
 
         import hashlib
-        import uuid
 
         from app.research import alt_orb
 
-        snap_id = f"trade-outcome-{session_date}-{uuid.uuid4().hex[:8]}"
+        # Deterministic per (session, closed-trade set): a re-run of EOD for the
+        # same session (worker restart, retry) re-sends the same id and gets 409
+        # from alt-agi (observed_at differs, so the canonical digest differs) —
+        # treated as "already published" below, so the debrief never sees the
+        # same trades twice. A changed trade set gets a new id. Earlier
+        # snapshots used a random uuid suffix, so no published id can collide.
+        trades_digest = hashlib.sha256(
+            json.dumps(closed_trades, sort_keys=True).encode()
+        ).hexdigest()
+        snap_id = f"trade-outcome-{session_date}-{trades_digest[:12]}"
         now = datetime.now(UTC)
         payload = {
             "snapshot_id": snap_id,
@@ -309,11 +317,15 @@ async def _publish_trade_outcome(
                 "config_digest": alt_orb.config()["digest"],
                 "data_feed": sess.resolved_feed,
                 "source_type": "PAPER_ACTUAL",
+                # alt-agi stores the snapshot's session_id/session_date columns
+                # from context (not payload); session-scoped reads such as
+                # list_snapshots(snapshot_type=TRADE_OUTCOME, session_date=...)
+                # used by the post-close debrief filter on them.
+                "session_id": str(sess.session_id) if sess.session_id else None,
+                "session_date": str(session_date),
             },
             "source_ref": f"orb-session-{session_date}",
-            "content_digest": hashlib.sha256(
-                json.dumps(closed_trades, sort_keys=True).encode()
-            ).hexdigest()[:16],
+            "content_digest": trades_digest[:16],
             "observed_at": now.isoformat(),
             "available_at": now.isoformat(),
             "quality": "COMPLETE",
@@ -340,7 +352,9 @@ async def _publish_trade_outcome(
                 session_date, len(closed_trades), snap_id[:16],
             )
         elif resp.status_code == 409:
-            logger.debug("trade_outcome_already_exists snap=%s", snap_id[:16])
+            # Same deterministic id already published for this session's trade set.
+            logger.info("trade_outcome_already_published session=%s snap=%s",
+                        session_date, snap_id)
         else:
             logger.warning(
                 "trade_outcome_publish_failed status=%d body=%s",
