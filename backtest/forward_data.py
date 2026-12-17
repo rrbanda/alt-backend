@@ -106,17 +106,22 @@ class MarketDataOnly:
 
 
 def seed_assets(forward_root: Path, research_root: Path | None) -> bool:
-    """Copy (read-only source) the research cache's asset list once. True if present."""
+    """Copy (read-only source) the research cache's asset list; re-copy whenever the
+    source's content changes (size + sha256 recorded next to the copy). True if present."""
+    import hashlib  # noqa: PLC0415
     dst = forward_root / "assets.parquet"
-    if dst.exists():
-        return True
+    stamp = forward_root / ".assets.source.sha256"
     src = (research_root / "assets.parquet") if research_root is not None else None
     if src is None or not src.is_file():
-        return False
+        return dst.exists()
+    digest = hashlib.sha256(src.read_bytes()).hexdigest()
+    if dst.exists() and stamp.exists() and stamp.read_text().strip() == digest:
+        return True
     forward_root.mkdir(parents=True, exist_ok=True)
     tmp = dst.with_name(".assets.parquet.tmp")
     shutil.copyfile(src, tmp)
     os.replace(tmp, dst)
+    stamp.write_text(digest + "\n")
     return True
 
 

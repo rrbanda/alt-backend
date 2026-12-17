@@ -312,7 +312,15 @@ promotions (`experiments-promote`) → reversals (`experiments-revert`) → issu
 
 - **Phases**: the claim body is `{"phases": [...]}`. "forward" is listed only when
   `ALPACA_KEY_ID` / `ALPACA_SECRET_KEY` (market data) are set; an alt-agi that answers 422
-  to "forward" is re-asked without it.
+  to "forward" is re-asked without it. The fallback only helps against v1.7 servers: a
+  pre-v1.7 alt-agi ignores the body and may hand a forward-only invocation
+  (`--phases forward`) a primary claim, which the runner rejects (ClaimError) — keep
+  alt-agi at v1.7+ (3cf066f or later) before enabling forward keys.
+- **Forward asset list**: copied from the research cache's `assets.parquet` and re-copied
+  whenever that file's content changes (sha256 stamp); symbols listed after the research
+  cache was built are absent from forward runs (paired: both arms equally).
+- **Leftover revert branch**: a closed-unmerged revert PR leaves `experiment-revert/<id>`;
+  the next revert refuses with a message naming the `git push origin --delete` command.
 - **Forward data**: bars for the forward window go to `FORWARD_DATA_DIR` (default
   `~/.altoguarda/forward_data/`), never `backtest_data/` (a root equal to, inside or
   containing the research cache is refused). `backtest/forward_data.py` runs the existing

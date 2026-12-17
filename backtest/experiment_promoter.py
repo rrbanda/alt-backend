@@ -431,7 +431,9 @@ class Promoter:
                 if not ours or ours != theirs:
                     raise PromotionError(
                         f"remote branch {branch} exists with different content "
-                        f"({remote[:12]}); not overwriting — resolve by hand")
+                        f"({remote[:12]}); not overwriting. If it is left over from a PR "
+                        f"that was closed unmerged, delete it (git push origin --delete "
+                        f"{branch}) and the next nightly run will open a fresh PR")
             out = self.run(["gh", "pr", "create", "--repo", self.github_repo, "--base", "main",
                             "--head", branch, "--title", title, "--body-file",
                             str(body_file)], wt)

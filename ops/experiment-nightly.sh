@@ -87,7 +87,7 @@ export FORWARD_DATA_DIR
 rc=0
 worst() { s=$1; [ "$s" -gt "$rc" ] && rc=$s; }
 "$PY" -m backtest.cli experiments --repost-only || worst $?
-"$PY" -m backtest.cli experiments --phases forward --deadline-et 07:00 || worst $?
+"$PY" -m backtest.cli experiments --phases forward --once --max-hours 2 --deadline-et 07:00 || worst $?
 "$PY" -m backtest.cli experiments --once --deadline-et 07:00 || worst $?
 "$PY" -m backtest.cli experiments-promote --repo-dir "$RUNNER_DIR" || worst $?
 "$PY" -m backtest.cli experiments-revert --repo-dir "$RUNNER_DIR" || worst $?

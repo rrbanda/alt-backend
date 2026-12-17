@@ -319,6 +319,7 @@ def forward_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path,
     """Rebind the downloader / cache to a forward root exactly like the child process
     (BACKTEST_DATA_DIR set before import) does; a separate fake research cache holds the
     asset list."""
+    pytest.importorskip("pyarrow")   # CI's unit job installs .[dev,research] (no pyarrow)
     from backtest import cache, download
     fwd, research = tmp_path / "forward_data", tmp_path / "backtest_data"
     research.mkdir()
@@ -603,3 +604,17 @@ def test_nightly_step_order() -> None:
     assert "FORWARD_DATA_DIR" in script and "backtest_data" not in script.split(
         "FORWARD_DATA_DIR:=")[1].split("\n")[0]
     assert os.access(REPO / "ops" / "experiment-nightly.sh", os.R_OK)
+
+
+def test_seed_assets_recopies_when_source_changes(tmp_path: Path) -> None:
+    from backtest.forward_data import seed_assets
+    fwd, research = tmp_path / "fwd", tmp_path / "research"
+    research.mkdir()
+    (research / "assets.parquet").write_bytes(b"v1")
+    assert seed_assets(fwd, research)
+    assert (fwd / "assets.parquet").read_bytes() == b"v1"
+    assert seed_assets(fwd, research)           # unchanged source: no re-copy needed
+    (research / "assets.parquet").write_bytes(b"v2-longer")
+    assert seed_assets(fwd, research)
+    assert (fwd / "assets.parquet").read_bytes() == b"v2-longer"
+    assert not seed_assets(tmp_path / "empty", None)
