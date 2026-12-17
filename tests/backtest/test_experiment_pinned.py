@@ -223,3 +223,10 @@ def test_run_arm_request_computes_arms(tmp_path: Path, monkeypatch: pytest.Monke
     assert out["ok"] and out["engine_ref"] == sha and out["engine_digest"] == "e" * 64
     assert set(er.PART_KEYS) <= set(out)
     assert len(out["arms"]["baseline"]["full"]["daily"]) == 5
+    # the experiment-arm subprocess detects its own engine's ambiguity support (v1.5)
+    from backtest.experiment_catalog import engine_features  # noqa: PLC0415
+    if engine_features().ambiguity_modes:
+        assert set(out["modes"]) == {"conservative", "optimistic"}
+        assert out["modes"]["conservative"] == out["arms"]
+    else:
+        assert "modes" not in out

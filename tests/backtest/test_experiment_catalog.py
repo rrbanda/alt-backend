@@ -8,10 +8,11 @@ from pathlib import Path
 
 import pytest
 
+import backtest.experiment_catalog as ec
 from backtest.config import StrategyParams, production
 from backtest.experiment_catalog import (
-    FIDELITY_GAPS,
-    NOT_BACKTESTABLE,
+    LEGACY_ENGINE,
+    LIVE_ENTRY_ENGINE,
     PARAM_SPECS,
     PROMOTION_MAP,
     SPECS_BY_NAME,
@@ -20,12 +21,25 @@ from backtest.experiment_catalog import (
     build_run_config,
     catalog_version,
     current_values,
+    fidelity_gaps,
+    not_backtestable,
     plan_edits,
     validate_overrides,
 )
 
 REPO = Path(__file__).resolve().parents[2]
 TYPES = {"float", "int", "bool", "enum", "time_range|null"}
+
+
+@pytest.fixture(autouse=True)
+def _legacy_engine(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Most tests pin the legacy (pre-live-entry) engine so they hold on either engine;
+    tests of the live-entry engine re-pin with ``_pin``."""
+    _pin(monkeypatch, LEGACY_ENGINE)
+
+
+def _pin(monkeypatch: pytest.MonkeyPatch, features: ec.EngineFeatures) -> None:
+    monkeypatch.setattr(ec, "engine_features", lambda: features)
 
 
 def test_catalog_entries_are_valid() -> None:
@@ -48,7 +62,7 @@ def test_catalog_entries_are_valid() -> None:
         # current itself is never a valid override, every other bound is
         _, errs = validate_overrides({p["name"]: p["current"]})
         assert errs and "equals the current" in errs[0]
-    assert cat["not_backtestable"] == list(NOT_BACKTESTABLE)
+    assert cat["not_backtestable"] == list(not_backtestable())
 
 
 def test_catalog_current_matches_production_preset() -> None:
@@ -218,17 +232,106 @@ def test_plan_edits_fails_safe() -> None:
         plan_edits({"top_n": 30}, _reader(files))
 
 
-def test_fidelity_block_from_single_source(monkeypatch: pytest.MonkeyPatch) -> None:
-    import backtest.experiment_catalog as ec
+def test_fidelity_legacy_engine_lists_entry_gaps() -> None:
     cat = build_catalog()
-    assert cat["fidelity"] == {"status": "partial", "gaps": list(FIDELITY_GAPS)}
-    assert len(FIDELITY_GAPS) == 6
-    for kw in ("retest", "rs_filter", "2026-2027", "sma200", "entry_limit", "ETF"):
-        assert any(kw in g for g in FIDELITY_GAPS), kw
-    monkeypatch.setattr(ec, "FIDELITY_GAPS", ())
-    matched = ec.build_catalog()
-    assert matched["fidelity"] == {"status": "matched", "gaps": []}
-    assert matched["catalog_version"] != cat["catalog_version"]  # fidelity is versioned
+    gaps = fidelity_gaps(LEGACY_ENGINE)
+    assert cat["fidelity"] == {"status": "partial", "gaps": list(gaps)}
+    for kw in ("retest", "rs_filter", "2026-2027", "sma200", "entry_limit", "ETF floor",
+               "daily loss", "exit intra-bar", "universe", "alt-agi sizing"):
+        assert any(kw in g for g in gaps), kw
+
+
+def test_fidelity_live_entry_engine_drops_closed_gaps(monkeypatch: pytest.MonkeyPatch) -> None:
+    legacy = build_catalog()
+    _pin(monkeypatch, LIVE_ENTRY_ENGINE)
+    cat = build_catalog()
+    gaps = cat["fidelity"]["gaps"]
+    assert cat["fidelity"]["status"] == "partial"  # biasing gaps remain
+    assert gaps == list(fidelity_gaps(LIVE_ENTRY_ENGINE))
+    # the six gaps the live-parity entry path closed are gone
+    for closed in ("bar open on a gap through", "not applied by the engine", "2026-2027",
+                   "no sma200 column", "sizes from OR_high", "backtest sizes at OR_high"):
+        assert not any(closed in g for g in gaps), closed
+    # each remaining difference that can bias the paired R comparison is listed
+    for kw in ("queue position", "09:35:30", "daily loss", "exit intra-bar", "universe",
+               "alt-agi sizing"):
+        assert any(kw in g for g in gaps), kw
+    assert not any("no ambiguity_mode" in g for g in gaps)
+    nb = cat["not_backtestable"]
+    assert any("ambiguity_mode conservative AND optimistic" in n for n in nb)
+    assert any(n.startswith("dead_zone: the live-parity entry path") for n in nb)
+    assert cat["catalog_version"] != legacy["catalog_version"]  # fidelity is versioned
+
+
+def test_fidelity_live_entry_without_ambiguity_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    f = dataclasses.replace(LIVE_ENTRY_ENGINE, ambiguity_mode=False)
+    _pin(monkeypatch, f)
+    assert f.ambiguity_modes == ()
+    assert any("no ambiguity_mode" in g for g in build_catalog()["fidelity"]["gaps"])
+    assert LIVE_ENTRY_ENGINE.ambiguity_modes == ("conservative", "optimistic")
+
+
+def test_fidelity_matched_only_without_gaps(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ec, "fidelity_gaps", lambda features=None: ())
+    assert build_catalog()["fidelity"] == {"status": "matched", "gaps": []}
+
+
+def test_dead_zone_dropped_when_production_path_ignores_it(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    _pin(monkeypatch, LIVE_ENTRY_ENGINE)
+    assert "dead_zone" not in [p["name"] for p in build_catalog()["params"]]
+    _, errs = validate_overrides({"dead_zone": ["10:00", "10:30"]})
+    assert errs == ["dead_zone: not modelled by this engine's production entry path"]
+    assert validate_overrides({"rvol_min": 2.0})[1] == []
+
+
+def _write_engine(root: Path, *, live: bool, modes: bool, dead_zone: bool) -> Path:
+    (root / "engine.py").write_text(
+        "def _run_day_production(params, ctx):\n"
+        "    x = simulate_entries(ctx)\n"
+        + ("    m = params.ambiguity_mode\n" if modes else "")
+        + ("    z = params.dead_zone\n" if dead_zone else "")
+        if live else
+        "def run_backtest(params):\n    return try_stop_entry(dead_zone=params.dead_zone)\n")
+    if live:
+        (root / "live_entry.py").write_text(
+            ("AMBIGUITY_MODES = ('conservative', 'optimistic')\n" if modes else "")
+            + "def simulate_entries(ctx):\n    return None\n")
+        (root / "macro_calendar.py").write_text("def macro_blackout_event(d):\n    return None\n")
+    return root
+
+
+@pytest.mark.parametrize(("live", "modes", "dead_zone"), [
+    (False, False, True), (True, True, False), (True, False, False), (True, True, True)])
+def test_detect_engine_features_from_sources(tmp_path: Path, live: bool, modes: bool,
+                                             dead_zone: bool) -> None:
+    f = ec.detect_engine_features(_write_engine(tmp_path, live=live, modes=modes,
+                                                dead_zone=dead_zone))
+    assert f == ec.EngineFeatures(ambiguity_mode=live and modes, live_entry=live,
+                                  dead_zone_modelled=dead_zone)
+
+
+def test_detect_engine_features_on_this_tree() -> None:
+    """The real engine: live-parity entry path with ambiguity_mode (alt-backend #54)."""
+    fields = {f.name for f in dataclasses.fields(StrategyParams)}
+    f = ec.detect_engine_features()
+    assert f.ambiguity_mode == ("ambiguity_mode" in fields)
+    if (REPO / "backtest" / "live_entry.py").exists():
+        assert f == LIVE_ENTRY_ENGINE
+
+
+def test_build_run_config_sets_ambiguity_mode() -> None:
+    fields = {f.name for f in dataclasses.fields(StrategyParams)}
+    if "ambiguity_mode" not in fields:
+        with pytest.raises(ValueError, match="no ambiguity_mode"):
+            build_run_config(None, date(2022, 1, 3), date(2022, 1, 7), "b", "optimistic")
+        return
+    cfg = build_run_config({"rvol_min": 2.0}, date(2022, 1, 3), date(2022, 1, 7), "v",
+                           "optimistic")
+    assert cfg.params.ambiguity_mode == "optimistic"  # type: ignore[attr-defined]
+    assert cfg.params.rvol_min == Decimal("2.0")
+    with pytest.raises(ValueError, match="not in"):
+        build_run_config(None, date(2022, 1, 3), date(2022, 1, 7), "b", "median")
 
 
 def test_breakeven_and_timing_promotion_edit_rule_manifest() -> None:
@@ -261,7 +364,8 @@ def test_catalog_param_list_is_r_unit_only() -> None:
         "profit_target_r", "breakeven_at_r"]
     for name in R_UNIT_EXCLUDED:
         assert name not in SPECS_BY_NAME and name not in PROMOTION_MAP
-        assert any(name in n and "not evaluated in R units" in n for n in NOT_BACKTESTABLE)
+        assert any(name in n and "not evaluated in R units" in n
+                   for n in not_backtestable())
 
 
 def test_time_range_publishes_bounds_and_validates_from_them() -> None:
