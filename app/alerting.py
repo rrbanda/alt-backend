@@ -31,6 +31,19 @@ def _webhook_url() -> str:
     return str(getattr(settings, "ALTOGUARDA_ALERT_WEBHOOK_URL", "") or "").strip()
 
 
+def _auth_headers(url: str) -> dict[str, str]:
+    """Bearer the worker's alt-agi token ONLY when the webhook is alt-agi itself (same
+    scheme/host/port as ALT_AGI_API_URL) — never leak the token to a third-party webhook."""
+    from urllib.parse import urlsplit
+    token = str(getattr(settings, "ALT_AGI_API_TOKEN", "") or "").strip()
+    agi = str(getattr(settings, "ALT_AGI_API_URL", "") or "").strip()
+    if not token or not agi:
+        return {}
+    a, w = urlsplit(agi), urlsplit(url)
+    same = (a.scheme, a.hostname, a.port) == (w.scheme, w.hostname, w.port)
+    return {"Authorization": f"Bearer {token}"} if same else {}
+
+
 async def notify(event: str, message: str, severity: str = "critical", **fields: Any) -> bool:
     """Post one alert. Returns True if delivered, False if disabled, throttled or failed."""
     url = _webhook_url()
@@ -51,7 +64,9 @@ async def notify(event: str, message: str, severity: str = "critical", **fields:
                **{k: str(v) for k, v in fields.items()}}
     try:
         async with httpx.AsyncClient(timeout=ALERT_TIMEOUT_SECONDS, follow_redirects=False) as c:
-            r = await c.post(url, json=payload)
+            headers = _auth_headers(url)
+            r = await (c.post(url, json=payload, headers=headers) if headers
+                       else c.post(url, json=payload))
             r.raise_for_status()
         return True
     except Exception as exc:  # alerting must never take trading down
