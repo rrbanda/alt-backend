@@ -1,0 +1,61 @@
+name: Refresh sector map
+
+# Monthly refresh of app/research/data/orb_sector_map.json (the full-universe sector
+# cap's reference data). Opens a PR only when the map changed; a human merges it and
+# it ships with the next paper release. The worker logs sector_map_stale after 45 days.
+#
+# Requires repo setting: Settings → Actions → General → "Allow GitHub Actions to
+# create and approve pull requests".
+
+on:
+  schedule:
+    - cron: "17 11 1 * *"   # 1st of each month, 11:17 UTC (outside US market hours)
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: refresh-sector-map
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Refresh map
+        run: |
+          python -m pip install --quiet "httpx>=0.27"
+          python scripts/refresh_sector_map.py
+
+      - name: Open PR if the map changed
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # The as_of date always changes; only open a PR when sectors did.
+          if git diff --quiet -- app/research/data/orb_sector_map.json; then
+            echo "map unchanged"; exit 0
+          fi
+          if ! git diff -U0 -- app/research/data/orb_sector_map.json | grep -E '^[+-]"[A-Z]' >/dev/null; then
+            echo "only as_of changed — skipping PR"; exit 0
+          fi
+          branch="chore/sector-map-$(date -u +%Y-%m)"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$branch"
+          git add app/research/data/orb_sector_map.json
+          git commit -m "chore: refresh ORB sector map ($(date -u +%Y-%m-%d))"
+          git push --force -u origin "$branch"
+          gh pr create --base main --head "$branch" \
+            --title "chore: refresh ORB sector map ($(date -u +%Y-%m))" \
+            --body "Monthly refresh from TradingView's screener (same taxonomy as the premarket scan). Review the symbol/sector diff, merge, and it ships with the next paper release." \
+            || echo "PR already exists for $branch"

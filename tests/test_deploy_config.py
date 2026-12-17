@@ -217,6 +217,7 @@ def test_preflight_runs_before_any_change():
 def test_images_must_be_pinned_by_digest():
     doc = _play("deploy.yml")
     assert doc["vars"]["paper_image"] == "" and doc["vars"]["agi_image"] == ""
+    assert doc["vars"]["reader_image"] == ""        # reader pinned like the others
     digest_re = doc["vars"]["digest_re"]
     good = "ghcr.io/rrbanda/alt-backend-paper@sha256:" + "a" * 64
     assert re.match(digest_re, good)
@@ -225,6 +226,7 @@ def test_images_must_be_pinned_by_digest():
         assert not re.match(digest_re, bad), bad
     that = _task(doc, "Require pinned images")["ansible.builtin.assert"]["that"]
     assert "paper_image is match(digest_re)" in that
+    assert "reader_image is match(digest_re)" in that
     assert any("agi_image is match(digest_re)" in c for c in that)
 
 
@@ -325,6 +327,13 @@ def test_provenance_verified_in_preflight():
     argv = t["ansible.builtin.command"]["argv"]
     assert argv[:3] == ["gh", "attestation", "verify"] and "--signer-workflow" in argv
     assert doc["vars"]["provenance_signer"].endswith("/.github/workflows/paper-release-signer.yml")
+    r = _task(doc, "Verify reader image provenance (signed by build-reader on main)")
+    assert r in doc["pre_tasks"]
+    assert doc["vars"]["reader_provenance_signer"].endswith("/.github/workflows/build-reader.yml")
+    wf = yaml.safe_load((ROOT / ".github" / "workflows" / "build-reader.yml").read_text())
+    steps = wf["jobs"]["build"]["steps"]
+    att = next(st for st in steps if st.get("name") == "Attest build provenance")
+    assert att["with"]["subject-digest"] == "${{ steps.build.outputs.digest }}"
 
 
 def test_stack_restarts_after_reboot():
@@ -380,10 +389,17 @@ def _guard():
     ("2026-12-16 08:30", False, False),   # premarket scan/universe in progress
     ("2026-12-16 12:00", False, False),
     ("2026-12-16 12:00", True, True),     # explicit force
-    ("2026-12-16 16:15", False, False),   # inclusive end
+    ("2026-12-16 16:15", False, False),   # inclusive end (close + 15 min)
     ("2026-12-16 16:16", False, True),
     ("2026-12-19 12:00", False, True),    # Saturday
     ("2026-07-15 10:00", False, False),   # EDT
+    ("2026-12-25 12:00", False, True),    # Christmas — market closed
+    ("2026-11-26 12:00", False, True),    # Thanksgiving
+    ("2026-04-03 12:00", False, True),    # Good Friday
+    ("2026-11-27 13:10", False, False),   # day after Thanksgiving: early close 13:00
+    ("2026-11-27 13:16", False, True),    # ... window ends 13:15
+    ("2026-12-24 12:00", False, False),   # Christmas Eve (Thu): early close, still open
+    ("2026-12-24 13:20", False, True),
 ])
 def test_guard_decision(when, force, proceed):
     g = _guard()
@@ -392,10 +408,35 @@ def test_guard_decision(when, force, proceed):
     assert ok is proceed, reason
 
 
+def test_guard_calendar_matches_nyse_2016_2030():
+    """Stdlib NYSE rules vs pandas_market_calendars: same trading days and early closes,
+    except one-off closures the rules cannot know (the guard then just waits)."""
+    mcal = pytest.importorskip("pandas_market_calendars")
+    from datetime import date, time
+
+    g = _guard()
+    sched = mcal.get_calendar("XNYS").schedule(start_date="2016-01-01", end_date="2030-12-31")
+    expected = {ts.date(): ts.tz_convert("America/New_York").time()
+                for ts in sched["market_close"]}
+    one_off = {date(2018, 12, 5), date(2025, 1, 9)}   # national days of mourning
+    d = date(2016, 1, 1)
+    while d <= date(2030, 12, 31):
+        got = g.market_close_et(d)
+        if d in one_off:
+            assert got == time(16, 0)                   # unknown closure → treated as open
+        else:
+            assert got == expected.get(d), d
+        d += __import__("datetime").timedelta(days=1)
+
+
 def test_guard_exit_codes(monkeypatch):
     g = _guard()
-    monkeypatch.setattr(g, "datetime", type("D", (), {
-        "now": staticmethod(lambda tz=None: datetime(2026, 12, 16, 11, 0, tzinfo=ET))}))
+    class _FixedNow(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 12, 16, 11, 0, tzinfo=ET)
+
+    monkeypatch.setattr(g, "datetime", _FixedNow)
     assert g.main([]) == 1            # refused inside the window
     assert g.main(["--force"]) == 0
 
