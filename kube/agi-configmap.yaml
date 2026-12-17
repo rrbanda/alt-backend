@@ -28,3 +28,16 @@ data:
   ALT_AGI_SNAPSHOT_RETENTION_DAYS: "90"
   ALT_AGI_FIXTURE_RETENTION_DAYS: "7"
   ALT_AGI_DB_ALERT_ROW_THRESHOLD: "100000"
+
+  # Agent tier (Hermes pod, kube/hermes.yaml) — owner mandate: ON in every deployment.
+  # Advisory and off the order path. Hermes is reachable only on intelligence-bridge.
+  # ALT_AGI_AGENT_API_KEY (= Hermes API_SERVER_KEY) comes from altoguarda-agi-runtime-env.
+  # alt-agi builds before the agent-tier release ignore the settings they do not know
+  # (pydantic extra="ignore"): AGENT_REQUIRED and PIPELINE_ENVIRONMENTS take effect, and
+  # the startup check refuses to run without a complete agent configuration, only from
+  # the agent-tier build on.
+  ALT_AGI_AGENT_URL: "http://hermes:8642"
+  ALT_AGI_MCP_ENABLED: "true"
+  ALT_AGI_AGENT_PRINCIPALS: "hermes"
+  ALT_AGI_AGENT_REQUIRED: "true"
+  ALT_AGI_PIPELINE_ENVIRONMENTS: "paper"

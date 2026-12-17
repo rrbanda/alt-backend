@@ -55,6 +55,10 @@ def _vault() -> dict[str, str]:
         "vault_alpaca_secret_key": "secretdummy",
         "vault_alpaca_account_number": "PA000000",
         "vault_agent_api_key": "reader-inbound-key-" + "k" * 24,
+        "vault_hermes_api_server_key": "hermes-gateway-key-" + "h" * 24,
+        "vault_llm_base_url": "https://llm.example.invalid/v1",
+        "vault_llm_model": "some-org/some-model",
+        "vault_llm_api_key": 'sk-"quoted"\\key: with# chars',
     }
     for name in EXPECTED_SCOPES:
         v[f"vault_alt_agi_token_{name.replace('-', '_')}"] = f"tok-{name}-".ljust(43, "x")
@@ -72,7 +76,8 @@ def _render(vault: dict[str, str]) -> list[dict]:
         trim_blocks=True,  # Ansible's template module default
     )
     env.filters["hash"] = _ansible_hash
-    env.filters["to_json"] = lambda v: json.dumps(v)
+    # like Ansible's: an undefined (missing vault) variable is an error, not "null"
+    env.filters["to_json"] = lambda v: str(v) if isinstance(v, jinja2.Undefined) else json.dumps(v)
     env.filters["b64encode"] = lambda v: __import__("base64").b64encode(str(v).encode()).decode()
     out = env.get_template("kube-secrets.yml.j2").render(**vault)
     return [d for d in yaml.safe_load_all(out) if d]
@@ -85,7 +90,7 @@ def _by_name(docs: list[dict]) -> dict[str, dict[str, str]]:
 # ── template ────────────────────────────────────────────────────────────────
 
 
-def test_template_renders_six_secrets_with_scoped_tokens():
+def test_template_renders_pod_secrets_with_scoped_tokens():
     vault = _vault()
     secrets = _by_name(_render(vault))
     assert set(secrets) == {
@@ -93,6 +98,7 @@ def test_template_renders_six_secrets_with_scoped_tokens():
         "altoguarda-reader-env", "altoguarda-pgpassword-env", "altoguarda-agi-runtime-env",
         "altoguarda-backup-env", "altoguarda-alerting",       # optional; empty by default
         "ghcr-pull",                                          # k8s image pull secret
+        "altoguarda-hermes-env",
     }
     assert secrets["altoguarda-backup-env"]["BACKUP_S3_BUCKET"] == ""   # disabled by default
     for secret, var in (("altoguarda-worker-env", "orb_worker"), ("altoguarda-api-env", "api"),
@@ -126,6 +132,57 @@ def test_shared_agent_key_is_never_an_alt_agi_token():
     for name in EXPECTED_SCOPES:
         raw = vault[f"vault_alt_agi_token_{name.replace('-', '_')}"]
         assert raw not in rt["ALT_AGI_API_TOKENS"]
+
+
+def test_hermes_secret_comes_from_the_vault_only():
+    vault = _vault()
+    secrets = _by_name(_render(vault))
+    hermes = secrets["altoguarda-hermes-env"]
+    assert hermes == {
+        "API_SERVER_KEY": vault["vault_hermes_api_server_key"],
+        "LLM_BASE_URL": vault["vault_llm_base_url"],
+        "LLM_MODEL": vault["vault_llm_model"],
+        "LLM_API_KEY": vault["vault_llm_api_key"],          # survives quoting intact
+        "ALT_AGI_HERMES_TOKEN": vault["vault_alt_agi_token_hermes"],
+    }
+    # alt-agi presents the same gateway key Hermes expects
+    rt = secrets["altoguarda-agi-runtime-env"]
+    assert rt["ALT_AGI_AGENT_API_KEY"] == vault["vault_hermes_api_server_key"]
+    # the gateway key is not an alt-agi principal token, and no admin token reaches Hermes
+    assert hermes["API_SERVER_KEY"] not in rt["ALT_AGI_API_TOKENS"]
+    assert vault["vault_alt_agi_token_operator"] not in hermes.values()
+    # every value is a vault variable: no literal in the template for this document
+    tpl = (ANSIBLE / "templates" / "kube-secrets.yml.j2").read_text()
+    doc = tpl.split("name: altoguarda-hermes-env", 1)[1]
+    for line in doc.splitlines():
+        if re.match(r"^  [A-Z_]+:", line):
+            assert "{{ vault_" in line, line
+
+
+@pytest.mark.parametrize("var", ["vault_hermes_api_server_key", "vault_llm_base_url",
+                                 "vault_llm_model", "vault_llm_api_key"])
+def test_template_fails_when_a_hermes_var_is_missing(var):
+    vault = _vault()
+    del vault[var]
+    with pytest.raises(jinja2.UndefinedError):
+        _render(vault)
+
+
+def test_hermes_vault_vars_validated_in_preflight():
+    tasks = yaml.safe_load((ANSIBLE / "tasks" / "assert_hermes_vault.yml").read_text())
+    t = tasks[0]
+    checked = {i["var"]: i["re"] for i in t["loop"]}
+    assert checked["vault_hermes_api_server_key"] == TOKEN_RE   # >= Hermes' 16-char minimum
+    assert set(checked) == {"vault_hermes_api_server_key", "vault_llm_base_url",
+                            "vault_llm_model", "vault_llm_api_key"}
+    assert re.match(checked["vault_llm_base_url"], "https://llm.example/v1")
+    assert not re.match(checked["vault_llm_base_url"], "llm.example")
+    assert t["loop_control"]["label"] == "{{ item.var }}"     # names only, never values
+    assert "item.var" in t["ansible.builtin.assert"]["fail_msg"]
+    assert "lookup('vars', item.var" not in t["ansible.builtin.assert"]["fail_msg"]
+    pre = _play("deploy.yml")["pre_tasks"]
+    assert any(x.get("ansible.builtin.include_tasks") == "tasks/assert_hermes_vault.yml"
+               for x in pre)
 
 
 def test_template_fails_when_a_token_is_missing():
@@ -209,7 +266,8 @@ def test_preflight_runs_before_any_change():
     assert "deploy_window_guard.py" in str(doc["pre_tasks"][0]["ansible.builtin.command"])
     for name in ("Require pinned images", "Assert scoped alt-agi tokens are defined in the vault",
                  "Pull images (no-op when the pinned digest is already present)",
-                 "Check alt-agi-data is writable by uid 999"):
+                 "Check alt-agi-data is writable by uid 999",
+                 "Assert Hermes credentials are defined in the vault"):
         assert name in pre, name
     # nothing that mutates pods/secrets/networks lives in pre_tasks
     for t in doc["pre_tasks"]:
@@ -222,6 +280,7 @@ def test_images_must_be_pinned_by_digest():
     doc = _play("deploy.yml")
     assert doc["vars"]["paper_image"] == "" and doc["vars"]["agi_image"] == ""
     assert doc["vars"]["reader_image"] == ""        # reader pinned like the others
+    assert doc["vars"]["hermes_image"] == ""
     digest_re = doc["vars"]["digest_re"]
     good = "ghcr.io/rrbanda/alt-backend-paper@sha256:" + "a" * 64
     assert re.match(digest_re, good)
@@ -232,6 +291,11 @@ def test_images_must_be_pinned_by_digest():
     assert "paper_image is match(digest_re)" in that
     assert "reader_image is match(digest_re)" in that
     assert any("agi_image is match(digest_re)" in c for c in that)
+    assert "hermes_image is match(digest_re)" in that          # no localhost/ or tag escape
+    assert re.match(digest_re, "docker.io/nousresearch/hermes-agent@sha256:" + "0" * 64)
+    assert not re.match(digest_re, "docker.io/nousresearch/hermes-agent:stable")
+    pull = _task(doc, "Pull images (no-op when the pinned digest is already present)")
+    assert "hermes_image" in pull["loop"]
 
 
 def test_converge_is_idempotent_by_construction():
@@ -250,7 +314,8 @@ def test_converge_is_idempotent_by_construction():
     assert {t["name"] for t in plays} == {
         "Recreate alt-agi", "Recreate db",
         "Recreate api (runs migrations in its setup-db init container)",
-        "Recreate orb-worker and alt-backend-reader", "Recreate db-maintenance"}
+        "Recreate orb-worker and alt-backend-reader", "Recreate db-maintenance",
+        "Recreate hermes"}
     for t in plays:
         assert "in recreate" in str(t["when"]), t["name"]   # only when the plan says so
     # pod secrets rendered in memory, never written to disk
@@ -269,7 +334,10 @@ def test_rendering_is_normalized_and_per_pod():
     assert "from_yaml_all" in build and "d.kind == 'Pod'" in build
     units = {u["name"]: u for u in doc["vars"]["units"]}
     assert units["services"]["split"] is True
-    assert set(units) == {"alt-agi", "db", "services", "db-maintenance"}
+    assert set(units) == {"alt-agi", "db", "services", "db-maintenance", "hermes"}
+    assert units["hermes"]["networks"] == ["intelligence-bridge"]     # bridge only
+    assert units["hermes"]["configmap"] == "hermes-configmap.yaml"
+    assert "replace('HERMES_IMAGE_PLACEHOLDER', hermes_image)" in build
     svc_text = (ROOT / "kube" / "services.yaml").read_text()
     svc_pods = [d["metadata"]["name"] for d in yaml.safe_load_all(svc_text)
                 if d and d.get("kind") == "Pod"]
@@ -293,10 +361,11 @@ def test_recreate_decision_covers_files_configmaps_secrets_liveness_and_db_clien
     decide = _task(doc, "Decide which pods to recreate")["ansible.builtin.set_fact"]["recreate"]
     for needle in ("changed_files", "changed_cms", "changed_secrets", "not in running_now",
                    "regex_findall('altoguarda-[a-z]+(?:-[a-z]+)*-env')", "db_clients",
-                   "force_recreate"):
+                   "force_recreate", "agi_clients"):
         assert needle in decide, needle
+    assert doc["vars"]["agi_clients"] == ["hermes"]   # alt-agi restart → re-discover MCP tools
     # the secretKeyRef regex finds every pod secret the manifests reference
-    manifests = ("agi.yaml", "db.yaml", "services.yaml", "maintenance.yaml")
+    manifests = ("agi.yaml", "db.yaml", "services.yaml", "maintenance.yaml", "hermes.yaml")
     text = "".join((ROOT / "kube" / f).read_text() for f in manifests)
     refs = set(re.findall(r"altoguarda-[a-z]+(?:-[a-z]+)*-env", text))
     rendered = {d["metadata"]["name"] for d in _render(_vault())}
@@ -361,7 +430,7 @@ def test_stack_restarts_after_reboot():
               "Enable podman-restart.service (Linux host)",
               "Start the Podman VM at login (macOS LaunchAgent)"):
         assert n in names, n
-    for f in ("agi.yaml", "db.yaml", "services.yaml", "maintenance.yaml"):
+    for f in ("agi.yaml", "db.yaml", "services.yaml", "maintenance.yaml", "hermes.yaml"):
         for d in yaml.safe_load_all((ROOT / "kube" / f).read_text()):
             if d and d.get("kind") == "Pod":
                 assert d["spec"]["restartPolicy"] == "Always", (f, d["metadata"]["name"])
@@ -382,6 +451,7 @@ def test_deploy_asserts_pinned_images_running():
     that = _task(doc, "Assert pods run the pinned images")["ansible.builtin.assert"]["that"]
     assert any("orb-worker-orb-worker" in c and "paper_image" in c for c in that)
     assert any("alt-agi-alt-agi" in c and "agi_image" in c for c in that)
+    assert any("hermes-hermes" in c and "hermes_image" in c for c in that)
 
 
 def test_down_is_guarded_and_keeps_data():
@@ -389,6 +459,8 @@ def test_down_is_guarded_and_keeps_data():
     assert down["tasks"][0]["name"].startswith("Refuse to stop the stack during market hours")
     assert set(down["vars"]["stack_pods"]) == set(_play("deploy.yml")["vars"]["stack_pods"])
     assert "db-maintenance" in down["vars"]["stack_pods"]
+    assert down["vars"]["stack_pods"][0] == "hermes"          # removed before alt-agi
+    assert "hermes" in _play("deploy.yml")["vars"]["stack_pods"]
 
 
 # ── market-hours guard ──────────────────────────────────────────────────────
@@ -486,3 +558,117 @@ def test_no_pod_uses_httpget_probes():
                     if "httpGet" in (c.get(probe) or {}):
                         offenders.append(f"{path.name}:{c['name']}:{probe}")
     assert offenders == []
+
+
+# ── Hermes (agent tier) ─────────────────────────────────────────────────────
+
+
+def _hermes_pod() -> dict:
+    return next(d for d in yaml.safe_load_all((ROOT / "kube" / "hermes.yaml").read_text())
+                if d and d.get("kind") == "Pod")
+
+
+def test_hermes_pod_manifest():
+    pod = _hermes_pod()
+    assert pod["metadata"]["name"] == "hermes"
+    c = pod["spec"]["containers"][0]
+    assert c["image"] == "HERMES_IMAGE_PLACEHOLDER"
+    # `command` would replace the image's s6 entrypoint; only the CMD is set
+    assert "command" not in c and c["args"] == ["gateway", "run"]
+    env = {e["name"]: e["value"] for e in c["env"]}
+    assert env == {"API_SERVER_ENABLED": "true", "API_SERVER_HOST": "0.0.0.0",
+                   "API_SERVER_PORT": "8642", "ALT_AGI_MCP_URL": "http://alt-agi:8090/mcp"}
+    assert c["envFrom"] == [{"secretRef": {"name": "altoguarda-hermes-env"}}]
+    # no secret material inline
+    for k in ("API_SERVER_KEY", "LLM_API_KEY", "ALT_AGI_HERMES_TOKEN"):
+        assert k not in env
+    assert c["resources"]["limits"]["memory"] and c["resources"]["limits"]["cpu"]
+
+
+def test_hermes_is_never_published_on_the_host():
+    text = (ROOT / "kube" / "hermes.yaml").read_text()
+    pod = _hermes_pod()
+    for c in pod["spec"]["containers"]:
+        for p in c.get("ports", []):
+            assert "hostPort" not in p and "hostIP" not in p
+    assert pod["spec"].get("hostNetwork") is not True
+    assert "hostPort:" not in text
+
+
+def test_hermes_liveness_probe_is_exec_not_http():
+    probe = _hermes_pod()["spec"]["containers"][0]["livenessProbe"]
+    assert "httpGet" not in probe and "tcpSocket" not in probe
+    cmd = probe["exec"]["command"]
+    assert cmd[0].endswith("python3") and "127.0.0.1:8642/health" in cmd[-1]
+    assert probe["timeoutSeconds"] >= 5
+
+
+def test_hermes_state_volume_and_profile_mount():
+    pod = _hermes_pod()
+    c = pod["spec"]["containers"][0]
+    mounts = {m["mountPath"]: m for m in c["volumeMounts"]}
+    vols = {v["name"]: v for v in pod["spec"]["volumes"]}
+    data = mounts["/opt/data"]
+    assert vols[data["name"]]["persistentVolumeClaim"]["claimName"] == "hermes-data"
+    prof = mounts["/opt/data/config.yaml"]
+    assert prof["subPath"] == "config.yaml" and prof["readOnly"] is True
+    assert vols[prof["name"]]["configMap"]["name"] == "altoguarda-hermes-config"
+    pvc = next(d for d in yaml.safe_load_all((ROOT / "kube" / "hermes.yaml").read_text())
+               if d and d.get("kind") == "PersistentVolumeClaim")
+    assert pvc["metadata"]["name"] == "hermes-data"
+
+
+def test_hermes_profile_configmap():
+    cm = yaml.safe_load((ROOT / "kube" / "hermes-configmap.yaml").read_text())
+    assert cm["kind"] == "ConfigMap" and cm["metadata"]["name"] == "altoguarda-hermes-config"
+    raw = cm["data"]["config.yaml"]
+    prof = yaml.safe_load(raw)
+    assert "connect_timeout" not in raw                       # deprecated key removed
+    assert prof["model"] == {"provider": "openai", "default": "${LLM_MODEL}"}
+    assert prof["providers"]["openai"] == {"base_url": "${LLM_BASE_URL}", "key_env": "LLM_API_KEY"}
+    disabled = set(prof["agent"]["disabled_toolsets"])
+    assert {"skills", "terminal", "code_execution", "file", "browser", "web"} <= disabled
+    mcp = prof["mcp_servers"]["altagi"]
+    assert mcp["url"] == "${ALT_AGI_MCP_URL}"
+    assert mcp["headers"] == {"Authorization": "Bearer ${ALT_AGI_HERMES_TOKEN}"}
+    assert prof["memory"]["memory_enabled"] is False
+
+
+def test_hermes_recreated_after_alt_agi_is_healthy():
+    names = [t["name"] for t in _play("deploy.yml")["tasks"]]
+    assert names.index("Wait for alt-agi health") < names.index("Recreate hermes")
+    assert names.index("Recreate hermes") < names.index("Wait for hermes health")
+    # trading pods converge first; an agent problem never delays them
+    assert names.index("Wait for reader health") < names.index("Recreate hermes")
+    wait = _task(_play("deploy.yml"), "Wait for hermes health")
+    exec_ = wait["containers.podman.podman_container_exec"]
+    assert exec_["name"] == "hermes-hermes" and "/health" in exec_["argv"][-1]
+
+
+def test_alt_agi_configmap_enables_the_agent_tier():
+    data = yaml.safe_load((ROOT / "kube" / "agi-configmap.yaml").read_text())["data"]
+    assert data["ALT_AGI_AGENT_URL"] == "http://hermes:8642"
+    assert data["ALT_AGI_MCP_ENABLED"] == "true"
+    assert data["ALT_AGI_AGENT_PRINCIPALS"] == "hermes"
+    assert data["ALT_AGI_AGENT_REQUIRED"] == "true"
+    assert data["ALT_AGI_PIPELINE_ENVIRONMENTS"] == "paper"
+    assert "ALT_AGI_AGENT_API_KEY" not in data                 # secret, not configmap
+
+
+def test_hermes_profile_tool_allowlist_matches_alt_agi_mcp_tools():
+    """Mirror of alt-agi agent-profiles/hermes/altagi/config.yaml tools.include (alt-agi
+    asserts its copy equals mcp_server TOOL_NAMES). A missing tool means runs that need
+    it can never verify (e.g. report_no_op for legitimate no-op runs)."""
+    cm = next(d for d in yaml.safe_load_all((ROOT / "kube" / "hermes-configmap.yaml").read_text()) if d)
+    profile = yaml.safe_load(cm["data"]["config.yaml"])
+    include = profile["mcp_servers"]["altagi"]["tools"]["include"]
+    assert len(include) == len(set(include))
+    assert set(include) == {
+        "get_session_summary", "list_intelligence", "get_intelligence", "list_snapshots",
+        "get_snapshot", "get_performance", "get_execution_analytics", "get_portfolio_analytics",
+        "list_experiments", "get_experiment", "get_market_data", "calc",
+        "publish_advisory_analysis", "publish_session_debrief", "publish_execution_analysis",
+        "create_experiment", "publish_experiment_result", "report_no_op",
+    }
+    assert "connect_timeout" not in cm["data"]["config.yaml"]
+    assert profile["_config_version"] == 59   # Hermes v1.0.5 (hermes_image pin)

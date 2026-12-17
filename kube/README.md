@@ -12,7 +12,9 @@ that changed. How to deploy:
 | `services.yaml` | api (with `setup-db` init container), orb-worker, alt-backend-reader pods. Placeholders: `PAPER_IMAGE_PLACEHOLDER`, `READER_IMAGE_PLACEHOLDER` |
 | `agi.yaml` | alt-agi pod + `alt-agi-data` PVC. Placeholder: `AGI_IMAGE_PLACEHOLDER` |
 | `configmap.yaml` | Non-sensitive env for db/api/worker/reader |
-| `agi-configmap.yaml` | Non-sensitive env for alt-agi |
+| `agi-configmap.yaml` | Non-sensitive env for alt-agi (incl. agent tier: `ALT_AGI_AGENT_URL=http://hermes:8642`) |
+| `hermes.yaml` | Hermes agent gateway pod + `hermes-data` PVC (alt-agi agent tier; bridge network only, no host port). Placeholder: `HERMES_IMAGE_PLACEHOLDER` |
+| `hermes-configmap.yaml` | Hermes profile, mounted read-only as `/opt/data/config.yaml` (copy of alt-agi `agent-profiles/hermes/altagi/config.yaml`) |
 | `maintenance.yaml` | `db-maintenance` pod: nightly `pg_dump` to the host backup dir (14-day rotation), weekly `orb_archive_old_sessions(90)`. Placeholder: `BACKUP_DIR_PLACEHOLDER`. Replaces the old CronJob, which `podman kube play` cannot run. |
 | `alerts/` | Alert rules |
 
@@ -36,8 +38,10 @@ rendered from the encrypted vault. No plaintext secrets file exists in this dire
 │                                                              │
 └──────────────────────────────────────────────────────────────┘
      also on: intelligence-bridge  ──→  Pod: alt-agi
-                                        └─ intelligence API + pipeline
+                                        └─ intelligence API + pipeline + /mcp
                                            (port 8090, DuckDB on PVC)
+                                              ⇅ http://hermes:8642 / http://alt-agi:8090/mcp
+                                        Pod: hermes (agent tier, bridge only)
 ```
 
 ## Scoped alt-agi tokens
@@ -56,7 +60,7 @@ secret `alt-agi-token-<name>` and gives alt-agi only their SHA-256 digests
 | `alt-agi-token-api` | `api` / read | api `ALT_AGI_API_TOKEN` |
 | `alt-agi-token-reader` | `reader` / read | alt-backend-reader `ALT_AGI_API_TOKEN` |
 | `alt-agi-token-alt-ui` | `alt-ui` / read | alt-ui — configure by hand (browser-exposed, so read-only) |
-| `alt-agi-token-hermes` | `hermes` / write | Hermes / alt-agi MCP server |
+| `alt-agi-token-hermes` | `hermes` / write | hermes pod `ALT_AGI_HERMES_TOKEN` (alt-agi MCP server) |
 | `alt-agi-token-operator` | `operator` / admin | humans only (purge, quarantine, checkpoint); never injected into a pod |
 
 **Retrieve a token** for alt-ui, Hermes or operator use. Do this on the host and put it

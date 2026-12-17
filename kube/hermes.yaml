@@ -1,0 +1,96 @@
+# Hermes agent gateway — alt-agi's mandatory, advisory agent tier.
+#
+# Deployed only by ansible/deploy.yml (after alt-agi is healthy):
+#   podman kube play --replace hermes.yaml --configmap hermes-configmap.yaml \
+#     --network intelligence-bridge
+#
+# - Image: official docker.io/nousresearch/hermes-agent, pinned by digest
+#   (-e hermes_image=docker.io/nousresearch/hermes-agent@sha256:<digest>).
+# - Reachable ONLY on intelligence-bridge as http://hermes:8642 (alt-agi's
+#   ALT_AGI_AGENT_URL). No host port mapping: never published on the host.
+# - Reaches alt-agi only through alt-agi's MCP server (http://alt-agi:8090/mcp) with
+#   the write-scoped `hermes` principal token. The profile (hermes-configmap.yaml)
+#   disables every general toolset.
+# - The image entrypoint (s6-overlay) starts as root, prepares HERMES_HOME=/opt/data
+#   and drops to the unprivileged `hermes` user, so no runAsUser / read-only root fs.
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: hermes-data
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 2Gi
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: hermes
+  labels:
+    app: altoguarda-intelligence
+    role: hermes
+spec:
+  restartPolicy: Always
+
+  containers:
+  - name: hermes
+    image: HERMES_IMAGE_PLACEHOLDER   # pinned digest, substituted by ansible/deploy.yml
+    args: ["gateway", "run"]          # image ENTRYPOINT is the s6 dispatcher; this is its CMD
+    envFrom:
+    - secretRef:
+        name: altoguarda-hermes-env   # API_SERVER_KEY, LLM_*, ALT_AGI_HERMES_TOKEN (vault)
+    env:
+    - name: API_SERVER_ENABLED
+      value: "true"
+    - name: API_SERVER_HOST
+      value: "0.0.0.0"                # bridge network only — no host port mapping below
+    - name: API_SERVER_PORT
+      value: "8642"
+    - name: ALT_AGI_MCP_URL
+      value: "http://alt-agi:8090/mcp"
+
+    ports:
+    - containerPort: 8642             # intentionally not mapped to the host
+      protocol: TCP
+
+    livenessProbe:
+      # exec, not httpGet: podman kube play turns httpGet into `curl` inside the
+      # container and the image ships no curl. /health is unauthenticated.
+      exec:
+        command: ["/opt/hermes/.venv/bin/python3", "-c", "import sys,urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8642/health', timeout=4).status == 200 else 1)"]
+      initialDelaySeconds: 60         # first boot seeds HERMES_HOME and migrates config
+      periodSeconds: 30
+      timeoutSeconds: 5
+      failureThreshold: 6
+
+    resources:
+      requests:
+        cpu: "250m"
+        memory: 512Mi
+      limits:
+        cpu: "2"
+        memory: 2Gi
+
+    volumeMounts:
+    - name: data
+      mountPath: /opt/data            # HERMES_HOME: state DBs, sessions, .env, SOUL.md
+    - name: profile
+      mountPath: /opt/data/config.yaml
+      subPath: config.yaml
+      readOnly: true
+
+    securityContext:
+      allowPrivilegeEscalation: false
+
+  volumes:
+  - name: data
+    persistentVolumeClaim:
+      claimName: hermes-data
+  - name: profile
+    configMap:
+      name: altoguarda-hermes-config
+      items:
+      - key: config.yaml
+        path: config.yaml

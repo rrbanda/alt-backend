@@ -1,6 +1,6 @@
 ---
 # Stop the altoguarda stack. Keeps the data volumes (altoguarda-paper-data,
-# alt-agi-data), images and podman secrets, so `deploy.yml` brings it back as it was.
+# alt-agi-data, hermes-data), images and podman secrets, so `deploy.yml` brings it back as it was.
 #
 # Usage:
 #   ansible-playbook -i ansible/inventory.ini ansible/down.yml
@@ -9,6 +9,7 @@
 # To destroy data as well (irreversible), do it by hand after this play:
 #   podman volume rm altoguarda-paper-data    # PostgreSQL
 #   podman volume rm alt-agi-data             # alt-agi DuckDB
+#   podman volume rm hermes-data              # Hermes state (sessions, run history)
 
 - name: Stop altoguarda trading stack
   hosts: mac
@@ -18,8 +19,8 @@
     repo_dir: "{{ playbook_dir }}/.."
     state_dir: "{{ lookup('env', 'HOME') }}/.altoguarda/deploy"
     force_market_hours: false
-    # Service pods first (they depend on db / alt-agi).
-    stack_pods: [db-maintenance, alt-backend-reader, orb-worker, api, db, alt-agi]
+    # Dependants first: hermes depends on alt-agi; service pods on db / alt-agi.
+    stack_pods: [hermes, db-maintenance, alt-backend-reader, orb-worker, api, db, alt-agi]
 
   tasks:
     - name: Refuse to stop the stack during market hours (07:30-16:15 ET weekdays)

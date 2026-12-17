@@ -32,7 +32,8 @@ operator    ──► ansible-playbook ansible/deploy.yml -e paper_image=…@sha
    ansible-playbook -i ansible/inventory.ini ansible/deploy.yml \
      --vault-password-file ~/.altoguarda-vault-pass \
      -e paper_image=ghcr.io/rrbanda/alt-backend-paper@sha256:<digest> \
-     -e agi_image=ghcr.io/rrbanda/alt-agi@sha256:<digest>
+     -e agi_image=ghcr.io/rrbanda/alt-agi@sha256:<digest> \
+     -e hermes_image=docker.io/nousresearch/hermes-agent@sha256:<digest>
    ```
    Before a real run, `--check` shows the plan without changing anything.
 
@@ -50,13 +51,16 @@ operator    ──► ansible-playbook ansible/deploy.yml -e paper_image=…@sha
   - **Normalized:** manifests are compared after parsing, so editing a comment never
     restarts anything.
   - **DB restarts:** recreating db also recreates the pods holding DB connections.
+  - **alt-agi restarts:** recreating alt-agi also recreates hermes, which discovers
+    alt-agi's MCP tools at startup.
 - **Fails before it changes anything.** These run first, and any failure leaves the
   running stack untouched:
   - the market-hours guard (`scripts/deploy_window_guard.py`);
-  - pinned-digest checks for the paper and alt-agi images;
+  - pinned-digest checks for the paper, alt-agi and hermes images;
   - **signed provenance**: the paper image must be attested by this repo's
     `paper-release-signer.yml` on `main` (`gh attestation verify`);
-  - the vault token checks, the image pulls, and the alt-agi volume permission check.
+  - the vault token checks, the Hermes credential checks (names only are printed),
+    the image pulls, and the alt-agi volume permission check.
 - **Backed up before migrations.** When db or api is about to be recreated (api's
   `setup-db` runs migrations), the play first takes a verified `pg_dump` to
   `~/.altoguarda/backups/pre-deploy-*.dump`. The last 10 are kept.
@@ -65,15 +69,16 @@ operator    ──► ansible-playbook ansible/deploy.yml -e paper_image=…@sha
   installs a LaunchAgent that starts the Podman VM at login.
 - **Recorded.** Every deploy that changed something appends its digests to
   `~/.altoguarda/deploy/history.log`. That file is the rollback reference.
-- **Pinned images.** `paper_image` and `agi_image` must be `…@sha256:<digest>` (a
-  `localhost/…` image is also accepted for agi). At the end it asserts the pods run
-  exactly those images.
+- **Pinned images.** `paper_image`, `agi_image` and `hermes_image` must be
+  `…@sha256:<digest>` (a `localhost/…` image is also accepted for agi). At the end it
+  asserts the pods run exactly those images. Hermes is a third-party image, so it is
+  not attested; the digest pin is the control.
 - **One source of credentials.** All credentials come from the encrypted vault
   `ansible/vault/secrets.yml` (AES256). Podman secrets are written from it with
   data comparison, so unchanged values are not rewritten. Pod secrets are rendered in
   memory, never written to disk.
-- **Data is never removed.** `altoguarda-paper-data` (PostgreSQL) and `alt-agi-data`
-  (DuckDB) are kept. Housekeeping removes only dangling anonymous (64-hex) volumes,
+- **Data is never removed.** `altoguarda-paper-data` (PostgreSQL), `alt-agi-data`
+  (DuckDB) and `hermes-data` (Hermes state) are kept. Housekeeping removes only dangling anonymous (64-hex) volumes,
   never other volumes on the host.
 
 | Option | Effect |
@@ -126,7 +131,7 @@ To test a backup without touching production, restore it into a throwaway
 
 ## What runs
 
-Six pods are started with `podman kube play` from `kube/*.yaml`:
+Seven pods are started with `podman kube play` from `kube/*.yaml`:
 
 | Pod | Image | Port |
 |---|---|---|
@@ -136,10 +141,45 @@ Six pods are started with `podman kube play` from `kube/*.yaml`:
 | `alt-backend-reader` | `alt-backend-reader` | 18851 |
 | `alt-agi` | alt-agi image (volume `alt-agi-data`) | 8090 |
 | `db-maintenance` | `postgres:16-alpine`: nightly backup, weekly retention | — |
+| `hermes` | `nousresearch/hermes-agent` (volume `hermes-data`): agent tier | internal 8642 only |
 
 Networks: `altoguarda-paper` (db, api, worker, reader, db-maintenance) and
-`intelligence-bridge` (to alt-agi). Rendered per-pod manifests live in
+`intelligence-bridge` (alt-agi, hermes and the service pods). Rendered per-pod manifests live in
 `~/.altoguarda/deploy/` (mode 0700); they are how the play detects changes.
+
+### Agent tier (Hermes)
+
+Owner mandate: alt-agi's agent tier runs in every deployment. It is advisory and off
+the order path. The orb-worker never waits for it.
+
+- **Pod:** `kube/hermes.yaml` runs `gateway run` with the Hermes API server on port
+  8642. That port is reachable only on `intelligence-bridge` as `http://hermes:8642`.
+  It has no host port. State (sessions, run history, `.env`) lives on the
+  `hermes-data` volume at `HERMES_HOME=/opt/data`.
+- **Profile:** `kube/hermes-configmap.yaml` holds the profile. It is mounted read-only
+  as `/opt/data/config.yaml`. It is a copy of alt-agi's
+  `agent-profiles/hermes/altagi/config.yaml`. It disables every general toolset,
+  including `skills`, so Hermes reaches alt-agi only through the MCP server
+  `http://alt-agi:8090/mcp` with the write-scoped `hermes` token. When you change
+  `hermes_image`, check the image's config schema version (`_config_version`). The
+  file is read-only, so the image cannot migrate it at boot.
+- **Credentials:** these come from the vault as pod secret `altoguarda-hermes-env`:
+  `vault_hermes_api_server_key`, `vault_llm_base_url`, `vault_llm_model`,
+  `vault_llm_api_key` and `vault_alt_agi_token_hermes`. alt-agi gets the same gateway
+  key as `ALT_AGI_AGENT_API_KEY`. See `ansible/vault/README.md`.
+- **alt-agi settings** (`kube/agi-configmap.yaml`): `ALT_AGI_AGENT_URL=http://hermes:8642`,
+  `ALT_AGI_MCP_ENABLED=true`, `ALT_AGI_AGENT_PRINCIPALS=hermes`,
+  `ALT_AGI_AGENT_REQUIRED=true` and `ALT_AGI_PIPELINE_ENVIRONMENTS=paper`.
+- **alt-agi version:** the tier is fully functional only on the alt-agi agent-tier
+  build. Older builds (for example `d462c69`) ignore the settings they do not know
+  (`AGENT_REQUIRED`, `PIPELINE_ENVIRONMENTS`). On those builds `AGENT_URL` and
+  `MCP_ENABLED` already start the post-close debrief and serve `/mcp`. From the
+  agent-tier build on, alt-agi refuses to start in production without a complete
+  agent configuration.
+- **Image:** read the current digest with
+  `podman pull docker.io/nousresearch/hermes-agent:stable && podman image inspect --format '{{index .RepoDigests 0}}' docker.io/nousresearch/hermes-agent:stable`.
+  As of 2026-12-16, `stable` (Hermes v1.0.5) is
+  `docker.io/nousresearch/hermes-agent@sha256:26b503759c276c8cfee55026e47d3153226f9c82ee6d5eec9c6be4ec4e79588a`.
 
 Live execution is permanently disabled: `ALTOGUARDA_LIVE_EXECUTION_ENABLED=true`
 raises `ValueError` at config load.
@@ -178,7 +218,23 @@ podman ps --format '{{.Names}} {{.Image}} {{.Status}}'
 podman logs --tail 20 orb-worker-orb-worker      # orb_worker_start … mode=PAPER, alpaca_connected
 curl -s http://127.0.0.1:18849/api/v1/health
 curl -s http://127.0.0.1:8090/health
+# Hermes has no host port: probe it from inside its container
+podman exec hermes-hermes /opt/hermes/.venv/bin/python3 -c \
+  "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8642/health').read().decode())"
 ```
+
+Verify the agent tier end to end, using alt-agi's view of it (agent-tier alt-agi build).
+The operator token is in podman secret `alt-agi-token-operator`. Don't paste it into
+shell history or logs:
+
+```bash
+TOKEN=$(podman secret inspect --showsecret --format '{{.SecretData}}' alt-agi-token-operator)
+curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8090/v1/agent/status
+unset TOKEN
+```
+
+You should see the tier configured, the gateway reachable, and the schedule listed.
+`GET /v1/agent/runs` lists recent runs once the first post-close run has fired.
 
 ---
 
@@ -189,6 +245,7 @@ curl -s http://127.0.0.1:8090/health
 | `ghcr.io/rrbanda/alt-backend-paper` | `paper-release-signer.yml` (multi-arch, tested inside the image, signed + attested) | api, orb-worker |
 | `ghcr.io/rrbanda/alt-backend-reader` | `build-reader.yml` (every push to main) | alt-backend-reader |
 | `ghcr.io/rrbanda/alt-agi` | alt-agi repo CI | alt-agi |
+| `docker.io/nousresearch/hermes-agent` | Nous Research (third party; pinned by digest, not attested) | hermes |
 
 `compose.dev.yaml` starts a disposable PostgreSQL for local development and
 integration tests. It is not a deploy path.

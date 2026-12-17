@@ -1,0 +1,119 @@
+# Hermes profile for alt-agi's agent tier, mounted read-only at /opt/data/config.yaml
+# (HERMES_HOME=/opt/data) by kube/hermes.yaml. Rendered by ansible/deploy.yml and passed
+# to `podman kube play --configmap`; a change here recreates only the hermes pod.
+#
+# Source: alt-agi repo agent-profiles/hermes/altagi/config.yaml (canonical), with two
+# deliberate differences:
+#   - the deprecated `connect_timeout` MCP key is removed;
+#   - `_config_version` is the schema version of the pinned image (59 for Hermes
+#     v1.0.5), so the image's boot-time migration (which would try to rewrite this
+#     read-only file) is a no-op. Re-check it when bumping hermes_image.
+# Secrets are never in this file: ${VAR} values are resolved from the container
+# environment (altoguarda-hermes-env secret, rendered from the vault).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: altoguarda-hermes-config
+data:
+  config.yaml: |
+    # Hermes profile for the alt-agi advisory agent tier.
+    #
+    # Mounted read-only as $HERMES_HOME/config.yaml (HERMES_HOME=/opt/data in the official
+    # image) by kube/hermes.yaml (alt-backend). Secrets come from the container
+    # environment, never from this file:
+    #   LLM_BASE_URL / LLM_API_KEY / LLM_MODEL  — any OpenAI-compatible endpoint
+    #   ALT_AGI_MCP_URL                         — e.g. http://alt-agi:8090/mcp
+    #   ALT_AGI_HERMES_TOKEN                    — the write-scoped `hermes` principal from
+    #                                             alt-agi's ALT_AGI_API_TOKENS (never admin)
+    #   API_SERVER_ENABLED / API_SERVER_KEY / API_SERVER_HOST — Hermes API server (port 8642)
+    #
+    # The agent tier is MANDATORY in alt-agi production deployments (ALT_AGI_AGENT_REQUIRED)
+    # and advisory only. Cost is bounded by alt-agi, not by this profile: a daily token
+    # budget and per-run cap (ALT_AGI_AGENT_DAILY_TOKEN_BUDGET / _MAX_TOKENS_PER_RUN) and
+    # compact, summarised MCP read payloads.
+    #
+    # The agent reaches alt-agi ONLY through the typed MCP tools below. It has no terminal,
+    # code-execution, file, browser or web tools, so it never sees the alt-agi token and
+    # cannot call alt-agi (or anything else) outside those tools.
+    _config_version: 59
+
+    model:
+      provider: openai
+      default: ${LLM_MODEL}
+
+    providers:
+      openai:
+        base_url: ${LLM_BASE_URL}
+        key_env: LLM_API_KEY
+
+    agent:
+      max_turns: 30
+      verbose: false
+      # Toolset names: Hermes docs reference/toolsets-reference.md. Global disable applies
+      # after per-platform config (user-guide/configuration.mdx "Global Toolset Disable").
+      disabled_toolsets:
+        - terminal
+        - code_execution
+        - file
+        - browser
+        - web
+        - search
+        - delegation
+        - cronjob
+        - connections
+        - memory
+        - session_search
+        - image_gen
+        - video_gen
+        - computer_use
+        - tts
+        # No skill CRUD: alt-agi delivers the reviewed skill text inline in each run. A live
+        # run showed the agent editing its own SKILL.md via skill_manage (same toolset as
+        # skill_view/skills_list), so the whole `skills` toolset is disabled.
+        - skills
+
+    # No skill discovery: skills are delivered inline by alt-agi (see disabled_toolsets).
+
+    # alt-agi MCP server — streamable HTTP (the default transport for url-based servers;
+    # Hermes docs reference/mcp-config-reference.md). ${VAR} is resolved from the
+    # environment at connect time (user-guide/features/mcp.md "Runtime ${ENV_VAR}
+    # substitution"). trust: full — alt-agi is our own server and every write tool is
+    # advisory and provenance-stamped; `untrusted` would park each write in
+    # waiting_for_approval, which alt-agi's harness denies.
+    mcp_servers:
+      altagi:
+        url: ${ALT_AGI_MCP_URL}
+        headers:
+          Authorization: "Bearer ${ALT_AGI_HERMES_TOKEN}"
+        trust: full
+        timeout: 120
+        tools:
+          include:
+            - get_session_summary
+            - list_intelligence
+            - get_intelligence
+            - list_snapshots
+            - get_snapshot
+            - get_performance
+            - get_execution_analytics
+            - get_portfolio_analytics
+            - list_experiments
+            - get_experiment
+            - get_market_data
+            - calc
+            - publish_advisory_analysis
+            - publish_session_debrief
+            - publish_execution_analysis
+            - create_experiment
+            - publish_experiment_result
+            - report_no_op
+          resources: false
+          prompts: false
+
+    compression:
+      enabled: true
+
+    # Each alt-agi run uses a fresh session (session_id = alt-agi run id); no cross-run memory.
+    memory:
+      memory_enabled: false
+      user_profile_enabled: false
