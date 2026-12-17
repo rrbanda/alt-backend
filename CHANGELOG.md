@@ -107,6 +107,21 @@ Versioning follows [Semantic Versioning](https://semver.org/).
   settings, and the `strategy-worker` compose service.
 - No schema change: tables, models and migrations are kept. See `STRATEGIES.md`.
 
+**ALT-MOM-01 database schema (migration `0078_drop_alt_mom_tables`)**
+
+- Drops the 50 tables, 1 view and 17 trigger functions created by the ALT-MOM-era
+  migrations 0037-0065 (momentum, standing, paper validation, validation-once, pilot,
+  SPY smoke/reprice, mechanical, external actions, `paper_executor_stops`,
+  `trading_approval`), the `validation_gate_interlock` trigger on `trading_gates`, and
+  the `risk_capture` objects `ops/portable/observer.sql` could install. Explicit,
+  ordered drops; no CASCADE. Forward-only: restore from the pre-deploy dump.
+- Removes the matching ORM models (`momentum`, `momentum_risk`, `momentum_worker`,
+  `native_ledger`, `ranked_opening`, `external_actions`, `TradingApproval`), the
+  ALT-MOM grants in `ops/portable/init-db.sql` and `scripts/standing_*_acl.sql`, and
+  `ops/portable/observer.sql`, `scripts/validation_once_acl.sql`,
+  `scripts/protected_legacy_acl.sql`. `setup_db.py` now expects
+  `0078_drop_alt_mom_tables`.
+
 ### Added
 
 **Universe — alt-agi eligibility as hard exclusions (`RULE_MANIFEST["eligibility_hard_exclusions"]`)**

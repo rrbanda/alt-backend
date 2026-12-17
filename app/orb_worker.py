@@ -2,8 +2,7 @@
 
 Authorization: ALTOGUARDA_PAPER_AUTONOMOUS_APPROVED=true in environment.
 No standing grant, no AAPL proof, no pilot consent required.
-Manages its own orb_positions / orb_commands tables; never touches
-momentum_run_positions or momentum_writes.
+Manages its own orb_positions / orb_commands tables.
 
 Lifecycle per session:
   PRE-MARKET → OR COLLECTION (09:30–09:35) → FINALIZE+FREEZE

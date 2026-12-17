@@ -123,9 +123,9 @@ async def main() -> None:
                 text("SELECT version_num FROM alembic_version")
             )).scalar_one()
         log.info("Schema version: %s", ver)
-        if ver != "0077_orb_liquidity_volume":
+        if ver != "0078_drop_alt_mom_tables":
             raise SystemExit(
-                f"UNEXPECTED_SCHEMA expected=0077_orb_liquidity_volume got={ver}"
+                f"UNEXPECTED_SCHEMA expected=0078_drop_alt_mom_tables got={ver}"
             )
 
         # 4. Create / update roles and grants

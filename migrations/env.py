@@ -23,7 +23,6 @@ from app.models import (  # noqa: F401
     briefing,
     chat,
     employer_plan,
-    external_actions,
     gate,
     holding,
     job_lease,
