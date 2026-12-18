@@ -49,7 +49,7 @@ two stops can sell the same shares twice, which opens a short.
      matches the validated backtest (production preset `breakeven_at_r=None`).
    - Enabling it: set `RULE_MANIFEST["breakeven_at_r"]` (`app/research/alt_orb.py`) to an
      R multiple, e.g. `Decimal("1.0")`. Do that only on backtest evidence. The experiment
-     loop tests `breakeven_at_r` (`backtest/experiment_catalog.py`), and a PROMOTABLE
+     loop tests `breakeven_at_r` (`backtest/experiment_catalog/`), and a PROMOTABLE
      result becomes a PR that edits that manifest row (`PROMOTION_MAP`). It is never
      merged automatically. The manifest digest changes, so deploy between sessions.
    - When enabled: at +`breakeven_at_r` R, measured on the bid against the actual average

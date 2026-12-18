@@ -8,7 +8,7 @@ alt-agi `experiment-loop-contract` v1 + v1.1 + v1.2 + v1.3 + v1.4.
 
 | Piece | File |
 |---|---|
-| Parameter catalog (allowlist, bounds, `not_backtestable`, promotion map) | `backtest/experiment_catalog.py` |
+| Parameter catalog (allowlist, bounds, `not_backtestable`, promotion map) | `backtest/experiment_catalog/` |
 | Runner (catalog publish, claim, baseline/variant, pinned replications, result/failure) | `backtest/experiment_runner.py` |
 | Posted per-arm metrics + daily series (inside the engine digest) | `backtest/experiment_metrics.py` |
 | Promoter (PRs for PROMOTABLE experiments, PR-state sync) | `backtest/experiment_promoter.py` |
