@@ -810,44 +810,20 @@ async def decision_attribution_snapshot(
         has_lever_effects = False
     lever_col = ", d.lever_effects" if has_lever_effects else ""
 
-    # Include 0068 columns (intelligence_tier, watchlist_included) with graceful fallback
-    # if the migration hasn't been applied yet on this deployment.
-    try:
-        # savepoint: on Postgres a failed statement aborts the whole transaction, so the
-        # pre-0068 fallback below could not run on the same session without it
-        async with db.begin_nested():
-            attr_q = await db.execute(
-                text("""
-                    SELECT d.id, d.signal_id, d.symbol, d.candidate_snapshot_id,
-                           d.intelligence_ids_considered, d.intelligence_receipt_time,
-                           d.decision_timestamp, d.policy_id, d.policy_version,
-                           d.baseline_quantity, d.shadow_quantity, d.actual_quantity,
-                           d.consumption_result, d.reason_code,
-                           d.intelligence_tier, d.watchlist_included""" + lever_col + """
-                    FROM orb_decision_attribution d
-                    WHERE d.session_id = :sid
-                    ORDER BY d.decision_timestamp
-                """),
-                {"sid": session_id},
-            )
-        has_gate_columns = True
-    except SQLAlchemyError as exc:
-        logger.info("decision_gate_columns_unavailable", err=str(exc)[:200])
-        # Pre-0068 schema: intelligence_tier and watchlist_included don't exist yet
-        attr_q = await db.execute(
-            text("""
-                SELECT d.id, d.signal_id, d.symbol, d.candidate_snapshot_id,
-                       d.intelligence_ids_considered, d.intelligence_receipt_time,
-                       d.decision_timestamp, d.policy_id, d.policy_version,
-                       d.baseline_quantity, d.shadow_quantity, d.actual_quantity,
-                       d.consumption_result, d.reason_code""" + lever_col + """
-                FROM orb_decision_attribution d
-                WHERE d.session_id = :sid
-                ORDER BY d.decision_timestamp
-            """),
-            {"sid": session_id},
-        )
-        has_gate_columns = False
+    attr_q = await db.execute(
+        text("""
+            SELECT d.id, d.signal_id, d.symbol, d.candidate_snapshot_id,
+                   d.intelligence_ids_considered, d.intelligence_receipt_time,
+                   d.decision_timestamp, d.policy_id, d.policy_version,
+                   d.baseline_quantity, d.shadow_quantity, d.actual_quantity,
+                   d.consumption_result, d.reason_code,
+                   d.intelligence_tier, d.watchlist_included""" + lever_col + """
+            FROM orb_decision_attribution d
+            WHERE d.session_id = :sid
+            ORDER BY d.decision_timestamp
+        """),
+        {"sid": session_id},
+    )
 
     decisions = []
     for a in attr_q.fetchall():
@@ -870,13 +846,8 @@ async def decision_attribution_snapshot(
             "actual_quantity": a.actual_quantity,
             "consumption_result": a.consumption_result,
             "reason_code": a.reason_code,
-            # 0068 intelligence gate columns (None if schema predates migration)
-            "intelligence_tier": getattr(a, "intelligence_tier", None)
-            if has_gate_columns
-            else None,
-            "watchlist_included": getattr(a, "watchlist_included", None)
-            if has_gate_columns
-            else None,
+            "intelligence_tier": a.intelligence_tier,
+            "watchlist_included": a.watchlist_included,
             # 0079 per-lever counterfactual attribution ([] if schema predates it)
             "lever_effects": _lever_effects(getattr(a, "lever_effects", None))
             if has_lever_effects
