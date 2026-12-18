@@ -93,7 +93,7 @@ def _filter_scan_candidates_by_tv_data(
                     "sector": _sector_of(c),
                 }
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 — malformed alt-agi scan row is skipped (fail-open)
             logger.debug("universe_from_scan: skip_tv sym=%s err=%s", sym, exc)
     if any(_reject.values()):
         logger.info(
@@ -247,7 +247,7 @@ async def build_universe_from_premarket_scan(
         removed = pre_otc - len(tv_filtered)
         if removed:
             logger.info("universe_from_scan: otc_filtered removed=%d symbols", removed)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 — optional OTC filter; skipped on broker failure
         logger.debug("universe_from_scan: otc_filter_failed err=%s — skipping OTC filter", exc)
 
     # Pass 2: split-adjusted SIP daily bars for survivors only (<=30 symbols, one request).
@@ -263,7 +263,7 @@ async def build_universe_from_premarket_scan(
         for sym in survivor_syms:
             try:
                 stats = daily_bar_stats(bar_data.get(sym, []))
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 — bad bar data drops one symbol, not the build
                 logger.debug("adv_calc_failed symbol=%s err=%s", sym, exc)
                 continue
             if stats is not None:
@@ -324,7 +324,7 @@ async def _add_etf_floor_to_universe(
     for etf_sym in etf_floor_needed:
         try:
             stats = daily_bar_stats(etf_bars.get(etf_sym, []))
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 — bad bar data: ETF floor entry skipped
             logger.debug("etf_atr_calc_failed sym=%s err=%s", etf_sym, exc)
             stats = None
         if stats is None:

@@ -108,7 +108,7 @@ async def _check_spy_regime(
             )
         else:
             logger.info("spy_context: prior_close=%.2f (< 200 bars for SMA)", last_close)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 — market-data context, fail-open
         logger.debug("spy_context fetch failed err=%s — spy_prior_close not set", exc)
 
     # VIX regime: stress (VIX > 30) → half position size.
@@ -134,7 +134,7 @@ async def _check_spy_regime(
                     prev_close, last_close, vixy_move_pct, sess.vix_stress,
                     _VIXY_SPIKE_THRESHOLD_PCT,
                 )
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 — market-data context, fail-open
         logger.debug("vix_context fetch failed err=%s — vix_stress stays False (fail-open)", exc)
 
 
@@ -250,7 +250,7 @@ async def persist_session(
         import structlog as _sl
 
         _sl.contextvars.bind_contextvars(session_id=sid[:16])
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 — log context is cosmetic
         logger.debug("structlog_bind_failed err=%s", exc)
     return sid
 
@@ -298,7 +298,7 @@ async def _persist_session_and_scan(
                 sess.session_id[:16],
                 len(scan_candidates),
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 — dashboard record only; never blocks trading
             logger.warning("premarket_scan_persist_failed err=%s", exc)
 
 
@@ -322,7 +322,7 @@ async def _top_up_thin_universe(
         try:
             adv = await asyncio.wait_for(build_universe(session_date, executor, feed=feed),
                                          timeout=_ADV_TOP_UP_TIMEOUT_SECONDS)
-        except Exception as exc:  # includes TimeoutError — fail open
+        except Exception as exc:  # noqa: BLE001 — includes TimeoutError; fail open
             logger.warning("universe_top_up_failed err=%r — keeping %d stocks", exc, len(stocks))
             return universe
         if adv_cache is not None:
@@ -405,7 +405,7 @@ async def _refreeze_universe_from_latest_scan(
         rebuilt, latest_scan = await asyncio.wait_for(
             _rebuild(), timeout=_UNIVERSE_REBUILD_TIMEOUT_SECONDS
         )
-    except Exception as exc:  # includes TimeoutError
+    except Exception as exc:  # noqa: BLE001 — includes TimeoutError; keep provisional universe
         logger.warning(
             "universe_freeze_rebuild_failed err=%r elapsed=%.1fs — keeping provisional universe (%d)",
             exc, asyncio.get_running_loop().time() - _t0, len(provisional),
@@ -555,19 +555,7 @@ async def _load_eligibility_exclusions(
     sess = session if session is not None else _sess()
     if not eligibility_exclusions_enabled(sess):
         return {}
-    fetch = getattr(sess.intel_consumer, "fetch_eligibility", None)
-    res: EligibilityFetch
-    if fetch is None:
-        res = EligibilityFetch(status="NOT_CONFIGURED")
-    else:
-        try:
-            res = await asyncio.wait_for(
-                fetch(session_date.isoformat()), timeout=_ELIGIBILITY_FETCH_TIMEOUT_SECONDS
-            )
-            if not isinstance(res, EligibilityFetch):
-                res = EligibilityFetch(status="MALFORMED", limitations=["unexpected result type"])
-        except Exception as exc:  # includes TimeoutError
-            res = EligibilityFetch(status="UNAVAILABLE", limitations=[f"fetch failed: {exc!r}"])
+    res = await _fetch_eligibility_record(session_date, sess)
 
     stats = sess.session_stats.setdefault("eligibility", {})
     stats.setdefault("excluded", {})
@@ -592,29 +580,7 @@ async def _load_eligibility_exclusions(
     order = _eligibility_record_order(res, stats)
     lifted_stats: dict[str, Any] = stats.setdefault("lifted", {})
     if order == "newer":
-        cand_syms = {c.get("symbol") for c in sess.candidates if isinstance(c, dict)}
-        for sym, prev in sorted(sess.eligibility_excluded.items()):
-            if after_candidate_freeze and sym not in cand_syms:
-                continue
-            why = _eligibility_lift_reason(
-                prev, (res.symbols or {}).get(sym), res.halt_status.get(sym), hard,
-                record_status=res.record_status,
-            )
-            if why is None:
-                continue
-            del sess.eligibility_excluded[sym]
-            lifted_stats[sym] = {
-                "reason": why, "stage": stage, "intelligence_id": res.intelligence_id,
-                "previous_reasons": list(prev),
-            }
-            if sym in sess.eligibility_dropped:
-                lifted_stats[sym]["universe_dropped"] = True
-            logger.warning(
-                "eligibility_lifted symbol=%s reason=%s stage=%s intelligence_id=%s "
-                "previous_reasons=%s universe_dropped=%s",
-                sym, why, stage, res.intelligence_id, ",".join(prev),
-                sym in sess.eligibility_dropped,
-            )
+        _lift_eligibility_exclusions(res, stage, hard, lifted_stats, sess, after_candidate_freeze)
 
     excluded = eligibility_exclusions(res.symbols, hard)
     new = {
@@ -651,6 +617,56 @@ async def _load_eligibility_exclusions(
         len(sess.eligibility_excluded), ",".join(sorted(hard)),
     )
     return new
+
+
+async def _fetch_eligibility_record(session_date: date, sess: ORBSessionState) -> EligibilityFetch:
+    """Bounded alt-agi eligibility fetch; never raises (fail-open statuses instead)."""
+    fetch = getattr(sess.intel_consumer, "fetch_eligibility", None)
+    if fetch is None:
+        return EligibilityFetch(status="NOT_CONFIGURED")
+    try:
+        res = await asyncio.wait_for(
+            fetch(session_date.isoformat()), timeout=_ELIGIBILITY_FETCH_TIMEOUT_SECONDS
+        )
+        if not isinstance(res, EligibilityFetch):
+            res = EligibilityFetch(status="MALFORMED", limitations=["unexpected result type"])
+    except Exception as exc:  # noqa: BLE001 — alt-agi input fails open (includes TimeoutError)
+        res = EligibilityFetch(status="UNAVAILABLE", limitations=[f"fetch failed: {exc!r}"])
+    return res
+
+
+def _lift_eligibility_exclusions(
+    res: EligibilityFetch,
+    stage: str,
+    hard: frozenset[str],
+    lifted_stats: dict[str, Any],
+    sess: ORBSessionState,
+    after_candidate_freeze: bool,
+) -> None:
+    """A provably newer record lifts HALTED-only exclusions (candidates only after the freeze)."""
+    cand_syms = {c.get("symbol") for c in sess.candidates if isinstance(c, dict)}
+    for sym, prev in sorted(sess.eligibility_excluded.items()):
+        if after_candidate_freeze and sym not in cand_syms:
+            continue
+        why = _eligibility_lift_reason(
+            prev, (res.symbols or {}).get(sym), res.halt_status.get(sym), hard,
+            record_status=res.record_status,
+        )
+        if why is None:
+            continue
+        del sess.eligibility_excluded[sym]
+        lifted_stats[sym] = {
+            "reason": why, "stage": stage, "intelligence_id": res.intelligence_id,
+            "previous_reasons": list(prev),
+        }
+        if sym in sess.eligibility_dropped:
+            lifted_stats[sym]["universe_dropped"] = True
+        logger.warning(
+            "eligibility_lifted symbol=%s reason=%s stage=%s intelligence_id=%s "
+            "previous_reasons=%s universe_dropped=%s",
+            sym, why, stage, res.intelligence_id, ",".join(prev),
+            sym in sess.eligibility_dropped,
+        )
 
 
 def _drop_eligibility_excluded(
@@ -709,7 +725,7 @@ async def _persist_eligibility_stats(session: ORBSessionState | None = None) -> 
             "eligibility_stats_persist_timeout timeout=%s — continuing without persisting",
             _ELIGIBILITY_PERSIST_TIMEOUT_SECONDS,
         )
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 — best-effort stats write; exclusions stay in memory
         logger.warning("eligibility_stats_persist_failed err=%r", exc)
 
 
@@ -732,8 +748,8 @@ async def _eligibility_post_freeze_loop(
                 session_date, "post_freeze", session=sess, after_candidate_freeze=True
             )
             await _persist_eligibility_stats(session=sess)
-        except Exception as exc:  # defensive: the helpers already never raise
-            logger.warning("eligibility_post_freeze_recheck_failed err=%r", exc)
+        except Exception as exc:  # defensive: the helpers already never raise (bug if reached)
+            logger.warning("eligibility_post_freeze_recheck_failed err=%r", exc, exc_info=True)
 
 
 def start_eligibility_recheck(
@@ -765,6 +781,40 @@ def _remember_scan_sectors(
         sector = str(row.get("sector") or "").strip() if isinstance(row, dict) else ""
         if sym and sector:
             sess.full_universe_sectors[sym] = sector
+
+
+async def _build_provisional_universe(
+    session_date: date, executor: Executor, feed: str
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Pre-market universe from the alt-agi scan, else ADV top-30.
+
+    Returns (scan_candidates, universe, adv_cache); adv_cache is the ADV list when it was
+    already built (fallback or thin-scan prefetch), so the top-up needs no second fetch.
+    """
+    scan_candidates = await _fetch_premarket_scan_symbols(session_date.isoformat())
+    adv_cache: list[dict[str, Any]] = []
+    if not scan_candidates:
+        logger.info("universe_strategy: no premarket scan available — using ADV top-30")
+        universe = await build_universe(session_date, executor, feed=feed)
+        return scan_candidates, universe, list(universe)
+    logger.info("universe_strategy: using premarket scan (%d candidates)", len(scan_candidates))
+    universe = await build_universe_from_premarket_scan(
+        scan_candidates, session_date, executor, feed=feed
+    )
+    if not universe:
+        logger.warning("premarket_scan_universe_empty — falling back to ADV")
+        universe = await build_universe(session_date, executor, feed=feed)
+        adv_cache = list(universe)
+    elif len(universe) < int(getattr(settings, "ALTOGUARDA_ORB_MIN_STOCK_UNIVERSE", 20) or 0):
+        # thin scan: build the ADV list now (pre-market, off the 09:25-09:30 path) so
+        # the post-freeze top-up needs no network call
+        try:
+            adv_cache = await asyncio.wait_for(
+                build_universe(session_date, executor, feed=feed),
+                timeout=_ADV_TOP_UP_TIMEOUT_SECONDS)
+        except Exception as exc:  # noqa: BLE001 — fail open: top-up retries after the freeze
+            logger.warning("universe_top_up_prefetch_failed err=%r", exc)
+    return scan_candidates, universe, adv_cache
 
 
 async def _build_fresh_universe(
@@ -801,30 +851,9 @@ async def _build_fresh_universe(
 
     # PRE-MARKET (~08:00): provisional universe — catalyst-first from alt-agi, else ADV.
     # Kept only as the fallback for the 09:25 freeze below.
-    scan_candidates = await _fetch_premarket_scan_symbols(session_date.isoformat())
-    adv_cache: list[dict[str, Any]] = []
-    if scan_candidates:
-        logger.info("universe_strategy: using premarket scan (%d candidates)", len(scan_candidates))
-        universe = await build_universe_from_premarket_scan(
-            scan_candidates, session_date, executor, feed=feed
-        )
-        if not universe:
-            logger.warning("premarket_scan_universe_empty — falling back to ADV")
-            universe = await build_universe(session_date, executor, feed=feed)
-            adv_cache = list(universe)
-        elif len(universe) < int(getattr(settings, "ALTOGUARDA_ORB_MIN_STOCK_UNIVERSE", 20) or 0):
-            # thin scan: build the ADV list now (pre-market, off the 09:25-09:30 path) so
-            # the post-freeze top-up needs no network call
-            try:
-                adv_cache = await asyncio.wait_for(
-                    build_universe(session_date, executor, feed=feed),
-                    timeout=_ADV_TOP_UP_TIMEOUT_SECONDS)
-            except Exception as exc:  # fail open: top-up retries after the freeze
-                logger.warning("universe_top_up_prefetch_failed err=%r", exc)
-    else:
-        logger.info("universe_strategy: no premarket scan available — using ADV top-30")
-        universe = await build_universe(session_date, executor, feed=feed)
-        adv_cache = list(universe)
+    scan_candidates, universe, adv_cache = await _build_provisional_universe(
+        session_date, executor, feed
+    )
 
     _remember_scan_sectors(sess, scan_candidates, universe)
 
@@ -861,7 +890,7 @@ async def _build_fresh_universe(
     # IEX share of full-market volume, for scaling the OR liquidity cap
     try:
         await attach_iex_volume_share(universe, session_date, executor)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 — optional liquidity scaling, fail-open
         logger.warning("iex_volume_share_failed err=%s — liquidity cap uses raw IEX volume", exc)
 
     # Fetch OR baselines for WebSocket stream tracking
@@ -914,7 +943,7 @@ async def _apply_full_universe_selection(
         return unchanged
     try:
         fu = task.result()
-    except BaseException as exc:  # CancelledError / TimeoutError / anything from prep
+    except (Exception, asyncio.CancelledError) as exc:  # noqa: BLE001 — done task: cancelled / timeout / any prep error → fallback
         logger.warning("full_universe_fallback reason=PREP_FAILED err=%r", exc)
         return unchanged
     if fu is None:
@@ -934,7 +963,7 @@ async def _apply_full_universe_selection(
             ),
             timeout=settings.ALTOGUARDA_ORB_FULL_UNIVERSE_OR_TIMEOUT_SECONDS,
         )
-    except Exception as exc:  # includes TimeoutError
+    except Exception as exc:  # noqa: BLE001 — includes TimeoutError; premarket universe kept
         logger.warning(
             "full_universe_fallback reason=SELECT_FAILED err=%r elapsed=%.1fs",
             exc, asyncio.get_running_loop().time() - _t0,
@@ -955,14 +984,14 @@ async def _apply_full_universe_selection(
                 await _insert_universe_rows(db, sess.session_id, sel.universe, upsert=True)
                 await _persist_universe_source(db, sess.session_id, "full_universe_rvol")
     except Exception as exc:
-        logger.warning("full_universe_fallback reason=APPLY_FAILED err=%r", exc)
+        logger.warning("full_universe_fallback reason=APPLY_FAILED err=%r", exc, exc_info=True)
         if stream is not None:
             try:
                 await stream.replace_symbols(
                     list(symbols_with_baseline[:STREAM_SYMBOL_CAP]), symbol_cap=STREAM_SYMBOL_CAP
                 )
             except Exception as exc2:
-                logger.error("full_universe_stream_restore_failed err=%r", exc2)
+                logger.error("full_universe_stream_restore_failed err=%r", exc2, exc_info=True)
         return unchanged
 
     for sym, snap in sel.or_data.items():
@@ -976,7 +1005,7 @@ async def _apply_full_universe_selection(
     return sel.universe, new_syms, sel.baseline, True
 
 
-async def _session_or_collection_branch(  # noqa: C901 — refactor debt (split this function)
+async def _session_or_collection_branch(
     session_date: date,
     executor: Executor,
     session_close: datetime,
@@ -986,10 +1015,7 @@ async def _session_or_collection_branch(  # noqa: C901 — refactor debt (split 
     session: ORBSessionState | None = None,
 ) -> tuple[datetime, asyncio.Task[None] | None]:
     """Collect OR, finalize candidates, fetch intel. Returns (finalized_at, stream_task)."""
-    from app.orb_entry import on_breakout_handler
-
     sess = session if session is not None else _sess()
-    stream_task: asyncio.Task[None] | None = None
     # Determine OR window times
     or_start = _et(session_date, time(9, 30))
     finalize_target = _et(session_date, time(9, 35, 30))
@@ -998,7 +1024,63 @@ async def _session_or_collection_branch(  # noqa: C901 — refactor debt (split 
     # finalized_at starts None; set_finalized() is called after OR collection is complete.
     _brk_ctx = BreakoutCallback(session=sess, executor=executor, session_close=session_close)
     # finalized_at is a property of _brk_ctx — will be set after finalize_candidates()
-    stream = None
+    stream, stream_task = _start_or_stream(symbols_with_baseline, executor, _brk_ctx, sess)
+
+    # Wait for OR window to open (09:30 ET)
+    await _wait_until(or_start)
+    logger.info("or_window_open")
+
+    universe, symbols_with_baseline = await _recheck_eligibility_at_open(
+        session_date, universe, symbols_with_baseline, sess
+    )
+
+    # Wait until finalize target (09:35:30 ET)
+    await _wait_until(finalize_target)
+    logger.info("or_window_closed — finalizing")
+
+    await _collect_and_freeze_candidates(
+        session_date, executor, stream, universe, symbols_with_baseline, baseline, sess
+    )
+    await _load_sector_rotation_state(executor, session_date, sess)
+
+    # Open the entry window — BreakoutCallback becomes active from this point
+    _brk_ctx.set_finalized(datetime.now(UTC))
+
+    # Post-freeze eligibility re-check (background; cancelled with background_tasks at EOD)
+    start_eligibility_recheck(session_date, session=sess)
+    # Event-risk recording for the frozen candidates (background, observe-only)
+    start_event_risk_log(
+        session_date, "candidate_freeze",
+        [str(c["symbol"]) for c in sess.candidates if isinstance(c, dict) and c.get("symbol")], session=sess,
+    )
+    finalized_at = _brk_ctx.finalized_at  # for return value and logging
+    # (do NOT call stream.finalize_opening_range again — already done above)
+
+    logger.info(
+        "or_collection_complete candidates=%d session=%s finalized_at=%s",
+        len(sess.candidates),
+        sess.session_id[:8] if sess.session_id else "none",
+        (finalized_at or datetime.now(UTC)).isoformat(),
+    )
+    logger.info("candidates_finalized count=%d", len(sess.candidates))
+    orb_candidates.set(len(sess.candidates))
+
+    await _set_canonical_snap_id(sess)
+    await _start_post_freeze_intel(sess)
+
+    return finalized_at or datetime.now(UTC), stream_task
+
+
+def _start_or_stream(
+    symbols_with_baseline: list[Any],
+    executor: Executor,
+    brk_ctx: BreakoutCallback,
+    sess: ORBSessionState,
+) -> tuple[Any, asyncio.Task[None] | None]:
+    """Connect the IEX stream (breakouts dispatched via ``brk_ctx``). Returns (stream, task);
+    both None when the stream module is unavailable (REST polling for the OR)."""
+    from app.orb_entry import on_breakout_handler
+
     _ORBStream: type | None = None
     try:
         from app.brokers.orb_stream import ORBStream as _ORBStreamCls
@@ -1007,37 +1089,52 @@ async def _session_or_collection_branch(  # noqa: C901 — refactor debt (split 
     except ImportError:
         logger.warning("orb_stream unavailable — using REST polling for OR")
 
-    if _ORBStream is not None:
-        stream = _ORBStream(
-            symbols=symbols_with_baseline[:STREAM_SYMBOL_CAP],
-            api_key=settings.ALPACA_KEY_ID,
-            api_secret=settings.ALPACA_SECRET_KEY,
-            on_breakout=lambda evt: asyncio.ensure_future(on_breakout_handler(evt, _brk_ctx)),
-            on_status=lambda s, c: on_trading_status(s, c, sess, executor),
+    if _ORBStream is None:
+        return None, None
+    stream = _ORBStream(
+        symbols=symbols_with_baseline[:STREAM_SYMBOL_CAP],
+        api_key=settings.ALPACA_KEY_ID,
+        api_secret=settings.ALPACA_SECRET_KEY,
+        on_breakout=lambda evt: asyncio.ensure_future(on_breakout_handler(evt, brk_ctx)),
+        on_status=lambda s, c: on_trading_status(s, c, sess, executor),
+    )
+    stream_task = asyncio.create_task(stream.run(), name="orb-iex-stream")
+    return stream, stream_task
+
+
+async def _recheck_eligibility_at_open(
+    session_date: date,
+    universe: list[dict[str, Any]],
+    symbols_with_baseline: list[Any],
+    sess: ORBSessionState,
+) -> tuple[list[dict[str, Any]], list[Any]]:
+    """Eligibility re-check after alt-agi's 09:28 publication deadline: a record that missed
+    the 09:25 freeze (or a re-publication) can still remove symbols before candidates are
+    frozen; entries in excluded symbols are refused by orb_risk.check_entry_allowed."""
+    if not eligibility_exclusions_enabled(sess):
+        return universe, symbols_with_baseline
+    if await _load_eligibility_exclusions(session_date, "recheck_0930", session=sess):
+        universe = _drop_eligibility_excluded(
+            universe, sess.eligibility_excluded, "recheck_0930", sess.eligibility_dropped
         )
-        stream_task = asyncio.create_task(stream.run(), name="orb-iex-stream")
+        symbols_with_baseline = [
+            s for s in symbols_with_baseline if s not in sess.eligibility_excluded
+        ]
+    await _persist_eligibility_stats(session=sess)
+    return universe, symbols_with_baseline
 
-    # Wait for OR window to open (09:30 ET)
-    await _wait_until(or_start)
-    logger.info("or_window_open")
 
-    # Eligibility re-check after alt-agi's 09:28 publication deadline: a record that missed
-    # the 09:25 freeze (or a re-publication) can still remove symbols before candidates are
-    # frozen; entries in excluded symbols are refused by orb_risk.check_entry_allowed.
-    if eligibility_exclusions_enabled(sess):
-        if await _load_eligibility_exclusions(session_date, "recheck_0930", session=sess):
-            universe = _drop_eligibility_excluded(
-                universe, sess.eligibility_excluded, "recheck_0930", sess.eligibility_dropped
-            )
-            symbols_with_baseline = [
-                s for s in symbols_with_baseline if s not in sess.eligibility_excluded
-            ]
-        await _persist_eligibility_stats(session=sess)
-
-    # Wait until finalize target (09:35:30 ET)
-    await _wait_until(finalize_target)
-    logger.info("or_window_closed — finalizing")
-
+async def _collect_and_freeze_candidates(
+    session_date: date,
+    executor: Executor,
+    stream: Any,
+    universe: list[dict[str, Any]],
+    symbols_with_baseline: list[Any],
+    baseline: dict[str, Any],
+    sess: ORBSessionState,
+) -> None:
+    """09:35:30: optional full-universe swap, OR collection, candidate freeze (sets
+    sess.candidates)."""
     # Full-universe RVOL selection (opt-in): replaces universe/baseline/stream symbols with
     # the paper's top-20 RVOL names; keeps the premarket universe on any failure.
     universe, symbols_with_baseline, baseline, _full = await _apply_full_universe_selection(
@@ -1065,9 +1162,14 @@ async def _session_or_collection_branch(  # noqa: C901 — refactor debt (split 
         unstreamed = [c["symbol"] for c in sess.candidates if c["symbol"] not in stream._symbols]
         if unstreamed:
             logger.error("candidates_not_streamed symbols=%s — these cannot trigger", unstreamed)
-    # Fetch sector rotation filter state BEFORE setting finalized_at so the
-    # very first breakout processed by on_breakout_handler already has sector state.
-    # Non-blocking: failure returns {} which means filter passes (fail-open).
+
+
+async def _load_sector_rotation_state(
+    executor: Executor, session_date: date, sess: ORBSessionState
+) -> None:
+    """Fetch sector rotation filter state BEFORE setting finalized_at so the
+    very first breakout processed by on_breakout_handler already has sector state.
+    Non-blocking: failure returns {} which means filter passes (fail-open)."""
     try:
         sess.sector_sma_state = await fetch_sector_sma_state(executor, session_date)
         _sectors_above = sum(1 for v in sess.sector_sma_state.values() if v)
@@ -1077,56 +1179,41 @@ async def _session_or_collection_branch(  # noqa: C901 — refactor debt (split 
             _sectors_above,
             _sectors_total,
         )
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 — optional filter, fail-open (logged)
         logger.warning("sector_rotation_fetch_failed err=%s — filter disabled", exc)
         sess.sector_sma_state = {}
 
-    # Open the entry window — BreakoutCallback becomes active from this point
-    _brk_ctx.set_finalized(datetime.now(UTC))
 
-    # Post-freeze eligibility re-check (background; cancelled with background_tasks at EOD)
-    start_eligibility_recheck(session_date, session=sess)
-    # Event-risk recording for the frozen candidates (background, observe-only)
-    start_event_risk_log(
-        session_date, "candidate_freeze",
-        [str(c["symbol"]) for c in sess.candidates if isinstance(c, dict) and c.get("symbol")], session=sess,
+async def _set_canonical_snap_id(sess: ORBSessionState) -> None:
+    """Build canonical candidate snapshot identity from committed DB data."""
+    if not (sess.candidates and sess.session_id):
+        return
+    async with _sessions() as _snap_db:
+        _frozen_at_committed = await _snap_db.scalar(
+            text("SELECT frozen_at FROM orb_sessions WHERE id=:sid"),
+            {"sid": sess.session_id},
+        )
+    if _frozen_at_committed is None:
+        logger.warning("canonical_snap_id: orb_sessions.frozen_at is null — intel disabled")
+        sess.cand_snap_id = None
+        sess.cand_digest = None
+        return
+    sess.cand_snap_id = candidate_snap_id(
+        sess.session_id, _frozen_at_committed, alt_orb.config()["digest"]
     )
-    finalized_at = _brk_ctx.finalized_at  # for return value and logging
-    # (do NOT call stream.finalize_opening_range again — already done above)
-
+    sess.cand_digest = candidate_content_digest(
+        sess.candidates, sess.session_id, alt_orb.config()["digest"]
+    )
     logger.info(
-        "or_collection_complete candidates=%d session=%s finalized_at=%s",
-        len(sess.candidates),
-        sess.session_id[:8] if sess.session_id else "none",
-        (finalized_at or datetime.now(UTC)).isoformat(),
+        "canonical_snap_id=%s digest=%s",
+        (sess.cand_snap_id or "")[:12],
+        (sess.cand_digest or "")[:12],
     )
-    logger.info("candidates_finalized count=%d", len(sess.candidates))
-    orb_candidates.set(len(sess.candidates))
 
-    # Build canonical candidate snapshot identity from committed DB data
-    if sess.candidates and sess.session_id:
-        async with _sessions() as _snap_db:
-            _frozen_at_committed = await _snap_db.scalar(
-                text("SELECT frozen_at FROM orb_sessions WHERE id=:sid"),
-                {"sid": sess.session_id},
-            )
-        if _frozen_at_committed is None:
-            logger.warning("canonical_snap_id: orb_sessions.frozen_at is null — intel disabled")
-            sess.cand_snap_id = None
-            sess.cand_digest = None
-        else:
-            sess.cand_snap_id = candidate_snap_id(
-                sess.session_id, _frozen_at_committed, alt_orb.config()["digest"]
-            )
-            sess.cand_digest = candidate_content_digest(
-                sess.candidates, sess.session_id, alt_orb.config()["digest"]
-            )
-            logger.info(
-                "canonical_snap_id=%s digest=%s",
-                (sess.cand_snap_id or "")[:12],
-                (sess.cand_digest or "")[:12],
-            )
 
+async def _start_post_freeze_intel(sess: ORBSessionState) -> None:
+    """Initial tier fetch at the freeze, then the fast poll, the catalyst-veto poll and the
+    4-minute tier refresh (all alt-agi inputs; fail-open throughout)."""
     # Initial intelligence fetch at freeze time (09:35:30 ET).
     # alt-agi's pipeline hasn't had time to import CANDIDATES + run ranking yet,
     # so this call almost always returns all "unranked" (fail-open).
@@ -1154,27 +1241,30 @@ async def _session_or_collection_branch(  # noqa: C901 — refactor debt (split 
     # fail-open, bypassed when the lever is disabled.
     start_catalyst_veto_poll(session=sess)
 
-    # Delayed re-fetch: schedule a second tier refresh 4 minutes after freeze.
-    # By then alt-agi will have imported the CANDIDATES snapshot and completed
-    # the opportunity-ranking pipeline (~2-3 min total). The re-fetch updates
-    # sess.intel_tier so the intelligence gate is active for the rest of the session.
-    async def _delayed_tier_refresh(candidates: list[dict[str, Any]], snap_id: str) -> None:
-        await asyncio.sleep(240)  # 4 minutes
-        if sess.new_entries_open and snap_id:
-            logger.info("intel_tier_refresh: re-fetching tiers (pipeline should be done by now)")
-            await _fetch_intel_tiers_at_freeze(candidates, snap_id, session=sess)
-
     if sess.cand_snap_id:
         # Cancel any prior refresh task before scheduling a new one (e.g. intraday rescan)
         _prior_refresh = sess.intel_refresh_task
         if _prior_refresh is not None and not _prior_refresh.done():
             _prior_refresh.cancel()
         sess.intel_refresh_task = asyncio.create_task(
-            _delayed_tier_refresh(list(sess.candidates), sess.cand_snap_id or ""),
+            _delayed_tier_refresh(list(sess.candidates), sess.cand_snap_id or "", sess),
             name="intel-tier-refresh",
         )
 
-    return finalized_at or datetime.now(UTC), stream_task
+
+async def _delayed_tier_refresh(
+    candidates: list[dict[str, Any]], snap_id: str, sess: ORBSessionState
+) -> None:
+    """Delayed re-fetch: a second tier refresh 4 minutes after freeze.
+
+    By then alt-agi will have imported the CANDIDATES snapshot and completed
+    the opportunity-ranking pipeline (~2-3 min total). The re-fetch updates
+    sess.intel_tier so the intelligence gate is active for the rest of the session.
+    """
+    await asyncio.sleep(240)  # 4 minutes
+    if sess.new_entries_open and snap_id:
+        logger.info("intel_tier_refresh: re-fetching tiers (pipeline should be done by now)")
+        await _fetch_intel_tiers_at_freeze(candidates, snap_id, session=sess)
 
 
 _CATALYST_VETO_ALERT_AFTER = 3   # consecutive failed polls → one warning alert

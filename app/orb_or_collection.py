@@ -217,7 +217,7 @@ async def _refresh_market_regime(session: ORBSessionState | None = None) -> bool
         return False
     try:
         regime = await fetch()
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 — alt-agi input fails open (prior factors kept)
         logger.debug("market_regime fetch failed err=%s — keeping prior factors", exc)
         return False
     factors = regime_size_factors(regime)
@@ -305,7 +305,7 @@ async def _fetch_intel_tiers_at_freeze(
             getattr(settings, "ALT_AGI_CONSUMER_MODE", "disabled"),
             threshold,
         )
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 — alt-agi input fails open (all unranked)
         logger.warning("intel_tier_fetch_failed err=%s — all candidates proceed (fail-open)", exc)
         sess.intel_tier = {}
         return {}
@@ -360,7 +360,7 @@ async def _collect_or_rest_batch(
                         "or_volume": sum(vols),
                         "is_bullish": closes[-1] > opens[0],
                     }
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 — one batch's data failure; others continue
                 logger.warning("or_rest_batch: failed batch_start=%d err=%s", i, exc)
             await asyncio.sleep(0.1)
         logger.info(
@@ -369,7 +369,8 @@ async def _collect_or_rest_batch(
             len(all_syms),
         )
     except Exception as exc:
-        logger.warning("or_rest_batch: overall error err=%s — using WebSocket OR data only", exc)
+        logger.warning("or_rest_batch: overall error err=%s — using WebSocket OR data only", exc,
+                       exc_info=True)
 
 
 async def _finalize_or_from_stream(
@@ -430,7 +431,7 @@ async def _finalize_or_from_stream(
                         settings.ALPACA_SECRET_KEY,
                         feed=sess.resolved_feed,
                     )
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001 — per-symbol REST recovery; stream data used
                     logger.debug("rest_or_recovery_failed sym=%s err=%s", sym, exc)
             stream.finalize_opening_range(sym, rest_snap)
         for sym in symbols_with_baseline:
@@ -451,5 +452,5 @@ async def _finalize_or_from_stream(
                 )
                 if snap:
                     sess.or_data[sym] = _snap_to_dict(snap)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 — per-symbol REST fetch; symbol has no OR
                 logger.debug("rest_or_failed sym=%s err=%s", sym, exc)

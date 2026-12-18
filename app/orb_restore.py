@@ -9,6 +9,7 @@ from decimal import Decimal
 from typing import Any
 
 from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 
@@ -136,8 +137,8 @@ async def _reconcile_broker_state(
                     elapsed,
                     remaining_ttl,
                 )
-        except Exception as exc:
-            logger.warning("reconcile_failed symbol=%s err=%s", p["symbol"], exc)
+        except Exception as exc:  # one position's failure must not skip the rest
+            logger.warning("reconcile_failed symbol=%s err=%s", p["symbol"], exc, exc_info=True)
 
 
 RESERVED_LOOKUP_ATTEMPTS = 5
@@ -162,7 +163,7 @@ async def _resolve_reserved_after_restart(
         try:
             os = await executor.get_order_state(position_id)
             break
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 — any lookup failure blocks the symbol and retries
             # The entry may be live at the broker (crash mid-POST). Block the symbol so a
             # new breakout cannot submit a second entry, and keep asking.
             sess.session_entries.add(sym)
@@ -218,7 +219,20 @@ async def _resolve_reserved_after_restart(
             sess.session_entries.discard(sym)
 
 
-async def _restore_session_state_from_db(  # noqa: C901 — refactor debt (split this function)
+_CANDIDATE_DECIMAL_FIELDS = frozenset({
+    "or_open",
+    "or_high",
+    "or_low",
+    "or_close",
+    "rvol",
+    "atr14",
+    "entry_limit",
+    "stop_reference",
+    "prior_close",
+})
+
+
+async def _restore_session_state_from_db(
     existing_sid: str, session: ORBSessionState | None = None
 ) -> None:
     """Restore candidates, positions, and session stats from DB into sess.
@@ -227,230 +241,270 @@ async def _restore_session_state_from_db(  # noqa: C901 — refactor debt (split
     Modifies sess.candidates, active_positions, session_entries, session_stats.
     """
     sess = session if session is not None else _sess()
-    decimal_fields = {
-        "or_open",
-        "or_high",
-        "or_low",
-        "or_close",
-        "rvol",
-        "atr14",
-        "entry_limit",
-        "stop_reference",
-        "prior_close",
-    }
     async with _sessions() as db:
-        # Restore candidates with OR data and ETF floor flag
-        rows = (
-            (
-                await db.execute(
-                    text("""SELECT o.symbol, o.asset_id, o.or_open, o.or_high, o.or_low,
-                           o.or_close, o.or_volume, o.liquidity_volume, o.rvol, o.rvol_rank,
-                           o.is_bullish, o.atr14, o.entry_limit, o.stop_reference,
-                           u.prior_close,
-                           COALESCE(u.source, 'scan') AS universe_source
-                    FROM   orb_opening_ranges o
-                    LEFT JOIN orb_universe u
-                           ON u.session_id=o.session_id AND u.symbol=o.symbol
-                    WHERE  o.session_id=:sid ORDER BY o.rvol_rank"""),
-                    {"sid": existing_sid},
-                )
-            )
-            .mappings()
-            .all()
-        )
-        for r in rows:
-            cand: dict[str, Any] = {
-                k: (Decimal(str(v)) if k in decimal_fields and v is not None else v)
-                for k, v in r.items()
-                if k != "universe_source"
-            }
-            cand["is_etf_floor"] = r.get("universe_source") == "etf_floor"
-            sess.candidates.append(cand)
+        await _restore_candidates(db, existing_sid, sess)
+        await _restore_positions(db, existing_sid, sess)
+        await _restore_stats_and_pnl(db, existing_sid, sess)
+        await _restore_universe_source(db, existing_sid, sess)
+        await _restore_eligibility(db, existing_sid, sess)
+        await _restore_catalyst_veto(db, existing_sid, sess)
+        await _restore_regime_playbook(db, existing_sid, sess)
 
-        # Restore active positions and session entries
-        pos_rows = (
-            (
-                await db.execute(
-                    text("""SELECT symbol, broker_order_id, state, actual_quantity, stop_order_id, id,
-                           actual_avg_entry, actual_stop_price
-                    FROM orb_positions WHERE session_id=:sid"""),
-                    {"sid": existing_sid},
-                )
-            )
-            .mappings()
-            .all()
-        )
-        for p in pos_rows:
-            # Position IDs are derived from (session, symbol, attempt); the next attempt
-            # index is the number of rows already written for the symbol. Without this a
-            # re-arm after restart computes attempt 0 again and collides with the old row.
-            sess.session_rearm_count[p["symbol"]] = sess.session_rearm_count.get(p["symbol"], 0) + 1
-            if p["state"] not in ("CANDIDATE", "RESERVED"):
-                # RESERVED means the entry was never submitted to the broker (crashed between
-                # _insert_entry_to_db and executor.submit_entry). Excluding it from
-                # session_entries allows a fresh breakout attempt after restart instead
-                # of silently blocking the symbol for the rest of the session.
-                sess.session_entries.add(p["symbol"])
-            if p["state"] not in ("CLOSED", "CANCELED", "REJECTED"):
-                try:
-                    _state = ORBPositionState(p["state"])
-                except ValueError:
-                    # unknown / legacy state (e.g. CANDIDATE): never crash the restart
-                    logger.warning("restore_unknown_position_state id=%s state=%s — skipped",
-                                   p["id"], p["state"])
-                    continue
-                sess.active_positions[p["id"]] = ORBPosition(
-                    position_id=p["id"],
-                    symbol=p["symbol"],
-                    state=_state,
-                    broker_order_id=p["broker_order_id"] or "",
-                    stop_order_id=p["stop_order_id"] or "",
-                    actual_quantity=int(p["actual_quantity"] or 0),
-                    # Restore actual fill prices so _check_and_move_breakeven
-                    # doesn't compute breakeven stop against $0 after restart
-                    actual_avg_entry=Decimal(str(p.get("actual_avg_entry") or 0)),
-                    actual_stop_price=Decimal(str(p.get("actual_stop_price") or 0)) if p.get("actual_stop_price") else None,
-                    session_id=existing_sid,
-                )
 
-        # Restore session stats counters
-        stat_rows = (
-            (
-                await db.execute(
-                    # sell_types: which sell command types exist for the position. The
-                    # broker fills are not stored, so the restored exit counter uses the
-                    # same priority as classify_exit (EXIT > EMERGENCY_EXIT > STOP).
-                    text("""SELECT p.state, p.realized_pnl_usd, p.actual_quantity, p.closed_at,
-                                   array_remove(array_agg(DISTINCT c.command_type)
-                                     FILTER (WHERE c.command_type IN
-                                       ('STOP', 'EXIT', 'EMERGENCY_EXIT', 'TARGET')),
-                                     NULL) AS sell_types
-                            FROM orb_positions p
-                            LEFT JOIN orb_commands c ON c.position_id = p.id
-                            WHERE p.session_id=:sid AND p.state NOT IN ('CANDIDATE')
-                            GROUP BY p.id, p.state, p.realized_pnl_usd, p.actual_quantity,
-                                     p.closed_at
-                            ORDER BY p.closed_at NULLS LAST, p.id"""),
-                    {"sid": existing_sid},
-                )
-            )
-            .mappings()
-            .all()
-        )
-        closes: list[tuple[datetime | None, Decimal, int]] = []
-        for sr in stat_rows:
-            sess.session_stats["attempted"] = sess.session_stats.get("attempted", 0) + 1
-            # An entry that never filled (e.g. a TTL-cancelled limit) closes with 0 shares:
-            # it is neither a fill nor an exit. actual_quantity = shares bought (set at close).
-            bought = int(sr.get("actual_quantity") or 0)
-            if sr["state"] in ("PROTECTED", "EXITING") or (sr["state"] == "CLOSED" and bought > 0):
-                sess.session_stats["filled"] = sess.session_stats.get("filled", 0) + 1
-            if sr["state"] == "CLOSED" and bought > 0 and sr.get("realized_pnl_usd") is not None:
-                pnl = Decimal(str(sr["realized_pnl_usd"]))
-                sess.session_stats["gross_pnl"] = sess.session_stats.get("gross_pnl", 0) + int(
-                    round(pnl * 100)
-                )
-                reason = classify_exit({t: 1 for t in (sr.get("sell_types") or [])})
-                sess.session_stats[reason] = sess.session_stats.get(reason, 0) + 1
-                if pnl < 0:
-                    sess.session_stats["losses"] = sess.session_stats.get("losses", 0) + 1
-                closes.append((sr.get("closed_at"), pnl, bought))
-        # Losing streak (LIVE-only circuit breaker input) from the closes in close order.
-        # Sorted here too, so the result never depends on the row order the DB returned.
-        _epoch = datetime.min.replace(tzinfo=UTC)
-        closes.sort(key=lambda c: c[0] or _epoch)
-        sess.session_stats["consecutive_losses"] = trailing_losing_streak(
-            (pnl, bought) for _, pnl, bought in closes
-        )
-        # Restore realized_pnl from gross_pnl so the daily loss limit is correctly enforced
-        # after a crash-restart mid-session. Without this, sess.realized_pnl stays at Decimal("0")
-        # and the system can take additional trades beyond what the daily loss limit should allow.
-        # gross_pnl is stored as int(cents * 100) — convert back to Decimal USD.
-        # gross_pnl is int(round(pnl_usd * 100)) — divide by 100 to get USD Decimal
-        _gross_cents = sess.session_stats.get("gross_pnl", 0)
-        sess.realized_pnl = Decimal(str(_gross_cents)) / Decimal("100")
-
-        # Universe attribution: a session whose universe was replaced by the full-universe
-        # RVOL selection stays attributed to it after a restart (heartbeat/EOD rewrites of
-        # session_stats keep the key because it is restored into sess.session_stats too).
-        try:
-            _src = await db.scalar(
-                text("SELECT session_stats->>'universe_source' FROM orb_sessions WHERE id=:sid"),
+async def _restore_candidates(db: AsyncSession, existing_sid: str, sess: ORBSessionState) -> None:
+    """Restore candidates with OR data and ETF floor flag (appended in rvol_rank order)."""
+    rows = (
+        (
+            await db.execute(
+                text("""SELECT o.symbol, o.asset_id, o.or_open, o.or_high, o.or_low,
+                       o.or_close, o.or_volume, o.liquidity_volume, o.rvol, o.rvol_rank,
+                       o.is_bullish, o.atr14, o.entry_limit, o.stop_reference,
+                       u.prior_close,
+                       COALESCE(u.source, 'scan') AS universe_source
+                FROM   orb_opening_ranges o
+                LEFT JOIN orb_universe u
+                       ON u.session_id=o.session_id AND u.symbol=o.symbol
+                WHERE  o.session_id=:sid ORDER BY o.rvol_rank"""),
                 {"sid": existing_sid},
             )
-        except Exception as exc:
-            logger.debug("restore_universe_source_failed err=%s", exc)
-            _src = None
-        if isinstance(_src, str) and _src in ("premarket", "full_universe_rvol"):
-            sess.universe_source = _src
-            if _src != "premarket":
-                sess.session_stats["universe_source"] = _src
+        )
+        .mappings()
+        .all()
+    )
+    for r in rows:
+        cand: dict[str, Any] = {
+            k: (Decimal(str(v)) if k in _CANDIDATE_DECIMAL_FIELDS and v is not None else v)
+            for k, v in r.items()
+            if k != "universe_source"
+        }
+        cand["is_etf_floor"] = r.get("universe_source") == "etf_floor"
+        sess.candidates.append(cand)
 
-        # Eligibility exclusions: keep them in force (entry gate) and in session_stats
-        # (heartbeat/EOD rewrite the whole object) after a restart.
-        try:
-            _elig_raw = await db.scalar(
-                text("SELECT session_stats->'eligibility' FROM orb_sessions WHERE id=:sid"),
+
+async def _restore_positions(db: AsyncSession, existing_sid: str, sess: ORBSessionState) -> None:
+    """Restore active positions, session entries and per-symbol re-arm counts."""
+    pos_rows = (
+        (
+            await db.execute(
+                text("""SELECT symbol, broker_order_id, state, actual_quantity, stop_order_id, id,
+                       actual_avg_entry, actual_stop_price
+                FROM orb_positions WHERE session_id=:sid"""),
                 {"sid": existing_sid},
             )
-            _elig = json.loads(_elig_raw) if isinstance(_elig_raw, str) else _elig_raw
-        except Exception as exc:
-            logger.debug("restore_eligibility_failed err=%s", exc)
-            _elig = None
-        if isinstance(_elig, dict):
-            sess.session_stats["eligibility"] = _elig
-            _excl = _elig.get("excluded")
-            if isinstance(_excl, dict) and settings.ALTOGUARDA_ORB_ELIGIBILITY_EXCLUSIONS and (
-                LEVER_ELIGIBILITY_EXCLUSION not in sess.agi_levers_disabled
-            ):
-                sess.eligibility_excluded.update(
-                    {str(k): [str(r) for r in v] if isinstance(v, list) else []
-                     for k, v in _excl.items()}
-                )
-        # catalyst_veto lever: vetoes are sticky for the session; keep them after F9.
-        try:
-            _cv_raw = await db.scalar(
-                text("SELECT session_stats->'catalyst_veto' FROM orb_sessions WHERE id=:sid"),
+        )
+        .mappings()
+        .all()
+    )
+    for p in pos_rows:
+        # Position IDs are derived from (session, symbol, attempt); the next attempt
+        # index is the number of rows already written for the symbol. Without this a
+        # re-arm after restart computes attempt 0 again and collides with the old row.
+        sess.session_rearm_count[p["symbol"]] = sess.session_rearm_count.get(p["symbol"], 0) + 1
+        if p["state"] not in ("CANDIDATE", "RESERVED"):
+            # RESERVED means the entry was never submitted to the broker (crashed between
+            # _insert_entry_to_db and executor.submit_entry). Excluding it from
+            # session_entries allows a fresh breakout attempt after restart instead
+            # of silently blocking the symbol for the rest of the session.
+            sess.session_entries.add(p["symbol"])
+        if p["state"] not in ("CLOSED", "CANCELED", "REJECTED"):
+            pos = _restored_position(p, existing_sid)
+            if pos is not None:
+                sess.active_positions[p["id"]] = pos
+
+
+def _restored_position(p: Any, existing_sid: str) -> ORBPosition | None:
+    """Build the in-memory ORBPosition for a non-terminal row (None for an unknown state)."""
+    try:
+        _state = ORBPositionState(p["state"])
+    except ValueError:
+        # unknown / legacy state (e.g. CANDIDATE): never crash the restart
+        logger.warning("restore_unknown_position_state id=%s state=%s — skipped",
+                       p["id"], p["state"])
+        return None
+    return ORBPosition(
+        position_id=p["id"],
+        symbol=p["symbol"],
+        state=_state,
+        broker_order_id=p["broker_order_id"] or "",
+        stop_order_id=p["stop_order_id"] or "",
+        actual_quantity=int(p["actual_quantity"] or 0),
+        # Restore actual fill prices so _check_and_move_breakeven
+        # doesn't compute breakeven stop against $0 after restart
+        actual_avg_entry=Decimal(str(p.get("actual_avg_entry") or 0)),
+        actual_stop_price=Decimal(str(p.get("actual_stop_price") or 0)) if p.get("actual_stop_price") else None,
+        session_id=existing_sid,
+    )
+
+
+async def _restore_stats_and_pnl(db: AsyncSession, existing_sid: str, sess: ORBSessionState) -> None:
+    """Restore session_stats counters, the losing streak and realized_pnl."""
+    stat_rows = (
+        (
+            await db.execute(
+                # sell_types: which sell command types exist for the position. The
+                # broker fills are not stored, so the restored exit counter uses the
+                # same priority as classify_exit (EXIT > EMERGENCY_EXIT > STOP).
+                text("""SELECT p.state, p.realized_pnl_usd, p.actual_quantity, p.closed_at,
+                               array_remove(array_agg(DISTINCT c.command_type)
+                                 FILTER (WHERE c.command_type IN
+                                   ('STOP', 'EXIT', 'EMERGENCY_EXIT', 'TARGET')),
+                                 NULL) AS sell_types
+                        FROM orb_positions p
+                        LEFT JOIN orb_commands c ON c.position_id = p.id
+                        WHERE p.session_id=:sid AND p.state NOT IN ('CANDIDATE')
+                        GROUP BY p.id, p.state, p.realized_pnl_usd, p.actual_quantity,
+                                 p.closed_at
+                        ORDER BY p.closed_at NULLS LAST, p.id"""),
                 {"sid": existing_sid},
             )
-            _cv = json.loads(_cv_raw) if isinstance(_cv_raw, str) else _cv_raw
-        except Exception as exc:
-            logger.debug("restore_catalyst_veto_failed err=%s", exc)
-            _cv = None
-        if isinstance(_cv, dict):
-            sess.session_stats["catalyst_veto"] = _cv
-            _vet = _cv.get("vetoed")
-            if isinstance(_vet, dict) and LEVER_CATALYST_VETO not in sess.agi_levers_disabled:
-                sess.catalyst_vetoed.update(
-                    {str(k): [str(r) for r in v] if isinstance(v, list) else []
-                     for k, v in _vet.items()}
-                )
-        # Regime playbook: keep the session's playbook across F9 (re-deriving it from a
-        # fresh SPY/VIX fetch could switch rules mid-session for open positions).
-        _pb_raw: Any = None
-        try:
-            _pb_raw = await db.scalar(
-                text("SELECT session_stats->'regime_playbook' FROM orb_sessions WHERE id=:sid"),
-                {"sid": existing_sid},
-            )
-            _pb = json.loads(_pb_raw) if isinstance(_pb_raw, str) else _pb_raw
-        except Exception as exc:
-            logger.debug("restore_regime_playbook_failed err=%s", exc)
-            _pb = None
-        if isinstance(_pb, dict) and isinstance(_pb.get("values"), dict):
-            from app.research import alt_orb  # noqa: PLC0415
-            sess.rules, _applied = alt_orb.session_rules(_pb["values"])
-            sess.session_stats["regime_playbook"] = (
-                {"condition": _pb.get("condition"), "values": _applied} if _applied else None)
-            logger.info("regime_playbook_restored condition=%s values=%s",
-                        _pb.get("condition"), _applied or "-")
-        elif _pb_raw is not None and _pb is None:
-            # the session ran with NO playbook (explicit null): keep the base rules even
-            # if today's regime check now says a condition holds
-            from app.research import alt_orb  # noqa: PLC0415
-            sess.rules = alt_orb.BASE_RULES
-            sess.session_stats["regime_playbook"] = None
-            logger.info("regime_playbook_restored condition=- (session started without one)")
+        )
+        .mappings()
+        .all()
+    )
+    closes: list[tuple[datetime | None, Decimal, int]] = []
+    for sr in stat_rows:
+        close = _count_stat_row(sr, sess)
+        if close is not None:
+            closes.append(close)
+    # Losing streak (LIVE-only circuit breaker input) from the closes in close order.
+    # Sorted here too, so the result never depends on the row order the DB returned.
+    _epoch = datetime.min.replace(tzinfo=UTC)
+    closes.sort(key=lambda c: c[0] or _epoch)
+    sess.session_stats["consecutive_losses"] = trailing_losing_streak(
+        (pnl, bought) for _, pnl, bought in closes
+    )
+    # Restore realized_pnl from gross_pnl so the daily loss limit is correctly enforced
+    # after a crash-restart mid-session. Without this, sess.realized_pnl stays at Decimal("0")
+    # and the system can take additional trades beyond what the daily loss limit should allow.
+    # gross_pnl is int(round(pnl_usd * 100)) — divide by 100 to get USD Decimal
+    _gross_cents = sess.session_stats.get("gross_pnl", 0)
+    sess.realized_pnl = Decimal(str(_gross_cents)) / Decimal("100")
+
+
+def _count_stat_row(
+    sr: Any, sess: ORBSessionState
+) -> tuple[datetime | None, Decimal, int] | None:
+    """Add one position row to the session_stats counters; return its close if it had P&L."""
+    stats = sess.session_stats
+    stats["attempted"] = stats.get("attempted", 0) + 1
+    # An entry that never filled (e.g. a TTL-cancelled limit) closes with 0 shares:
+    # it is neither a fill nor an exit. actual_quantity = shares bought (set at close).
+    bought = int(sr.get("actual_quantity") or 0)
+    if sr["state"] in ("PROTECTED", "EXITING") or (sr["state"] == "CLOSED" and bought > 0):
+        stats["filled"] = stats.get("filled", 0) + 1
+    if not (sr["state"] == "CLOSED" and bought > 0 and sr.get("realized_pnl_usd") is not None):
+        return None
+    pnl = Decimal(str(sr["realized_pnl_usd"]))
+    stats["gross_pnl"] = stats.get("gross_pnl", 0) + int(round(pnl * 100))
+    reason = classify_exit({t: 1 for t in (sr.get("sell_types") or [])})
+    stats[reason] = stats.get(reason, 0) + 1
+    if pnl < 0:
+        stats["losses"] = stats.get("losses", 0) + 1
+    return sr.get("closed_at"), pnl, bought
+
+
+async def _restore_universe_source(
+    db: AsyncSession, existing_sid: str, sess: ORBSessionState
+) -> None:
+    """Universe attribution: a session whose universe was replaced by the full-universe
+    RVOL selection stays attributed to it after a restart (heartbeat/EOD rewrites of
+    session_stats keep the key because it is restored into sess.session_stats too)."""
+    try:
+        _src = await db.scalar(
+            text("SELECT session_stats->>'universe_source' FROM orb_sessions WHERE id=:sid"),
+            {"sid": existing_sid},
+        )
+    except Exception as exc:  # noqa: BLE001 — optional attribution key; restart must not fail on it
+        logger.debug("restore_universe_source_failed err=%s", exc)
+        _src = None
+    if isinstance(_src, str) and _src in ("premarket", "full_universe_rvol"):
+        sess.universe_source = _src
+        if _src != "premarket":
+            sess.session_stats["universe_source"] = _src
+
+
+async def _read_session_stats_json(
+    db: AsyncSession, existing_sid: str, sql: str, fail_event: str
+) -> tuple[Any, Any]:
+    """Read one JSON key of orb_sessions.session_stats. Returns (raw, parsed).
+
+    A failed read gives (None, None); an unparseable string gives (raw, None).
+    """
+    raw: Any = None
+    try:
+        raw = await db.scalar(text(sql), {"sid": existing_sid})
+        parsed = json.loads(raw) if isinstance(raw, str) else raw
+    except Exception as exc:  # noqa: BLE001 — best-effort restore of an optional key (fail-open)
+        logger.debug(fail_event + " err=%s", exc)
+        parsed = None
+    return raw, parsed
+
+
+def _str_lists(d: dict[Any, Any]) -> dict[str, list[str]]:
+    return {str(k): [str(r) for r in v] if isinstance(v, list) else [] for k, v in d.items()}
+
+
+async def _restore_eligibility(db: AsyncSession, existing_sid: str, sess: ORBSessionState) -> None:
+    """Eligibility exclusions: keep them in force (entry gate) and in session_stats
+    (heartbeat/EOD rewrite the whole object) after a restart. alt-agi input: fail-open."""
+    _, _elig = await _read_session_stats_json(
+        db, existing_sid,
+        "SELECT session_stats->'eligibility' FROM orb_sessions WHERE id=:sid",
+        "restore_eligibility_failed",
+    )
+    if not isinstance(_elig, dict):
+        return
+    sess.session_stats["eligibility"] = _elig
+    _excl = _elig.get("excluded")
+    if isinstance(_excl, dict) and settings.ALTOGUARDA_ORB_ELIGIBILITY_EXCLUSIONS and (
+        LEVER_ELIGIBILITY_EXCLUSION not in sess.agi_levers_disabled
+    ):
+        sess.eligibility_excluded.update(_str_lists(_excl))
+
+
+async def _restore_catalyst_veto(
+    db: AsyncSession, existing_sid: str, sess: ORBSessionState
+) -> None:
+    """catalyst_veto lever: vetoes are sticky for the session; keep them after F9."""
+    _, _cv = await _read_session_stats_json(
+        db, existing_sid,
+        "SELECT session_stats->'catalyst_veto' FROM orb_sessions WHERE id=:sid",
+        "restore_catalyst_veto_failed",
+    )
+    if not isinstance(_cv, dict):
+        return
+    sess.session_stats["catalyst_veto"] = _cv
+    _vet = _cv.get("vetoed")
+    if isinstance(_vet, dict) and LEVER_CATALYST_VETO not in sess.agi_levers_disabled:
+        sess.catalyst_vetoed.update(_str_lists(_vet))
+
+
+async def _restore_regime_playbook(
+    db: AsyncSession, existing_sid: str, sess: ORBSessionState
+) -> None:
+    """Regime playbook: keep the session's playbook across F9 (re-deriving it from a
+    fresh SPY/VIX fetch could switch rules mid-session for open positions).
+
+    A stored playbook dict re-applies its values; an explicit null (or an unparseable
+    string) resets to BASE_RULES; an absent / malformed key leaves sess.rules untouched.
+    """
+    _pb_raw, _pb = await _read_session_stats_json(
+        db, existing_sid,
+        "SELECT session_stats->'regime_playbook' FROM orb_sessions WHERE id=:sid",
+        "restore_regime_playbook_failed",
+    )
+    if isinstance(_pb, dict) and isinstance(_pb.get("values"), dict):
+        sess.rules, _applied = alt_orb.session_rules(_pb["values"])
+        sess.session_stats["regime_playbook"] = (
+            {"condition": _pb.get("condition"), "values": _applied} if _applied else None)
+        logger.info("regime_playbook_restored condition=%s values=%s",
+                    _pb.get("condition"), _applied or "-")
+    elif _pb_raw is not None and _pb is None:
+        # the session ran with NO playbook (explicit null): keep the base rules even
+        # if today's regime check now says a condition holds
+        sess.rules = alt_orb.BASE_RULES
+        sess.session_stats["regime_playbook"] = None
+        logger.info("regime_playbook_restored condition=- (session started without one)")
 
 
 async def _restore_snap_id_and_intel(
@@ -462,7 +516,7 @@ async def _restore_snap_id_and_intel(
         if all(_c.get(_k) for _k in ("or_high", "or_low", "or_close")):
             try:
                 _c["vwap_or"] = alt_orb.compute_vwap_or(_c["or_high"], _c["or_low"], _c["or_close"])
-            except Exception as exc:
+            except (ValueError, TypeError, ArithmeticError) as exc:
                 logger.debug("vwap_or_calc_failed symbol=%s err=%s", _c.get("symbol"), exc)
 
     if sess.candidates and existing_sid:
@@ -515,7 +569,7 @@ async def _session_restore_branch(
             sum(1 for v in sess.sector_sma_state.values() if v),
             len(sess.sector_sma_state),
         )
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 — optional filter, fail-open (logged)
         logger.warning("sector_rotation_restore_failed err=%s — filter disabled for session", exc)
         sess.sector_sma_state = {}
 
@@ -571,8 +625,9 @@ async def _session_restore_branch(
             # Stream task is created AFTER reconcile (see below) to prevent concurrent fill
             # dispatch during the reconcile DB round-trips (H8 fix).
             logger.info("restart_stream_configured symbols=%d", len(restored_symbols))
-        except Exception as exc:
-            logger.warning("restart_stream_failed err=%s — no live breakout detection", exc)
+        except Exception as exc:  # reconcile must still run; logged with traceback
+            logger.warning("restart_stream_failed err=%s — no live breakout detection", exc,
+                           exc_info=True)
             stream = None
 
     # Reconcile broker state before resuming (ensures stops are placed).

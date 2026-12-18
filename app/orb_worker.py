@@ -112,7 +112,7 @@ async def _listen_trade_updates(
         logger.info("trade_updates_stream_stopped")
 
 
-async def run_session(  # noqa: C901 (complexity OK for orchestrator)
+async def run_session(
     session_date: date,
     executor: Executor | None = None,
 ) -> None:
@@ -149,19 +149,7 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
         executor = AlpacaExecutor(base_url=settings.ALPACA_BASE_URL)
     assert executor is not None  # always set above when _created_executor
 
-    # Bind session context so every log line in this session carries it.
-    # Uses structlog's contextvars — async-safe, propagates automatically.
-    try:
-        import structlog as _sl
-
-        _sl.contextvars.clear_contextvars()
-        _sl.contextvars.bind_contextvars(
-            session_date=str(session_date),
-            feed=sess.resolved_feed,
-            environment=settings.ENVIRONMENT,
-        )
-    except Exception:
-        pass  # structlog not configured yet — logging still works via stdlib
+    _bind_session_log_context(session_date, sess)
 
     logger.info(
         "orb_session_start date=%s feed=%s intel_mode=%s executor=%s",
@@ -173,129 +161,182 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
 
     try:
         async with executor if _created_executor else _nullctx(executor):
-            # F5: use exchange calendar — skip if market closed (holiday/weekend)
-            schedule = await executor.get_session_schedule(session_date)
-            if schedule is None:
-                logger.info("market_closed date=%s — skipping session", session_date)
-                return
-            session_close = schedule.close_utc
-            sess.session_close = session_close
-
-            # Verify account identity (paper uses PAPER_ACCOUNT_ID; live uses LIVE_ACCOUNT_ID)
-            account = await executor.get_account()
-            from app.config import TradingMode  # noqa: PLC0415
-            expected = (
-                settings.ALTOGUARDA_LIVE_ACCOUNT_ID
-                if settings.TRADING_MODE == TradingMode.LIVE
-                else settings.ALTOGUARDA_PAPER_ACCOUNT_ID
-            )
-            if account.id != expected and account.account_number != expected:
-                logger.error(
-                    "ACCOUNT_IDENTITY_MISMATCH expected=%s got=%s", expected[:8], str(account.id)[:8]
-                )
-                return
-
-            # Close any positions from prior sessions that failed to exit (crash, EOD 403, etc.).
-            # Runs before OR collection so the account is clean before today's session begins.
-            await _close_prior_session_residuals(executor, session_date)
-
-            # Fetch SPY prior close for relative-strength check + log SMA200 context.
-            # Does NOT block entries — RVOL and catalyst filters handle directionless days.
-            await _check_spy_regime(executor, session_date, session=sess)
-            # Fetch MarketRegimeAssessment from alt-agi (pre-market). alt-agi publishes a
-            # premarket regime between 08:00 and 09:28 ET and supersedes it at the open
-            # with the opening gap; _fetch_intel_tiers_at_freeze refreshes it at 09:35:30,
-            # 09:39:30 and 10:30 before/while entries are sized. Applied only in
-            # active_paper (see orb_entry.compute_entry_size).
-            await _refresh_market_regime(session=sess)
-
-            from app.orb_utilities import is_macro_blackout_day
-            _check_macro_calendar_coverage(session_date)
-            sess.session_stats = {
-                "attempted": 0,
-                "filled": 0,
-                # exit counters by the sell that closed the position (classify_exit)
-                "stopped": 0,
-                "target_hit": 0,  # legacy TARGET legs only — no profit target (ADR-008)
-                "eod": 0,
-                "emergency": 0,
-                "losses": 0,  # total losing closes, any exit (displayed)
-                # current losing streak: LIVE-only circuit breaker input (reset on a win)
-                "consecutive_losses": 0,
-                "gross_pnl": 0,  # stored as int (cents * 100) to avoid Decimal in dict[str, int]
-                "spy_below_sma200": sess.spy_below_sma200,
-                "vix_stress": sess.vix_stress,
-                "macro_blackout": is_macro_blackout_day(session_date),
-            }
-            # Regime playbook: applied once per session, before any entry or EOD timing is
-            # computed; always reset (a previous session's playbook never carries over).
-            _pb_cond, _pb_values = alt_orb.active_playbook(sess.spy_below_sma200, sess.vix_stress)
-            sess.rules, _pb_applied = alt_orb.session_rules(_pb_values)
-            sess.session_stats["regime_playbook"] = (
-                {"condition": _pb_cond, "values": _pb_applied} if _pb_applied else None
-            )
-            if _pb_cond and not _pb_applied:
-                logger.error("regime_playbook_invalid condition=%s values=%s — base rules kept",
-                             _pb_cond, _pb_values)
-            else:
-                logger.info("regime_playbook condition=%s values=%s", _pb_cond or "-",
-                            _pb_applied or "-")
-
-            # F9: Restart recovery — check for existing frozen session in DB
-            version = f"{alt_orb.ID}.{alt_orb.VERSION}"
-            async with _sessions() as db:
-                existing_sid = await db.scalar(
-                    text("""SELECT id FROM orb_sessions
-                            WHERE session=:d AND scope=:s AND strategy_version=:v
-                              AND frozen_at IS NOT NULL"""),
-                    {"d": session_date, "s": settings.gate_scope, "v": version},
-                )
-
-            if existing_sid:
-                finalized_at, stream_task = await _session_restore_branch(
-                    session_date, executor, session_close, existing_sid, session=sess
-                )
-            else:
-                _result = await _build_fresh_universe(session_date, executor, session=sess)
-                if _result is None:
-                    return
-                universe, symbols_with_baseline, baseline = _result
-                finalized_at, stream_task = await _session_or_collection_branch(
-                    session_date,
-                    executor,
-                    session_close,
-                    universe,
-                    symbols_with_baseline,
-                    baseline,
-                    session=sess,
-                )
-
-            trade_task = asyncio.create_task(
-                _listen_trade_updates(executor, session=sess), name="orb-trade-updates"
-            )
-            recon_task = asyncio.create_task(
-                _periodic_reconciliation(executor, session=sess), name="orb-periodic-recon"
-            )
-            poll_task = asyncio.create_task(
-                _poll_orders_fallback(executor, session=sess), name="orb-poll-fallback"
-            )
-            sess.background_tasks.add(
-                asyncio.create_task(risk_monitor_loop(executor, sess), name="orb-risk-monitor")
-            )
-
-            await _session_eod_phase(
-                executor,
-                session_date,
-                session_close,
-                trade_task,
-                recon_task,
-                poll_task,
-                stream_task,
-                session=sess,
-            )
+            await _run_session_phases(session_date, executor, sess)
     finally:
         await _session_post_cleanup(session_date, session=sess)
         _session = None  # let heartbeat revert to "idle" so probe passes during overnight sleep
+
+
+def _bind_session_log_context(session_date: date, sess: ORBSessionState) -> None:
+    """Bind session context so every log line in this session carries it.
+
+    Uses structlog's contextvars — async-safe, propagates automatically.
+    """
+    try:
+        import structlog as _sl
+
+        _sl.contextvars.clear_contextvars()
+        _sl.contextvars.bind_contextvars(
+            session_date=str(session_date),
+            feed=sess.resolved_feed,
+            environment=settings.ENVIRONMENT,
+        )
+    except Exception as exc:  # noqa: BLE001 — log context is cosmetic; never block the session
+        # structlog not configured yet — logging still works via stdlib
+        logger.debug("log_context_bind_failed err=%s", exc)
+
+
+async def _run_session_phases(
+    session_date: date, executor: Executor, sess: ORBSessionState
+) -> None:
+    """Pre-market checks → restore or OR collection → monitors → EOD (inside the executor)."""
+    # F5: use exchange calendar — skip if market closed (holiday/weekend)
+    schedule = await executor.get_session_schedule(session_date)
+    if schedule is None:
+        logger.info("market_closed date=%s — skipping session", session_date)
+        return
+    session_close = schedule.close_utc
+    sess.session_close = session_close
+
+    if not await _account_identity_ok(executor):
+        return
+
+    # Close any positions from prior sessions that failed to exit (crash, EOD 403, etc.).
+    # Runs before OR collection so the account is clean before today's session begins.
+    await _close_prior_session_residuals(executor, session_date)
+
+    # Fetch SPY prior close for relative-strength check + log SMA200 context.
+    # Does NOT block entries — RVOL and catalyst filters handle directionless days.
+    await _check_spy_regime(executor, session_date, session=sess)
+    # Fetch MarketRegimeAssessment from alt-agi (pre-market). alt-agi publishes a
+    # premarket regime between 08:00 and 09:28 ET and supersedes it at the open
+    # with the opening gap; _fetch_intel_tiers_at_freeze refreshes it at 09:35:30,
+    # 09:39:30 and 10:30 before/while entries are sized. Applied only in
+    # active_paper (see orb_entry.compute_entry_size).
+    await _refresh_market_regime(session=sess)
+
+    _check_macro_calendar_coverage(session_date)
+    _init_session_stats(session_date, sess)
+    _apply_regime_playbook(sess)
+
+    started = await _start_or_restore_session(session_date, executor, session_close, sess)
+    if started is None:
+        return
+    _finalized_at, stream_task = started
+
+    trade_task = asyncio.create_task(
+        _listen_trade_updates(executor, session=sess), name="orb-trade-updates"
+    )
+    recon_task = asyncio.create_task(
+        _periodic_reconciliation(executor, session=sess), name="orb-periodic-recon"
+    )
+    poll_task = asyncio.create_task(
+        _poll_orders_fallback(executor, session=sess), name="orb-poll-fallback"
+    )
+    sess.background_tasks.add(
+        asyncio.create_task(risk_monitor_loop(executor, sess), name="orb-risk-monitor")
+    )
+
+    await _session_eod_phase(
+        executor,
+        session_date,
+        session_close,
+        trade_task,
+        recon_task,
+        poll_task,
+        stream_task,
+        session=sess,
+    )
+
+
+async def _account_identity_ok(executor: Executor) -> bool:
+    """Verify account identity (paper uses PAPER_ACCOUNT_ID; live uses LIVE_ACCOUNT_ID)."""
+    account = await executor.get_account()
+    from app.config import TradingMode  # noqa: PLC0415
+    expected = (
+        settings.ALTOGUARDA_LIVE_ACCOUNT_ID
+        if settings.TRADING_MODE == TradingMode.LIVE
+        else settings.ALTOGUARDA_PAPER_ACCOUNT_ID
+    )
+    if account.id != expected and account.account_number != expected:
+        logger.error(
+            "ACCOUNT_IDENTITY_MISMATCH expected=%s got=%s", expected[:8], str(account.id)[:8]
+        )
+        return False
+    return True
+
+
+def _init_session_stats(session_date: date, sess: ORBSessionState) -> None:
+    """Reset the dashboard counters for a new session (a restore adds to them)."""
+    from app.orb_utilities import is_macro_blackout_day
+    sess.session_stats = {
+        "attempted": 0,
+        "filled": 0,
+        # exit counters by the sell that closed the position (classify_exit)
+        "stopped": 0,
+        "target_hit": 0,  # legacy TARGET legs only — no profit target (ADR-008)
+        "eod": 0,
+        "emergency": 0,
+        "losses": 0,  # total losing closes, any exit (displayed)
+        # current losing streak: LIVE-only circuit breaker input (reset on a win)
+        "consecutive_losses": 0,
+        "gross_pnl": 0,  # stored as int (cents * 100) to avoid Decimal in dict[str, int]
+        "spy_below_sma200": sess.spy_below_sma200,
+        "vix_stress": sess.vix_stress,
+        "macro_blackout": is_macro_blackout_day(session_date),
+    }
+
+
+def _apply_regime_playbook(sess: ORBSessionState) -> None:
+    """Regime playbook: applied once per session, before any entry or EOD timing is
+    computed; always reset (a previous session's playbook never carries over)."""
+    _pb_cond, _pb_values = alt_orb.active_playbook(sess.spy_below_sma200, sess.vix_stress)
+    sess.rules, _pb_applied = alt_orb.session_rules(_pb_values)
+    sess.session_stats["regime_playbook"] = (
+        {"condition": _pb_cond, "values": _pb_applied} if _pb_applied else None
+    )
+    if _pb_cond and not _pb_applied:
+        logger.error("regime_playbook_invalid condition=%s values=%s — base rules kept",
+                     _pb_cond, _pb_values)
+    else:
+        logger.info("regime_playbook condition=%s values=%s", _pb_cond or "-",
+                    _pb_applied or "-")
+
+
+async def _start_or_restore_session(
+    session_date: date, executor: Executor, session_close: datetime, sess: ORBSessionState
+) -> tuple[datetime, asyncio.Task[None] | None] | None:
+    """F9: restore an existing frozen session, else build the universe and collect the OR.
+
+    Returns (finalized_at, stream_task), or None when no universe could be built.
+    """
+    # F9: Restart recovery — check for existing frozen session in DB
+    version = f"{alt_orb.ID}.{alt_orb.VERSION}"
+    async with _sessions() as db:
+        existing_sid = await db.scalar(
+            text("""SELECT id FROM orb_sessions
+                    WHERE session=:d AND scope=:s AND strategy_version=:v
+                      AND frozen_at IS NOT NULL"""),
+            {"d": session_date, "s": settings.gate_scope, "v": version},
+        )
+
+    if existing_sid:
+        return await _session_restore_branch(
+            session_date, executor, session_close, existing_sid, session=sess
+        )
+    _result = await _build_fresh_universe(session_date, executor, session=sess)
+    if _result is None:
+        return None
+    universe, symbols_with_baseline, baseline = _result
+    return await _session_or_collection_branch(
+        session_date,
+        executor,
+        session_close,
+        universe,
+        symbols_with_baseline,
+        baseline,
+        session=sess,
+    )
 
 
 _macro_calendar_alerted: set[date] = set()
@@ -331,7 +372,7 @@ def _check_macro_calendar_coverage(session_date: date) -> None:
             end=str(end),
             days_left=days_left,
         )
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 — advisory check + alert; must never block a session
         logger.warning("macro_calendar_check_failed err=%s", exc)
 
 
@@ -398,7 +439,7 @@ async def _verify_alpaca_at_startup(probe: Executor) -> bool:
                 _auth_attempt + 1,
             )
             await asyncio.sleep(10)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 — startup probe retries any transient failure
             logger.warning(
                 "alpaca_startup_error err=%s attempt=%d — retrying in 10s",
                 exc,
@@ -559,7 +600,7 @@ async def main() -> None:
         trading.cancel()
         try:
             await lock_conn.close()
-        except Exception as exc:  # connection already dead — lock is gone either way
+        except Exception as exc:  # noqa: BLE001 — connection already dead; lock is gone either way
             logger.debug("worker_lock_close_failed err=%r", exc)
 
 
@@ -593,7 +634,7 @@ async def _main_loop() -> None:
             # F5: use Alpaca calendar instead of hardcoded weekday check
             try:
                 schedule = await probe.get_session_schedule(today)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 — scheduler loop guard; retried in 60s
                 logger.warning("calendar_fetch_error err=%s — retrying in 60s", exc)
                 await asyncio.sleep(60)
                 continue
@@ -602,7 +643,7 @@ async def _main_loop() -> None:
                 # Market closed today; wait until next open
                 try:
                     next_open = await probe.get_next_market_open(datetime.now(UTC))
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001 — scheduler fallback: 1-day wakeup
                     logger.warning(
                         "next_session_schedule_failed err=%s — using 1-day fallback", exc
                     )
@@ -622,7 +663,7 @@ async def _main_loop() -> None:
             if datetime.now(UTC) >= market_close + timedelta(minutes=10):
                 try:
                     next_open = await probe.get_next_market_open(datetime.now(UTC))
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001 — scheduler fallback: 1-day wakeup
                     logger.warning(
                         "next_session_schedule_failed err=%s — using 1-day fallback", exc
                     )
@@ -647,7 +688,7 @@ async def _main_loop() -> None:
             orb_market_session_active.set(1)
             try:
                 await run_session(today)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 — top-level session guard; traceback + alert
                 logger.exception("session_error date=%s", today)
                 orb_session_errors.inc()
                 fire("session_error", f"trading session crashed: {exc!r}", date=today)
@@ -658,7 +699,7 @@ async def _main_loop() -> None:
             try:
                 next_open = await probe.get_next_market_open(datetime.now(UTC))
                 wakeup = next_open - timedelta(hours=1)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 — scheduler fallback: sleep 1h and retry
                 logger.warning("next_market_open_failed err=%s — sleeping 1h", exc)
                 wakeup = datetime.now(UTC) + timedelta(hours=1)
             wait_secs = max((wakeup - datetime.now(UTC)).total_seconds(), 60)
@@ -676,7 +717,7 @@ def _start_metrics_server() -> None:
 
         start_http_server(port, addr="0.0.0.0")  # noqa: S104 — pod network only
         logger.info("metrics_server_started port=%d", port)
-    except Exception as exc:  # metrics must never stop trading
+    except Exception as exc:  # noqa: BLE001 — metrics must never stop trading
         logger.warning("metrics_server_failed port=%d err=%r", port, exc)
 
 
