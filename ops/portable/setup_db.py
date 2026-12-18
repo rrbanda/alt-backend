@@ -123,9 +123,9 @@ async def main() -> None:
                 text("SELECT version_num FROM alembic_version")
             )).scalar_one()
         log.info("Schema version: %s", ver)
-        if ver != "0080_orb_signal_lever_effects":
+        if ver != "0081_drop_desk_tables":
             raise SystemExit(
-                f"UNEXPECTED_SCHEMA expected=0080_orb_signal_lever_effects got={ver}"
+                f"UNEXPECTED_SCHEMA expected=0081_drop_desk_tables got={ver}"
             )
 
         # 4. Create / update roles and grants

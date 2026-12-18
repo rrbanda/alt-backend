@@ -132,7 +132,7 @@
       no_log: true
 
     - ansible.builtin.set_fact:
-        test_results: "{{ test_results + [{'group': 'Database', 'name': 'DB schema version', 'pass': t_schema.stdout | trim == '0080_orb_signal_lever_effects', 'code': '-', 'detail': t_schema.stdout | trim}] }}"
+        test_results: "{{ test_results + [{'group': 'Database', 'name': 'DB schema version', 'pass': t_schema.stdout | trim == '0081_drop_desk_tables', 'code': '-', 'detail': t_schema.stdout | trim}] }}"
 
     - name: "Test: DB roles (expect 3)"
       containers.podman.podman_container_exec:
