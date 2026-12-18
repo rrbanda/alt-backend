@@ -124,6 +124,7 @@ data:
             - publish_experiment_result
             - report_no_op
             - get_intelligence_gate_value
+            - get_lever_registry
           resources: false
           prompts: false
 

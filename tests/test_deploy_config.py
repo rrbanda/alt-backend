@@ -692,6 +692,7 @@ def test_hermes_profile_tool_allowlist_matches_alt_agi_mcp_tools():
         "publish_advisory_analysis", "publish_session_debrief", "publish_execution_analysis",
         "create_experiment", "publish_experiment_result", "report_no_op",
         "get_experiment_catalog", "get_experiment_proof", "get_intelligence_gate_value",
+        "get_lever_registry",
     }
     assert "connect_timeout" not in cm["data"]["config.yaml"]
     assert profile["_config_version"] == 59   # Hermes v1.0.5 (hermes_image pin)
