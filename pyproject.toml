@@ -90,8 +90,7 @@ extend-immutable-calls = [
 ]
 
 [tool.ruff.lint.per-file-ignores]
-# temporary: being split into packages (C901 markers added after the split lands)
-"backtest/experiment_runner.py" = ["C901"]
+
 # Legacy financial service files with intentional long SQL queries and variable names
 "app/services/*.py" = ["E501", "E741"]
 "app/research/orb_replay.py" = ["E501"]

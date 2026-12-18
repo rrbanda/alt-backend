@@ -52,12 +52,16 @@ ENTRY_POINTS: tuple[str, ...] = (
 )
 # Never part of the digest (and not followed): runner, promoter, CLI glue, this file.
 EXCLUDED: frozenset[str] = frozenset({
-    "backtest/experiment_runner.py",
+    "backtest/experiment_runner.py",          # pre-split path (kept for older pinned trees)
     "backtest/experiment_promoter.py",
     "backtest/cli.py",
     "backtest/engine_digest.py",
     "backtest/__main__.py",
 })
+
+
+# Excluded packages (every file under them): the runner package.
+EXCLUDED_PACKAGES: tuple[str, ...] = ("backtest/experiment_runner/",)
 
 
 def _module_file(repo: Path, name: str) -> Path | None:
@@ -128,7 +132,7 @@ def engine_source_files(repo: Path = REPO_ROOT,
         if path is None:
             continue  # third-party / stdlib (pinned through the environment line)
         rel = _rel(repo, path)
-        if rel in EXCLUDED:
+        if rel in EXCLUDED or rel.startswith(EXCLUDED_PACKAGES):
             continue
         found[rel] = path
         tree = ast.parse(path.read_bytes(), filename=str(path))

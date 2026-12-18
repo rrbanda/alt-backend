@@ -171,7 +171,7 @@ def test_compute_arms_measures_regime_sessions_only(tmp_path: Path, monkeypatch:
         captured.setdefault("td", []).append([d for d in (D1, D2, D3) if is_td(d)])
         return real_arm_metrics(days, c, is_td)
 
-    monkeypatch.setattr(er, "arm_metrics", spy_arm_metrics)
+    monkeypatch.setattr(er.arms, "arm_metrics", spy_arm_metrics)   # called in arms.compute_arms
     deps = er.RunnerDeps()
     deps = dc.replace(deps, engine=fake_engine, base_candidates=lambda d, p: [],
                       minute_symbols=None, engine_ref=lambda: "a" * 40, data_digest=lambda: None,

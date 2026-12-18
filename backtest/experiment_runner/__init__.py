@@ -61,9 +61,7 @@ import logging
 import os
 import re
 import subprocess
-import sys as _sys
 import time
-import types as _types
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
@@ -97,19 +95,19 @@ from backtest.experiment_metrics import (  # noqa: F401 — re-exported
     daily_series,
     segment_metrics,
 )
-from backtest.experiment_runner import (
-    arms,
-    budget,
-    claims,
-    client,
-    common,
-    digests,
-    equity,
-    forward,
-    pinned,
-    runner,
-    schedule,
-)
+
+# submodules, re-exported (tests patch names at their real call sites, e.g. er.arms)
+from backtest.experiment_runner import arms as arms
+from backtest.experiment_runner import budget as budget
+from backtest.experiment_runner import claims as claims
+from backtest.experiment_runner import client as client
+from backtest.experiment_runner import common as common
+from backtest.experiment_runner import digests as digests
+from backtest.experiment_runner import equity as equity
+from backtest.experiment_runner import forward as forward
+from backtest.experiment_runner import pinned as pinned
+from backtest.experiment_runner import runner as runner
+from backtest.experiment_runner import schedule as schedule
 from backtest.experiment_runner.arms import (
     _CORNER_NAME as _CORNER_NAME,
 )
@@ -436,28 +434,3 @@ __all__ = [
     "validate_overrides",
     "validate_playbook",
 ]
-
-
-class _PatchablePackage(_types.ModuleType):
-    """Keeps patch targets of the former single module working.
-
-    ``monkeypatch.setattr(er, "arm_metrics", ...)`` / ``patch("backtest.experiment_runner.X")``
-    rebinds the name on this package; the code that uses it now lives in a submodule that
-    bound the same object at import. Rebinding a name here therefore also rebinds it in
-    every submodule whose global of that name is the very same object (and restoring the
-    patch restores them), exactly as one module namespace behaved before the split."""
-
-    def __setattr__(self, name: str, value: Any) -> None:
-        old = self.__dict__.get(name, _MISSING)
-        super().__setattr__(name, value)
-        if old is _MISSING or name.startswith("__"):
-            return
-        for sub in _SUBMODULES:
-            if sub.__dict__.get(name, _MISSING) is old:
-                setattr(sub, name, value)
-
-
-_MISSING = object()
-_SUBMODULES = (arms, budget, claims, client, common, digests, equity, forward, pinned,
-               runner, schedule)
-_sys.modules[__name__].__class__ = _PatchablePackage

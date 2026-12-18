@@ -9,7 +9,7 @@ alt-agi `experiment-loop-contract` v1 + v1.1 + v1.2 + v1.3 + v1.4.
 | Piece | File |
 |---|---|
 | Parameter catalog (allowlist, bounds, `not_backtestable`, promotion map) | `backtest/experiment_catalog/` |
-| Runner (catalog publish, claim, baseline/variant, pinned replications, result/failure) | `backtest/experiment_runner.py` |
+| Runner (catalog publish, claim, baseline/variant, pinned replications, result/failure) | `backtest/experiment_runner/` (package) |
 | Posted per-arm metrics + daily series (inside the engine digest) | `backtest/experiment_metrics.py` |
 | Promoter (PRs for PROMOTABLE experiments, PR-state sync) | `backtest/experiment_promoter.py` |
 | Engine code digest (contract v1.4) | `backtest/engine_digest.py` |
@@ -111,7 +111,7 @@ footer (schema, row-group row counts, column statistics), so a rewrite that adds
 changes it even at equal size; the whole ~1.2 GB / ~1.8k-file cache costs ~0.2 GB of
 reads. mtime is not used. `download_minute_extra` also records each rewritten day under
 `minute_extra` in the manifest. `None` (no baseline caching) when there is no manifest.
-Excluded: `experiment_runner.py`, `experiment_promoter.py`, `cli.py`, `engine_digest.py`.
+Excluded: `experiment_runner/` (package), `experiment_promoter.py`, `cli.py`, `engine_digest.py`.
 The module walk is static (every `import` / `from … import` in a module, including
 function-level ones and literal `importlib.import_module(...)`, resolved against the repo
 and followed transitively) because the engine imports lazily — a `sys.modules` walk after

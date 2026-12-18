@@ -138,7 +138,7 @@ def _v15_mode(c: Corner | None) -> str | None:
     return None
 
 
-def compute_arms(claim: Claim, *, runs_dir: Path, deadline: datetime,
+def compute_arms(claim: Claim, *, runs_dir: Path, deadline: datetime,  # noqa: C901 — refactor debt (split this function)
                  deps: RunnerDeps, catalog_version: str,
                  require_clean: bool = True) -> dict[str, Any]:
     """Validate the claim against THIS tree's catalog, run both arms and compute the

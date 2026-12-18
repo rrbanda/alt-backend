@@ -745,7 +745,8 @@ def test_unsupported_engine_posts_arms_only(tmp_path: Path,
     """Engine without ambiguity_mode (pre-#54): only ``arms``, flagged in the notes."""
     from backtest import experiment_catalog as ec
     monkeypatch.setattr(ec, "engine_features", lambda: ec.LEGACY_ENGINE)
-    monkeypatch.setattr(er, "engine_features", lambda: ec.LEGACY_ENGINE)
+    for mod in (er.arms, er.runner):          # the modules that call engine_features
+        monkeypatch.setattr(mod, "engine_features", lambda: ec.LEGACY_ENGINE)
     fake, eng = FakeAltAgi(_claim_payload()), FakeEngine()
     deps = er.RunnerDeps(**{**_deps(eng).__dict__,
                             "corners": lambda ov: ec.corner_set(ov)})
@@ -761,9 +762,11 @@ def test_unsupported_engine_posts_arms_only(tmp_path: Path,
 
 def test_default_modes_follow_engine_detection(monkeypatch: pytest.MonkeyPatch) -> None:
     from backtest import experiment_catalog as ec
-    monkeypatch.setattr(er, "engine_features", lambda: ec.LIVE_ENTRY_ENGINE)
+    for mod in (er.arms, er.runner):
+        monkeypatch.setattr(mod, "engine_features", lambda: ec.LIVE_ENTRY_ENGINE)
     assert [c.name for c in er.RunnerDeps().corners({"rvol_min": 2.0})] == list(MODES)
-    monkeypatch.setattr(er, "engine_features", lambda: ec.LEGACY_ENGINE)
+    for mod in (er.arms, er.runner):          # the modules that call engine_features
+        monkeypatch.setattr(mod, "engine_features", lambda: ec.LEGACY_ENGINE)
     assert er.RunnerDeps().corners({"rvol_min": 2.0}) == ()
 
 

@@ -199,7 +199,8 @@ def test_run_arm_request_refuses_foreign_tree(tmp_path: Path,
 def test_run_arm_request_computes_arms(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     sha = "a" * 40
     monkeypatch.chdir(er.REPO_ROOT)
-    monkeypatch.setattr(er, "_tree_at", lambda tree, s: s == sha)
+    for mod in (er.pinned, er.runner):        # the modules that call _tree_at
+        monkeypatch.setattr(mod, "_tree_at", lambda tree, s: s == sha)
     cat = build_catalog(engine_ref=sha)
     req = tmp_path / "req.json"
     req.write_text(json.dumps({
