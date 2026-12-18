@@ -78,7 +78,8 @@ async def _persist_signal_rejection(
                 ),
             )
     except Exception as exc:
-        logger.debug("signal_rejection_persist_error sym=%s err=%s", candidate["symbol"], exc)
+        logger.debug("signal_rejection_persist_error sym=%s err=%s", candidate["symbol"], exc,
+                     exc_info=True)
 
 
 async def _persist_attribution_safe(
@@ -172,6 +173,7 @@ async def _persist_attribution_safe(
             signal_id,
             symbol,
             _e,
+            exc_info=True,
         )
 
 
