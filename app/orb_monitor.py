@@ -42,6 +42,7 @@ from app.orb_stops import (
 from app.orb_utilities import (
     ORDER_DEAD_STATUSES,
     ORDER_TERMINAL_STATUSES,
+    ORDER_WORKING_STATUSES,
     classify_exit,
     next_consecutive_losses,
 )
@@ -752,6 +753,13 @@ async def _recovering_watchdog(pid: str, executor: Executor, sess: ORBSessionSta
     # Restart the clock: escalate again only if still stuck later,
     # not every 30 s cycle.
     pos.recovering_since = datetime.now(UTC)
+    if db_qty > 0 and await _bracket_stop_working(pid, executor):
+        # A lost-ack entry whose OTO stop leg is live at the broker is protected; only its
+        # leg adoption is lagging. An emergency sell would be refused (the leg holds the
+        # shares) and end in a false EXHAUSTED alert. reconcile_position adopts the leg.
+        logger.warning("recovering_watchdog_deferred pid=%s symbol=%s — bracket stop leg "
+                       "working at the broker; awaiting adoption", pid[:8], pos.symbol)
+        return
     if db_qty > 0:
         asyncio.create_task(
             _emergency_close(pid, pos.symbol, db_qty, executor, session=sess),
@@ -759,6 +767,20 @@ async def _recovering_watchdog(pid: str, executor: Executor, sess: ORBSessionSta
         )
     else:
         await _release_recovering_without_order(pid, pos, executor, sess)
+
+
+async def _bracket_stop_working(pid: str, executor: Executor) -> bool:
+    """True only when the broker confirms the entry's OTO stop leg is working. Any lookup
+    failure answers False, so the watchdog escalates exactly as before."""
+    try:
+        entry_os = await executor.get_order_state(pid)
+        if entry_os is None or not entry_os.stop_leg_id:
+            return False
+        leg = await executor.get_order_state_by_broker_id(entry_os.stop_leg_id)
+    except Exception as exc:  # noqa: BLE001 — best-effort check; False keeps the escalation
+        logger.debug("recovering_stop_leg_check_failed pid=%s err=%s", pid[:8], exc)
+        return False
+    return leg is not None and leg.status in ORDER_WORKING_STATUSES
 
 
 async def _reconcile_tick(pid: str, executor: Executor, sess: ORBSessionState) -> None:

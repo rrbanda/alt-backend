@@ -346,8 +346,13 @@ async def _cancel_session_tasks(
     sess: ORBSessionState,
 ) -> None:
     """Cancel the session's background tasks and wait for each to finish."""
-    for t in (trade_task, recon_task, poll_task, *sess.background_tasks):
+    tasks = (trade_task, recon_task, poll_task, *sess.background_tasks)
+    # Request every cancel up front: if this teardown is itself cancelled mid-way (and
+    # re-raises), no task is left running un-cancelled.
+    extra = [x for x in (stream_task, sess.intel_refresh_task) if x is not None and not x.done()]
+    for t in (*tasks, *extra):
         t.cancel()
+    for t in tasks:
         try:
             await t
         except asyncio.CancelledError:

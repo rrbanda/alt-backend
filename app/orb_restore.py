@@ -90,6 +90,9 @@ async def _reconcile_broker_state(
                 # EOD still cancels a RESERVED row that is left behind
                 logger.error("restore_reserved_resolve_failed symbol=%s err=%s",
                              p["symbol"], exc, exc_info=True)
+                # fail closed: an entry order may be live at the broker for this symbol,
+                # so it must not be tradeable again this session (EOD re-checks the row)
+                sess.session_entries.add(p["symbol"])
             continue
         if not bid:
             continue
