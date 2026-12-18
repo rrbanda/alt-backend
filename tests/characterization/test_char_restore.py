@@ -204,11 +204,13 @@ async def test_reserved_only_symbol_is_not_blocked() -> None:
     assert list(sess.active_positions) == ["p1"]
 
 
-async def test_candidate_state_position_row_raises_today() -> None:
-    """A position row in state CANDIDATE is skipped for session_entries but then fed to
-    ORBPositionState(), which has no CANDIDATE member: the restore raises ValueError."""
-    with pytest.raises(ValueError, match="CANDIDATE"):
-        await _restore(_db(positions=[_pos_row("p1", "AAAA", "CANDIDATE")]))
+async def test_unknown_position_state_row_is_skipped() -> None:
+    """A position row whose state is not an ORBPositionState (e.g. CANDIDATE) is skipped
+    with a warning instead of aborting the whole restore."""
+    sess, _ = await _restore(_db(positions=[_pos_row("p1", "AAAA", "CANDIDATE"),
+                                            _pos_row("p2", "BBBB", "CLOSED")]))
+    assert "p1" not in sess.active_positions
+    assert "AAAA" not in sess.session_entries and "BBBB" in sess.session_entries
 
 
 async def test_rearm_counts_add_to_existing_counts() -> None:

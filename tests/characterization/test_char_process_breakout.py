@@ -228,8 +228,8 @@ async def _run(
 def _assert_rejected_early(out: Outcome, reason: str) -> None:
     """A refusal before the trading transaction: one rejection row, nothing else."""
     assert out.result is None
-    out.rej.assert_awaited_once_with(SID, ANY, TRIGGER, TRIG_TIME, reason)
-    assert out.rej.await_args is not None and out.rej.await_args.kwargs == {}
+    out.rej.assert_awaited_once_with(SID, ANY, TRIGGER, TRIG_TIME, reason, session=out.sess)
+    assert out.rej.await_args is not None and out.rej.await_args.kwargs == {"session": out.sess}
     assert not out.db.find("pg_advisory_xact_lock")
     assert not out.db.find("INSERT")
     out.ex.submit_entry.assert_not_awaited()
@@ -287,8 +287,8 @@ async def test_precondition_refusals(
 ) -> None:
     out = await _run(cand=_cand(**cand_over), trigger=trigger, observed=observed)
     assert out.result is None
-    out.rej.assert_awaited_once_with(SID, ANY, trigger, TRIG_TIME, reason)
-    assert out.rej.await_args is not None and out.rej.await_args.kwargs == {}
+    out.rej.assert_awaited_once_with(SID, ANY, trigger, TRIG_TIME, reason, session=out.sess)
+    assert out.rej.await_args is not None and out.rej.await_args.kwargs == {"session": out.sess}
     assert out.db.calls == []
     out.ks_gate.assert_not_awaited()
     out.ex.get_latest_trade.assert_not_awaited()
@@ -478,8 +478,8 @@ async def test_entry_cutoff_too_close_rejected_with_session() -> None:
 )
 async def test_allocation_quantity_refusals(cand_over: dict[str, Any], reason: str, stmts: int) -> None:
     out = await _run(cand=_cand(**cand_over))
-    out.rej.assert_awaited_once_with(SID, ANY, TRIGGER, TRIG_TIME, reason)
-    assert out.rej.await_args is not None and out.rej.await_args.kwargs == {}
+    out.rej.assert_awaited_once_with(SID, ANY, TRIGGER, TRIG_TIME, reason, session=out.sess)
+    assert out.rej.await_args is not None and out.rej.await_args.kwargs == {"session": out.sess}
     assert heads(out.db) == LOCKED_PREFIX[:stmts]
     out.ex.submit_entry.assert_not_awaited()
     assert out.sess.session_entries == set() and out.sess.session_stats == {}
@@ -487,7 +487,7 @@ async def test_allocation_quantity_refusals(cand_over: dict[str, Any], reason: s
 
 async def test_db_open_position_cap_refusal() -> None:
     out = await _run(db=_db(open_count=20))
-    out.rej.assert_awaited_once_with(SID, ANY, TRIGGER, TRIG_TIME, "MAX_OPEN_POSITIONS")
+    out.rej.assert_awaited_once_with(SID, ANY, TRIGGER, TRIG_TIME, "MAX_OPEN_POSITIONS", session=out.sess)
     assert heads(out.db) == LOCKED_PREFIX
     cnt = out.db.calls[5]
     assert cnt.kind == "scalar" and cnt.params == {"sid": SID}
@@ -500,7 +500,7 @@ async def test_buying_power_net_of_reserved_notional_refusal() -> None:
     reserved = [{"planned_entry_price": Decimal("10"), "planned_quantity": 100}]
     acct = _blocked_account(buying_power=Decimal("5000"))
     out = await _run(db=_db(reserved=reserved), account=acct)
-    out.rej.assert_awaited_once_with(SID, ANY, TRIGGER, TRIG_TIME, "INSUFFICIENT_BUYING_POWER")
+    out.rej.assert_awaited_once_with(SID, ANY, TRIGGER, TRIG_TIME, "INSUFFICIENT_BUYING_POWER", session=out.sess)
     assert heads(out.db) == LOCKED_PREFIX
     out.ex.submit_entry.assert_not_awaited()
 
@@ -539,7 +539,7 @@ async def test_live_mode_guard_rejection_is_truncated_to_50_chars() -> None:
         extra_patches=[patch("app.services.live_trading_guards.run_all_live_guards", guard)],
     )
     out.rej.assert_awaited_once_with(
-        SID, ANY, TRIGGER, TRIG_TIME, f"LIVE_GUARD:{long_reason[:50]}"
+        SID, ANY, TRIGGER, TRIG_TIME, f"LIVE_GUARD:{long_reason[:50]}", session=out.sess
     )
     kw = guard.call_args.kwargs
     assert kw["equity"] == Decimal("100000")
@@ -1032,35 +1032,30 @@ async def test_bracket_bookkeeping_failure_after_post_is_a_lost_ack() -> None:
     assert out.sess.session_stats == {"attempted": 1}
 
 
-# ── 7. Session threading (pins current fallbacks) ─────────────────────────────
+# ── 7. Session threading ─────────────────────────────
 
 
-async def test_early_rejections_do_not_thread_session_today() -> None:
-    """Early-return _persist_signal_rejection calls pass no session= (they rely on the
-    worker's _sess() fallback); only ENTRY_CUTOFF_TOO_CLOSE and sizing refusals pass it.
-    Pinned so a refactor that changes this does so deliberately."""
+async def test_every_rejection_threads_the_session() -> None:
+    """CLAUDE.md threading rule: every _persist_signal_rejection call passes session=."""
     out = await _run(cand=_cand(is_bullish=False))
-    assert out.rej.await_args is not None and "session" not in out.rej.await_args.kwargs
+    assert out.rej.await_args is not None and out.rej.await_args.kwargs == {"session": out.sess}
     out2 = await _run(cutoff=True)
     assert out2.rej.await_args is not None and out2.rej.await_args.kwargs == {"session": out2.sess}
 
 
-async def test_insert_entry_to_db_uses_worker_session_fallback_today() -> None:
-    """_insert_entry_to_db is called without session=, so it reads orb_worker._sess()
-    (resolved_feed for the signal id). With no worker session it raises AssertionError."""
+async def test_insert_entry_to_db_uses_the_passed_session() -> None:
+    """_insert_entry_to_db gets session=: the signal id uses the session's own feed, the
+    same id attribution records (no dependence on the worker global)."""
     sess = _sess(resolved_feed="sip")
     worker_sess = _sess(resolved_feed="iex")
     out = await _run(sess, extra_patches=[patch("app.orb_worker._session", worker_sess)])
     sig_insert = out.db.one("INSERT INTO orb_signals").params
     assert sig_insert is not None
-    # the inserted signal id uses the WORKER session's feed ...
-    assert sig_insert["id"] == alt_orb.signal_id(SDATE, "AAAA", TRIG_TIME, Decimal("20.00"), "iex")
-    # ... while attribution's signal id uses the passed session's feed
-    assert out.attr.call_args.kwargs["signal_id"] == alt_orb.signal_id(
-        SDATE, "AAAA", TRIG_TIME, Decimal("20.00"), "sip")
-
-    with pytest.raises(AssertionError):
-        await _run(_sess(), extra_patches=[patch("app.orb_worker._session", None)])
+    expected = alt_orb.signal_id(SDATE, "AAAA", TRIG_TIME, Decimal("20.00"), "sip")
+    assert sig_insert["id"] == expected
+    assert out.attr.call_args.kwargs["signal_id"] == expected
+    # no worker session needed (fire-and-forget safe)
+    await _run(_sess(), extra_patches=[patch("app.orb_worker._session", None)])
 
 
 async def test_unusable_effective_equity_disables_the_risk_budget_cap() -> None:

@@ -292,10 +292,17 @@ async def _restore_session_state_from_db(  # noqa: C901 — refactor debt (split
                 # of silently blocking the symbol for the rest of the session.
                 sess.session_entries.add(p["symbol"])
             if p["state"] not in ("CLOSED", "CANCELED", "REJECTED"):
+                try:
+                    _state = ORBPositionState(p["state"])
+                except ValueError:
+                    # unknown / legacy state (e.g. CANDIDATE): never crash the restart
+                    logger.warning("restore_unknown_position_state id=%s state=%s — skipped",
+                                   p["id"], p["state"])
+                    continue
                 sess.active_positions[p["id"]] = ORBPosition(
                     position_id=p["id"],
                     symbol=p["symbol"],
-                    state=ORBPositionState(p["state"]),
+                    state=_state,
                     broker_order_id=p["broker_order_id"] or "",
                     stop_order_id=p["stop_order_id"] or "",
                     actual_quantity=int(p["actual_quantity"] or 0),

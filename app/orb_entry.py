@@ -542,7 +542,8 @@ async def _confirm_and_enter(
     if last is None:
         logger.info("confirmation_failed symbol=%s reason=NO_FRESH_LAST_TRADE", sym)
         await _persist_signal_rejection(
-            session_id, candidate, trigger_price, trigger_time, "LAST_TRADE_UNAVAILABLE"
+            session_id, candidate, trigger_price, trigger_time, "LAST_TRADE_UNAVAILABLE",
+            session=sess,
         )
         return
     latest_price = last
@@ -555,7 +556,8 @@ async def _confirm_and_enter(
             float(or_high),
         )
         await _persist_signal_rejection(
-            session_id, candidate, trigger_price, trigger_time, "CANDLE_CLOSE_REJECTED"
+            session_id, candidate, trigger_price, trigger_time, "CANDLE_CLOSE_REJECTED",
+            session=sess,
         )
         return
 
@@ -566,7 +568,8 @@ async def _confirm_and_enter(
         )
         if is_weak:
             await _persist_signal_rejection(
-                session_id, candidate, trigger_price, trigger_time, "RELATIVE_WEAKNESS"
+                session_id, candidate, trigger_price, trigger_time, "RELATIVE_WEAKNESS",
+                session=sess,
             )
             return
 
@@ -669,6 +672,7 @@ async def _compute_entry_allocation(
         await _persist_signal_rejection(
             session_id, candidate, trigger_price, trigger_time,
             f"ZERO_QUANTITY:{alloc.binding_constraint}",
+            session=sess,
         )
         return None
 
@@ -680,6 +684,7 @@ async def _compute_entry_allocation(
         await _persist_signal_rejection(
             session_id, candidate, trigger_price, trigger_time,
             f"BELOW_MIN_QUANTITY:{alloc.quantity}:{alloc.binding_constraint}",
+            session=sess,
         )
         return None
 
@@ -691,7 +696,8 @@ async def _compute_entry_allocation(
     if int(open_count or 0) >= settings.ALTOGUARDA_ORB_MAX_OPEN_POSITIONS:
         logger.warning("signal_rejected symbol=%s reason=MAX_OPEN_POSITIONS open=%s", sym, open_count)
         await _persist_signal_rejection(
-            session_id, candidate, trigger_price, trigger_time, "MAX_OPEN_POSITIONS"
+            session_id, candidate, trigger_price, trigger_time, "MAX_OPEN_POSITIONS",
+            session=sess,
         )
         return None
 
@@ -703,7 +709,8 @@ async def _compute_entry_allocation(
             sym, notional, buying_power, _reserved_notional,
         )
         await _persist_signal_rejection(
-            session_id, candidate, trigger_price, trigger_time, "INSUFFICIENT_BUYING_POWER"
+            session_id, candidate, trigger_price, trigger_time, "INSUFFICIENT_BUYING_POWER",
+            session=sess,
         )
         return None
 
@@ -728,6 +735,7 @@ async def _compute_entry_allocation(
             await _persist_signal_rejection(
                 session_id, candidate, trigger_price, trigger_time,
                 f"LIVE_GUARD:{_live_rejection[:50]}",
+                session=sess,
             )
             return None
 
@@ -878,7 +886,8 @@ async def process_breakout_signal(  # noqa: C901 — refactor debt (split this f
     # Exclude symbols already held by unrelated (non-ORB) positions in the account.
     if not await _check_symbol_exclusion(sym, session_id, executor):
         await _persist_signal_rejection(
-            session_id, candidate, trigger_price, trigger_time, "UNRELATED_HOLDING_EXISTS"
+            session_id, candidate, trigger_price, trigger_time, "UNRELATED_HOLDING_EXISTS",
+            session=sess,
         )
         return
 
@@ -906,7 +915,8 @@ async def process_breakout_signal(  # noqa: C901 — refactor debt (split this f
         else:
             logger.info("signal_rejected symbol=%s reason=%s", sym, precondition_rejection)
         await _persist_signal_rejection(
-            session_id, candidate, trigger_price, trigger_time, precondition_rejection
+            session_id, candidate, trigger_price, trigger_time, precondition_rejection,
+            session=sess,
         )
         return
 
@@ -923,7 +933,8 @@ async def process_breakout_signal(  # noqa: C901 — refactor debt (split this f
             sess.unrealized_pnl,
         )
         await _persist_signal_rejection(
-            session_id, candidate, trigger_price, trigger_time, loss_rejection
+            session_id, candidate, trigger_price, trigger_time, loss_rejection,
+            session=sess,
         )
         return
 
@@ -932,7 +943,8 @@ async def process_breakout_signal(  # noqa: C901 — refactor debt (split this f
     if risk_rejection:
         logger.warning("signal_rejected symbol=%s reason=%s", sym, risk_rejection)
         await _persist_signal_rejection(
-            session_id, candidate, trigger_price, trigger_time, risk_rejection
+            session_id, candidate, trigger_price, trigger_time, risk_rejection,
+            session=sess,
         )
         return
 
@@ -947,7 +959,7 @@ async def process_breakout_signal(  # noqa: C901 — refactor debt (split this f
         resolved_feed=sess.resolved_feed, executor=executor,
     )
     if _quote_result is None:
-        await _persist_signal_rejection(session_id, candidate, trigger_price, trigger_time, "INVALID_QUOTE")
+        await _persist_signal_rejection(session_id, candidate, trigger_price, trigger_time, "INVALID_QUOTE", session=sess)
         return
     _is_retest_entry, _order_type, ask = _quote_result
     # Resolve the submitted price and the worst plausible fill BEFORE sizing: an ETF market
@@ -1089,6 +1101,7 @@ async def process_breakout_signal(  # noqa: C901 — refactor debt (split this f
             actual_qty=_actual_qty,
             submitted_limit=_submitted_limit,
             is_retest=_is_retest_entry,
+            session=sess,
         )
         # Compute sig_id for attribution (same deterministic hash as _insert_entry_to_db)
         sig_id = alt_orb.signal_id(
