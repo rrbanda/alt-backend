@@ -190,6 +190,16 @@ Remember to clear `flatten_requested` before the next session, or it will block 
 | `ACCOUNT_BLOCKED` | Alpaca `trading_blocked` or `account_blocked` |
 | `LAST_TRADE_UNAVAILABLE` | No IEX trade in the last 60 s at confirmation time; the breakout is not taken |
 | `INVALID_QUOTE` | Same check at signal time, just before the order is built |
+| `ENTRY_CUTOFF_TOO_CLOSE` | Fewer than `ENTRY_CUTOFF_MIN_TTL_SECONDS` (10 s) left before the entry cutoff (close − 30 min, early-close aware); the entry is not submitted. Entries that are submitted have their unfilled-cancel TTL capped so they cancel by the cutoff (log `entry_ttl_capped_at_cutoff`) |
+| `RISK_DATA_STALE` | The broker positions read behind unrealized P&L has failed for > 60 s. Blocks entries only while the session holds an open position (any non-terminal state); when flat, unrealized P&L is 0 and entries continue. Realized P&L, the loss limit, the kill switch and halts still apply |
+| `RISK_MONITOR_FAILING` | The 15 s risk tick itself (kill-switch read included) failed 3 times in a row. Always blocks, flat or not |
+| `LIVE_GUARD:CIRCUIT_BREAKER…` | LIVE mode only (permanently disabled, never seen on paper): `session_stats["consecutive_losses"]` (the current losing streak, reset by a winning close) reached the limit |
+
+**Macro calendar expiry.** `macro_calendar_expiring end=YYYY-MM-DD` (ERROR, plus a
+`macro_calendar_expiring` alert, once per session) means the FOMC/CPI/NFP blackout lists in
+`app/orb_utilities.py` end within 60 days (`macro_calendar_coverage_end()`, the earliest
+last-listed date of the three). Add the next year's dates from the official schedules;
+`tests/test_macro_calendar_coverage.py` fails in CI over the same window.
 
 If startup logs `halt_status_feed_unavailable`, the market-data feed refused the trading-status channel and halts are detected only from broker rejections.
 
@@ -330,8 +340,10 @@ For the first paper mornings after the data pass, also work through
 | `order_submitted symbol=XYZ qty=N ... [oto]` | Entry window | OTO entry + stop leg sent to Alpaca |
 | `oto_stop_leg_recorded symbol=XYZ stop=...` | Entry window | Broker stop leg ID recorded (no target — ADR-008) |
 | `position_closed symbol=XYZ qty=N pnl=...` | Any | Trade completed; P&L recorded |
-| `breakeven_trigger symbol=XYZ` | Monitoring | 1R profit reached; moving stop to entry |
-| `entry_window_closed` | 15:00 ET | No new entries after this point |
+| `breakeven_trigger symbol=XYZ` | Monitoring | Only if `RULE_MANIFEST["breakeven_at_r"]` is set (off live): profit reached that R; moving stop to entry |
+| `entry_window_closed` | close − 30 min (15:30 ET; earlier on early closes) | No new entries after this point |
+| `entry_ttl_capped_at_cutoff symbol=XYZ ttl=600s capped=Ns` | Entry window | A resting entry's cancel was pulled in to fire by the entry cutoff |
+| `macro_calendar_expiring end=...` | Session start | Macro blackout lists end within 60 days: update them |
 | `eod_liquidation_start` | 15:45 ET | EOD exit phase begins |
 | `eod_exit_submitted symbol=XYZ qty=N` | 15:45 ET | Market exit order sent |
 | `orb_session_summary date=... entries_attempted=N` | Post-close | Session stats |
