@@ -109,7 +109,8 @@ def test_last_gate_reasons_are_checked_in_source(setup, reason):
     submit = src.index("await _submit_bracket_with_recovery(")
     assert gate < submit
     body = src[gate:submit]
-    for needle in ("trading_fenced()", "sess.entries_halt_reason", "sess.risk_degraded_reason",
+    for needle in ("trading_fenced()", "sess.entries_halt_reason",
+                   "entry_blocking_degraded_reason(sess, entering_position_id=position_id)",
                    "new_entries_open", "read_kill_switch(max_age=0)", "is_halted(sess, sym)"):
         assert needle in body
 
@@ -156,7 +157,7 @@ async def test_unrealized_failure_still_evaluates_realized_loss(monkeypatch):
 
 
 async def test_stale_risk_data_blocks_entries_and_recovers():
-    sess = _sess()
+    sess = _sess(_pos())                    # an open position: its unrealized P&L is unknown
     ok = orb_risk.KillSwitch()
     with patch.object(orb_risk, "read_kill_switch", AsyncMock(return_value=ok)), \
          patch("app.alerting.notify", AsyncMock()):

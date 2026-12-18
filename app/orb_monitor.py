@@ -39,7 +39,12 @@ from app.orb_stops import (
     _submit_stop_and_persist,
     _update_active_position_quantity,
 )
-from app.orb_utilities import ORDER_DEAD_STATUSES, ORDER_TERMINAL_STATUSES, classify_exit
+from app.orb_utilities import (
+    ORDER_DEAD_STATUSES,
+    ORDER_TERMINAL_STATUSES,
+    classify_exit,
+    next_consecutive_losses,
+)
 
 logger = structlog.get_logger(__name__)
 
@@ -361,14 +366,18 @@ async def reconcile_position(
                 round(pnl_gross * 100)
             )
             # Exit counters (stopped / eod / emergency / target_hit / unknown) come from
-            # which sell order actually filled, never from the P&L sign. "losses" counts every
-            # losing close for the run_all_live_guards() circuit breaker, whatever the exit.
-            # An entry that never filled closes with no shares: no exit to count.
+            # which sell order actually filled, never from the P&L sign. "losses" is the
+            # displayed total of losing closes, whatever the exit; "consecutive_losses" is
+            # the current losing streak fed to the LIVE-only run_all_live_guards() circuit
+            # breaker. An entry that never filled closes with no shares: no exit to count.
             reason = classify_exit(sell_fills_by_type) if cum_buy_qty > 0 else "no_fill"
             if cum_buy_qty > 0:
                 sess.session_stats[reason] = sess.session_stats.get(reason, 0) + 1
             if pnl_gross < 0:
                 sess.session_stats["losses"] = sess.session_stats.get("losses", 0) + 1
+            sess.session_stats["consecutive_losses"] = next_consecutive_losses(
+                int(sess.session_stats.get("consecutive_losses", 0)), pnl_gross, cum_buy_qty
+            )
             logger.info(
                 "session_pnl_update symbol=%s trade_pnl=%s cumulative=%s exit_reason=%s",
                 sym,

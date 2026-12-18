@@ -165,6 +165,7 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
                 logger.info("market_closed date=%s — skipping session", session_date)
                 return
             session_close = schedule.close_utc
+            sess.session_close = session_close
 
             # Verify account identity (paper uses PAPER_ACCOUNT_ID; live uses LIVE_ACCOUNT_ID)
             account = await executor.get_account()
@@ -195,6 +196,7 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
             await _refresh_market_regime(session=sess)
 
             from app.orb_utilities import is_macro_blackout_day
+            _check_macro_calendar_coverage(session_date)
             sess.session_stats = {
                 "attempted": 0,
                 "filled": 0,
@@ -203,7 +205,9 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
                 "target_hit": 0,  # legacy TARGET legs only — no profit target (ADR-008)
                 "eod": 0,
                 "emergency": 0,
-                "losses": 0,  # every losing close, any exit — circuit breaker input
+                "losses": 0,  # total losing closes, any exit (displayed)
+                # current losing streak: LIVE-only circuit breaker input (reset on a win)
+                "consecutive_losses": 0,
                 "gross_pnl": 0,  # stored as int (cents * 100) to avoid Decimal in dict[str, int]
                 "spy_below_sma200": sess.spy_below_sma200,
                 "vix_stress": sess.vix_stress,
@@ -265,6 +269,43 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
     finally:
         await _session_post_cleanup(session_date, session=sess)
         _session = None  # let heartbeat revert to "idle" so probe passes during overnight sleep
+
+
+_macro_calendar_alerted: set[date] = set()
+
+
+def _check_macro_calendar_coverage(session_date: date) -> None:
+    """Warn when the FOMC/CPI/NFP blackout lists are about to run out.
+
+    Past the covered end the macro blackout silently stops applying. Within
+    MACRO_CALENDAR_WARN_DAYS of it, log an ERROR and fire the alert (non-blocking), at
+    most once per session date. Never raises: the session proceeds either way.
+    """
+    from app.orb_utilities import MACRO_CALENDAR_WARN_DAYS, macro_calendar_coverage_end
+
+    try:
+        end = macro_calendar_coverage_end()
+        days_left = (end - session_date).days
+        if days_left > MACRO_CALENDAR_WARN_DAYS or session_date in _macro_calendar_alerted:
+            return
+        _macro_calendar_alerted.add(session_date)
+        logger.error(
+            "macro_calendar_expiring end=%s days_left=%d — update the FOMC/CPI/NFP lists in "
+            "app/orb_utilities.py",
+            end,
+            days_left,
+        )
+        from app.alerting import fire  # noqa: PLC0415
+
+        fire(
+            "macro_calendar_expiring",
+            f"macro blackout calendar coverage ends {end} ({days_left} days); "
+            "update FOMC/CPI/NFP dates",
+            end=str(end),
+            days_left=days_left,
+        )
+    except Exception as exc:
+        logger.warning("macro_calendar_check_failed err=%s", exc)
 
 
 # ---------------------------------------------------------------------------

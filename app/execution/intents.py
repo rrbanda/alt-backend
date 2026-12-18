@@ -193,6 +193,8 @@ class ORBSessionState:
     unrealized_fresh_at: datetime | None = None
     risk_tick_failures: int = 0
     reserved_retry_tasks: set[asyncio.Task[None]] = field(default_factory=set)
+    # Exchange-calendar close (early-close aware); caps entry TTLs at the entry cutoff.
+    session_close: datetime | None = None
 
     def reset(self) -> None:
         """Clear all mutable state for a new session. Call at session start."""
@@ -252,6 +254,7 @@ class ORBSessionState:
         self.last_recon_at = None
         self.stop_forbidden_count.clear()
         self.background_tasks.clear()
+        self.session_close = None
 
 
 @dataclass(frozen=True)

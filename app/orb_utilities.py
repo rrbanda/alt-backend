@@ -12,6 +12,7 @@ import contextlib
 import hashlib
 import json
 from datetime import UTC, date, datetime, time
+from decimal import Decimal
 from zoneinfo import ZoneInfo
 
 import structlog
@@ -84,6 +85,22 @@ MACRO_BLACKOUT_DATES: frozenset[date] = (
 )
 
 
+# Alert when the macro calendar's coverage ends within this many days.
+MACRO_CALENDAR_WARN_DAYS = 60
+
+
+def macro_calendar_coverage_end() -> date:
+    """Last date covered by ALL three macro lists (FOMC, CPI, NFP). Pure.
+
+    Conservative: a list is trusted only up to its last listed release date, and the
+    earliest of the three ends is returned. After it, a release may be missing from a
+    list, and its blackout would silently stop applying.
+    """
+    return min(
+        max(FOMC_ANNOUNCEMENT_DATES), max(CPI_RELEASE_DATES), max(NFP_RELEASE_DATES)
+    )
+
+
 def is_fomc_announcement_day(session_date: date) -> bool:
     """True if session_date is an FOMC rate-decision day — no new ORB entries."""
     return session_date in FOMC_ANNOUNCEMENT_DATES
@@ -147,6 +164,25 @@ def classify_exit(sell_fills_by_type: collections.abc.Mapping[str, int]) -> str:
         if qty > best_qty:
             best, best_qty = ctype, qty
     return EXIT_REASON_BY_COMMAND[best] if best is not None else "unknown"
+
+
+def next_consecutive_losses(current: int, pnl: Decimal, shares: int) -> int:
+    """Losing-streak counter after one close (input of the LIVE-only circuit breaker).
+
+    A losing close extends the streak; a winning close resets it to 0. A 0-P&L close and
+    a close with no shares (an entry that never filled) leave it unchanged. Pure.
+    """
+    if shares <= 0 or pnl == 0:
+        return current
+    return current + 1 if pnl < 0 else 0
+
+
+def trailing_losing_streak(closes: collections.abc.Iterable[tuple[Decimal, int]]) -> int:
+    """Fold next_consecutive_losses over (pnl, shares) closes given in close order. Pure."""
+    streak = 0
+    for pnl, shares in closes:
+        streak = next_consecutive_losses(streak, pnl, shares)
+    return streak
 
 # Broker rejection reasons (from the HTTP error body of a 403/422)
 REJECT_INSUFFICIENT_QTY = "INSUFFICIENT_QTY"

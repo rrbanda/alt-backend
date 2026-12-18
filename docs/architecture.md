@@ -50,7 +50,7 @@ close+5m+       Session stats persisted         orb_eod._session_post_cleanup()
 | Candle confirmation | 60 seconds | Zarattini 2024 (published) |
 | Entry cutoff | close − 30 min | ALT adaptation |
 | EOD liquidation | close − 15 min | ALT adaptation |
-| Entry TTL | 60 seconds (initial), 600s (retest) | ALT adaptation |
+| Entry TTL | 60 seconds (initial), 600s (retest), capped at the entry cutoff | ALT adaptation |
 | RVOL threshold | ≥ 1.0 | Zarattini 2024 (published) |
 
 ### F9 restart path
@@ -315,6 +315,26 @@ status in ("new", "partially_filled", "accepted", "pending_new",
            "pending_replace",       # stop being amended (price/qty update)
            "accepted_for_bidding")  # rare auction-phase status
 ```
+
+### Entry TTL and the entry cutoff
+
+Every working entry has an unfilled-cancel task (`orb_entry._cancel_if_unfilled`), scheduled
+at submission, re-armed on an F9 restart and for an adopted lost-ack entry. Its TTL is capped
+(`orb_signal.effective_entry_ttl`) so the cancel fires no later than the entry cutoff,
+computed from `sess.session_close` (the exchange calendar close, so early closes are
+covered). A 600 s retest entry submitted at close − 33 min therefore rests for 180 s, not
+600 s, and cannot fill after the cutoff. `process_breakout_signal` refuses an entry with
+fewer than `ENTRY_CUTOFF_MIN_TTL_SECONDS` left (`ENTRY_CUTOFF_TOO_CLOSE`), checked inside
+the advisory lock, after the quote fetch.
+
+### Risk-data staleness when flat
+
+`risk_tick` marks `RISK_DATA_STALE` when the broker positions read behind unrealized P&L
+fails for > 60 s. `orb_risk.entry_blocking_degraded_reason` ignores it while the session
+has no non-terminal position (unrealized P&L is summed only over those, so it is 0). At
+the last pre-broker gate the entry being submitted is excluded from that count. The rule
+covers nothing else: `RISK_MONITOR_FAILING`, the realized loss limit, the kill switch and
+halts are unchanged.
 
 ### Idempotency
 

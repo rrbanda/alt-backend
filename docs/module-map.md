@@ -124,7 +124,7 @@ so the session resumes as if it never stopped.
 | `_persist_attribution_safe` | `orb_persist_entry` | Intel attribution (fire-forget) |
 | `_insert_entry_to_db` | `orb_persist_entry` | FK-ordered position inserts |
 | `_record_bracket_submission` | `orb_persist_entry` | Store OTO stop leg ID |
-| `_cancel_if_unfilled` | `orb_entry` | TTL cancel task |
+| `_cancel_if_unfilled` | `orb_entry` | TTL cancel task; TTL capped at the entry cutoff |
 | `_poll_cancel_until_terminal` | `orb_entry` | Poll until cancel confirmed |
 
 ### Stop & protection flow
@@ -135,10 +135,10 @@ so the session resumes as if it never stopped.
 | `_submit_stop_and_persist` | `orb_stops` | Submit stop + persist command |
 | `_fix_stop_coverage` | `orb_stops` | Detect/fix stop quantity mismatch |
 | `_reissue_stop_after_cancel` | `orb_stops` | Cancel + reissue cycle |
-| `_check_and_move_breakeven` | `orb_stops` | 1R profit → move stop to entry |
+| `_check_and_move_breakeven` | `orb_stops` | `breakeven_at_r` R profit → move stop to entry (off live: `breakeven_at_r=None`) |
 | `_replace_stop_at_breakeven` | `orb_stops` | Atomic stop replacement |
 | `_emergency_close` | `orb_stops` | Market exit when stop fails |
-| `_should_move_to_breakeven` | `orb_stops` | Pure: 1R threshold check |
+| `_should_move_to_breakeven` | `orb_stops` | Pure: R-threshold check (`at_r`) |
 | `_update_active_position_quantity` | `orb_stops` | Update qty + stop coverage |
 
 ### Fill & reconciliation flow

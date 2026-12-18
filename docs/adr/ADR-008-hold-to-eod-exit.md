@@ -39,3 +39,6 @@ A fixed 2R target caps exactly those trades.
   (`orb_or_collection` → `stop_at_or_low`), not `stop_atr_multiple` = 0.10×ATR as the
   manifest row suggests; and the 1R breakeven stop move (`_check_and_move_breakeven`)
   is not in the manifest and is not part of the paper's hold-to-close rule.
+  *Update:* the breakeven move is now governed by `RULE_MANIFEST["breakeven_at_r"]`, which
+  is `None` (off live), so the stop stays at the OR low until it fills or the EOD exit.
+  See `docs/stop-loss.md` step 5.

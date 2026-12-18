@@ -42,9 +42,19 @@ two stops can sell the same shares twice, which opens a short.
      owned. Shares the old stop sold during the cancel window are subtracted, and the
      count is capped at the holding.
    - If a stop cannot be placed, the position is closed (see Emergency close).
-5. **Breakeven.**
-   - At +1R, measured on the bid against the actual average fill and the actual stop, the
-     stop is moved to the entry price with a single atomic broker-side replace (PATCH).
+5. **Breakeven — off live.**
+   - Current behaviour: the stop stays at the opening-range low until the stop fills or
+     the end-of-day exit. `RULE_MANIFEST["breakeven_at_r"]` is `None`, so
+     `_check_and_move_breakeven` (`app/orb_stops.py`) returns before doing anything. This
+     matches the validated backtest (production preset `breakeven_at_r=None`).
+   - Enabling it: set `RULE_MANIFEST["breakeven_at_r"]` (`app/research/alt_orb.py`) to an
+     R multiple, e.g. `Decimal("1.0")`. Do that only on backtest evidence. The experiment
+     loop tests `breakeven_at_r` (`backtest/experiment_catalog.py`), and a PROMOTABLE
+     result becomes a PR that edits that manifest row (`PROMOTION_MAP`). It is never
+     merged automatically. The manifest digest changes, so deploy between sessions.
+   - When enabled: at +`breakeven_at_r` R, measured on the bid against the actual average
+     fill and the actual stop, the stop is moved to the entry price with a single atomic
+     broker-side replace (PATCH).
    - There is never a moment with no stop: a rejected replace leaves the original stop.
    - The new level is rounded **up**, so it is never below entry, and the stop never
      moves in the loss direction.

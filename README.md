@@ -36,7 +36,7 @@ graph LR
    - **No profit target** — winners are held to the EOD flatten (Zarattini et al.: low win rate, edge from large winners)
    - A **60-second confirmation** window to filter false breakouts
 
-4. **Manage risk** — The system monitors all positions continuously, moves stops to breakeven after reaching 1× profit, and enforces a daily loss limit.
+4. **Manage risk** — The system monitors all positions continuously, holds the opening-range-low stop until the stop or the end-of-day exit (the breakeven move is off live: `RULE_MANIFEST["breakeven_at_r"]` is `None`), and enforces a daily loss limit.
 
 5. **Close before the bell** — 15 minutes before market close, all positions are liquidated. No overnight exposure.
 
