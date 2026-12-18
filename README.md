@@ -1,87 +1,159 @@
 # Altoguarda
 
-**Autonomous paper trading that runs itself every market day.**
+**Autonomous paper trading that runs itself every US market day.**
 
-Altoguarda watches the US stock market open, identifies stocks breaking out of their opening price range with unusual volume, enters with a broker-side stop-loss attached to the order (no profit target — winners ride to the close), and closes everything before the bell. No human intervention required.
+Altoguarda trades one strategy, **ALT-ORB-01**, an opening range breakout. Each morning it
+builds a watchlist, records every stock's first five minutes of trading, and buys breakouts
+above that range on elevated volume. Every entry carries a broker-side stop at the range low.
+There is no profit target: winners ride, and everything is flat before the close. No human
+action is needed on a trading day.
 
-> **Paper trading only.** Real-money execution is permanently disabled in the code. This system trades on Alpaca's simulated account to validate the strategy before any live deployment.
+> **Paper trading only.** Orders go to an Alpaca paper (simulated) account. Live execution
+> is permanently disabled: `ALTOGUARDA_LIVE_EXECUTION_ENABLED=true` makes the service refuse
+> to start.
 
 ---
 
-## How It Works
+## A trading day
 
 ```mermaid
 graph LR
-    A["8:50 AM<br/>Wake up"] --> B["Pre-market<br/>Find today's stocks"]
-    B --> C["9:30–9:35 AM<br/>Watch the open"]
-    C --> D["9:35 AM<br/>Pick top 20<br/>candidates"]
-    D --> E["9:35–3:30 PM<br/>Trade breakouts"]
-    E --> F["3:45 PM<br/>Close everything"]
-    F --> G["4:05 PM<br/>Report results"]
-
-    style A fill:#e3f2fd
-    style C fill:#fff3e0
-    style E fill:#e8f5e9
-    style F fill:#fce4ec
+    A["08:00<br/>Wake, pre-market prep"] --> B["09:25<br/>Freeze universe"]
+    B --> C["09:30–09:35<br/>Record opening range"]
+    C --> D["09:35:30<br/>Freeze top 20 candidates"]
+    D --> E["until 15:30<br/>Trade breakouts"]
+    E --> F["15:45<br/>Flatten everything"]
+    F --> G["~16:05<br/>Session summary"]
 ```
 
-**The daily cycle in plain English:**
-
-1. **Find stocks to watch** — An AI-powered scanner (alt-agi) identifies stocks gapping up with high volume before market open. If the scanner is unavailable, the system uses the most liquid US stocks instead.
-
-2. **Observe the opening range** — For the first 5 minutes of trading (9:30–9:35), the system records the high and low price for each stock. This range becomes the "breakout level."
-
-3. **Trade breakouts** — When a stock's price breaks above its opening range high with elevated volume, the system enters a position with:
-   - A **stop-loss** at the opening range low (limits downside), attached to the entry as an OTO leg
-   - **No profit target** — winners are held to the EOD flatten (Zarattini et al.: low win rate, edge from large winners)
-   - A **60-second confirmation** window to filter false breakouts
-
-4. **Manage risk** — The system monitors all positions continuously, holds the opening-range-low stop until the stop or the end-of-day exit (the breakeven move is off live: `RULE_MANIFEST["breakeven_at_r"]` is `None`), and enforces a daily loss limit.
-
-5. **Close before the bell** — 15 minutes before market close, all positions are liquidated. No overnight exposure.
-
----
-
-## Strategy at a Glance
-
-| What | Detail |
-|------|--------|
-| **Strategy** | Opening Range Breakout (ORB) — based on [Zarattini et al. 2024](https://papers.ssrn.com/sol3/papers.cfm?abstract_id=4729284) |
-| **Direction** | Long only |
-| **Holding period** | Minutes to hours (always flat by close) |
-| **Risk per trade** | 0.25% of account equity |
-| **Daily loss limit** | $500 — flattens all positions if breached |
-| **Exit** | Stop or EOD flatten only — no profit target (`exit_rule = stop_or_eod`, ADR-008) |
-| **Universe** | Up to 30 US equities, ranked by relative volume |
-| **Data feed** | IEX (paper) / SIP (production) via Alpaca |
+1. **Build the universe (pre-market).** alt-agi's pre-market scan supplies catalyst-driven
+   stocks. If fewer than 20 stocks qualify, the list is topped up from the most liquid US
+   stocks (ADV-based). If alt-agi is down, the liquid-stock universe is used alone. Filters:
+   price ≥ $5, average daily volume ≥ 1M shares, ATR ≥ $0.50. The universe freezes at 09:25 ET.
+2. **Record the opening range (09:30–09:35).** The high and low of the first five minutes set
+   each stock's breakout level and stop level.
+3. **Rank and freeze (09:35:30).** The 20 strongest candidates by relative volume are frozen
+   for the session (IEX streams at most 30 symbols).
+4. **Trade breakouts.** When price breaks above the range high, the move must hold through a
+   60-second candle confirmation. The entry is a limit order (a market order for the ETF floor
+   candidates) with an attached OTO stop at the range low. Unfilled entries are cancelled after 60 s (600 s for a retest). No new entries
+   are taken in the last 30 minutes.
+5. **Exit.** A position closes when its stop fills or at the end-of-day flatten, 15 minutes
+   before the close (early-close days included). There is no profit target and no breakeven
+   move (`exit_rule = stop_or_eod`).
 
 ---
 
-## Safety Layers
+## Strategy at a glance
 
-The system has **five independent layers** preventing uncontrolled losses. Each layer catches what the one above missed:
+| | |
+|---|---|
+| Strategy | Opening range breakout after [Zarattini et al. 2024](https://papers.ssrn.com/sol3/papers.cfm?abstract_id=4729284) |
+| Direction | Long only |
+| Holding period | Minutes to hours; always flat by the close |
+| Risk per trade | 0.25% of account equity; 2% portfolio risk cap |
+| Daily loss limit | $500 realized + unrealized; a breach blocks entries and flattens all positions |
+| Max open positions | 20 |
+| Minimum position | 5 shares |
+| Market data | Alpaca IEX real-time feed (paper plan); daily bars from historical SIP |
+| Version | `ALT-ORB-01.1.0.0` (`app/research/alt_orb.py`, `RULE_MANIFEST`) |
+
+---
+
+## Safety
+
+Five independent layers stop losses from running unchecked:
+
+| Layer | Cadence | What it does |
+|---|---|---|
+| Broker-side stops | always | Every fill is protected by a stop held at Alpaca, which works even if the worker is down |
+| Reconciliation | every 30 s | Compares each position with the broker and restores a missing stop; a position stuck in RECOVERING for 2 minutes is released or emergency-closed |
+| Risk tick | every 15 s | Tracks realized + unrealized P&L against the daily loss limit; stale inputs block new entries |
+| Broker/DB sweep | every 3 min | Repairs drift between Alpaca and the database, and closes untracked holdings |
+| End-of-day flatten | 15 min before close | Exits every position; no overnight exposure |
+
+More guards:
+
+- **Macro blackout:** no new entries on FOMC, CPI and NFP release days (31–32 days a year).
+- **Regime sizing:** SPY below its 200-day average, or a VIX stress spike, halves new
+  position sizes. Combined with alt-agi's regime, the cut never goes below 0.5×.
+- **Kill switch:** one row in `orb_controls` halts entries or flattens everything.
+- **Crash recovery:** after a restart mid-session, state is rebuilt from PostgreSQL and the
+  session continues. Per-position failures are isolated.
+- **Idempotent orders:** deterministic client order IDs, an advisory lock per session, and
+  inserts in FK order (signal → position → reservation → command).
+
+---
+
+## How alt-agi fits in
+
+[alt-agi](https://github.com/rrbanda/alt-agi) is the intelligence service. It never places
+orders. The worker reads its deterministic outputs and applies them as **levers**, each of
+which can only shrink a position or skip a trade:
+
+| Lever | Effect | Input |
+|---|---|---|
+| `doubtful_sizing` | 0.5× size | CandidateRanking tier `doubtful` |
+| `regime_sizing` | 0.75× (NEUTRAL) or 0.5× (BEARISH / tail risk); floor 0.5× together with the local checks | MarketRegimeAssessment |
+| `predicted_return_scaling` | 0.8×–1.0× for approved candidates; never grows | `predicted_return_pct` |
+| `model_haircut` | 0.85× when only the deterministic model is available | model tier |
+| `eligibility_exclusion` | skip (halted, illiquid, split within two sessions) | eligibility at 09:25 and 09:35 |
+| `catalyst_veto` | skip a remaining candidate after a negative SEC filing | polled every 60 s after 09:35 |
+
+- **Floor:** an AI cut never removes an entry. It can shrink an entry only to the 5-share
+  minimum.
+- **Records:** every lever's effect is stored per decision (`lever_effects`).
+- **Feedback:** after the close the worker publishes `TRADE_OUTCOME`, and alt-agi imports the
+  executions, decisions and signals. Its lever registry (`GET /v1/analytics/levers`) rates
+  each lever HELPS, HURTS or COLLECTING. The nightly lever guard (`backtest/lever_guard.py`)
+  opens a pull request to switch off a lever that hurts; a human merges it.
+- **Switches:** `ALT_AGI_LEVERS_ENABLED=false` turns every lever off;
+  `ALT_AGI_LEVERS_DISABLED=<ids>` turns off individual levers.
+- **Fail-open:** every input fails open. If alt-agi is unavailable, the strategy trades on
+  its own rules.
+
+Regime playbooks (session-level changes to the entry cutoff, EOD start or breakeven) are
+proposals only. They come from the nightly experiment loop as backtest-validated pull
+requests, and `RULE_MANIFEST["regime_playbooks"]` is empty unless one has been merged.
+
+---
+
+## Position sizing
+
+```
+Allocation (6 capital constraints, including the 0.25% risk budget)
+  × doubtful tier        0.5×
+  × regime               max(0.5, min(SPY<SMA200 0.5, VIX stress 0.5, alt-agi regime))
+  × predicted return     0.8×–1.0×  (approved only)
+  × model haircut        0.85×      (deterministic-only)
+  → risk-budget cap
+  = final quantity       never above the allocation; AI cuts stop at 5 shares
+```
+
+Code: `app/orb_sizing.py` (`compute_entry_size`).
+
+---
+
+## Position lifecycle
 
 ```mermaid
-graph TD
-    L1["Layer 1: Broker-Side Stops<br/>Live at Alpaca — execute even if our system crashes"] --> L2
-    L2["Layer 2: Periodic Reconciliation (every 30s)<br/>REST polling detects missing stops and replaces them"] --> L3
-    L3["Layer 3: Risk Tick (every 15s)<br/>Checks P&L — flattens everything at -$500"] --> L4
-    L4["Layer 4: Intraday Sweep (every 3 min)<br/>Compares broker state with DB — repairs drift"] --> L5
-    L5["Layer 5: EOD Liquidation (3:45 PM)<br/>Closes ALL positions — no overnight exposure"]
-
-    style L1 fill:#c8e6c9
-    style L2 fill:#dcedc8
-    style L3 fill:#fff9c4
-    style L4 fill:#ffe0b2
-    style L5 fill:#ffcdd2
+stateDiagram-v2
+    [*] --> RESERVED: capital reserved
+    RESERVED --> SUBMITTED: entry order at Alpaca
+    RESERVED --> CANCELED: never sent (EOD / late gate)
+    SUBMITTED --> PROTECTED: filled, stop working
+    SUBMITTED --> CANCELED: unfilled (TTL)
+    SUBMITTED --> REJECTED: broker rejection
+    SUBMITTED --> RECOVERING: lost acknowledgement
+    RECOVERING --> SUBMITTED: order adopted by reconcile
+    RECOVERING --> CANCELED: order never reached Alpaca
+    PROTECTED --> EXITING: EOD market exit
+    PROTECTED --> CLOSED: stop filled
+    EXITING --> CLOSED: exit filled
+    CLOSED --> [*]
+    CANCELED --> [*]
+    REJECTED --> [*]
 ```
-
-Additional protections:
-- **FOMC/CPI/NFP blackout** — No entries on ~32 high-impact economic release days per year
-- **Bear regime detection** — SPY below 200-day SMA → position sizes halved
-- **VIX stress check** — Elevated volatility → position sizes halved
-- **Kill switch** — An operator can halt all trading and flatten instantly via one DB update
-- **Crash recovery (F9)** — If the system restarts mid-session, it reconstructs state from the database and continues
 
 ---
 
@@ -89,302 +161,158 @@ Additional protections:
 
 ```mermaid
 graph TB
-    subgraph "Intelligence (alt-agi)"
-        AGI["alt-agi<br/>AI Pipeline"]
+    subgraph browser["Operator (this Mac)"]
+        UI["alt-ui<br/>dashboard :3000"]
     end
-
-    subgraph "Trading Engine"
-        WORKER["orb-worker<br/>Strategy Executor"]
-        API["api<br/>Dashboard REST"]
-        READER["reader<br/>Export API"]
+    subgraph paper["altoguarda-paper network"]
+        WORKER["orb-worker<br/>strategy"]
+        API["api<br/>REST :18849"]
+        READER["reader<br/>export :18851"]
+        DB[("PostgreSQL 16")]
+        MAINT["db-maintenance<br/>backups"]
     end
-
-    subgraph "Infrastructure"
-        DB["PostgreSQL<br/>Authoritative Ledger"]
-        ALPACA["Alpaca Paper API<br/>Broker"]
+    subgraph bridge["intelligence-bridge network"]
+        AGI["alt-agi :8090"]
+        HERMES["hermes<br/>agent tier"]
+        PROM["prometheus"]
+        AM["alertmanager"]
     end
+    ALPACA["Alpaca paper API"]
 
-    AGI -->|"Pre-market scan<br/>Intelligence tiers<br/>Market regime"| WORKER
-    WORKER -->|"Trade outcomes"| AGI
-    WORKER -->|"Orders, fills,<br/>WebSocket stream"| ALPACA
-    WORKER -->|"Sessions, positions,<br/>P&L, signals"| DB
-    API -->|"Read"| DB
-    READER -->|"Export snapshots"| AGI
-    READER -->|"Read"| DB
-
-    style AGI fill:#e8eaf6
-    style WORKER fill:#e8f5e9
-    style DB fill:#fff3e0
-    style ALPACA fill:#fce4ec
+    WORKER --> ALPACA
+    WORKER --> DB
+    WORKER --> AGI
+    API --> DB
+    READER --> DB
+    AGI --> READER
+    AGI --> HERMES
+    PROM --> AGI
+    PROM --> WORKER
+    AM --> AGI
+    UI --> API
+    UI --> AGI
+    MAINT --> DB
 ```
 
-### Five Containers, Two Networks
-
-| Container | Role | Port |
-|-----------|------|------|
-| **orb-worker** | Runs the trading strategy autonomously | — (no HTTP) |
-| **api** | Dashboard REST API for monitoring | 18849 |
-| **reader** | Read-only export API for alt-agi | 18851 |
-| **db** | PostgreSQL 16 — authoritative trade ledger | internal |
-| **alt-agi** | AI intelligence pipeline (scans, rankings, regime) | 8090 |
-
----
-
-## Position Lifecycle
-
-Every trade follows this state machine:
-
-```mermaid
-stateDiagram-v2
-    [*] --> RESERVED: Capital locked
-    RESERVED --> SUBMITTED: Entry order sent to Alpaca
-    SUBMITTED --> PROTECTED: Fill confirmed, stop active
-    SUBMITTED --> CANCELED: Entry unfilled (TTL expired)
-    PROTECTED --> EXITING: EOD or stop triggered
-    PROTECTED --> CLOSED: Stop or target filled
-    EXITING --> CLOSED: Exit confirmed
-    SUBMITTED --> RECOVERING: Lost network ack
-    RECOVERING --> PROTECTED: Recovered via reconcile
-    CLOSED --> [*]
-    CANCELED --> [*]
-```
-
----
-
-## What Makes This Agentic
-
-Traditional algorithmic trading is purely rule-based: fixed rules, fixed stocks, fixed parameters. Altoguarda adds an **AI agent layer** (alt-agi) that makes the system adaptive:
-
-```mermaid
-graph LR
-    subgraph "Traditional Algo"
-        R["Fixed Rules"] --> T1["Same trades<br/>every day"]
-    end
-
-    subgraph "Altoguarda (Agentic)"
-        AI["AI Agent<br/>(alt-agi)"] --> SCAN["Finds today's<br/>best stocks"]
-        AI --> RANK["Scores each<br/>stock's quality"]
-        AI --> REGIME["Reads the<br/>market mood"]
-        SCAN --> ENGINE["Trading<br/>Engine"]
-        RANK --> ENGINE
-        REGIME --> ENGINE
-        ENGINE --> OUTCOME["Trade<br/>Results"]
-        OUTCOME -->|"Feedback loop"| AI
-    end
-
-    style AI fill:#e8eaf6
-    style ENGINE fill:#e8f5e9
-    style OUTCOME fill:#fff3e0
-```
-
-**The AI agent contributes three things a rule-based system cannot:**
-
-| Capability | What the agent does | What happens without it |
-|-----------|--------------------|-----------------------|
-| **Stock discovery** | Scans 200+ stocks pre-market, identifies catalyst-driven movers (FDA approvals, earnings gaps, sector momentum) | Falls back to the 30 most liquid stocks — misses the high-conviction setups |
-| **Candidate scoring** | Ranks frozen candidates as `approved` or `doubtful` using market context, catalysts, and sentiment | All candidates trade at equal size — no differentiation |
-| **Market regime** | Assesses whether today is bullish, neutral, or bearish with tail-risk detection | Uses only SPY SMA200 — a single lagging indicator |
-
-**Every AI influence is a named, measured lever** (details: `docs/architecture.md`, CLAUDE.md):
-
-| Lever | Direction | Measured by |
+| Pod | Role | Host port (127.0.0.1) |
 |---|---|---|
-| doubtful tier / regime / predicted return / model haircut | reduce size only | per-entry `lever_effects` joined to realized P&L |
-| eligibility exclusion, catalyst veto (SEC filings after 09:35) | skip only | nightly replay of the skipped breakouts (BAR_MODELED) |
-| regime playbooks | propose only (experiment → replication → human-merged PR) | the experiment loop's proof card |
-
-alt-agi's lever registry (`GET /v1/analytics/levers`) gives each lever a HELPS / HURTS /
-COLLECTING verdict; the nightly **lever guard** opens a PR to switch off a lever that
-hurts (a human merges it). `ALT_AGI_LEVERS_ENABLED=false` turns them all off.
-
-**The feedback loop is what makes it truly agentic:**
-
-After every trading session, the system publishes trade outcomes back to alt-agi. The AI agent uses these results to evaluate which of its predictions were correct, learns from mistakes, and adjusts its next-day rankings. Over time, the `approved` tier should concentrate on stocks that actually follow through on breakouts, and `doubtful` should catch false setups earlier.
-
-This is not "set it and forget it" automation — it's a system that gets better at picking stocks through experience.
-
----
-
-## alt-agi Integration Details
-
-The system consumes three intelligence signals from alt-agi:
-
-```mermaid
-sequenceDiagram
-    participant W as orb-worker
-    participant A as alt-agi
-
-    Note over W,A: Pre-market (8:50 AM)
-    W->>A: GET /v1/premarket-scan
-    A-->>W: 50 catalyst stocks (gap, RVOL, ATR)
-    W->>A: GET /v1/intelligence (MarketRegimeAssessment)
-    A-->>W: BULLISH/NEUTRAL/BEARISH + tail risk
-
-    Note over W,A: OR Freeze (9:35 AM)
-    W->>A: GET /v1/intelligence (CandidateRanking)
-    A-->>W: approved/doubtful tiers + predicted_return
-
-    Note over W,A: Session Close (4:05 PM)
-    W->>A: POST /v1/snapshots (TRADE_OUTCOME)
-    Note over A: Feeds debrief skill → learning loop
-```
-
-| Signal | Effect on Trading |
-|--------|------------------|
-| **Pre-market scan** | Builds catalyst-rich universe (vs. ADV fallback) |
-| **MarketRegimeAssessment** | Folded into the single regime haircut (BEARISH 0.5, NEUTRAL 0.75, tail risk 0.5; min with local checks, floor 0.5) — `active_paper` only |
-| **CandidateRanking tiers** | `doubtful` → 50% qty; `predicted_return_pct` scales approved size down only (≥ 0.8×, never up). AI levers: see docs/architecture.md |
-| **TRADE_OUTCOME publish** | Closes the feedback loop — alt-agi learns from results |
-| **Eligibility** (09:25 / 09:30) | Hard exclusions (halted, split near the session, …) removed before the freeze; refused as `ELIGIBILITY_EXCLUDED:*` |
-| **Catalyst vetoes** (every 60 s after 09:35) | Negative SEC filings since the prior close skip a remaining candidate (`CATALYST_VETO:*`); debt-ambiguous filings are log-only |
-| **DECISION / SIGNALS exports** | Per-entry `lever_effects` and every breakout's decision, imported post-close for the lever registry and the Operator Copilot |
-
-All signals fail open — if alt-agi is unavailable, the system trades normally with local regime detection.
-
----
-
-## Position Sizing Stack
-
-Modifiers after allocation may only **reduce** size (`orb_sizing.compute_entry_size`).
-Each fails open (1.0×) when unavailable:
-
-```
-Base quantity (from 6 capital constraints — includes the 0.25% per-trade risk budget)
-  × Intel tier        (doubtful → 0.5×; AI lever, ALT_AGI_LEVERS_* can bypass it)
-  × Regime haircut    max(0.5, min(SPY<SMA200 0.5, VIXY spike 0.5,
-                                   alt-agi BEARISH 0.5 / NEUTRAL 0.75, alt-agi tail 0.5))
-  × Predicted return  (approved: predicted_return_pct / 1.5, clamped to [0.8, 1.0] — reduce-only)
-  × Model confidence  (active_paper, deterministic-only + heavy deployment → 0.85×)
-  ─────────────────────────────────────────────
-  → Final quantity    (invariant: ≤ base qty and planned risk ≤ risk budget; ≥ 5 shares)
-```
-
-alt-agi factors apply only in `active_paper`. The regime is re-fetched with every
-tier fetch (09:35:30, 09:39:30, 10:30) because alt-agi publishes it at ~09:35 ET.
+| `orb-worker` | Runs the strategy | 18852 (health/metrics) |
+| `api` | REST API: health, market data, watchlists, live session, intelligence export (41 paths) | 18849 |
+| `alt-backend-reader` | Read-only export API for alt-agi | 18851 |
+| `db` | PostgreSQL 16, the authoritative ledger (11 `orb_*` tables) | 18855 |
+| `db-maintenance` | Nightly backups, retention, off-site copy | — |
+| `alt-agi` | Intelligence service ([rrbanda/alt-agi](https://github.com/rrbanda/alt-agi)) | 8090 |
+| `hermes` | alt-agi's agent tier (advisory, off the order path) | — |
+| `prometheus`, `alertmanager` | Metrics and alerts (alerts post to alt-agi) | 18854 (Prometheus) |
+| `alt-ui` | Operator dashboard ([rrbanda/alt-ui](https://github.com/rrbanda/alt-ui)) | 3000 |
 
 ---
 
 ## Deployment
 
+One idempotent playbook converges the whole stack on the Mac, using images pinned by digest
+and credentials from the encrypted vault. It refuses to run between 07:30 and 16:15 ET on
+weekdays. CI only builds images; it never deploys.
+
 ```bash
-# Deploy a published image (idempotent; see ops/DEPLOYMENT.md)
 ansible-playbook -i ansible/inventory.ini ansible/deploy.yml \
   --vault-password-file ~/.altoguarda-vault-pass \
   -e paper_image=ghcr.io/rrbanda/alt-backend-paper@sha256:<digest> \
-  -e agi_image=ghcr.io/rrbanda/alt-agi@sha256:<digest>
-
-# Stop (data volumes preserved)
-ansible-playbook -i ansible/inventory.ini ansible/down.yml
-
-# Monitor
-podman logs -f orb-worker-orb-worker
+  -e reader_image=ghcr.io/rrbanda/alt-backend-reader@sha256:<digest> \
+  -e agi_image=ghcr.io/rrbanda/alt-agi@sha256:<digest> \
+  -e ui_image=ghcr.io/rrbanda/alt-ui@sha256:<digest> \
+  -e hermes_image=docker.io/nousresearch/hermes-agent@sha256:<digest> \
+  -e prometheus_image=docker.io/prom/prometheus@sha256:<digest> \
+  -e alertmanager_image=docker.io/prom/alertmanager@sha256:<digest>
 ```
 
-**Trigger a new image build:**
-```bash
-date > .github/paper-release-request
-git add . && git commit -m "ci: request paper release" && git push
-```
+- Add `--check` to preview the run. A converged stack reports `changed=0`, and re-running
+  with the same inputs is a no-op.
+- Each run recreates only the pods whose inputs changed, takes a verified database backup
+  before the api (which runs migrations) is recreated, and verifies image provenance (signed GitHub build attestations) for the paper,
+  reader, alt-agi and alt-ui images.
+- To stop the stack and keep its data: `ansible-playbook -i ansible/inventory.ini ansible/down.yml`.
+- Full reference: [`ops/DEPLOYMENT.md`](ops/DEPLOYMENT.md).
 
-See [`ops/DEPLOYMENT.md`](ops/DEPLOYMENT.md) for the complete deployment reference.
+**Images**
+
+| Image | Built by |
+|---|---|
+| `alt-backend-paper` (worker + api) | `.github/workflows/paper-release-signer.yml`, on request: `date > .github/paper-release-request`, commit, push |
+| `alt-backend-reader` | `.github/workflows/build-reader.yml`, every push to `main` |
+| `alt-agi`, `alt-ui` | their own repositories' workflows |
 
 ---
 
 ## Development
 
 ```bash
-# Install
 python -m venv .venv && source .venv/bin/activate
-pip install -e ".[dev,research]"
+pip install -e ".[dev,research,backtest]"
 
-# Unit tests (no DB, no Alpaca — ~12s, 1,188 tests)
+# Unit tests: no database, no broker (~25 s)
 python -m pytest -q \
   --ignore=tests/test_process_breakout_integration.py \
   --ignore=tests/test_intelligence_export_integration.py \
   -k "not (worker_and_exporter or content_digest_covers or attribution_readable)"
 
-# Type check (strict, all of app/ and backtest/)
-python -m mypy app/orb_*.py --ignore-missing-imports
+# Add the database-backed tests (as CI runs them)
+TEST_DATABASE_URL=postgresql+asyncpg://<user>:<pw>@127.0.0.1:5432/<name>_test python -m pytest -q ...
 
-# Lint
-python -m ruff check app/
+python -m mypy app/ backtest/                          # strict; no per-module exemptions
+python -m ruff check app/ tests/ backtest/ scripts/ ops/
 ```
 
-See [`CONTRIBUTING.md`](CONTRIBUTING.md) for the full contributor guide.
+Each push to `main` must pass the following CI gates (`.github/workflows/backend-tests.yml`):
+
+- ruff with `E, F, I, UP, B, C901, BLE`: complexity ≤ 15, and every broad `except` either
+  narrows, re-raises, logs a traceback, or states why it fails open;
+- strict mypy;
+- about 1,900 tests, with ≥ 60% coverage of `app/`.
+
+`tests/characterization/` pins the order path (`process_breakout_signal`,
+`reconcile_position`, crash recovery) line for line.
+
+Database migrations live in `migrations/` (Alembic). They are written by hand; there are no
+ORM models. See [`CONTRIBUTING.md`](CONTRIBUTING.md).
 
 ---
 
-## Module Map
+## Code map
 
-18 focused modules (16 split from a 3,900-line monolith, plus `orb_full_universe` and the observe-only `orb_event_risk_log`):
+`app/orb_*.py`, 19 modules:
 
-```mermaid
-graph TD
-    WORKER["orb_worker<br/>Session orchestrator"] --> SESSION["orb_session<br/>Universe + OR collection"]
-    WORKER --> EOD["orb_eod<br/>EOD liquidation"]
-    WORKER --> RESTORE["orb_restore<br/>F9 crash recovery"]
-    WORKER --> CLEANUP["orb_cleanup<br/>Residual close"]
+| Module | Responsibility |
+|---|---|
+| `orb_worker` | Session orchestrator, daily scheduler |
+| `orb_session` | Universe build, opening-range branch, eligibility, intel-tier and catalyst-veto polls |
+| `orb_scan`, `orb_universe`, `orb_full_universe` | Pre-market scan, ADV universe and baselines, opt-in full-universe RVOL |
+| `orb_or_collection` | Opening-range collection and candidate freeze |
+| `orb_entry`, `orb_signal`, `orb_sizing`, `orb_persist_entry` | Breakout handling, validation and pricing, sizing and levers, entry writes |
+| `orb_stops`, `orb_fills`, `orb_monitor` | Stop protection and emergency close, fill events, reconciliation |
+| `orb_risk` | Kill switch, entry gate, loss limit, halts, broker/DB sweep |
+| `orb_eod`, `orb_restore`, `orb_cleanup` | End-of-day flatten, crash recovery, prior-session residuals |
+| `orb_event_risk_log`, `orb_utilities` | Observe-only event-risk record, shared helpers |
 
-    SESSION --> SCAN["orb_scan<br/>Pre-market scan"]
-    SESSION --> UNIVERSE["orb_universe<br/>ADV universe"]
-    SESSION --> ORCOLL["orb_or_collection<br/>OR data + freeze"]
-
-    ORCOLL --> ENTRY["orb_entry<br/>Breakout handler"]
-    ENTRY --> SIGNAL["orb_signal<br/>Validation + pricing"]
-    ENTRY --> PERSIST["orb_persist_entry<br/>DB writes"]
-
-    ENTRY --> STOPS["orb_stops<br/>Stop/target/breakeven"]
-    ENTRY --> FILLS["orb_fills<br/>Fill events"]
-    FILLS --> MONITOR["orb_monitor<br/>Reconciliation"]
-
-    ENTRY --> RISK["orb_risk<br/>Kill switch + limits"]
-
-    SESSION --> FULLU["orb_full_universe<br/>Opt-in full-universe RVOL"]
-    SESSION --> EVRISK["orb_event_risk_log<br/>Observe-only event risk"]
-
-    UTILS["orb_utilities<br/>Shared helpers"]
-
-    style WORKER fill:#bbdefb
-    style ENTRY fill:#c8e6c9
-    style RISK fill:#ffcdd2
-    style UTILS fill:#f5f5f5
-```
-
-See [`docs/module-map.md`](docs/module-map.md) for routing tables and the full import DAG.
+`backtest/` holds the backtest engine (which reuses the live entry and sizing code), the
+nightly experiment runner, drift monitoring and the lever guard.
 
 ---
 
 ## Documentation
 
-| Document | For whom | Contents |
-|----------|----------|---------|
-| [`CLAUDE.md`](CLAUDE.md) | AI coding agents | Invariants, patterns, skill routing |
-| [`CONTRIBUTING.md`](CONTRIBUTING.md) | Developers | Dev setup, test tiers, PR checklist |
-| [`docs/architecture.md`](docs/architecture.md) | Engineers | Session lifecycle, concurrency, state machines |
-| [`docs/module-map.md`](docs/module-map.md) | Engineers | 16-module routing, import DAG |
-| [`docs/data-model.md`](docs/data-model.md) | Engineers | DB schema, FK ordering |
-| [`docs/runbook.md`](docs/runbook.md) | Operators | On-call reference, failure scenarios |
-| [`docs/testing-guide.md`](docs/testing-guide.md) | Developers | Two-tier tests, mock patterns |
-| [`ops/DEPLOYMENT.md`](ops/DEPLOYMENT.md) | Operators | Authoritative deployment reference |
-| [`STRATEGIES.md`](STRATEGIES.md) | Product | Strategy comparison (ORB vs MOM) |
-
----
-
-## CI/CD Pipeline
-
-```mermaid
-graph LR
-    PUSH["git push"] --> TESTS["Backend Tests<br/>ruff + mypy + 1,188 tests"]
-    PUSH --> READER["Build Reader Image"]
-    TESTS --> |pass| PAPER["Build Paper Image<br/>(ARM64 + multi-arch)"]
-    PAPER --> GHCR["Push to GHCR"]
-    GHCR --> DEPLOY["Operator deploys digest<br/>(ansible/deploy.yml)"]
-    DEPLOY --> SMOKE["Functional Tests<br/>(ansible/test.yml)"]
-
-    style TESTS fill:#e8f5e9
-    style PAPER fill:#e3f2fd
-    style DEPLOY fill:#fff3e0
-```
+| Document | Contents |
+|---|---|
+| [`ops/DEPLOYMENT.md`](ops/DEPLOYMENT.md) | Authoritative deployment reference |
+| [`docs/runbook.md`](docs/runbook.md) | Operator runbook and failure scenarios |
+| [`docs/architecture.md`](docs/architecture.md) | Session lifecycle, concurrency, AI levers |
+| [`docs/module-map.md`](docs/module-map.md) | Module ownership, routing, import graph |
+| [`docs/data-model.md`](docs/data-model.md) | Schema, FK order, state machine |
+| [`docs/testing-guide.md`](docs/testing-guide.md) | Test tiers and mock patterns |
+| [`CONTRIBUTING.md`](CONTRIBUTING.md) | Developer workflow |
+| [`CLAUDE.md`](CLAUDE.md) | Invariants and rules for AI coding agents |
+| [`STRATEGIES.md`](STRATEGIES.md) | Strategy inventory and history |
+| [`CHANGELOG.md`](CHANGELOG.md) | Release notes |
 
 ---
 
