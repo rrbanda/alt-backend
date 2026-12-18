@@ -38,21 +38,9 @@ class Metrics:
     by_year: dict[int, dict[str, Any]] = field(default_factory=dict)
 
 
-def compute_metrics(  # noqa: C901 — refactor debt (split this function)
-    day_results: list[Any],  # list[DayResult]
-    initial_equity: Decimal,
-) -> Metrics:
-    """Compute all metrics from day results."""
-    if not day_results:
-        return _empty_metrics()
-
-    total_days = len(day_results)
-    all_trades = [t for dr in day_results for t in dr.trades]
-    n_trades = len(all_trades)
-
-    # Daily returns
+def _daily_returns(day_results: list[Any]) -> list[float]:
+    """Per-session fractional return (0.0 when the session started at non-positive equity)."""
     daily_returns: list[float] = []
-    daily_pnl: list[tuple[str, float]] = []  # (date_iso, pnl)
     for dr in day_results:
         eq_start = float(dr.equity_start)
         eq_end = float(dr.equity_end)
@@ -61,9 +49,12 @@ def compute_metrics(  # noqa: C901 — refactor debt (split this function)
         else:
             ret = 0.0
         daily_returns.append(ret)
-        daily_pnl.append((dr.date, float(dr.equity_end) - float(dr.equity_start)))
+    return daily_returns
 
-    # R-multiples
+
+def _trade_stats(all_trades: list[Any]) -> tuple[float, float, float, float, float]:
+    """(hit_ratio, avg_win_r, avg_loss_r, expectancy_r, profit_factor) over the trade log."""
+    n_trades = len(all_trades)
     r_multiples = []
     for t in all_trades:
         try:
@@ -81,8 +72,13 @@ def compute_metrics(  # noqa: C901 — refactor debt (split this function)
     win_pnl = sum(float(t.net_pnl) for t in all_trades if float(t.r_multiple) > 0)
     loss_pnl = abs(sum(float(t.net_pnl) for t in all_trades if float(t.r_multiple) <= 0))
     profit_factor = win_pnl / loss_pnl if loss_pnl > 0 else float("inf")
+    return hit_ratio, avg_win_r, avg_loss_r, expectancy_r, profit_factor
 
-    # Equity curve
+
+def _return_and_cagr(
+    day_results: list[Any], initial_equity: Decimal, total_days: int
+) -> tuple[float, float]:
+    """(total_return, cagr) from initial equity to the last session's closing equity."""
     equity = float(initial_equity)
     final_equity = equity
     for dr in day_results:
@@ -90,14 +86,16 @@ def compute_metrics(  # noqa: C901 — refactor debt (split this function)
 
     total_return = (final_equity - equity) / equity if equity > 0 else 0.0
 
-    # CAGR
     n_years = total_days / 252.0
     if n_years > 0 and equity > 0:
         cagr = (final_equity / equity) ** (1.0 / n_years) - 1.0
     else:
         cagr = 0.0
+    return total_return, cagr
 
-    # Volatility and Sharpe
+
+def _vol_sharpe_sortino(daily_returns: list[float]) -> tuple[float, float, float]:
+    """(ann_volatility, sharpe, sortino), rf = 0."""
     if len(daily_returns) > 1:
         mean_r = sum(daily_returns) / len(daily_returns)
         variance = sum((r - mean_r) ** 2 for r in daily_returns) / (len(daily_returns) - 1)
@@ -108,7 +106,6 @@ def compute_metrics(  # noqa: C901 — refactor debt (split this function)
         ann_vol = 0.0
         sharpe = 0.0
 
-    # Sortino
     downside = [r for r in daily_returns if r < 0]
     if downside:
         ds_variance = sum(r ** 2 for r in downside) / len(downside)
@@ -117,8 +114,11 @@ def compute_metrics(  # noqa: C901 — refactor debt (split this function)
         sortino = mean_annual / ds_vol if ds_vol > 0 else 0.0
     else:
         sortino = float("inf")
+    return ann_vol, sharpe, sortino
 
-    # Max drawdown
+
+def _max_drawdown(day_results: list[Any], initial_equity: Decimal) -> tuple[float, int]:
+    """(max_drawdown fraction (<= 0), max drawdown duration in sessions)."""
     peak = float(initial_equity)
     max_dd = 0.0
     dd_start: int | None = None
@@ -139,27 +139,13 @@ def compute_metrics(  # noqa: C901 — refactor debt (split this function)
                 current_dd_start = i
             if dd_start is not None:
                 max_dd_duration = max(max_dd_duration, i - dd_start)
+    return max_dd, max_dd_duration
 
-    worst_day = min(daily_returns) if daily_returns else 0.0
-    best_day = max(daily_returns) if daily_returns else 0.0
 
-    days_traded = sum(1 for dr in day_results if dr.trades)
-    pct_days_traded = days_traded / total_days if total_days > 0 else 0.0
-
-    long_trades = sum(1 for t in all_trades if t.side == "long")
-    short_trades = sum(1 for t in all_trades if t.side == "short")
-
-    total_commission = sum(
-        (Decimal(t.commission) for t in all_trades), Decimal("0")
-    )
-    total_fees = sum(
-        (Decimal(t.fees) for t in all_trades), Decimal("0")
-    )
-    total_slippage = sum(
-        (Decimal(t.slippage_cost) for t in all_trades), Decimal("0")
-    )
-
-    # By-year breakdown
+def _by_year(
+    day_results: list[Any], daily_returns: list[float]
+) -> dict[int, dict[str, Any]]:
+    """Per-calendar-year trades / return / sharpe breakdown."""
     by_year: dict[int, dict[str, Any]] = {}
     year_trades: dict[int, list] = {}  # type: ignore[type-arg]
     year_returns: dict[int, list[float]] = {}
@@ -182,6 +168,46 @@ def compute_metrics(  # noqa: C901 — refactor debt (split this function)
             "return": yr_total_return,
             "sharpe": yr_sharpe,
         }
+    return by_year
+
+
+def compute_metrics(
+    day_results: list[Any],  # list[DayResult]
+    initial_equity: Decimal,
+) -> Metrics:
+    """Compute all metrics from day results."""
+    if not day_results:
+        return _empty_metrics()
+
+    total_days = len(day_results)
+    all_trades = [t for dr in day_results for t in dr.trades]
+    n_trades = len(all_trades)
+
+    daily_returns = _daily_returns(day_results)
+    hit_ratio, avg_win_r, avg_loss_r, expectancy_r, profit_factor = _trade_stats(all_trades)
+    total_return, cagr = _return_and_cagr(day_results, initial_equity, total_days)
+    ann_vol, sharpe, sortino = _vol_sharpe_sortino(daily_returns)
+    max_dd, max_dd_duration = _max_drawdown(day_results, initial_equity)
+    by_year = _by_year(day_results, daily_returns)
+
+    worst_day = min(daily_returns) if daily_returns else 0.0
+    best_day = max(daily_returns) if daily_returns else 0.0
+
+    days_traded = sum(1 for dr in day_results if dr.trades)
+    pct_days_traded = days_traded / total_days if total_days > 0 else 0.0
+
+    long_trades = sum(1 for t in all_trades if t.side == "long")
+    short_trades = sum(1 for t in all_trades if t.side == "short")
+
+    total_commission = sum(
+        (Decimal(t.commission) for t in all_trades), Decimal("0")
+    )
+    total_fees = sum(
+        (Decimal(t.fees) for t in all_trades), Decimal("0")
+    )
+    total_slippage = sum(
+        (Decimal(t.slippage_cost) for t in all_trades), Decimal("0")
+    )
 
     return Metrics(
         trades=n_trades,

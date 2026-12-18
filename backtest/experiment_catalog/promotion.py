@@ -139,17 +139,8 @@ def plan_edits(
     return texts
 
 
-def plan_revert_edits(  # noqa: C901 — refactor debt (split this function)
-    revert_to: dict[str, Any], promoted: dict[str, Any], read_file: Any,
-) -> dict[str, str]:
-    """Contract v1.7 revert: {path: new text} restoring ``revert_to`` (the old values)
-    at exactly the promotion locations — the inverse of the promotion edit.
-
-    Production must still hold the promoted values (catalog ``current`` == promoted and
-    every location reads the promoted value), otherwise it drifted since the merge and the
-    revert fails safe. After the edit every location must read the old value exactly once
-    and nothing else in the file may change (checked by re-applying the promoted values to
-    the reverted text, which must give back the original)."""
+def _check_revert_request(revert_to: dict[str, Any], promoted: dict[str, Any]) -> None:
+    """Production must still hold the promoted values and every revert value must differ."""
     if not revert_to or set(revert_to) != set(promoted):
         raise PromotionError(f"revert values {sorted(revert_to)} must cover exactly the "
                              f"promoted parameters {sorted(promoted)}")
@@ -163,6 +154,44 @@ def plan_revert_edits(  # noqa: C901 — refactor debt (split this function)
                                  f"{v!r} — drifted since the promotion; revert by hand")
         if _equal(spec, revert_to[name], v):
             raise PromotionError(f"{name}: revert value equals the promoted value")
+
+
+def _check_restored_values(texts: dict[str, str], revert_to: dict[str, Any]) -> None:
+    """After the revert edit every location reads the old value exactly once."""
+    for name, v in revert_to.items():
+        spec = SPECS_BY_NAME[name]
+        for loc in PROMOTION_MAP[name].locations:
+            found = list(re.finditer(loc.pattern, texts[loc.file]))
+            if len(found) != 1 or not _equal(spec, _coerce(spec, found[0].group("value")), v):
+                raise PromotionError(f"{name}: {loc.file} {loc.symbol} does not read the "
+                                     "restored value after the revert edit")
+
+
+def _reapply_promoted(path: str, text: str, promoted: dict[str, Any]) -> str:
+    """``text`` with the promoted values written back at their locations in ``path``."""
+    back = text
+    for name, v in promoted.items():
+        for loc in PROMOTION_MAP[name].locations:
+            if loc.file != path:
+                continue
+            m = next(re.finditer(loc.pattern, back))
+            s, e = m.span("value")
+            back = back[:s] + render_value(SPECS_BY_NAME[name], v) + back[e:]
+    return back
+
+
+def plan_revert_edits(
+    revert_to: dict[str, Any], promoted: dict[str, Any], read_file: Any,
+) -> dict[str, str]:
+    """Contract v1.7 revert: {path: new text} restoring ``revert_to`` (the old values)
+    at exactly the promotion locations — the inverse of the promotion edit.
+
+    Production must still hold the promoted values (catalog ``current`` == promoted and
+    every location reads the promoted value), otherwise it drifted since the merge and the
+    revert fails safe. After the edit every location must read the old value exactly once
+    and nothing else in the file may change (checked by re-applying the promoted values to
+    the reverted text, which must give back the original)."""
+    _check_revert_request(revert_to, promoted)
     originals: dict[str, str] = {}
 
     def _read(path: str) -> str:
@@ -171,24 +200,10 @@ def plan_revert_edits(  # noqa: C901 — refactor debt (split this function)
         return originals[path]
 
     texts = plan_edits(revert_to, _read)
-    for name, v in revert_to.items():
-        spec = SPECS_BY_NAME[name]
-        for loc in PROMOTION_MAP[name].locations:
-            found = list(re.finditer(loc.pattern, texts[loc.file]))
-            if len(found) != 1 or not _equal(spec, _coerce(spec, found[0].group("value")), v):
-                raise PromotionError(f"{name}: {loc.file} {loc.symbol} does not read the "
-                                     "restored value after the revert edit")
+    _check_restored_values(texts, revert_to)
     # exact inverse: putting the promoted values back yields the original files
     for path, text in texts.items():
-        back = text
-        for name, v in promoted.items():
-            for loc in PROMOTION_MAP[name].locations:
-                if loc.file != path:
-                    continue
-                m = next(re.finditer(loc.pattern, back))
-                s, e = m.span("value")
-                back = back[:s] + render_value(SPECS_BY_NAME[name], v) + back[e:]
-        if back != originals[path]:
+        if _reapply_promoted(path, text, promoted) != originals[path]:
             raise PromotionError(f"revert edit to {path} is not the exact inverse of the "
                                  "promotion (production formatting changed) — revert by hand")
     return texts

@@ -65,29 +65,9 @@ def write_rejections_csv(rejections: list[Any], path: Path) -> None:
             w.writerow({"date": r.date, "symbol": r.symbol, "time": r.time, "reason": r.reason})
 
 
-def write_report(
-    config: RunConfig,
-    metrics: Metrics,
-    day_results: list[Any],
-    output_dir: Path,
-    paper_comparison: dict[str, Any] | None = None,
-) -> None:
-    """Write report.md. Labels all results BAR_MODELED."""
+def _metrics_lines(metrics: Metrics) -> list[str]:
+    """Performance metrics table."""
     lines: list[str] = []
-    now_iso = datetime.now(UTC).isoformat()
-    h = config_hash(config)
-
-    lines.append("# ALT-ORB Backtest Report")
-    lines.append("")
-    lines.append(f"**Config:** `{config.name}`  ")
-    lines.append(f"**Config hash:** `{h}`  ")
-    lines.append(f"**Period:** {config.start} → {config.end}  ")
-    lines.append(f"**Generated:** {now_iso}  ")
-    lines.append("")
-    lines.append("> **BAR_MODELED** — All results are simulated from 1-minute OHLCV bars,")
-    lines.append("> not actual broker fills. See known limitations at end of this report.")
-    lines.append("")
-
     # Metrics table
     lines.append("## Performance Metrics")
     lines.append("")
@@ -117,6 +97,12 @@ def write_report(
     lines.append(f"| Total slippage | ${metrics.total_slippage:.2f} |")
     lines.append("")
 
+    return lines
+
+
+def _by_year_lines(metrics: Metrics) -> list[str]:
+    """By-year table (empty without yearly data)."""
+    lines: list[str] = []
     # Yearly table
     if metrics.by_year:
         lines.append("## By Year")
@@ -131,6 +117,12 @@ def write_report(
             )
         lines.append("")
 
+    return lines
+
+
+def _paper_comparison_lines(metrics: Metrics, paper_comparison: dict[str, Any] | None) -> list[str]:
+    """Comparison vs the paper's published figures."""
+    lines: list[str] = []
     # Paper comparison
     if paper_comparison:
         lines.append("## Comparison vs Paper (Zarattini et al. 2024)")
@@ -161,6 +153,12 @@ def write_report(
             )
         lines.append("")
 
+    return lines
+
+
+def _trade_breakdown_lines(day_results: list[Any]) -> list[str]:
+    """Exit reasons, binding constraints and same-bar ambiguity."""
+    lines: list[str] = []
     # Exit reason counts
     all_trades = [t for dr in day_results for t in dr.trades]
     if all_trades:
@@ -199,6 +197,12 @@ def write_report(
         )
         lines.append("")
 
+    return lines
+
+
+def _limitations_lines() -> list[str]:
+    """Known limitations of the bar model."""
+    lines: list[str] = []
     # Known limitations
     lines.append("## Known Limitations (BAR_MODELED)")
     lines.append("")
@@ -226,6 +230,37 @@ def write_report(
         " published intraday edges tend to decay."
     )
     lines.append("")
+
+    return lines
+
+def write_report(
+    config: RunConfig,
+    metrics: Metrics,
+    day_results: list[Any],
+    output_dir: Path,
+    paper_comparison: dict[str, Any] | None = None,
+) -> None:
+    """Write report.md. Labels all results BAR_MODELED."""
+    lines: list[str] = []
+    now_iso = datetime.now(UTC).isoformat()
+    h = config_hash(config)
+
+    lines.append("# ALT-ORB Backtest Report")
+    lines.append("")
+    lines.append(f"**Config:** `{config.name}`  ")
+    lines.append(f"**Config hash:** `{h}`  ")
+    lines.append(f"**Period:** {config.start} → {config.end}  ")
+    lines.append(f"**Generated:** {now_iso}  ")
+    lines.append("")
+    lines.append("> **BAR_MODELED** — All results are simulated from 1-minute OHLCV bars,")
+    lines.append("> not actual broker fills. See known limitations at end of this report.")
+    lines.append("")
+
+    lines += _metrics_lines(metrics)
+    lines += _by_year_lines(metrics)
+    lines += _paper_comparison_lines(metrics, paper_comparison)
+    lines += _trade_breakdown_lines(day_results)
+    lines += _limitations_lines()
 
     output_dir.mkdir(parents=True, exist_ok=True)
     report_path = output_dir / "report.md"
