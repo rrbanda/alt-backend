@@ -36,7 +36,10 @@ data:
   # AI levers (docs/architecture.md "AI levers"): kill switch + per-lever disable,
   # read at session start. Rule levers (SPY<SMA200, VIX) are never affected.
   ALT_AGI_LEVERS_ENABLED: "true"
-  ALT_AGI_LEVERS_DISABLED: ""
+  # Paused until alt-agi's lever registry shows they help (2026-12-18 strategy review):
+  # unvalidated size cuts trim the few large winners an ORB book depends on. The doubtful
+  # counterfactual is still recorded every day (gate value check); re-enable by removing.
+  ALT_AGI_LEVERS_DISABLED: "doubtful_sizing,predicted_return_scaling"
 
   # API
   API_HOST: "0.0.0.0"

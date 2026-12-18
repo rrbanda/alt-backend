@@ -418,6 +418,32 @@ async def _restore_session_state_from_db(
                     {str(k): [str(r) for r in v] if isinstance(v, list) else []
                      for k, v in _vet.items()}
                 )
+        # Regime playbook: keep the session's playbook across F9 (re-deriving it from a
+        # fresh SPY/VIX fetch could switch rules mid-session for open positions).
+        _pb_raw: Any = None
+        try:
+            _pb_raw = await db.scalar(
+                text("SELECT session_stats->'regime_playbook' FROM orb_sessions WHERE id=:sid"),
+                {"sid": existing_sid},
+            )
+            _pb = json.loads(_pb_raw) if isinstance(_pb_raw, str) else _pb_raw
+        except Exception as exc:
+            logger.debug("restore_regime_playbook_failed err=%s", exc)
+            _pb = None
+        if isinstance(_pb, dict) and isinstance(_pb.get("values"), dict):
+            from app.research import alt_orb  # noqa: PLC0415
+            _applied = alt_orb.apply_session_playbook(_pb["values"])
+            sess.session_stats["regime_playbook"] = (
+                {"condition": _pb.get("condition"), "values": _applied} if _applied else None)
+            logger.info("regime_playbook_restored condition=%s values=%s",
+                        _pb.get("condition"), _applied or "-")
+        elif _pb_raw is not None and _pb is None:
+            # the session ran with NO playbook (explicit null): keep the base rules even
+            # if today's regime check now says a condition holds
+            from app.research import alt_orb  # noqa: PLC0415
+            alt_orb.apply_session_playbook(None)
+            sess.session_stats["regime_playbook"] = None
+            logger.info("regime_playbook_restored condition=- (session started without one)")
 
 
 async def _restore_snap_id_and_intel(
@@ -494,9 +520,15 @@ async def _session_restore_branch(
 
     # Resume the post-freeze eligibility re-check (a fresh session starts it after OR
     # collection; without this a restarted worker never picks up newer records).
-    from app.orb_session import start_eligibility_recheck  # noqa: PLC0415 (avoid cycle)
+    from app.orb_session import (  # noqa: PLC0415 (avoid cycle)
+        start_catalyst_veto_poll,
+        start_eligibility_recheck,
+    )
 
     start_eligibility_recheck(session_date, session=sess)
+    # ...and the catalyst-veto poll: without it a restart silently stops new vetoes
+    # (existing ones are restored from session_stats above).
+    start_catalyst_veto_poll(session=sess)
 
     # Recreate IEX stream from persisted candidate list
     stream = None

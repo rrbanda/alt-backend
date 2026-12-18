@@ -11,6 +11,25 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+**Strategy review and adversarial audit (2026-12-18)**
+
+- Strategy decisions:
+  - Pause the unvalidated tier cuts `doubtful_sizing` and `predicted_return_scaling`
+    (`ALT_AGI_LEVERS_DISABLED`) until the lever registry shows they help. The doubtful
+    counterfactual is still recorded.
+  - VIX stress is spike-only (VIXY up > 5 %); a falling VIXY no longer halves sizes. This
+    applies to live and the backtest mirror.
+  - Thin-scan top-up: below `ALTOGUARDA_ORB_MIN_STOCK_UNIVERSE` (20) stocks, the universe is
+    filled from the ADV top-30 before the 09:35 RVOL ranking. The ADV list is prefetched
+    pre-market, and the step fails open.
+- Audit fixes:
+  - The catalyst-veto poll now resumes after an F9 restart.
+  - The regime playbook is restored from session_stats on F9, including "no playbook".
+  - The live playbook validator enforces the catalog bounds (cutoff 30–180, EOD 5–30).
+  - A hostile `predicted_return_pct` can no longer raise inside the entry lock.
+  - The lever guard never proposes switching off a skip lever.
+  - Catalyst-veto reasons are capped.
+
 **Review follow-ups and remaining lever gaps**
 
 - Migration 0080: `orb_signals.lever_effects`. A sizing refusal (`BELOW_MIN_QUANTITY_*`) records the levers evaluated

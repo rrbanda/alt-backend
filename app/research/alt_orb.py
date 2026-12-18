@@ -560,6 +560,12 @@ PLAYBOOK_CONDITIONS: tuple[str, ...] = ("spy_below_sma200", "vix_stress")
 PLAYBOOK_RULES: tuple[str, ...] = (
     "entry_cutoff_min_before_close", "eod_liquidation_min_before_close", "breakeven_at_r",
 )
+# Same bounds as the experiment catalog (backtest/experiment_catalog.py PARAM_SPECS): the
+# EOD start must stay ahead of the final flat check (orb_eod EOD_FINAL_MARGIN, 2 min).
+# (keyed via PLAYBOOK_RULES, not literals: the promoter edits RULE_MANIFEST textually and a
+# second '"<rule>": (' occurrence would make its pattern ambiguous)
+PLAYBOOK_MINUTE_BOUNDS: dict[str, tuple[int, int]] = dict(
+    zip(PLAYBOOK_RULES[:2], ((30, 180), (5, 30)), strict=True))
 _BASE_ENTRY_CUTOFF_DELTA = _ENTRY_CUTOFF_DELTA
 _BASE_EOD_LIQUIDATION_DELTA = EOD_LIQUIDATION_DELTA
 _session_breakeven_at_r: Decimal | None = RULE_MANIFEST["breakeven_at_r"][0]
@@ -597,6 +603,9 @@ def validate_playbook_values(values: dict[str, Any]) -> list[str]:
                     errors.append("breakeven_at_r must be a decimal string or None")
         elif isinstance(v, bool) or not isinstance(v, int) or v <= 0:
             errors.append(f"{k} must be a positive integer (minutes)")
+        elif not PLAYBOOK_MINUTE_BOUNDS[k][0] <= v <= PLAYBOOK_MINUTE_BOUNDS[k][1]:
+            lo, hi = PLAYBOOK_MINUTE_BOUNDS[k]
+            errors.append(f"{k} must be within [{lo}, {hi}] minutes")
     cut = values.get("entry_cutoff_min_before_close",
                      int(_BASE_ENTRY_CUTOFF_DELTA.total_seconds() // 60))
     eod = values.get("eod_liquidation_min_before_close",

@@ -193,7 +193,11 @@ def _pred_return_scale(predicted_return_pct: float | None) -> Decimal | None:
         return None
     if not pred.is_finite():
         return None
-    return min(_PRED_RETURN_MAX_SCALE, max(_PRED_RETURN_MIN_SCALE, pred / _PRED_RETURN_PIVOT))
+    try:  # a hostile magnitude (e.g. "1e1000002") must not raise inside the entry lock
+        scaled = pred / _PRED_RETURN_PIVOT
+    except Exception:
+        return None
+    return min(_PRED_RETURN_MAX_SCALE, max(_PRED_RETURN_MIN_SCALE, scaled))
 
 
 def compute_entry_size(

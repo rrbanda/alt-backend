@@ -202,13 +202,13 @@ def spy_regime(spy_daily: Sequence[tuple[date, float]], d: date) -> tuple[float 
 
 
 def vix_stress(vixy_daily: Sequence[tuple[date, float]], d: date) -> bool:
-    """Live VIX stress flag: |VIXY move| between the last two daily closes in the 5
-    calendar days before the session > 5 % (orb_session.py:112-129). Fails open."""
+    """Live VIX stress flag: VIXY rose > 5 % between the last two daily closes in the 5
+    calendar days before the session (spike only; orb_session._check_spy_regime). Fails open."""
     start = d - timedelta(days=5)
     closes = [c for dd, c in vixy_daily if start <= dd < d]
     if len(closes) < 2 or closes[-2] <= 0:
         return False
-    return abs(closes[-1] - closes[-2]) / closes[-2] * 100 > 5.0
+    return (closes[-1] - closes[-2]) / closes[-2] * 100 > 5.0
 
 
 # ---------------------------------------------------------------------------

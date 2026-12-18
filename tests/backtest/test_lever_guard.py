@@ -109,14 +109,16 @@ def test_hurts_active_lever_opens_switch_off_pr() -> None:
     assert not any(c[:3] == ["gh", "pr", "merge"] or c[:2] == ["git", "merge"] for c in sh.cmds)
     assert sum(1 for c in sh.cmds if c[:3] == ["gh", "pr", "create"]) == 1
     cm = sh.pushed[CONFIGMAP]
-    assert disabled_in(cm) == ["regime_sizing"]
+    before = disabled_in((REPO / CONFIGMAP).read_text())
+    assert disabled_in(cm) == sorted({*before, "regime_sizing"})
     # only that one line changed
     orig = (REPO / CONFIGMAP).read_text().splitlines()
-    assert [a for a, b in zip(orig, cm.splitlines()) if a != b] == ['  ALT_AGI_LEVERS_DISABLED: ""']
+    changed = [a for a, b in zip(orig, cm.splitlines()) if a != b]
+    assert len(changed) == 1 and changed[0].strip().startswith("ALT_AGI_LEVERS_DISABLED:")
     gen = [d for d in yaml.safe_load_all(sh.pushed[GENERATED]) if d]
     paper_cm = next(d for d in gen if d.get("kind") == "ConfigMap"
                     and "ALT_AGI_LEVERS_DISABLED" in (d.get("data") or {}))
-    assert paper_cm["data"]["ALT_AGI_LEVERS_DISABLED"] == "regime_sizing"
+    assert paper_cm["data"]["ALT_AGI_LEVERS_DISABLED"] == ",".join(sorted({*before, "regime_sizing"}))
     body = sh.pushed["__body__"]
     assert f"<!-- {GUARD_MARKER}: regime_sizing -->" in body
     assert "HURTS" in body and "[-25.1, -8.4]" in body and "2030-01-02" in body
@@ -173,10 +175,12 @@ def test_pr_without_exact_marker_is_ignored() -> None:
 
 
 def test_plan_edit_sorted_dedup_and_refuses_already_disabled() -> None:
+    import re as _re
+
     def read(p: str) -> str:
         if p == CONFIGMAP:
-            return (REPO / CONFIGMAP).read_text().replace(
-                'ALT_AGI_LEVERS_DISABLED: ""', 'ALT_AGI_LEVERS_DISABLED: "regime_sizing"')
+            return _re.sub(r'ALT_AGI_LEVERS_DISABLED: "[^"]*"', 'ALT_AGI_LEVERS_DISABLED: "regime_sizing"',
+                           (REPO / CONFIGMAP).read_text())
         return (REPO / p).read_text()
 
     edits = plan_disable_edits("model_haircut", read, lambda r: "GEN")
@@ -198,3 +202,11 @@ def test_malformed_registry_response_fails() -> None:
     g = LeverGuard(promoter=Promoter(client=agi.client(), run=FakeShell(), repo_dir=REPO))
     with pytest.raises(er.AltAgiHTTPError):
         g.run()
+
+
+def test_never_proposes_switching_off_a_skip_lever() -> None:
+    sh = FakeShell()
+    skip = {**_lever("catalyst_veto"), "kind": "skip"}
+    g, _ = _guard(_report(skip), sh)
+    assert g.run() == 0
+    assert not any(c[:3] == ["gh", "pr", "create"] for c in sh.cmds)

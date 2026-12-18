@@ -125,7 +125,9 @@ async def _check_spy_regime(
             prev_close = float(vix_data[-2]["c"])
             last_close = float(vix_data[-1]["c"])
             if prev_close > 0:
-                vixy_move_pct = abs(last_close - prev_close) / prev_close * 100
+                # signed: only a volatility SPIKE (VIXY up > 5 %) is stress; a falling
+                # VIXY means volatility is easing and must not halve position sizes
+                vixy_move_pct = (last_close - prev_close) / prev_close * 100
                 sess.vix_stress = vixy_move_pct > _VIXY_SPIKE_THRESHOLD_PCT
                 logger.info(
                     "vix_context: VIXY prev=%.2f last=%.2f move=%.2f%% stress=%s threshold=%.1f%%",
@@ -298,6 +300,46 @@ async def _persist_session_and_scan(
             )
         except Exception as exc:
             logger.warning("premarket_scan_persist_failed err=%s", exc)
+
+
+_ADV_TOP_UP_TIMEOUT_SECONDS = 60.0
+
+
+async def _top_up_thin_universe(
+    universe: list[dict[str, Any]], session_date: date, executor: Any, feed: str,
+    adv_cache: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Add ADV top-30 names (not already present) until the universe holds at least
+    ALTOGUARDA_ORB_MIN_STOCK_UNIVERSE stocks. Fails open: on any error or timeout the
+    universe is returned unchanged. ``adv_cache`` (already-built ADV list) avoids a
+    second fetch."""
+    target = int(getattr(settings, "ALTOGUARDA_ORB_MIN_STOCK_UNIVERSE", 20) or 0)
+    stocks = [u for u in universe if not u.get("is_etf_floor")]
+    if target <= 0 or len(stocks) >= target:
+        return universe
+    adv = list(adv_cache or [])
+    if not adv:
+        try:
+            adv = await asyncio.wait_for(build_universe(session_date, executor, feed=feed),
+                                         timeout=_ADV_TOP_UP_TIMEOUT_SECONDS)
+        except Exception as exc:  # includes TimeoutError — fail open
+            logger.warning("universe_top_up_failed err=%r — keeping %d stocks", exc, len(stocks))
+            return universe
+        if adv_cache is not None:
+            adv_cache.extend(adv)
+    have = {str(u.get("symbol")) for u in universe}
+    added: list[dict[str, Any]] = []
+    for item in adv:
+        if len(stocks) + len(added) >= target:
+            break
+        sym = str(item.get("symbol") or "")
+        if sym and sym not in have:
+            added.append(item)
+            have.add(sym)
+    if added:
+        logger.info("universe_topped_up stocks=%d added=%d target=%d added_symbols=%s",
+                    len(stocks), len(added), target, ",".join(str(a["symbol"]) for a in added))
+    return universe + added
 
 
 def _fit_stream_cap(universe: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -760,6 +802,7 @@ async def _build_fresh_universe(
     # PRE-MARKET (~08:00): provisional universe — catalyst-first from alt-agi, else ADV.
     # Kept only as the fallback for the 09:25 freeze below.
     scan_candidates = await _fetch_premarket_scan_symbols(session_date.isoformat())
+    adv_cache: list[dict[str, Any]] = []
     if scan_candidates:
         logger.info("universe_strategy: using premarket scan (%d candidates)", len(scan_candidates))
         universe = await build_universe_from_premarket_scan(
@@ -768,9 +811,20 @@ async def _build_fresh_universe(
         if not universe:
             logger.warning("premarket_scan_universe_empty — falling back to ADV")
             universe = await build_universe(session_date, executor, feed=feed)
+            adv_cache = list(universe)
+        elif len(universe) < int(getattr(settings, "ALTOGUARDA_ORB_MIN_STOCK_UNIVERSE", 20) or 0):
+            # thin scan: build the ADV list now (pre-market, off the 09:25-09:30 path) so
+            # the post-freeze top-up needs no network call
+            try:
+                adv_cache = await asyncio.wait_for(
+                    build_universe(session_date, executor, feed=feed),
+                    timeout=_ADV_TOP_UP_TIMEOUT_SECONDS)
+            except Exception as exc:  # fail open: top-up retries after the freeze
+                logger.warning("universe_top_up_prefetch_failed err=%r", exc)
     else:
         logger.info("universe_strategy: no premarket scan available — using ADV top-30")
         universe = await build_universe(session_date, executor, feed=feed)
+        adv_cache = list(universe)
 
     _remember_scan_sectors(sess, scan_candidates, universe)
 
@@ -781,6 +835,12 @@ async def _build_fresh_universe(
     )
 
     _remember_scan_sectors(sess, scan_candidates, universe)
+
+    # THIN-SCAN TOP-UP: the strategy's edge is ranking a broad universe by opening-range
+    # RVOL at 09:35; a 1-3 name scan would trade only those (plus SPY/QQQ). Fill up to
+    # ALTOGUARDA_ORB_MIN_STOCK_UNIVERSE stocks from the ADV top-30 (same price / ADV / ATR
+    # filters); every name still faces the 09:35 RVOL ranking and all entry gates.
+    universe = await _top_up_thin_universe(universe, session_date, executor, feed, adv_cache)
 
     # ELIGIBILITY (alt-agi, 09:15-09:28 ET): drop halted / split-distorted / illiquid names.
     # Only removes; fails open (no exclusions) when the record is unavailable.
@@ -1092,14 +1152,7 @@ async def _session_or_collection_branch(
     # catalyst_veto lever: SEC filings that land after the freeze (priced offering,
     # PIPE, delisting, ...) veto the symbol for the rest of the session. Skip-only,
     # fail-open, bypassed when the lever is disabled.
-    if (
-        LEVER_CATALYST_VETO not in sess.agi_levers_disabled
-        and sess.intel_consumer is not None
-        and getattr(sess.intel_consumer, "api_configured", False)
-    ):
-        _cv = asyncio.create_task(_poll_catalyst_vetoes(session=sess), name="catalyst-veto-poll")
-        sess.background_tasks.add(_cv)
-        _cv.add_done_callback(sess.background_tasks.discard)
+    start_catalyst_veto_poll(session=sess)
 
     # Delayed re-fetch: schedule a second tier refresh 4 minutes after freeze.
     # By then alt-agi will have imported the CANDIDATES snapshot and completed
@@ -1125,6 +1178,22 @@ async def _session_or_collection_branch(
 
 
 _CATALYST_VETO_ALERT_AFTER = 3   # consecutive failed polls → one warning alert
+
+
+def start_catalyst_veto_poll(session: ORBSessionState | None = None) -> bool:
+    """Start the background catalyst-veto poll (fresh session after the freeze, and the F9
+    restore path). Returns whether it started (lever enabled and alt-agi configured)."""
+    sess = session if session is not None else _sess()
+    if (
+        LEVER_CATALYST_VETO in sess.agi_levers_disabled
+        or sess.intel_consumer is None
+        or not getattr(sess.intel_consumer, "api_configured", False)
+    ):
+        return False
+    task = asyncio.create_task(_poll_catalyst_vetoes(session=sess), name="catalyst-veto-poll")
+    sess.background_tasks.add(task)
+    task.add_done_callback(sess.background_tasks.discard)
+    return True
 
 
 def _catalyst_stats(sess: ORBSessionState) -> dict[str, Any]:

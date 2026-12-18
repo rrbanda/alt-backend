@@ -191,7 +191,10 @@ class LeverGuard:
                 continue
             lid = str(lv.get("lever_id") or "")
             verdict = str((lv.get("value") or {}).get("verdict") or "")
+            # size levers only: switching OFF a skip lever (catalyst_veto,
+            # eligibility_exclusion) would ADD trades — never proposed automatically
             if (verdict == "HURTS" and lv.get("source") == "alt-agi"
+                    and lv.get("kind", "size") == "size"
                     and lv.get("observed_mode") == "active" and lid in known):
                 out.append(lv)
         return out

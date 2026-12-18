@@ -696,7 +696,10 @@ class IntelligenceConsumer:
             s = str(sym).upper()
             if s in syms and isinstance(row, dict) and row.get("veto") is True:
                 reasons = row.get("reasons")
-                out[s] = sorted({str(r) for r in reasons if str(r)}) if isinstance(reasons, list) else []
+                # bounded: reasons go into session_stats (rewritten every minute) and
+                # orb_signals.decision
+                out[s] = sorted({str(r)[:40] for r in reasons if str(r)})[:8] if isinstance(
+                    reasons, list) else []
         return out
 
     async def fetch_market_data_record(self, kind: str, session_date: str) -> dict[str, Any]:

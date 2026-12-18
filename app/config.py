@@ -119,6 +119,10 @@ class Settings(BaseSettings):
     # 09:25 premarket-narrowed universe. Default OFF; the premarket universe stays the fallback.
     # See app/orb_full_universe.py and docs/full-universe-rvol.md.
     ALTOGUARDA_ORB_FULL_UNIVERSE_RVOL: bool = False
+    # Thin-scan top-up: when the premarket-scan universe has fewer stocks than this, add
+    # names from the ADV top-30 (same filters) so the 09:35 RVOL ranking has a real
+    # cross-section. 0 disables.
+    ALTOGUARDA_ORB_MIN_STOCK_UNIVERSE: int = 20
     ALTOGUARDA_ORB_FULL_UNIVERSE_SYMBOLS_PER_REQUEST: int = 100  # bars request symbol chunk
     ALTOGUARDA_ORB_FULL_UNIVERSE_CONCURRENCY: int = 4  # parallel bars requests at 09:35
     ALTOGUARDA_ORB_FULL_UNIVERSE_OR_TIMEOUT_SECONDS: float = 20.0  # 09:35 fetch+rank budget
