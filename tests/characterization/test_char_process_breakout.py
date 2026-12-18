@@ -560,18 +560,10 @@ def _gate(enabled: bool = True, gate_active: bool = True) -> Any:
 @pytest.mark.parametrize(
     ("label", "sess_over", "or_volume", "reason", "last_lever"),
     [
-        ("doubtful", {"intel_consumer": _gate(), "intel_tier": {"AAAA": "doubtful"}}, 900,
-         "BELOW_MIN_QUANTITY_AFTER_INTEL:4", "doubtful_sizing"),
+        # only the strategy's own rules reject below the minimum (AI cuts are floored)
         ("bear", {"spy_below_sma200": True}, 900, "BELOW_MIN_QUANTITY_BEAR_REGIME:4",
          "regime_sizing"),
         ("vix", {"vix_stress": True}, 900, "BELOW_MIN_QUANTITY_VIX_STRESS:4", "regime_sizing"),
-        ("agi_regime", {"intel_consumer": _gate(), "agi_direction_multiplier": 0.5}, 900,
-         "BELOW_MIN_QUANTITY_REGIME:4", "regime_sizing"),
-        ("model_haircut", {"intel_consumer": _gate(), "active_positions": _open_positions(12)},
-         500, "BELOW_MIN_QUANTITY_FINAL:4", "risk_budget_cap"),
-        ("pred_return", {"intel_consumer": _gate(), "intel_tier": {"AAAA": "approved"},
-                         "ranking_details": {"AAAA": {"predicted_return_pct": 0.3}}},
-         600, "BELOW_MIN_QUANTITY_FINAL:4", "risk_budget_cap"),
     ],
 )
 async def test_sizing_refusals_persist_lever_effects(
@@ -608,6 +600,36 @@ async def test_sizing_refusals_persist_lever_effects(
     out.attr.assert_not_called()
     out.ex.submit_entry.assert_not_awaited()
     assert sess.session_entries == set() and sess.session_stats == {}
+
+
+@pytest.mark.parametrize(
+    ("label", "sess_over", "or_volume", "floored_lever"),
+    [
+        ("doubtful", {"intel_consumer": _gate(), "intel_tier": {"AAAA": "doubtful"}}, 900,
+         "doubtful_sizing"),
+        ("agi_regime", {"intel_consumer": _gate(), "agi_direction_multiplier": 0.5}, 900,
+         "regime_sizing"),
+        ("model_haircut", {"intel_consumer": _gate(), "active_positions": _open_positions(12)},
+         500, "model_haircut"),
+        ("pred_return", {"intel_consumer": _gate(), "intel_tier": {"AAAA": "approved"},
+                         "ranking_details": {"AAAA": {"predicted_return_pct": 0.3}}},
+         600, "predicted_return_scaling"),
+    ],
+)
+async def test_ai_cuts_below_min_are_floored_and_enter(
+    label: str, sess_over: dict[str, Any], or_volume: int, floored_lever: str
+) -> None:
+    """2026-12-18 floor: these AI cuts used to reject (BELOW_MIN_QUANTITY_*:4); now the
+    entry goes through at the minimum quantity (5) and the lever is marked floored."""
+    sess = _sess(**sess_over)
+    out = await _run(sess, cand=_cand(or_volume=or_volume))
+    assert out.rej.await_count == 0
+    out.ex.submit_entry.assert_awaited_once()
+    intent = out.ex.submit_entry.await_args.args[0]
+    assert intent.quantity == 5
+    _, attr_kwargs = out.attr.call_args
+    floored = [e for e in attr_kwargs["lever_effects"] if "floored_at_min=true" in (e.get("detail") or "")]
+    assert [e["lever_id"] for e in floored] == [floored_lever]
 
 
 # ── 4. Accepted path ──────────────────────────────────────────────────────────
