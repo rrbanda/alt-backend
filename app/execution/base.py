@@ -19,7 +19,6 @@ from app.execution.intents import (
     SessionSchedule,
     StopIntent,
     SubmittedOrder,
-    TargetIntent,
 )
 
 
@@ -51,10 +50,6 @@ class Executor:
         raise NotImplementedError
 
     async def submit_exit(self, intent: ExitIntent) -> SubmittedOrder:
-        raise NotImplementedError
-
-    async def submit_target(self, intent: TargetIntent) -> SubmittedOrder:
-        """Submit a profit-target limit sell order."""
         raise NotImplementedError
 
     async def cancel_order(self, broker_order_id: str) -> bool:

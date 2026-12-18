@@ -28,7 +28,6 @@ from app.execution.intents import (
     OrderState,
     StopIntent,
     SubmittedOrder,
-    TargetIntent,
 )
 from app.orb_utilities import (
     CPI_RELEASE_DATES,
@@ -159,17 +158,6 @@ class FakeBrokerExecutor(Executor):
         self._record_order(
             bid, intent.client_order_id, intent.symbol, "sell",
             intent.quantity, "new", "stop", stop_price=intent.stop_price,
-        )
-        return SubmittedOrder(
-            broker_order_id=bid, client_order_id=intent.client_order_id, status="new",
-        )
-
-    async def submit_target(self, intent: TargetIntent) -> SubmittedOrder:
-        bid = self._new_broker_id()
-        self._commit_sell_shares(intent.symbol, intent.quantity)
-        self._record_order(
-            bid, intent.client_order_id, intent.symbol, "sell",
-            intent.quantity, "new", "limit", limit_price=intent.limit_price,
         )
         return SubmittedOrder(
             broker_order_id=bid, client_order_id=intent.client_order_id, status="new",
@@ -487,43 +475,6 @@ async def test_bracket_legs_activate_on_fill():
 
 
 # ---------------------------------------------------------------------------
-# Test 7: Duplicate stop placement causes target 403
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_duplicate_stop_causes_target_403():
-    """When bracket legs are canceled and standalone stop takes all shares, target gets 403."""
-    import httpx
-
-    executor = FakeBrokerExecutor()
-    # Submit bracket entry and fill it
-    result = await executor.submit_entry(BuyIntent(
-        symbol="QQQ", quantity=20, limit_price=Decimal("400.00"),
-        client_order_id="test-entry-dup",
-        stop_price=Decimal("395.00"),
-    ))
-    executor.fill_order(result.broker_order_id, Decimal("400.00"))
-
-    # Cancel both bracket legs (simulating what reconcile does when it thinks they're stale)
-    await executor.cancel_order(result.stop_broker_id)
-
-    # Now place a standalone stop — this commits all 20 shares
-    await executor.submit_stop(StopIntent(
-        symbol="QQQ", quantity=20, stop_price=Decimal("395.00"),
-        client_order_id="standalone-stop",
-    ))
-
-    # Standalone target should fail with 403 — all shares committed to the new stop
-    with pytest.raises(httpx.HTTPStatusError) as exc_info:
-        await executor.submit_target(TargetIntent(
-            symbol="QQQ", quantity=20, limit_price=Decimal("410.00"),
-            client_order_id="standalone-target",
-        ))
-    assert exc_info.value.response.status_code == 403
-
-
-# ---------------------------------------------------------------------------
 # Test 8: Bracket stop recheck prevents duplicate placement
 # ---------------------------------------------------------------------------
 
@@ -626,12 +577,12 @@ async def test_fake_broker_share_accounting():
         symbol="TSLA", quantity=50, stop_price=Decimal("245.00"),
         client_order_id="acct-test-stop",
     ))
-    # All shares committed — target should fail
+    # All shares committed — a second sell should fail
     import httpx
     with pytest.raises(httpx.HTTPStatusError):
-        await executor.submit_target(TargetIntent(
-            symbol="TSLA", quantity=50, limit_price=Decimal("260.00"),
-            client_order_id="acct-test-target",
+        await executor.submit_stop(StopIntent(
+            symbol="TSLA", quantity=50, stop_price=Decimal("244.00"),
+            client_order_id="acct-test-stop-2",
         ))
 
 

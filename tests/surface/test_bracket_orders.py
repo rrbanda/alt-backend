@@ -5,7 +5,7 @@ Verifies that:
 1. BuyIntent carries stop_price and has NO take-profit field
 2. submit_entry sends order_class=oto with stop_loss only — never take_profit
 3. SubmittedOrder carries stop_broker_id (target_broker_id stays for legacy legs)
-4. StopIntent and TargetIntent carry oca_group
+4. StopIntent carries oca_group
 """
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from app.execution.intents import BuyIntent, StopIntent, SubmittedOrder, TargetIntent
+from app.execution.intents import BuyIntent, StopIntent, SubmittedOrder
 
 # ---------------------------------------------------------------------------
 # Intent dataclass tests
@@ -94,17 +94,6 @@ def test_stop_intent_oca_group():
         quantity=10,
         stop_price=Decimal("733.00"),
         client_order_id="stop-123",
-        oca_group="SPY-group-1",
-    )
-    assert intent.oca_group == "SPY-group-1"
-
-
-def test_target_intent_oca_group():
-    intent = TargetIntent(
-        symbol="SPY",
-        quantity=10,
-        limit_price=Decimal("748.00"),
-        client_order_id="target-123",
         oca_group="SPY-group-1",
     )
     assert intent.oca_group == "SPY-group-1"

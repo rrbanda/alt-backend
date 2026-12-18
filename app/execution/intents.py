@@ -306,17 +306,6 @@ class ExitIntent:
 
 
 @dataclass(frozen=True)
-class TargetIntent:
-    """Profit-target limit sell order intent."""
-
-    symbol: str
-    quantity: int
-    limit_price: Decimal
-    client_order_id: str
-    oca_group: str | None = None
-
-
-@dataclass(frozen=True)
 class SubmittedOrder:
     """Result of submitting an intent to the broker."""
 

@@ -29,7 +29,6 @@ from app.execution.intents import (
     SessionSchedule,
     StopIntent,
     SubmittedOrder,
-    TargetIntent,
 )
 
 PAPER_BASE = "https://paper-api.alpaca.markets"
@@ -315,38 +314,6 @@ class AlpacaExecutor(Executor):
                 "client_order_id": intent.client_order_id,
             },
         )
-        if r.status_code == 422:
-            existing = await _existing_live_order(
-                self._client, self._base, intent.client_order_id
-            )
-            if existing is not None:
-                return SubmittedOrder(
-                    broker_order_id=existing.get("id", ""),
-                    client_order_id=intent.client_order_id,
-                    status=existing.get("status", "new"),
-                )
-        r.raise_for_status()
-        d = r.json()
-        return SubmittedOrder(
-            broker_order_id=d.get("id", ""),
-            client_order_id=intent.client_order_id,
-            status=d.get("status", "new"),
-        )
-
-    async def submit_target(self, intent: TargetIntent) -> SubmittedOrder:
-        body: dict[str, Any] = {
-            "symbol": intent.symbol,
-            "qty": str(intent.quantity),
-            "side": "sell",
-            "type": "limit",
-            "time_in_force": "day",
-            "limit_price": str(intent.limit_price),
-            "client_order_id": intent.client_order_id,
-        }
-        if intent.oca_group:
-            body["oca_group"] = intent.oca_group
-            body["oca_type"] = "CANCEL_ON_FILL"
-        r = await _post_with_retry(self._client, f"{self._base}/v2/orders", json=body)
         if r.status_code == 422:
             existing = await _existing_live_order(
                 self._client, self._base, intent.client_order_id
