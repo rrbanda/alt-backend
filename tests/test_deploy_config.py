@@ -332,7 +332,14 @@ def test_converge_is_idempotent_by_construction():
         "Recreate alt-agi", "Recreate db",
         "Recreate api (runs migrations in its setup-db init container)",
         "Recreate orb-worker and alt-backend-reader", "Recreate db-maintenance",
-        "Recreate hermes", "Recreate alertmanager and prometheus"}
+        "Recreate hermes", "Recreate alertmanager and prometheus", "Recreate alt-ui"}
+    # every pod in the stack has a recreate task (a pod without one is rendered but never started)
+    played = set()
+    for t in plays:
+        played |= set(t.get("loop") or [])
+        played |= set(re.findall(r"'pod': '([a-z-]+)'", t["ansible.builtin.command"]["cmd"]))
+        played |= set(re.findall(r"'([a-z-]+)' in recreate", str(t.get("when", ""))))
+    assert set(doc["vars"]["stack_pods"]) <= played, set(doc["vars"]["stack_pods"]) - played
     for t in plays:
         assert "in recreate" in str(t["when"]), t["name"]   # only when the plan says so
     # pod secrets rendered in memory, never written to disk
@@ -1249,6 +1256,10 @@ def test_alt_ui_is_a_pinned_unit_on_loopback_with_vault_secrets():
     assert "ui_image is match(digest_re)" in text
     assert "replace('UI_IMAGE_PLACEHOLDER', ui_image)" in text
     assert "search('alt-ui-alt-ui ' + (ui_image | regex_escape))" in text
+    recreate = _task(doc, "Recreate alt-ui")
+    assert recreate["when"] == "'alt-ui' in recreate"
+    assert "'pod': 'alt-ui'" in recreate["ansible.builtin.command"]["cmd"]
+    assert _task(doc, "Wait for alt-ui health")["until"] == "ui_health.rc == 0"
     assert doc["vars"]["verify_ui_provenance"] is True
     checks = {c["image"]: c for c in _task(doc, "Verify image provenance")["vars"]["provenance_checks"]}
     assert checks["{{ ui_image }}"]["signer"] == "{{ ui_provenance_signer }}"

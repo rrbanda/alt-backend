@@ -549,6 +549,25 @@
       check_mode: false
       when: not ansible_check_mode or item.pod in running
 
+    # ── alt-ui (operator dashboard, 127.0.0.1:3000) ─────────────────────────
+    - name: Recreate alt-ui
+      ansible.builtin.command:
+        cmd: "{{ lookup('ansible.builtin.template', 'templates/kube-play.j2', template_vars={'pod': 'alt-ui'}) | trim }}"
+      when: "'alt-ui' in recreate"
+
+    # No curl in the image: probe with its own node.
+    - name: Wait for alt-ui health
+      containers.podman.podman_container_exec:
+        name: alt-ui-alt-ui
+        argv: [node, -e, "fetch('http://127.0.0.1:3000/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      register: ui_health
+      until: ui_health.rc == 0
+      retries: 30
+      delay: 2
+      changed_when: false
+      check_mode: false
+      when: not ansible_check_mode or 'alt-ui' in running
+
     # ── 6. db-maintenance (nightly backup, weekly retention) ─────────────────
     - name: Recreate db-maintenance
       ansible.builtin.command:
