@@ -10,10 +10,12 @@ If any baseline session is missing for a symbol, rvol is None → excluded.
 
 from __future__ import annotations
 
+import functools
 import logging
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
+from pathlib import Path
 from typing import Any, Literal
 
 logger = logging.getLogger(__name__)
@@ -58,6 +60,35 @@ def split_factor(row: Any) -> Decimal:
         return Decimal(1)
 
 
+# Per-file caches (keyed on path + mtime, so a rewritten cache file is re-read). The
+# engine calls build_candidates once per simulated day per arm; re-reading a whole
+# year of parquet and iterating it row by row each time cost ~20 s/day and made a
+# 3-corner x 2-arm experiment take ~25 h (2026-12-17 nightly run aborted on its
+# deadline projection). Values are converted exactly as before at use time.
+@functools.lru_cache(maxsize=4)
+def _prefilter_by_date(path: str, mtime_ns: int) -> dict[str, list[dict[str, Any]]]:
+    from backtest.cache import read_parquet  # noqa: PLC0415
+    by_date: dict[str, list[dict[str, Any]]] = {}
+    for row in read_parquet(Path(path)).to_dict("records"):
+        by_date.setdefault(str(row["date"]), []).append(row)
+    return by_date
+
+
+@functools.lru_cache(maxsize=4)
+def _opening5_lookup(path: str, mtime_ns: int) -> dict[tuple[str, str], dict[str, Any]]:
+    from backtest.cache import read_parquet  # noqa: PLC0415
+    out: dict[tuple[str, str], dict[str, Any]] = {}
+    for row in read_parquet(Path(path)).to_dict("records"):
+        out[(str(row["date"]), str(row["symbol"]))] = {
+            "volume": int(row.get("volume", 0) or 0),
+            "open": str(row.get("open", "")),
+            "high": str(row.get("high", "")),
+            "low": str(row.get("low", "")),
+            "close": str(row.get("close", "")),
+        }
+    return out
+
+
 def build_candidates(
     d: date,
     params: StrategyParams,  # type: ignore[name-defined]  # noqa: F821
@@ -77,7 +108,7 @@ def build_candidates(
     ``restrict_to`` (variants): rank only inside this symbol set, e.g. the worker's
     09:25 premarket-narrowed universe. None = the paper's full eligible universe.
     """
-    from backtest.cache import DATA_ROOT, read_parquet  # noqa: PLC0415
+    from backtest.cache import DATA_ROOT  # noqa: PLC0415
     from backtest.calendar import trading_days  # noqa: PLC0415
 
     d_iso = d.isoformat()
@@ -87,18 +118,16 @@ def build_candidates(
         return []
 
     try:
-        pf_df = read_parquet(prefilter_path)
+        day_rows = _prefilter_by_date(str(prefilter_path), prefilter_path.stat().st_mtime_ns).get(d_iso)
     except Exception as exc:
         logger.warning("build_candidates %s: failed to read prefilter: %s", d_iso, exc)
         return []
-
-    day_pf = pf_df[pf_df["date"] == d_iso]
-    if day_pf.empty:
+    if not day_rows:
         return []
 
     # Build prefilter lookup: symbol -> {atr14, adv14, prior_close}
     pf_lookup: dict[str, dict] = {}  # type: ignore[type-arg]
-    for _, row in day_pf.iterrows():
+    for row in day_rows:
         sym = str(row["symbol"])
         if restrict_to is not None and sym not in restrict_to:
             continue
@@ -116,16 +145,7 @@ def build_candidates(
         p = DATA_ROOT / "opening5" / f"{yr}.parquet"
         if p.exists():
             try:
-                df = read_parquet(p)
-                for _, row in df.iterrows():
-                    key = (str(row["date"]), str(row["symbol"]))
-                    all_op5[key] = {
-                        "volume": int(row.get("volume", 0) or 0),
-                        "open": str(row.get("open", "")),
-                        "high": str(row.get("high", "")),
-                        "low": str(row.get("low", "")),
-                        "close": str(row.get("close", "")),
-                    }
+                all_op5.update(_opening5_lookup(str(p), p.stat().st_mtime_ns))
             except Exception as exc:
                 logger.warning("build_candidates: failed reading opening5 %d: %s", yr, exc)
 
