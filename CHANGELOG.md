@@ -11,6 +11,25 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+**AI lever registry, phase 1a (per-lever attribution; migration 0079)**
+
+- `orb_decision_attribution.lever_effects` (JSONB, default `[]`): per entry, each
+  post-allocation lever's source (`alt-agi` | `rule`), mode, `applied`, `qty_before`,
+  `qty_after`, factor and detail. Exported as `payload.decisions[].lever_effects` in the
+  DECISION snapshot (contract 1.1.0, additive).
+- The regime haircut is attributed as `market_regime_rule` (SPY<SMA200 / VIX) and
+  `regime_sizing` (the extra alt-agi direction/tail haircut over the rule).
+- Eligibility vetoes are persisted as `ELIGIBILITY_EXCLUDED:<reasons>`.
+- `ALT_AGI_LEVERS_ENABLED` (kill switch, default `true`) and `ALT_AGI_LEVERS_DISABLED`
+  (per-lever), read at session start; rule levers are never affected.
+
+### Changed
+
+- **Sizing:** `doubtful_sizing` is active by default (`ALT_AGI_DOUBTFUL_SIZING_ENABLED`
+  now `true`): doubtful-tier entries trade 50%. `predicted_return_scaling` is active and
+  reduce-only: approved-tier size × `predicted_return_pct / 1.5` clamped to [0.8, 1.0].
+  Both only ever reduce size; every other modifier and the final invariant are unchanged.
+
 **Kubernetes deployment (`ansible/deploy-k8s.yml`, `kube/k8s/`)**
 
 - **Generated from one source:** `scripts/gen_k8s.py` converts the Podman pod specs

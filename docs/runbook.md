@@ -179,11 +179,35 @@ Run as `postgres` or `alt_paper_control`. If the worker cannot read the table it
 
 Remember to clear `flatten_requested` before the next session, or it will block entries and flatten again on the first risk tick.
 
+## 4a-ii. AI levers (switch off alt-agi sizing influence)
+
+alt-agi's levers are active and reduce-only (they size down or veto; they never upsize).
+See `docs/architecture.md` "AI levers". To stop them influencing entries, set in
+`kube/configmap.yaml` (`altoguarda-paper-config`), run `python scripts/gen_k8s.py`, and redeploy
+or restart the orb-worker. The worker reads them **at session start**, so a mid-session
+change applies from the next session (or after a worker restart, which re-reads config):
+
+| Setting | Effect |
+|---|---|
+| `ALT_AGI_LEVERS_ENABLED: "false"` | Kill switch: every alt-agi lever bypassed (`doubtful_sizing`, `regime_sizing`, `predicted_return_scaling`, `model_haircut`, `eligibility_exclusion`). SPY<SMA200 / VIX rules still apply |
+| `ALT_AGI_LEVERS_DISABLED: "model_haircut,regime_sizing"` | Bypass only the listed levers |
+
+Startup logs `alt_agi_levers enabled=... disabled=...`; an unknown id logs
+`alt_agi_levers_disabled_unknown`. Per-entry effects: `orb_decision_attribution.lever_effects`.
+
+```sql
+-- Which levers changed size today
+SELECT d.symbol, e->>'lever_id' AS lever, e->>'qty_before' AS before, e->>'qty_after' AS after
+  FROM orb_decision_attribution d, jsonb_array_elements(d.lever_effects) e
+ WHERE d.session_id = '<session_id>' AND (e->>'applied')::bool;
+```
+
 ## 4b. Other entry blocks
 
 | Log reason | Meaning |
 |---|---|
 | `SYMBOL_HALTED` | Trading halt / LULD pause from the status stream, or a broker "halted" rejection in the last 5 min |
+| `ELIGIBILITY_EXCLUDED:<reasons>` | alt-agi `eligibility_exclusion` lever: the symbol is excluded (e.g. `HALTED`, `SPLIT_WITHIN_2_SESSIONS`); reasons are alt-agi codes, sorted. Off with `ALTOGUARDA_ORB_ELIGIBILITY_EXCLUSIONS=false` or the AI lever settings in 4a-ii |
 | `MAX_OPEN_POSITIONS` | `ALTOGUARDA_ORB_MAX_OPEN_POSITIONS` (default 20) non-terminal positions this session |
 | `INSUFFICIENT_BUYING_POWER` | Order notional exceeds broker buying power minus RESERVED notional |
 | `PDT_PROTECTION` | Equity below `ALTOGUARDA_PDT_MIN_EQUITY_USD` (25000) and 3+ day trades in 5 days, or PDT-flagged |

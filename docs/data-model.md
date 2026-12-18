@@ -318,6 +318,58 @@ Intelligence consumption audit trail. One row per accepted signal showing which 
 | `actual_quantity` | int | Shares after gate (same as baseline — gate never modifies size, only blocks) |
 | `candidate_snapshot_id` | text | Canonical snap ID linking to the freeze-time candidate set |
 | `decision_timestamp` | timestamptz | When the entry decision was made |
+| `lever_effects` | jsonb NOT NULL DEFAULT `'[]'` | Per-lever counterfactual attribution (migration 0079). Ordered array, one object per post-allocation size lever, in application order. Rows written before 0079 hold `[]` |
+
+`actual_quantity` can be below `baseline_quantity`: the alt-agi levers (doubtful tier,
+regime, predicted return, model haircut) reduce size. `lever_effects` says which one did
+what. Each element (`orb_entry.LeverEffect.as_dict()`):
+
+| Key | Type | Meaning |
+|---|---|---|
+| `lever_id` | text | `doubtful_sizing`, `market_regime_rule`, `regime_sizing`, `predicted_return_scaling`, `model_haircut`, `risk_budget_cap` (this order) |
+| `source` | text | `"alt-agi"` (an AI lever) or `"rule"` (deterministic: SPY<SMA200 / VIX, risk-budget cap) |
+| `mode` | text | `"active"` (lever enabled), `"off"` (gate inactive, or disabled by `ALT_AGI_LEVERS_ENABLED` / `ALT_AGI_LEVERS_DISABLED`). `"shadow"` is reserved; no lever uses it |
+| `applied` | bool | The lever changed the real quantity |
+| `qty_before` / `qty_after` | int | Real quantity before / after this lever. Not applied → equal. `qty_before` of each element equals the real quantity left by the previous one; the last `qty_after` is `actual_quantity` |
+| `factor` | text or null | Decimal factor applied (e.g. `"0.5"`), null when not applied |
+| `detail` | text or null | Inputs, e.g. `tier=doubtful` or `direction=0.75,tail=1,rule_factor=1` |
+
+`regime_sizing` is the haircut alt-agi's direction/tail factors add on top of the rule
+(`market_regime_rule`). Its `qty_before` is the rule-only quantity, so `qty_before -
+qty_after` is exactly what alt-agi removed, despite `min()` and the 0.5 floor.
+
+Synthetic example (doubtful tier, alt-agi direction 0.75, 100 baseline shares):
+
+```json
+[
+  {"lever_id": "doubtful_sizing", "source": "alt-agi", "mode": "active", "applied": true,
+   "qty_before": 100, "qty_after": 50, "factor": "0.5", "detail": "tier=doubtful"},
+  {"lever_id": "market_regime_rule", "source": "rule", "mode": "active", "applied": false,
+   "qty_before": 50, "qty_after": 50, "factor": null,
+   "detail": "spy_below_sma200=False,vix_stress=False"},
+  {"lever_id": "regime_sizing", "source": "alt-agi", "mode": "active", "applied": true,
+   "qty_before": 50, "qty_after": 37, "factor": "0.75",
+   "detail": "direction=0.75,tail=1,rule_factor=1"},
+  {"lever_id": "predicted_return_scaling", "source": "alt-agi", "mode": "active",
+   "applied": false, "qty_before": 37, "qty_after": 37, "factor": null,
+   "detail": "tier=doubtful,predicted_return_pct=None,scale=None"},
+  {"lever_id": "model_haircut", "source": "alt-agi", "mode": "active", "applied": false,
+   "qty_before": 37, "qty_after": 37, "factor": null,
+   "detail": "model_tier=agent,open_positions=2,max_open_positions=20"},
+  {"lever_id": "risk_budget_cap", "source": "rule", "mode": "active", "applied": false,
+   "qty_before": 37, "qty_after": 37, "factor": null, "detail": "cap=100"}
+]
+```
+
+The `eligibility_exclusion` lever is a veto, not a size change: the entry is refused
+before sizing, so no attribution row exists. It is recorded as the signal rejection
+`orb_signals.decision = 'ELIGIBILITY_EXCLUDED:<reason>[,<reason>]'` (alt-agi reason codes,
+sorted); symbols dropped from the universe before the freeze are in
+`orb_sessions.session_stats->'eligibility'`. Its counterfactual outcome is unknown (the
+trade never happened).
+
+Exported per decision by `GET /api/v1/intelligence-export/decisions`
+(`payload.decisions[].lever_effects`).
 
 **Written by:** `orb_persist_entry._persist_attribution_safe()` as a fire-and-forget async task after the trading transaction commits
 
