@@ -357,8 +357,13 @@ def test_handle_fill_fetches_order_from_broker():
     # handle_fill now delegates to reconcile_position for authoritative cumulative state
     import app.orb_monitor as orb_monitor
     fill_src = inspect.getsource(orb_monitor.handle_fill)
-    # _accumulate_fill_data handles the actual broker fetch (extracted helper)
-    accum_src = inspect.getsource(orb_monitor._accumulate_fill_data)
+    # _accumulate_fill_data drives the broker fetch through its helpers (orb_fills):
+    # _lookup_command_order (get_order_state by client id) and _apply_order_state (filled_qty)
+    import app.orb_fills as orb_fills
+    accum_src = "".join(inspect.getsource(f) for f in (
+        orb_monitor._accumulate_fill_data, orb_fills._lookup_command_order,
+        orb_fills._apply_order_state))
+    assert "_lookup_command_order" in inspect.getsource(orb_fills._accumulate_fill_data)
     assert "reconcile_position" in fill_src, "handle_fill must route to reconcile_position"
     # _accumulate_fill_data does the authoritative order fetch (called by reconcile_position)
     assert "get_order_state" in accum_src, "reconcile path must fetch order state from broker via executor"
