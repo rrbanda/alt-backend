@@ -295,11 +295,10 @@ async def _emergency_close(
 
     Cancels any bracket stop/target orders BEFORE closing to prevent the OCA
     from firing after the emergency close and creating a short position.
-    Persists a deterministic EXIT command BEFORE posting to broker.
-    Uses Alpaca's position-close API (DELETE /v2/positions/{sym}) so Alpaca
-    resolves direction and quantity atomically — if the position is already flat
-    when the request arrives, Alpaca returns a non-200 and no second sell fires.
-    Routes through reconcile_position() after submission to verify closure.
+    Persists a deterministic EMERGENCY_EXIT command BEFORE posting to the broker, then
+    sells min(held, qty) via executor.submit_exit under that tracked client id (the
+    holding is re-checked first, so it cannot oversell or sell unrelated shares).
+    Bounded retries; routes through reconcile_position() to verify closure.
     """
     sess = session if session is not None else _sess()
     if position_id in sess.emergency_exhausted:
