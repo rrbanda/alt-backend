@@ -204,7 +204,7 @@ def _check_daily_loss_limit(realized_pnl: Decimal) -> str | None:
         if realized_pnl <= -abs(max_loss):
             return "DAILY_LOSS_LIMIT_REACHED"
     except Exception as exc:
-        logger.error("daily_loss_limit_check_failed err=%s — blocking entries", exc)
+        logger.error("daily_loss_limit_check_failed err=%s — blocking entries", exc, exc_info=True)
         return "DAILY_LOSS_LIMIT_MISCONFIGURED"
     return None
 
@@ -235,7 +235,7 @@ async def _check_symbol_exclusion(sym: str, session_id: str, executor: Executor)
             )
             return False
         return True
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 — documented fail-open; conflict handled at fill time
         logger.warning("holding_check_failed symbol=%s err=%s — proceeding (fail open)", sym, exc)
         return True
 
@@ -268,7 +268,7 @@ async def _latest_trade_price(sym: str, feed: str, executor: Executor) -> Decima
     """
     try:
         tr = await executor.get_latest_trade(sym, feed)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 — market-data fetch; callers treat None as unavailable
         logger.warning("last_trade_fetch_failed symbol=%s err=%s", sym, exc)
         return None
     price = Decimal(str(tr.get("p", 0) or 0))

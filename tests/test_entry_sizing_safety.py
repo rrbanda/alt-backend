@@ -336,7 +336,8 @@ def test_process_breakout_signal_routes_sizing_through_compute_entry_size():
 
     from app import orb_entry
 
-    src = inspect.getsource(orb_entry.process_breakout_signal)
+    # sizing moved out of process_breakout_signal into its _size_entry helper
+    src = inspect.getsource(orb_entry._size_entry)
     assert "compute_entry_size(" in src
     assert "disabled_levers=sess.agi_levers_disabled" in src
     assert "_scale" not in src  # no inline predicted-return scaling left
