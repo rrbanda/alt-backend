@@ -428,7 +428,7 @@ make a report reproducible. `backtest/drift.py` is not in the engine digest clos
   confirmation that happened on IEX prints may not appear the same in SIP bars, and the
   intra-bar order is bracketed by the two ambiguity modes;
 - queue position / partial fills: a touch of the limit fills in the sim (`fill_mode
-  touch`); live may not fill (e.g. KMX 2026-12-17: unfilled live, filled in the sim);
+  touch`); live may not fill (an entry unfilled live can fill in the sim);
 - live `filled_at` is stamped at submission, so entry time deltas are within one bar;
 - sizing: the replay runs `agi_sizing off` (live runs alt-agi `active_paper`
   multipliers) with code-default risk settings; live env overrides are not read.

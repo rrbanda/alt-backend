@@ -1071,7 +1071,7 @@ async def _session_or_collection_branch(
     )
 
     # Fast poll: alt-agi publishes the ranking seconds after it imports the CANDIDATES
-    # snapshot (2026-12-17: freeze 09:35:30, ranking 09:35:47), but the first entries
+    # snapshot (typically ~15 s after the 09:35:30 freeze), but the first entries
     # fire at ~09:36 — before the 4-minute refresh below. Without this, the morning's
     # first trades (usually most of the day's) carried tier "unranked", which hides
     # the gate's attribution (and model haircut) exactly where it matters. Poll every
@@ -1114,7 +1114,7 @@ async def _poll_intel_tiers_after_freeze(
     """Fast post-freeze poll for alt-agi's CandidateRanking (updates sess.intel_tier).
 
     alt-agi publishes the ranking seconds after it imports the CANDIDATES snapshot
-    (2026-12-17: freeze 09:35:30, ranking 09:35:47), but the first entries fire at
+    (typically ~15 s after the 09:35:30 freeze), but the first entries fire at
     ~09:36, before the 4-minute refresh. Polls every _INTEL_FAST_POLL_SECONDS for up
     to _INTEL_FAST_POLL_WINDOW_SECONDS, bypassing the consumer's cached miss, and stops
     as soon as any candidate has a tier. Fail-open (the fetch never raises).
