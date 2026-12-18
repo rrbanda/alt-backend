@@ -22,8 +22,13 @@ import dataclasses
 import logging
 import os
 import sys
+from collections.abc import Callable, Iterator
 from datetime import date, datetime
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from backtest.experiment_runner import AltAgiClient, RunnerDeps
 
 logging.basicConfig(
     level=logging.INFO,
@@ -82,32 +87,8 @@ def cmd_download(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_data_report(args: argparse.Namespace) -> int:  # noqa: C901 — refactor debt (split this function)
-    """Write backtest_runs/data_report.md with stage-1 coverage statistics."""
-
-    import pandas as pd  # noqa: PLC0415
-
-    from backtest.cache import DATA_ROOT, Manifest, read_parquet  # noqa: PLC0415
-
-    DAILY_DIR = DATA_ROOT / "daily"
-    PREFILTER_DIR = DATA_ROOT / "prefilter"
-    MINUTE_DIR = DATA_ROOT / "minute"
-    OPENING5_DIR = DATA_ROOT / "opening5"
-
-    manifest = Manifest()
-
-    lines: list[str] = []
-    lines.append("# ALT-ORB Backtest — Stage 1 Data Report")
-    lines.append("")
-    lines.append(f"Generated: {datetime.utcnow().isoformat()}Z  ")
-    lines.append(
-        "All results are **BAR_MODELED** (simulated from historical bars, not broker fills)."
-    )
-    lines.append("")
-
-    # ── Date range and trading days ──────────────────────────────────────────
-    lines.append("## 1. Date Range and Trading Days")
-    lines.append("")
+def _report_date_range(manifest: Any) -> list[str]:
+    lines = ["## 1. Date Range and Trading Days", ""]
 
     # Discover the range from manifest daily keys
     daily_keys = sorted(k for k in manifest.all_keys("daily") if len(k) == 4 and k.isdigit())
@@ -127,18 +108,22 @@ def cmd_data_report(args: argparse.Namespace) -> int:  # noqa: C901 — refactor
     if prefilter_keys:
         lines.append(f"- Prefilter range: {prefilter_keys[0]} → {prefilter_keys[-1]}")
     lines.append("")
+    return lines
 
-    # ── Symbols per day in P(d) ──────────────────────────────────────────────
-    lines.append("## 2. Pre-filter Universe P(d) Statistics")
-    lines.append("")
 
+def _report_prefilter_universe(prefilter_dir: Path) -> list[str]:
+    import pandas as pd  # noqa: PLC0415
+
+    from backtest.cache import read_parquet  # noqa: PLC0415
+
+    lines = ["## 2. Pre-filter Universe P(d) Statistics", ""]
     sym_counts: list[int] = []
-    for yr_path in sorted(PREFILTER_DIR.glob("*.parquet")):
+    for yr_path in sorted(prefilter_dir.glob("*.parquet")):
         try:
             pf = read_parquet(yr_path)
             for _d_iso, grp in pf.groupby("date"):
                 sym_counts.append(len(grp))
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 — best-effort report: the failure is written into the report
             lines.append(f"  Warning: could not read {yr_path}: {exc}")
 
     if sym_counts:
@@ -150,48 +135,51 @@ def cmd_data_report(args: argparse.Namespace) -> int:  # noqa: C901 — refactor
     else:
         lines.append("- No prefilter data found.")
     lines.append("")
+    return lines
 
-    # ── API request count ────────────────────────────────────────────────────
-    lines.append("## 3. API Request Count")
-    lines.append("")
-    lines.append(f"- Total requests recorded in manifest: {manifest.total_requests()}")
-    lines.append("")
 
-    # ── 1-min bar coverage ───────────────────────────────────────────────────
-    lines.append("## 4. Intraday 1-min Bar Coverage")
-    lines.append("")
+def _symbol_day_has_gap(times: list[str]) -> bool:
+    """Any gap > 5 minutes (+10 s slop) between consecutive bar timestamps."""
+    prev_t = datetime.fromisoformat(times[0].replace("Z", "+00:00"))
+    for t_str in times[1:]:
+        t = datetime.fromisoformat(t_str.replace("Z", "+00:00"))
+        if (t - prev_t).total_seconds() > 310:  # > 5 min + 10s slop
+            return True
+        prev_t = t
+    return False
 
-    # For each candidate day, check for gaps > 5 minutes between 09:30 and 15:59
+
+def _minute_gap_counts(minute_dir: Path) -> tuple[int, int]:
+    """(candidate-days checked, candidate-days with a gap > 5 min)."""
+    from backtest.cache import read_parquet  # noqa: PLC0415
+
     gap_total = 0
     gap_bad = 0
-    for yr_dir in sorted(MINUTE_DIR.iterdir()) if MINUTE_DIR.exists() else []:
+    for yr_dir in sorted(minute_dir.iterdir()) if minute_dir.exists() else []:
         if not yr_dir.is_dir():
             continue
         for pq_path in sorted(yr_dir.glob("*.parquet")):
+            # counted per file: a file that fails part-way keeps the symbols counted so far
             try:
                 df = read_parquet(pq_path)
                 for _sym, grp in df.groupby("symbol"):
-                    # Filter to 09:30 → 15:59 ET window (approximation using ts)
-                    # ts is UTC ISO string; 09:30 ET = 13:30 UTC (EST) or 14:30 (EDT)
-                    # We just count bars and check for gaps by sorting timestamps
+                    # ts is UTC ISO string; we just count bars and check for gaps by
+                    # sorting timestamps (no 09:30 → 15:59 ET window filter)
                     times = sorted(grp["ts"].tolist())
                     if len(times) < 2:
                         continue
                     gap_total += 1
-                    # Check for any gap > 5 minutes
-                    prev_t = datetime.fromisoformat(times[0].replace("Z", "+00:00"))
-                    has_gap = False
-                    for t_str in times[1:]:
-                        t = datetime.fromisoformat(t_str.replace("Z", "+00:00"))
-                        if (t - prev_t).total_seconds() > 310:  # > 5 min + 10s slop
-                            has_gap = True
-                            break
-                        prev_t = t
-                    if has_gap:
+                    if _symbol_day_has_gap(times):
                         gap_bad += 1
-            except Exception:
-                pass
+            except Exception:  # noqa: BLE001 — best-effort report section; logged
+                logger.warning("data-report: skipping unreadable minute file %s", pq_path,
+                               exc_info=True)
+    return gap_total, gap_bad
 
+
+def _report_minute_coverage(minute_dir: Path) -> list[str]:
+    lines = ["## 4. Intraday 1-min Bar Coverage", ""]
+    gap_total, gap_bad = _minute_gap_counts(minute_dir)
     if gap_total > 0:
         pct_ok = 100 * (gap_total - gap_bad) / gap_total
         lines.append(f"- Candidate-days checked: {gap_total}")
@@ -200,42 +188,47 @@ def cmd_data_report(args: argparse.Namespace) -> int:  # noqa: C901 — refactor
     else:
         lines.append("- No intraday data found (run download first).")
     lines.append("")
+    return lines
 
-    # ── Survivorship check placeholder ───────────────────────────────────────
-    lines.append("## 5. Survivorship Check (Delisted Symbols)")
-    lines.append("")
-    lines.append(
+
+_KNOWN_DELISTED = [
+    "SHLDQ",   # Sears (delisted 2018)
+    "RRGB",    # partial proxy
+    "GE",      # note: GE restructured but kept trading; include for verification
+    "CRBP",    # Corbus Pharma
+    "MNKD",    # MannKind (various delistings)
+    "FXCM",    # FXCM (delisted 2017)
+    "WMIH",    # WMI Holdings (became Nationstar)
+    "BABA",    # always active; use as a true-positive control
+    "LB",      # L Brands (renamed BBWI)
+    "GE",      # duplicate for demonstration
+    "HTZ",     # Hertz (bankruptcy 2020)
+    "NMC",     # just a placeholder
+    "BBBY",    # Bed Bath & Beyond (bankruptcy 2023)
+    "SVB",     # SVB Financial Group (failed 2023)
+    "SIVB",    # SVB (original ticker)
+    "SBNY",    # Signature Bank (failed 2023)
+    "WIRE",    # placeholder
+    "FTX",     # not a stock; placeholder
+    "CELG",    # Celgene (acquired by BMS 2019)
+    "ALXN",    # Alexion (acquired 2021)
+]
+
+
+def _report_survivorship(data_root: Path) -> list[str]:
+    from backtest.cache import read_parquet  # noqa: PLC0415
+
+    lines = [
+        "## 5. Survivorship Check (Delisted Symbols)",
+        "",
         "Known delisted names from 2016–2022 (bankruptcies/acquisitions). "
-        "Check if daily bars exist for their trading lifetime."
-    )
-    lines.append("")
-
-    KNOWN_DELISTED = [
-        "SHLDQ",   # Sears (delisted 2018)
-        "RRGB",    # partial proxy
-        "GE",      # note: GE restructured but kept trading; include for verification
-        "CRBP",    # Corbus Pharma
-        "MNKD",    # MannKind (various delistings)
-        "FXCM",    # FXCM (delisted 2017)
-        "WMIH",    # WMI Holdings (became Nationstar)
-        "BABA",    # always active; use as a true-positive control
-        "LB",      # L Brands (renamed BBWI)
-        "GE",      # duplicate for demonstration
-        "HTZ",     # Hertz (bankruptcy 2020)
-        "NMC",     # just a placeholder
-        "BBBY",    # Bed Bath & Beyond (bankruptcy 2023)
-        "SVB",     # SVB Financial Group (failed 2023)
-        "SIVB",    # SVB (original ticker)
-        "SBNY",    # Signature Bank (failed 2023)
-        "WIRE",    # placeholder
-        "FTX",     # not a stock; placeholder
-        "CELG",    # Celgene (acquired by BMS 2019)
-        "ALXN",    # Alexion (acquired 2021)
+        "Check if daily bars exist for their trading lifetime.",
+        "",
     ]
     seen: set[str] = set()
-    deduped = [s for s in KNOWN_DELISTED if s not in seen and not seen.add(s)]  # type: ignore[func-returns-value]
+    deduped = [s for s in _KNOWN_DELISTED if s not in seen and not seen.add(s)]  # type: ignore[func-returns-value]
 
-    assets_path = DATA_ROOT / "assets.parquet"
+    assets_path = data_root / "assets.parquet"
     hit = 0
     miss = 0
     if assets_path.exists():
@@ -259,93 +252,135 @@ def cmd_data_report(args: argparse.Namespace) -> int:  # noqa: C901 — refactor
     else:
         lines.append("- assets.parquet not found — run `download` first.")
     lines.append("")
+    return lines
 
-    # ── Ticker-reuse exclusions ───────────────────────────────────────────────
-    lines.append("## 6. Ticker Reuse Exclusions")
-    lines.append("")
-    lines.append(
+
+def _reuse_hits(grp: Any) -> Iterator[str]:
+    """Yield each date ending a gap > 42 calendar days (~30 sessions) that is followed by
+    a > 50% close discontinuity (a generator: a failure part-way keeps earlier hits)."""
+    dates = sorted(grp["date"].tolist())
+    closes = grp.set_index("date")["close"]
+    for i in range(1, len(dates)):
+        prev_d = datetime.strptime(dates[i - 1], "%Y-%m-%d").date()
+        curr_d = datetime.strptime(dates[i], "%Y-%m-%d").date()
+        gap_days = (curr_d - prev_d).days
+        if gap_days > 42:  # ~30 trading days
+            try:
+                prev_close = float(closes[dates[i - 1]])
+                curr_close = float(closes[dates[i]])
+            except (KeyError, ValueError, TypeError) as exc:
+                logger.debug("data-report: reuse check skipped %s: %s", dates[i], exc)
+                continue
+            if prev_close > 0 and abs(curr_close - prev_close) / prev_close > 0.5:
+                yield dates[i]
+
+
+def _report_ticker_reuse(daily_dir: Path) -> list[str]:
+    from backtest.cache import read_parquet  # noqa: PLC0415
+
+    lines = [
+        "## 6. Ticker Reuse Exclusions",
+        "",
         "Symbols whose daily-bar history has a gap > 30 trading days followed by "
-        "a price discontinuity > 50% are flagged as likely ticker reuse."
-    )
-    lines.append("")
-
+        "a price discontinuity > 50% are flagged as likely ticker reuse.",
+        "",
+    ]
     reuse_count = 0
-    for yr_path in sorted(DAILY_DIR.glob("*.parquet")):
+    for yr_path in sorted(daily_dir.glob("*.parquet")):
+        # counted per file: a file that fails part-way keeps the symbols counted so far
         try:
             df = read_parquet(yr_path)
             for _sym, grp in df.groupby("symbol"):
-                dates = sorted(grp["date"].tolist())
-                closes = grp.set_index("date")["close"]
-                for i in range(1, len(dates)):
-                    prev_d = datetime.strptime(dates[i - 1], "%Y-%m-%d").date()
-                    curr_d = datetime.strptime(dates[i], "%Y-%m-%d").date()
-                    gap_days = (curr_d - prev_d).days
-                    if gap_days > 42:  # ~30 trading days
-                        try:
-                            prev_close = float(closes[dates[i - 1]])
-                            curr_close = float(closes[dates[i]])
-                            if prev_close > 0 and abs(curr_close - prev_close) / prev_close > 0.5:
-                                reuse_count += 1
-                        except Exception:
-                            pass
-        except Exception:
-            pass
+                for _hit in _reuse_hits(grp):
+                    reuse_count += 1
+        except Exception:  # noqa: BLE001 — best-effort report section; logged
+            logger.warning("data-report: ticker-reuse check skipped %s", yr_path,
+                           exc_info=True)
 
     lines.append(f"- Ticker-reuse candidates found: {reuse_count}")
     lines.append("")
+    return lines
 
-    # ── Split-adjustment spot check ───────────────────────────────────────────
-    lines.append("## 7. Split-Adjustment Spot Check")
-    lines.append("")
-    lines.append(
+
+def _append_nvda_split_lines(nvda: Any, lines: list[str]) -> None:
+    """Append NVDA's closes around the 2024-06-10 split to ``lines``."""
+    nvda = nvda.sort_values("date")
+    rows_near_split = nvda[
+        (nvda["date"] >= "2024-06-07") & (nvda["date"] <= "2024-06-13")
+    ]
+    if not rows_near_split.empty:
+        lines.append("NVDA close prices around 2024-06-10 (split-adjusted):")
+        for _, row in rows_near_split.iterrows():
+            lines.append(f"  - {row['date']}: {row['close']}")
+        lines.append("")
+        lines.append(
+            "_Human reviewer: check that the price series is continuous "
+            "(no 10x jump at the split date)._"
+        )
+
+
+def _report_split_check(daily_dir: Path) -> list[str]:
+    from backtest.cache import read_parquet  # noqa: PLC0415
+
+    lines = [
+        "## 7. Split-Adjustment Spot Check",
+        "",
         "NVDA 2024-06-10 10-for-1 split. Prices before and after should be "
-        "continuous in the split-adjusted series."
-    )
-    lines.append("")
-
+        "continuous in the split-adjusted series.",
+        "",
+    ]
     nvda_found = False
-    for yr_path in sorted(DAILY_DIR.glob("*.parquet")):
+    for yr_path in sorted(daily_dir.glob("*.parquet")):
         try:
             df = read_parquet(yr_path)
             nvda = df[df["symbol"] == "NVDA"].copy()
             if not nvda.empty:
                 nvda_found = True
-                nvda = nvda.sort_values("date")
-                rows_near_split = nvda[
-                    (nvda["date"] >= "2024-06-07") & (nvda["date"] <= "2024-06-13")
-                ]
-                if not rows_near_split.empty:
-                    lines.append("NVDA close prices around 2024-06-10 (split-adjusted):")
-                    for _, row in rows_near_split.iterrows():
-                        lines.append(f"  - {row['date']}: {row['close']}")
-                    lines.append("")
-                    lines.append(
-                        "_Human reviewer: check that the price series is continuous "
-                        "(no 10x jump at the split date)._"
-                    )
-        except Exception:
-            pass
+                _append_nvda_split_lines(nvda, lines)
+        except Exception:  # noqa: BLE001 — best-effort report section; logged
+            logger.warning("data-report: split check skipped %s", yr_path, exc_info=True)
 
     if not nvda_found:
         lines.append("- NVDA not found in daily bars — run `download` first.")
     lines.append("")
+    return lines
 
-    # ── 10 random candidate-days ──────────────────────────────────────────────
-    lines.append("## 8. Sample Candidate Days (Human Review)")
-    lines.append("")
-    lines.append(
-        "10 candidate-days with OR high/low/volume. "
-        "_Human reviewer: compare against a public chart._"
-    )
+
+def _append_sample_day(df: Any, d_iso: Any, lines: list[str]) -> None:
+    day_df = df[df["date"] == d_iso].sort_values("volume", ascending=False)
+    top_rows = day_df.head(5)
+    lines += [
+        f"### {d_iso}",
+        "",
+        "| Symbol | OR Open | OR High | OR Low | OR Close | OR Volume |",
+        "|--------|---------|---------|--------|----------|-----------|",
+    ]
+    for _, row in top_rows.iterrows():
+        lines.append(
+            f"| {row['symbol']} | {row['open']} | {row['high']} | "
+            f"{row['low']} | {row['close']} | {row['volume']} |"
+        )
     lines.append("")
 
+
+def _report_sample_days(opening5_dir: Path) -> list[str]:
     import random  # noqa: PLC0415
 
+    from backtest.cache import read_parquet  # noqa: PLC0415
+
+    lines = [
+        "## 8. Sample Candidate Days (Human Review)",
+        "",
+        "10 candidate-days with OR high/low/volume. "
+        "_Human reviewer: compare against a public chart._",
+        "",
+    ]
     random.seed(42)
     sample_shown = 0
-    for yr_path in sorted(OPENING5_DIR.glob("*.parquet")):
+    for yr_path in sorted(opening5_dir.glob("*.parquet")):
         if sample_shown >= 10:
             break
+        # per file: a file that fails part-way keeps the days already written
         try:
             df = read_parquet(yr_path)
             days = sorted(df["date"].unique())
@@ -353,25 +388,45 @@ def cmd_data_report(args: argparse.Namespace) -> int:  # noqa: C901 — refactor
             for d_iso in sample_days:
                 if sample_shown >= 10:
                     break
-                day_df = df[df["date"] == d_iso].sort_values("volume", ascending=False)
-                top_rows = day_df.head(5)
-                lines.append(f"### {d_iso}")
-                lines.append("")
-                lines.append("| Symbol | OR Open | OR High | OR Low | OR Close | OR Volume |")
-                lines.append("|--------|---------|---------|--------|----------|-----------|")
-                for _, row in top_rows.iterrows():
-                    lines.append(
-                        f"| {row['symbol']} | {row['open']} | {row['high']} | "
-                        f"{row['low']} | {row['close']} | {row['volume']} |"
-                    )
-                lines.append("")
+                _append_sample_day(df, d_iso, lines)
                 sample_shown += 1
-        except Exception:
-            pass
+        except Exception:  # noqa: BLE001 — best-effort report section; logged
+            logger.warning("data-report: sample days skipped %s", yr_path, exc_info=True)
 
     if sample_shown == 0:
         lines.append("- No opening5 data found — run `download` first.")
     lines.append("")
+    return lines
+
+
+def cmd_data_report(args: argparse.Namespace) -> int:
+    """Write backtest_runs/data_report.md with stage-1 coverage statistics."""
+    from backtest.cache import DATA_ROOT, Manifest  # noqa: PLC0415
+
+    manifest = Manifest()
+
+    lines: list[str] = []
+    lines.append("# ALT-ORB Backtest — Stage 1 Data Report")
+    lines.append("")
+    lines.append(f"Generated: {datetime.utcnow().isoformat()}Z  ")
+    lines.append(
+        "All results are **BAR_MODELED** (simulated from historical bars, not broker fills)."
+    )
+    lines.append("")
+
+    lines += _report_date_range(manifest)
+    lines += _report_prefilter_universe(DATA_ROOT / "prefilter")
+    lines += [
+        "## 3. API Request Count",
+        "",
+        f"- Total requests recorded in manifest: {manifest.total_requests()}",
+        "",
+    ]
+    lines += _report_minute_coverage(DATA_ROOT / "minute")
+    lines += _report_survivorship(DATA_ROOT)
+    lines += _report_ticker_reuse(DATA_ROOT / "daily")
+    lines += _report_split_check(DATA_ROOT / "daily")
+    lines += _report_sample_days(DATA_ROOT / "opening5")
 
     # ── Write report ──────────────────────────────────────────────────────────
     RUNS_DIR.mkdir(parents=True, exist_ok=True)
@@ -379,6 +434,7 @@ def cmd_data_report(args: argparse.Namespace) -> int:  # noqa: C901 — refactor
     out_path.write_text("\n".join(lines), encoding="utf-8")
     logger.info("Data report written to %s", out_path)
     print(f"Report written: {out_path}")
+    return 0
     return 0
 
 
@@ -790,17 +846,11 @@ def _parse_override(raw: str) -> tuple[str, object]:
         return name, value
 
 
-def cmd_experiments(args: argparse.Namespace) -> int:  # noqa: C901 — refactor debt (split this function)
-    import json  # noqa: PLC0415
-
+def _experiments_deadline(args: argparse.Namespace, deps: RunnerDeps,
+                          now: datetime) -> datetime | int:
+    """Quiet-hours / deadline preflight: the run deadline, or an exit code (2)."""
     from backtest import experiment_runner as er  # noqa: PLC0415
-    from backtest.experiment_catalog import build_catalog  # noqa: PLC0415
 
-    if args.print_catalog:
-        print(json.dumps(build_catalog(engine_ref=er.describe_ref()), indent=2))
-        return 0
-    deps = er.RunnerDeps()
-    now = deps.now()
     if er.in_quiet_hours(now, deps.is_trading_day):
         logger.error("refusing to run during 07:30-16:15 ET on a NYSE trading day")
         return 2
@@ -810,8 +860,8 @@ def cmd_experiments(args: argparse.Namespace) -> int:  # noqa: C901 — refactor
         except OSError:
             pass
     try:
-        deadline = er.next_deadline(now, args.deadline_et, args.max_hours,
-                                    deps.is_trading_day)
+        deadline: datetime = er.next_deadline(now, args.deadline_et, args.max_hours,
+                                              deps.is_trading_day)
     except ValueError as exc:
         logger.error("--deadline-et: %s", exc)
         return 2
@@ -819,51 +869,68 @@ def cmd_experiments(args: argparse.Namespace) -> int:  # noqa: C901 — refactor
         logger.error("refusing to start: less than %d minutes before the deadline %s",
                      er.MIN_RUN_MINUTES, deadline.isoformat())
         return 2
-    runs_dir = _experiments_runs_dir()
-    logger.info("experiments: runs_dir=%s deadline=%s", runs_dir, deadline.isoformat())
+    return deadline
 
-    if args.dry_run:
-        if not (args.start and args.end and args.override):
-            logger.error("--dry-run needs --start, --end and at least one --override")
-            return 2
-        overrides = dict(_parse_override(o) for o in args.override)
-        ise, oss = er.split_dates(args.start, args.end)
-        claim = er.Claim(experiment_id="dry-run", claim_id="dry-run", phase="primary",
-                         start=args.start, end=args.end, in_sample_end=ise, oos_start=oss,
-                         overrides=overrides, catalog_version=None)
-        deps = dataclasses.replace(deps, engine_ref=er.describe_ref)  # local only
-        catalog = build_catalog(engine_ref=deps.engine_ref())
-        body = er.execute_claim(claim, runs_dir=runs_dir, deadline=deadline, deps=deps,
-                                catalog_version=catalog["catalog_version"],
-                                require_clean=False)
-        print(json.dumps(body, indent=2))
-        return 0
 
-    url = os.environ.get("ALT_AGI_API_URL", "http://localhost:8090")
-    token = os.environ.get(er.TOKEN_ENV, "")
-    if not token:
-        logger.error("%s is not set", er.TOKEN_ENV)
+def _experiments_dry_run(args: argparse.Namespace, deps: RunnerDeps, runs_dir: Path,
+                         deadline: datetime) -> int:
+    import json  # noqa: PLC0415
+
+    from backtest import experiment_runner as er  # noqa: PLC0415
+    from backtest.experiment_catalog import build_catalog  # noqa: PLC0415
+
+    if not (args.start and args.end and args.override):
+        logger.error("--dry-run needs --start, --end and at least one --override")
         return 2
-    client = er.AltAgiClient(url, token)
-    if args.repost_only:
-        try:
-            n = er.repost_pending(client, runs_dir, now)
-        except Exception as exc:  # noqa: BLE001 — alt-agi unreachable: retried next run
-            logger.error("re-post failed (results stay pending): %s", exc)
-            return 1
-        finally:
-            client.close()
-        logger.info("re-posted %d pending result(s)", n)
-        return 0
-    phases = None
-    if args.phases:
-        asked = [p.strip() for p in args.phases.split(",") if p.strip()]
-        unknown = [p for p in asked if p not in er.PHASES]
-        if unknown or not asked:
-            logger.error("--phases: unknown %s (known: %s)", unknown, list(er.PHASES))
-            client.close()
-            return 2
-        phases = er.claim_phases(asked)
+    overrides = dict(_parse_override(o) for o in args.override)
+    ise, oss = er.split_dates(args.start, args.end)
+    claim = er.Claim(experiment_id="dry-run", claim_id="dry-run", phase="primary",
+                     start=args.start, end=args.end, in_sample_end=ise, oos_start=oss,
+                     overrides=overrides, catalog_version=None)
+    deps = dataclasses.replace(deps, engine_ref=er.describe_ref)  # local only
+    catalog = build_catalog(engine_ref=deps.engine_ref())
+    body = er.execute_claim(claim, runs_dir=runs_dir, deadline=deadline, deps=deps,
+                            catalog_version=catalog["catalog_version"],
+                            require_clean=False)
+    print(json.dumps(body, indent=2))
+    return 0
+
+
+def _experiments_repost(client: AltAgiClient, runs_dir: Path, now: datetime) -> int:
+    from backtest import experiment_runner as er  # noqa: PLC0415
+
+    try:
+        n = er.repost_pending(client, runs_dir, now)
+    except Exception as exc:  # noqa: BLE001 — alt-agi unreachable: retried next run
+        logger.error("re-post failed (results stay pending): %s", exc)
+        return 1
+    finally:
+        client.close()
+    logger.info("re-posted %d pending result(s)", n)
+    return 0
+
+
+def _experiments_phases(
+    args: argparse.Namespace,
+) -> tuple[list[str] | None, bool]:
+    """(claim phases or None = all, ok); ok=False after logging an unknown --phases."""
+    from backtest import experiment_runner as er  # noqa: PLC0415
+
+    if not args.phases:
+        return None, True
+    asked = [p.strip() for p in args.phases.split(",") if p.strip()]
+    unknown = [p for p in asked if p not in er.PHASES]
+    if unknown or not asked:
+        logger.error("--phases: unknown %s (known: %s)", unknown, list(er.PHASES))
+        return None, False
+    return er.claim_phases(asked), True
+
+
+def _experiments_loop(args: argparse.Namespace, client: AltAgiClient, deps: RunnerDeps,
+                      runs_dir: Path, deadline: datetime,
+                      phases: list[str] | None) -> int:
+    from backtest import experiment_runner as er  # noqa: PLC0415
+
     try:
         worst = 0
         while True:
@@ -878,6 +945,41 @@ def cmd_experiments(args: argparse.Namespace) -> int:  # noqa: C901 — refactor
                 return worst
     finally:
         client.close()
+
+
+def cmd_experiments(args: argparse.Namespace) -> int:
+    import json  # noqa: PLC0415
+
+    from backtest import experiment_runner as er  # noqa: PLC0415
+    from backtest.experiment_catalog import build_catalog  # noqa: PLC0415
+
+    if args.print_catalog:
+        print(json.dumps(build_catalog(engine_ref=er.describe_ref()), indent=2))
+        return 0
+    deps = er.RunnerDeps()
+    now = deps.now()
+    deadline = _experiments_deadline(args, deps, now)
+    if isinstance(deadline, int):
+        return deadline
+    runs_dir = _experiments_runs_dir()
+    logger.info("experiments: runs_dir=%s deadline=%s", runs_dir, deadline.isoformat())
+
+    if args.dry_run:
+        return _experiments_dry_run(args, deps, runs_dir, deadline)
+
+    url = os.environ.get("ALT_AGI_API_URL", "http://localhost:8090")
+    token = os.environ.get(er.TOKEN_ENV, "")
+    if not token:
+        logger.error("%s is not set", er.TOKEN_ENV)
+        return 2
+    client = er.AltAgiClient(url, token)
+    if args.repost_only:
+        return _experiments_repost(client, runs_dir, now)
+    phases, ok = _experiments_phases(args)
+    if not ok:
+        client.close()
+        return 2
+    return _experiments_loop(args, client, deps, runs_dir, deadline, phases)
 
 
 def cmd_experiments_promote(args: argparse.Namespace) -> int:
@@ -962,55 +1064,62 @@ def cmd_forward_download(args: argparse.Namespace) -> int:
     return 0 if result.get("ok") else 1
 
 
-def main(argv: list[str] | None = None) -> int:  # noqa: C901 — refactor debt (split this function)
+def cmd_download_regime(args: argparse.Namespace) -> int:
+    from backtest.alpaca_data import market_data_client  # noqa: PLC0415
+    from backtest.cache import Manifest  # noqa: PLC0415
+    from backtest.download import download_regime_daily  # noqa: PLC0415
+    rclient = market_data_client()
+    try:
+        download_regime_daily(rclient, Manifest(), end=args.end, force=args.force)
+    finally:
+        rclient.close()
+    return 0
+
+
+def cmd_experiment_arm(args: argparse.Namespace) -> int:
+    from backtest.experiment_runner import run_arm_request  # noqa: PLC0415
+    return run_arm_request(args.request, args.out)
+
+
+def cmd_drift(args: argparse.Namespace) -> int:
+    from decimal import Decimal  # noqa: PLC0415
+
+    from backtest.drift import run as run_drift  # noqa: PLC0415
+    return run_drift(d=args.date, out=args.out,
+                     equity=Decimal(args.equity) if args.equity else None,
+                     scope=args.scope, max_minutes=args.max_minutes)
+
+
+def cmd_not_implemented(args: argparse.Namespace) -> int:
+    logger.error("'%s' is not yet implemented (stage 3)", args.command)
+    return 1
+
+
+def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
 
-    if args.command == "download-regime":
-        from backtest.alpaca_data import market_data_client  # noqa: PLC0415
-        from backtest.cache import Manifest  # noqa: PLC0415
-        from backtest.download import download_regime_daily  # noqa: PLC0415
-        rclient = market_data_client()
-        try:
-            download_regime_daily(rclient, Manifest(), end=args.end, force=args.force)
-        finally:
-            rclient.close()
-        return 0
-    if args.command == "download":
-        return cmd_download(args)
-    if args.command == "data-report":
-        return cmd_data_report(args)
-    if args.command == "run":
-        return cmd_run(args)
-    if args.command == "sweep-costs":
-        return cmd_sweep_costs(args)
-    if args.command == "download-premarket":
-        return cmd_download_premarket(args)
-    if args.command == "variants":
-        return cmd_variants(args)
-    if args.command == "experiments":
-        return cmd_experiments(args)
-    if args.command == "experiments-promote":
-        return cmd_experiments_promote(args)
-    if args.command == "experiments-revert":
-        return cmd_experiments_revert(args)
-    if args.command == "levers-guard":
-        return cmd_levers_guard(args)
-    if args.command == "forward-download":
-        return cmd_forward_download(args)
-    if args.command == "experiment-arm":
-        from backtest.experiment_runner import run_arm_request  # noqa: PLC0415
-        return run_arm_request(args.request, args.out)
-    if args.command == "drift":
-        from decimal import Decimal  # noqa: PLC0415
-
-        from backtest.drift import run as run_drift  # noqa: PLC0415
-        return run_drift(d=args.date, out=args.out,
-                         equity=Decimal(args.equity) if args.equity else None,
-                         scope=args.scope, max_minutes=args.max_minutes)
-    if args.command in ("ablation", "holdout"):
-        logger.error("'%s' is not yet implemented (stage 3)", args.command)
-        return 1
+    commands: dict[str, Callable[[argparse.Namespace], int]] = {
+        "download-regime": cmd_download_regime,
+        "download": cmd_download,
+        "data-report": cmd_data_report,
+        "run": cmd_run,
+        "sweep-costs": cmd_sweep_costs,
+        "download-premarket": cmd_download_premarket,
+        "variants": cmd_variants,
+        "experiments": cmd_experiments,
+        "experiments-promote": cmd_experiments_promote,
+        "experiments-revert": cmd_experiments_revert,
+        "levers-guard": cmd_levers_guard,
+        "forward-download": cmd_forward_download,
+        "experiment-arm": cmd_experiment_arm,
+        "drift": cmd_drift,
+        "ablation": cmd_not_implemented,
+        "holdout": cmd_not_implemented,
+    }
+    handler = commands.get(args.command)
+    if handler is not None:
+        return handler(args)
 
     parser.print_help()
     return 1
