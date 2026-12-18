@@ -451,3 +451,50 @@ def test_nightly_runs_drift_bounded_before_experiments_and_never_blocks() -> Non
     assert script.index('PY="$VENV/bin/python"') < script.index("backtest.cli drift")
     drift_dir = script.split("DRIFT_DATA_DIR:=")[1].split("\n")[0]
     assert "backtest_data" not in drift_dir and "forward_data" not in drift_dir
+
+
+# ── skip-lever counterfactuals ───────────────────────────────────────────────
+
+def _row(sym, decisions, entered=False, filled=True, pnl="-42.50", opt="-40.00", qty=10):
+    return {"symbol": sym, "live": {"decisions": decisions, "entered": entered},
+            "sim": {"conservative": {"sim_filled": filled, "sim_quantity": qty, "sim_pnl_gross": pnl},
+                    "optimistic": {"sim_pnl_gross": opt}}}
+
+
+def test_skip_replay_items_only_vetoed_never_entered():
+    from backtest.drift import skip_replay_items
+    report = {"symbols": [
+        _row("AAAA", ["CATALYST_VETO:OFFERING_REGISTERED"]),
+        _row("BBBB", ["ELIGIBILITY_EXCLUDED:HALTED"], filled=False, pnl=None, opt=None, qty=0),
+        _row("CCCC", ["ELIGIBLE"], entered=True),
+        _row("DDDD", ["CATALYST_VETO:DELISTING"], entered=True),     # entered later: not a skip
+        _row("EEEE", ["MAX_OPEN_POSITIONS"]),
+    ]}
+    items = skip_replay_items(report)
+    assert [(i["symbol"], i["lever_id"]) for i in items] == [("AAAA", "catalyst_veto"),
+                                                            ("BBBB", "eligibility_exclusion")]
+    assert items[0]["sim_pnl_gross"] == -42.5 and items[0]["sim_pnl_optimistic"] == -40.0
+    assert items[1]["sim_filled"] is False and items[1]["sim_pnl_gross"] is None
+
+
+def test_post_skip_replays_best_effort(monkeypatch):
+    from backtest import drift
+    from backtest import experiment_runner as er
+    monkeypatch.delenv("ALT_AGI_EXPERIMENT_RUNNER_TOKEN", raising=False)
+    assert drift.post_skip_replays({"date": "2030-01-02"}).startswith("skipped")
+    monkeypatch.setenv("ALT_AGI_EXPERIMENT_RUNNER_TOKEN", "tok")
+    monkeypatch.setenv("ALT_AGI_API_URL", "http://agi")
+    sent = {}
+
+    def fake_post(self, sd, items, **kw):
+        sent.update(sd=sd, items=items, **kw)
+    monkeypatch.setattr(er.AltAgiClient, "post_skip_replays", fake_post)
+    report = {"date": "2030-01-02", "engine_ref": "a" * 40, "engine_digest": "e" * 64,
+              "skip_replay": {"items": [{"symbol": "AAAA"}]}}
+    assert drift.post_skip_replays(report) == "posted 1 item(s)"
+    assert sent["sd"] == "2030-01-02" and sent["items"] == [{"symbol": "AAAA"}]
+
+    def boom(self, *a, **k):
+        raise RuntimeError("down")
+    monkeypatch.setattr(er.AltAgiClient, "post_skip_replays", boom)
+    assert drift.post_skip_replays(report) == "failed: RuntimeError"

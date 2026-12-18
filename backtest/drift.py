@@ -797,6 +797,74 @@ def build_comparison(live: LiveSession,
 
 
 # ---------------------------------------------------------------------------
+# Skip-lever counterfactuals (alt-agi lever registry)
+# ---------------------------------------------------------------------------
+#
+# The replay simulates every frozen candidate with the engine, which knows nothing about
+# alt-agi's skip levers. For a symbol live REFUSED with CATALYST_VETO:* or
+# ELIGIBILITY_EXCLUDED:* (and never entered), the simulated outcome is the counterfactual
+# of that veto. Symbols excluded before the 09:35 freeze have no opening range and are not
+# replayable (they are not in the frozen list).
+
+SKIP_LEVER_PREFIXES = {"CATALYST_VETO": "catalyst_veto",
+                       "ELIGIBILITY_EXCLUDED": "eligibility_exclusion"}
+
+
+def _float_or_none(v: Any) -> float | None:
+    try:
+        return None if v is None else float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def skip_replay_items(report: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """[{symbol, lever_id, decision, sim_filled, sim_quantity, sim_pnl_gross,
+    sim_pnl_optimistic}] for vetoed, never-entered symbols. Pure."""
+    items: list[dict[str, Any]] = []
+    for row in report.get("symbols") or []:
+        live = row.get("live") or {}
+        if live.get("entered"):
+            continue
+        decision = next((d for d in live.get("decisions") or []
+                         if any(str(d).startswith(p) for p in SKIP_LEVER_PREFIXES)), None)
+        if decision is None:
+            continue
+        lever = next(lv for p, lv in SKIP_LEVER_PREFIXES.items() if str(decision).startswith(p))
+        sim = row.get("sim") or {}
+        cons, opt = sim.get("conservative") or {}, sim.get("optimistic") or {}
+        items.append({
+            "symbol": str(row["symbol"]), "lever_id": lever, "decision": str(decision)[:200],
+            "sim_filled": bool(cons.get("sim_filled")),
+            "sim_quantity": int(cons.get("sim_quantity") or 0),
+            "sim_pnl_gross": _float_or_none(cons.get("sim_pnl_gross")),
+            "sim_pnl_optimistic": _float_or_none(opt.get("sim_pnl_gross")),
+        })
+    return items
+
+
+def post_skip_replays(report: Mapping[str, Any]) -> str:
+    """POST the report's skip-lever counterfactuals to alt-agi (runner token). Best
+    effort: returns an outcome label, never raises."""
+    token = os.environ.get("ALT_AGI_EXPERIMENT_RUNNER_TOKEN", "")
+    url = os.environ.get("ALT_AGI_API_URL", "")
+    if not token or not url:
+        return "skipped: no ALT_AGI_EXPERIMENT_RUNNER_TOKEN / ALT_AGI_API_URL"
+    items = report.get("skip_replay", {}).get("items") or []
+    try:
+        from backtest.experiment_runner import AltAgiClient  # noqa: PLC0415
+        client = AltAgiClient(url, token)
+        try:
+            client.post_skip_replays(str(report["date"]), items,
+                                     engine_ref=report.get("engine_ref"),
+                                     engine_digest=report.get("engine_digest"))
+        finally:
+            client.close()
+        return f"posted {len(items)} item(s)"
+    except Exception as exc:  # noqa: BLE001 — the drift report itself is unaffected
+        return f"failed: {type(exc).__name__}"
+
+
+# ---------------------------------------------------------------------------
 # Equity, output, orchestration
 # ---------------------------------------------------------------------------
 
@@ -897,6 +965,8 @@ def compute_report(live: LiveSession, *, equity: tuple[Decimal, str, str],
         report["input_mismatches"] = input_mismatches(live)
     except Exception as exc:  # noqa: BLE001 — diagnostic only
         report["input_mismatches"] = [{"error": str(exc)}]
+    report["skip_replay"] = {"mode": "conservative (sim_pnl_optimistic: optimistic)",
+                             "items": skip_replay_items(report)}
     report["status"] = "ok"
     return report
 
@@ -963,6 +1033,8 @@ def run(*, d: date | None, out: Path | None, equity: Decimal | None = None,
         report["engine_ref"] = _engine_ref()
         path = out or default_out_dir() / f"{live.session_date.isoformat()}.json"
         write_report(path, report)
+        if report.get("status") == "ok":
+            logger.info("drift %s skip-lever replays: %s", report["date"], post_skip_replays(report))
         m = report.get("metrics", {})
         logger.info("drift %s status=%s decision_parity=%s entry_match=%s exit_match=%s "
                     "pnl_live=%s pnl_sim_cons=%s pnl_sim_opt=%s -> %s",

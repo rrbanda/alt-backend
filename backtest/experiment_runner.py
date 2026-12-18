@@ -246,6 +246,15 @@ class AltAgiClient:
                   {"text": text[:1000], "event": event, "severity": severity,
                    "environment": "paper", **{k: str(v)[:200] for k, v in fields.items()}})
 
+    def post_skip_replays(self, session_date: str, items: list[dict[str, Any]], *,
+                          engine_ref: str | None = None, engine_digest: str | None = None) -> None:
+        """POST /v1/analytics/levers/skip-replays (runner principal only): the drift
+        monitor's counterfactual replays of breakouts alt-agi's skip levers vetoed."""
+        self._req("POST", "/v1/analytics/levers/skip-replays",
+                  {"session_date": session_date, "items": items,
+                   "engine_ref": (engine_ref or None) and str(engine_ref)[:64],
+                   "engine_digest": (engine_digest or None) and str(engine_digest)[:64]})
+
     def get_levers(self, environment: str = "paper") -> dict[str, Any]:
         """alt-agi's AI lever registry (GET /v1/analytics/levers) — per-lever value verdicts."""
         data = self._req("GET", f"/v1/analytics/levers?environment={_p(environment)}").json()
