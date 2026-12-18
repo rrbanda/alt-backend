@@ -239,7 +239,8 @@ async def _refresh_market_regime(session: ORBSessionState | None = None) -> bool
 
 
 async def _fetch_intel_tiers_at_freeze(
-    candidates: list[dict[str, Any]], cand_snap_id: str, session: ORBSessionState | None = None
+    candidates: list[dict[str, Any]], cand_snap_id: str, session: ORBSessionState | None = None,
+    *, fresh: bool = False,
 ) -> dict[str, Any]:
     """Fetch intelligence ranking at candidate freeze time and return tier map.
 
@@ -257,8 +258,10 @@ async def _fetch_intel_tiers_at_freeze(
 
     # Refresh the market regime alongside every tier fetch: the pre-market (~08:55)
     # fetch precedes alt-agi's ~09:35 publication. Never raises; keeps prior factors
-    # on failure.
-    await _refresh_market_regime(session=sess)
+    # on failure. The post-freeze fast poll (fresh=True) skips it: it only waits for
+    # the ranking, and the regime is refreshed by the freeze fetch and the 4-min refresh.
+    if not fresh:
+        await _refresh_market_regime(session=sess)
 
     if not cand_snap_id:
         logger.debug("intel_tier_fetch: no snap_id — skipping (all candidates unranked)")
@@ -268,9 +271,11 @@ async def _fetch_intel_tiers_at_freeze(
         _fetch_fn = getattr(sess.intel_consumer, "fetch_candidate_ranking", None)
         if _fetch_fn is None:
             return {}
-        ranking = await _fetch_fn(
-            candidate_snapshot_id=cand_snap_id,
-            strategy_id=alt_orb.ID,
+        ranking = await (
+            _fetch_fn(candidate_snapshot_id=cand_snap_id, strategy_id=alt_orb.ID,
+                      bypass_miss_cache=True)
+            if fresh
+            else _fetch_fn(candidate_snapshot_id=cand_snap_id, strategy_id=alt_orb.ID)
         )
         threshold = resolve_gate_threshold(getattr(settings, "ALT_AGI_GATE_THRESHOLD", None))
         _tier_fn = getattr(sess.intel_consumer, "get_candidate_tiers", None)

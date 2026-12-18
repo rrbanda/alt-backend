@@ -338,10 +338,13 @@ class IntelligenceConsumer:
         candidate_snapshot_id: str,
         strategy_id: str | None = None,
         session_date: str | None = None,
+        bypass_miss_cache: bool = False,
     ) -> dict[str, Any] | None:
         """Retrieve applicable CandidateRanking for the given snapshot.
 
         Returns the ranking record dict or None if unavailable or expired.
+        ``bypass_miss_cache`` re-queries when the cached value is a miss (used by the
+        post-freeze fast poll); a cached ranking is still returned from cache.
         """
         if not self.enabled:
             return None
@@ -353,7 +356,9 @@ class IntelligenceConsumer:
             # A cached miss is retried quickly (the ranking may not be published yet);
             # a cached deterministic ranking is the decision of record for the session.
             effective_ttl = 30 if cached_val is None else full_ttl
-            if (_now_utc() - cached_at).total_seconds() < effective_ttl:
+            if (_now_utc() - cached_at).total_seconds() < effective_ttl and not (
+                bypass_miss_cache and cached_val is None
+            ):
                 return cached_val
 
         try:
