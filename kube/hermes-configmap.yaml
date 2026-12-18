@@ -123,6 +123,7 @@ data:
             - create_experiment
             - publish_experiment_result
             - report_no_op
+            - get_intelligence_gate_value
           resources: false
           prompts: false
 
