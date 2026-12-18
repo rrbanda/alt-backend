@@ -102,6 +102,7 @@ class ORBStream:
         if len(symbols) > symbol_cap:
             raise ValueError(f"SYMBOL_CAP_EXCEEDED: {len(symbols)} > {symbol_cap}")
         self._symbols: list[str] = list(symbols)
+        self._handler_error_types: set[str] = set()  # first of each type logged at WARNING
         self._ws_url = ws_url
         self._api_key = api_key
         self._api_secret = api_secret
@@ -225,9 +226,11 @@ class ORBStream:
                     logger.warning("ORBStream server error: %s", msg)
                 # bars ("b") not subscribed — trades only for real-time OR
             except Exception as exc:
-                logger.debug(
-                    "ORBStream: message handling error: %s — %s", exc, msg, exc_info=True
-                )
+                # a handler bug must be visible, but not once per trade message
+                kind = type(exc).__name__
+                log = logger.debug if kind in self._handler_error_types else logger.warning
+                self._handler_error_types.add(kind)
+                log("ORBStream: message handling error: %s — %s", exc, msg, exc_info=True)
 
     def _handle_status_subscription_reply(self, msg: dict[str, Any]) -> None:
         self._status_sub_pending = False

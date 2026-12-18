@@ -78,8 +78,9 @@ async def _persist_signal_rejection(
                 ),
             )
     except Exception as exc:
-        logger.debug("signal_rejection_persist_error sym=%s err=%s", candidate["symbol"], exc,
-                     exc_info=True)
+        # a lost rejection row is a hole in the audit trail: visible at normal log levels
+        logger.warning("signal_rejection_persist_error sym=%s err=%s", candidate["symbol"], exc,
+                       exc_info=True)
 
 
 async def _persist_attribution_safe(

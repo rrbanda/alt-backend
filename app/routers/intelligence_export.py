@@ -813,20 +813,23 @@ async def decision_attribution_snapshot(
     # Include 0068 columns (intelligence_tier, watchlist_included) with graceful fallback
     # if the migration hasn't been applied yet on this deployment.
     try:
-        attr_q = await db.execute(
-            text("""
-                SELECT d.id, d.signal_id, d.symbol, d.candidate_snapshot_id,
-                       d.intelligence_ids_considered, d.intelligence_receipt_time,
-                       d.decision_timestamp, d.policy_id, d.policy_version,
-                       d.baseline_quantity, d.shadow_quantity, d.actual_quantity,
-                       d.consumption_result, d.reason_code,
-                       d.intelligence_tier, d.watchlist_included""" + lever_col + """
-                FROM orb_decision_attribution d
-                WHERE d.session_id = :sid
-                ORDER BY d.decision_timestamp
-            """),
-            {"sid": session_id},
-        )
+        # savepoint: on Postgres a failed statement aborts the whole transaction, so the
+        # pre-0068 fallback below could not run on the same session without it
+        async with db.begin_nested():
+            attr_q = await db.execute(
+                text("""
+                    SELECT d.id, d.signal_id, d.symbol, d.candidate_snapshot_id,
+                           d.intelligence_ids_considered, d.intelligence_receipt_time,
+                           d.decision_timestamp, d.policy_id, d.policy_version,
+                           d.baseline_quantity, d.shadow_quantity, d.actual_quantity,
+                           d.consumption_result, d.reason_code,
+                           d.intelligence_tier, d.watchlist_included""" + lever_col + """
+                    FROM orb_decision_attribution d
+                    WHERE d.session_id = :sid
+                    ORDER BY d.decision_timestamp
+                """),
+                {"sid": session_id},
+            )
         has_gate_columns = True
     except SQLAlchemyError as exc:
         logger.info("decision_gate_columns_unavailable", err=str(exc)[:200])

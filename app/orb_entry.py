@@ -91,7 +91,6 @@ from app.orb_utilities import (
 from app.research import alt_orb, orb_portfolio
 
 logger = __import__("structlog").get_logger(__name__)
-_logger = logger
 
 
 __all__ = [
