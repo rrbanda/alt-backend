@@ -1285,6 +1285,8 @@ def test_alt_ui_secret_and_api_share_the_desk_key_and_scoped_token():
         "DESK_ASSERTION_SECRET": vault["vault_desk_assertion_secret"],
     }
     assert docs["altoguarda-api-env"]["DESK_ASSERTION_SECRET"] == ui["DESK_ASSERTION_SECRET"]
+    # the api's market endpoints need the paper-account binding (alpaca_paper.configured)
+    assert docs["altoguarda-api-env"]["ALPACA_EXPECTED_ACCOUNT_NUMBER"] == vault["vault_alpaca_account_number"]
     # the UI's owner-assertion claims match what the api checks
     ui_cm = yaml.safe_load((ROOT / "kube" / "ui-configmap.yaml").read_text())["data"]
     api_cm = next(d for d in yaml.safe_load_all((ROOT / "kube" / "configmap.yaml").read_text())
