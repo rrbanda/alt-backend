@@ -7,6 +7,8 @@
 #   d. drift monitor: replay the latest completed live session through the engine and
 #      write $BACKTEST_RUNS_DIR/drift/<date>.json (read-only DB, market data only; bounded
 #      to 20 min; skips cleanly without ALTOGUARDA_DRIFT_DATABASE_URL or Alpaca keys)
+#   g. lever guard: an active alt-agi lever alt-agi measured as HURTS gets a switch-off PR
+#      (ALT_AGI_LEVERS_DISABLED; never merges; backtest/lever_guard.py)
 #   1. re-post results persisted while alt-agi was unreachable
 #   2. forward claims (contract v1.7): re-test merged promotions on the sessions traded
 #      since the merge (bars into FORWARD_DATA_DIR, never backtest_data/); short windows
@@ -14,7 +16,7 @@
 #   4. open / sync promotion PRs for PROMOTABLE experiments (never merges)
 #   5. open / sync REVERT PRs for REVERSAL_PROPOSED experiments (never merges)
 #   6. optionally run alt-agi's scripts/file_agent_issues.py
-# Steps d and 1-6 each run even if the previous one failed; the exit code is the worst
+# Steps d, g and 1-6 each run even if the previous one failed; the exit code is the worst
 # step's.
 # The live-hours gate or step 0 failing aborts everything (exit 2).
 # Secrets come from ENV_FILE (chmod 600), never from this script or the plist.
@@ -95,6 +97,7 @@ worst() { s=$1; [ "$s" -gt "$rc" ] && rc=$s; }
 : "${DRIFT_DATA_DIR:=$HOME/.altoguarda/drift_data}"
 export DRIFT_DATA_DIR
 "$PY" -m backtest.cli drift --max-minutes 20 || worst $?
+"$PY" -m backtest.cli levers-guard --repo-dir "$RUNNER_DIR" || worst $?
 "$PY" -m backtest.cli experiments --repost-only || worst $?
 "$PY" -m backtest.cli experiments --phases forward --once --max-hours 2 --deadline-et 07:00 || worst $?
 "$PY" -m backtest.cli experiments --once --deadline-et 07:00 || worst $?

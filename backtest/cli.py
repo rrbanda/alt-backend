@@ -532,6 +532,12 @@ def _build_parser() -> argparse.ArgumentParser:
     rp.add_argument("--repo-dir", default=None,
                     help="Local alt-backend clone used for the temporary worktree")
 
+    lg = sub.add_parser("levers-guard",
+                        help="Open a switch-off PR for an active alt-agi lever alt-agi measured as HURTS")
+    lg.add_argument("--github-repo", default="rrbanda/alt-backend")
+    lg.add_argument("--repo-dir", default=None,
+                    help="Local alt-backend clone used for the temporary worktree")
+
     dr = sub.add_parser("drift",
                         help="Backtest-vs-live drift report for one live session (read-only)")
     dr.add_argument("--date", type=_parse_date, default=None, metavar="YYYY-MM-DD",
@@ -905,6 +911,25 @@ def cmd_experiments_revert(args: argparse.Namespace) -> int:
         client.close()
 
 
+def cmd_levers_guard(args: argparse.Namespace) -> int:
+    from backtest import experiment_runner as er  # noqa: PLC0415
+    from backtest.experiment_promoter import TOKEN_ENV, Promoter  # noqa: PLC0415
+    from backtest.lever_guard import LeverGuard  # noqa: PLC0415
+
+    token = os.environ.get(TOKEN_ENV, "")
+    if not token:
+        logger.error("%s is not set", TOKEN_ENV)
+        return 2
+    url = os.environ.get("ALT_AGI_API_URL", "http://localhost:8090")
+    client = er.AltAgiClient(url, token)
+    try:
+        promoter = Promoter(client=client, github_repo=args.github_repo,
+                            repo_dir=Path(args.repo_dir) if args.repo_dir else er.REPO_ROOT)
+        return LeverGuard(promoter=promoter).run()
+    finally:
+        client.close()
+
+
 def cmd_forward_download(args: argparse.Namespace) -> int:
     """Child process of the experiment runner: BACKTEST_DATA_DIR is the forward root."""
     import json  # noqa: PLC0415
@@ -954,6 +979,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_experiments_promote(args)
     if args.command == "experiments-revert":
         return cmd_experiments_revert(args)
+    if args.command == "levers-guard":
+        return cmd_levers_guard(args)
     if args.command == "forward-download":
         return cmd_forward_download(args)
     if args.command == "experiment-arm":

@@ -11,6 +11,15 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+**AI lever guard, phase 2 (nightly, never merges)**
+
+- `backtest.cli levers-guard` (nightly step g) reads alt-agi `GET /v1/analytics/levers`. For an
+  active alt-agi lever with verdict `HURTS`, it opens a PR adding the lever to
+  `ALT_AGI_LEVERS_DISABLED` (`kube/configmap.yaml` + regenerated `generated.yaml`). It is
+  idempotent by branch and marker, and a closed PR counts as declined. Rule levers and
+  unknown ids are never touched.
+- Hermes profile mirror adds `get_lever_registry`.
+
 **AI lever registry, phase 1a (per-lever attribution; migration 0079)**
 
 - `orb_decision_attribution.lever_effects` (JSONB, default `[]`): per entry, each

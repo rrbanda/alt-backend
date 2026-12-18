@@ -202,6 +202,23 @@ SELECT d.symbol, e->>'lever_id' AS lever, e->>'qty_before' AS before, e->>'qty_a
  WHERE d.session_id = '<session_id>' AND (e->>'applied')::bool;
 ```
 
+**Does each lever help?** alt-agi `GET /v1/analytics/levers` (or the MCP tool
+`get_lever_registry`) shows, per lever, its observed mode and a value verdict computed
+from `lever_effects` joined to realized trades. The verdict stays `COLLECTING` until there
+are 20 complete sessions and 10 applied trades.
+
+**Lever guard (nightly, never merges).** The 20:05 host job runs `backtest.cli levers-guard`.
+For an alt-agi lever that is `active` with verdict `HURTS`, it opens a PR on branch
+`lever-guard/<lever_id>` that adds the lever to `ALT_AGI_LEVERS_DISABLED` in
+`kube/configmap.yaml` (with `generated.yaml` regenerated). The PR body carries the verdict
+statistics.
+- To accept: merge, then deploy after hours.
+- To decline: close the PR. The guard won't re-propose that lever while a closed PR exists
+  on its branch; delete the branch to re-arm it.
+
+Rule levers (`market_regime_rule`, `risk_budget_cap`) are never touched. Log:
+`~/Library/Logs/alt-backend-experiments.log` (`lever guard: verdicts {...}`).
+
 ## 4b. Other entry blocks
 
 | Log reason | Meaning |

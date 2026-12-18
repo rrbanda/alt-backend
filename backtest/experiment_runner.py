@@ -236,6 +236,13 @@ class AltAgiClient:
         self._req("POST", f"/v1/experiments/{_p(experiment_id)}/promotion-status",
                   {"pr_url": pr_url, "state": state})
 
+    def get_levers(self, environment: str = "paper") -> dict[str, Any]:
+        """alt-agi's AI lever registry (GET /v1/analytics/levers) — per-lever value verdicts."""
+        data = self._req("GET", f"/v1/analytics/levers?environment={_p(environment)}").json()
+        if not isinstance(data, dict) or not isinstance(data.get("levers"), list):
+            raise AltAgiHTTPError("alt-agi lever registry response has no levers list", 502)
+        return data
+
     def get_proof_markdown(self, experiment_id: str) -> str:
         """alt-agi's proof card rendered for a PR body (GET /proof?format=markdown).
 

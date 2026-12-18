@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import copy
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -47,8 +48,9 @@ HEADER = (
 )
 
 
-def _docs(name: str) -> list[dict[str, Any]]:
-    return [d for d in yaml.safe_load_all((KUBE / name).read_text()) if d]
+def _docs(name: str, read: Callable[[str], str] | None = None) -> list[dict[str, Any]]:
+    text = read(f"kube/{name}") if read is not None else (KUBE / name).read_text()
+    return [d for d in yaml.safe_load_all(text) if d]
 
 
 def _strip_host_ports(spec: dict[str, Any]) -> None:
@@ -104,10 +106,12 @@ def service(pod: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
-def generate() -> str:
+def generate(read: Callable[[str], str] | None = None) -> str:
+    """The generated manifest. ``read(repo_relative_path)`` overrides the source reader
+    (backtest/lever_guard renders it for a proposed configmap edit in a worktree)."""
     out: list[dict[str, Any]] = []
     for src in SOURCES:
-        for d in _docs(src):
+        for d in _docs(src, read):
             kind = d.get("kind")
             if kind in ("ConfigMap", "PersistentVolumeClaim"):
                 out.append(d)
