@@ -172,7 +172,7 @@ async def fetch_sector_sma_state(
     try:
         sma_days = int(cfg["rules"].get("sector_sma_period_days", {}).get("value", sma_days))
     except (ValueError, TypeError):
-        pass
+        logger.warning("sector_sma_period_days_invalid — using default %d", sma_days)
 
     etf_symbols = list(set(_SECTOR_ETF_MAP.values()))
     start = (session_date - timedelta(days=sma_days * 2)).isoformat()  # extra buffer for holidays
