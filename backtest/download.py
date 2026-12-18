@@ -131,8 +131,9 @@ def _bars_to_objs(rows: list[dict]) -> list[_Bar]:  # type: ignore[type-arg]
                 low=Decimal(str(r["low"])),
                 close=Decimal(str(r["close"])),
             ))
-        except Exception:
-            pass
+        except (KeyError, TypeError, ValueError, ArithmeticError) as exc:
+            # unparseable bar: dropped (the caller requires MIN_ATR_BARS usable bars)
+            logger.debug("prefilter: dropping unparseable daily bar %r: %s", r, exc)
     return out
 
 
@@ -163,13 +164,15 @@ def _compute_prefilter_row(
 
     try:
         atr_val = atr14(bar_objs)
-    except Exception:
+    except (ValueError, TypeError, ArithmeticError) as exc:
+        logger.debug("prefilter %s %s: no atr14: %s", sym, session_date, exc)
         return None
 
     adv_tail = bars_before[-14:]
     try:
         adv = sum(int(r.get("volume", 0) or 0) for r in adv_tail) / len(adv_tail)
-    except Exception:
+    except (ValueError, TypeError, AttributeError, OverflowError) as exc:
+        logger.debug("prefilter %s %s: no adv14: %s", sym, session_date, exc)
         return None
 
     prior_close = Decimal(str(bars_before[-1]["close"]))
@@ -178,7 +181,9 @@ def _compute_prefilter_row(
     if raw_val not in (None, ""):
         try:
             prior_close_raw = Decimal(str(raw_val))
-        except Exception:
+        except ArithmeticError as exc:  # decimal.InvalidOperation: unparseable raw close
+            logger.debug("prefilter %s %s: raw close %r unusable: %s", sym, session_date,
+                         raw_val, exc)
             prior_close_raw = None
 
     # Apply pre-filter thresholds
@@ -333,8 +338,10 @@ def download_daily(
                             "trade_count": int(b.get("n", 0) or 0),
                         })
             except Exception as exc:
+                # batch fetch or parse failed: counted (year not marked complete, retried)
                 failed_batches += 1
-                logger.warning("%s %s: batch %d failed: %s", dataset, yr_str, i, exc)
+                logger.warning("%s %s: batch %d failed: %s", dataset, yr_str, i, exc,
+                               exc_info=True)
 
         if all_rows:
             df = pd.DataFrame(all_rows)
@@ -436,7 +443,77 @@ def download_regime_daily(
 # ---------------------------------------------------------------------------
 
 
-def download_prefilter(  # noqa: C901 — refactor debt (split this function)
+def _load_daily_by_symbol(years_needed: set[int]) -> dict[str, list[dict]]:  # type: ignore[type-arg]
+    """All cached daily bars for ``years_needed``, grouped by symbol, sorted by date."""
+    all_daily: dict[str, list[dict]] = {}  # type: ignore[type-arg]
+    for yr in years_needed:
+        path = DAILY_DIR / f"{yr}.parquet"
+        if path.exists():
+            df = read_parquet(path)
+            for _, row in df.iterrows():
+                sym = row["symbol"]
+                all_daily.setdefault(sym, []).append(row.to_dict())
+
+    # Sort each symbol's bars by date
+    for sym in all_daily:
+        all_daily[sym].sort(key=lambda r: r["date"])
+    return all_daily
+
+
+def _load_raw_closes(years_needed: set[int]) -> dict[str, dict[str, str]]:
+    """Unadjusted closes symbol -> date -> close (optional: absent → adjusted fallback,
+    logged once)."""
+    raw_closes: dict[str, dict[str, str]] = {}
+    for yr in years_needed:
+        path = DAILY_RAW_DIR / f"{yr}.parquet"
+        if path.exists():
+            rdf = read_parquet(path)
+            for sym_r, d_r, c_r in zip(rdf["symbol"], rdf["date"], rdf["close"], strict=True):
+                raw_closes.setdefault(str(sym_r), {})[str(d_r)[:10]] = str(c_r)
+    if not raw_closes:
+        logger.warning("prefilter: no daily_raw data — price floor uses split-adjusted closes "
+                       "(look-ahead from future splits); run the download to fetch raw closes")
+    return raw_closes
+
+
+def _prefilter_rows_for_day(
+    d: date,
+    all_daily: dict[str, list[dict]],  # type: ignore[type-arg]
+    dates_by_sym: dict[str, list[str]],
+    raw_closes: dict[str, dict[str, str]],
+) -> list[dict]:  # type: ignore[type-arg]
+    d_iso = d.isoformat()
+    rows: list[dict] = []  # type: ignore[type-arg]
+    for sym, bars in all_daily.items():
+        # Only bars strictly before d. _compute_prefilter_row reads at most the last
+        # ATR_BARS of them (len check needs >= MIN_ATR_BARS), so pass just that tail.
+        i = bisect.bisect_left(dates_by_sym[sym], d_iso)
+        if i < MIN_ATR_BARS:
+            continue
+        bars_before = bars[i - ATR_BARS if i > ATR_BARS else 0 : i]
+        row = _compute_prefilter_row(sym, d, bars_before, raw_closes.get(sym))
+        if row is not None:
+            rows.append(row)
+    return rows
+
+
+def _write_prefilter_rows(rows_by_year: dict[int, list[dict]]) -> None:  # type: ignore[type-arg]
+    for yr, rows in rows_by_year.items():
+        path = PREFILTER_DIR / f"{yr}.parquet"
+        # Merge with existing if present
+        if path.exists():
+            existing = read_parquet(path)
+            new_df = pd.DataFrame(rows)
+            combined = pd.concat([existing, new_df], ignore_index=True)
+            # keep="last": a --force recompute replaces stale rows
+            combined = combined.drop_duplicates(subset=["date", "symbol"], keep="last")
+            write_parquet(combined, path)
+        else:
+            write_parquet(pd.DataFrame(rows), path)
+        logger.info("prefilter %d: saved %d rows", yr, len(rows))
+
+
+def download_prefilter(
     manifest: Manifest,
     start: date,
     end: date,
@@ -451,32 +528,9 @@ def download_prefilter(  # noqa: C901 — refactor debt (split this function)
     if not days:
         return
 
-    # Load all daily bars into memory (grouped by year)
-    all_daily: dict[str, list[dict]] = {}  # type: ignore[type-arg]
     years_needed = set(range(start.year - 1, end.year + 1))  # -1 for ATR history
-    for yr in years_needed:
-        path = DAILY_DIR / f"{yr}.parquet"
-        if path.exists():
-            df = read_parquet(path)
-            for _, row in df.iterrows():
-                sym = row["symbol"]
-                all_daily.setdefault(sym, []).append(row.to_dict())
-
-    # Sort each symbol's bars by date
-    for sym in all_daily:
-        all_daily[sym].sort(key=lambda r: r["date"])
-
-    # Unadjusted closes (optional: absent → adjusted fallback, logged once)
-    raw_closes: dict[str, dict[str, str]] = {}
-    for yr in years_needed:
-        path = DAILY_RAW_DIR / f"{yr}.parquet"
-        if path.exists():
-            rdf = read_parquet(path)
-            for sym_r, d_r, c_r in zip(rdf["symbol"], rdf["date"], rdf["close"], strict=True):
-                raw_closes.setdefault(str(sym_r), {})[str(d_r)[:10]] = str(c_r)
-    if not raw_closes:
-        logger.warning("prefilter: no daily_raw data — price floor uses split-adjusted closes "
-                       "(look-ahead from future splits); run the download to fetch raw closes")
+    all_daily = _load_daily_by_symbol(years_needed)
+    raw_closes = _load_raw_closes(years_needed)
 
     rows_by_year: dict[int, list[dict]] = {}  # type: ignore[type-arg]
     # Sorted date keys per symbol: bisect finds "bars strictly before d" in O(log n)
@@ -487,34 +541,12 @@ def download_prefilter(  # noqa: C901 — refactor debt (split this function)
     for d in days:
         if not force and manifest.is_complete("prefilter", d.isoformat()):
             continue
-
-        d_iso = d.isoformat()
-        for sym, bars in all_daily.items():
-            # Only bars strictly before d. _compute_prefilter_row reads at most the last
-            # ATR_BARS of them (len check needs >= MIN_ATR_BARS), so pass just that tail.
-            i = bisect.bisect_left(dates_by_sym[sym], d_iso)
-            if i < MIN_ATR_BARS:
-                continue
-            bars_before = bars[i - ATR_BARS if i > ATR_BARS else 0 : i]
-            row = _compute_prefilter_row(sym, d, bars_before, raw_closes.get(sym))
-            if row is not None:
-                rows_by_year.setdefault(d.year, []).append(row)
-
+        day_rows = _prefilter_rows_for_day(d, all_daily, dates_by_sym, raw_closes)
+        if day_rows:
+            rows_by_year.setdefault(d.year, []).extend(day_rows)
         manifest.mark_complete("prefilter", d.isoformat())
 
-    for yr, rows in rows_by_year.items():
-        path = PREFILTER_DIR / f"{yr}.parquet"
-        # Merge with existing if present
-        if path.exists():
-            existing = read_parquet(path)
-            new_df = pd.DataFrame(rows)
-            combined = pd.concat([existing, new_df], ignore_index=True)
-            # keep="last": a --force recompute replaces stale rows
-            combined = combined.drop_duplicates(subset=["date", "symbol"], keep="last")
-            write_parquet(combined, path)
-        else:
-            write_parquet(pd.DataFrame(rows), path)
-        logger.info("prefilter %d: saved %d rows", yr, len(rows))
+    _write_prefilter_rows(rows_by_year)
 
 
 # ---------------------------------------------------------------------------
@@ -584,7 +616,8 @@ def download_opening5(
                         })
                     # else: no bar = no trades in window; don't store (spec §3.5)
             except Exception as exc:
-                logger.warning("opening5 %s: batch %d failed: %s", d_iso, i, exc)
+                logger.warning("opening5 %s: batch %d failed: %s", d_iso, i, exc,
+                               exc_info=True)
 
         if rows:
             df = pd.DataFrame(rows)
@@ -722,8 +755,10 @@ def download_minute(
                             "vwap": str(b.get("vw", "")),
                         })
             except Exception as exc:
+                # batch fetch or parse failed: counted (day not marked complete, retried)
                 failed_batches += 1
-                logger.warning("minute %s: batch %d failed: %s", d_iso, i, exc)
+                logger.warning("minute %s: batch %d failed: %s", d_iso, i, exc,
+                               exc_info=True)
 
         if rows:
             path = MINUTE_DIR / str(d.year) / f"{d_iso}.parquet"
@@ -782,7 +817,7 @@ def download_premarket(
                 bars = client.get_bars(batch, start=bar_start, end=bar_end, timeframe="5Min",
                                        feed=feed, adjustment="split", limit=10000)
                 req += 1
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 — per-batch fetch, counted and retried on the next run
                 failed_batches += 1
                 logger.warning("premarket %s: batch %d failed: %s", d_iso, i, exc)
                 continue
@@ -847,7 +882,7 @@ def download_minute_extra(
                                        limit=10000)
                 total_req += 1
                 day_req += 1
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 — per-batch fetch; missing symbols are re-requested next run
                 logger.warning("minute-extra %s: batch %d failed: %s", d_iso, i, exc)
                 continue
             for sym, sym_bars in bars.items():
