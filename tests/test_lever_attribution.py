@@ -659,6 +659,15 @@ async def test_persist_lever_effects_roundtrip_db():
 
     engine = create_async_engine(os.environ["TEST_DATABASE_URL"])
     sid = f"lever-test-{uuid.uuid4().hex[:8]}"
+    # The unit-test CI job provides an empty Postgres (no migrations run);
+    # only exercise the round trip against a DB that is actually at head.
+    async with engine.connect() as conn:
+        migrated = (await conn.execute(text(
+            "SELECT to_regclass('orb_decision_attribution') IS NOT NULL"
+        ))).scalar()
+    if not migrated:
+        await engine.dispose()
+        pytest.skip("TEST_DATABASE_URL is not migrated to alembic head")
     try:
         async with engine.begin() as conn:
             await conn.execute(text(
