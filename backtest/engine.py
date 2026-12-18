@@ -139,7 +139,8 @@ def _load_minute_bars(d: date) -> list[dict]:  # type: ignore[type-arg]
             })
         return bars
     except Exception as exc:
-        logger.warning("Failed to load minute bars for %s: %s", d, exc)
+        # unreadable / malformed day file: the day runs as MISSING_BARS (logged with traceback)
+        logger.warning("Failed to load minute bars for %s: %s", d, exc, exc_info=True)
         return []
 
 
@@ -211,7 +212,7 @@ def _daily_closes(symbol: str, start: date, end: date) -> list[tuple[date, float
             for dd, c in zip(rdf["date"], rdf["close"], strict=True):
                 extra[date.fromisoformat(str(dd)[:10])] = float(c)
         except Exception as exc:
-            logger.warning("regime daily closes %s unreadable: %s", symbol, exc)
+            logger.warning("regime daily closes %s unreadable: %s", symbol, exc, exc_info=True)
     for yr in range(start.year - 1, end.year + 1):
         p = DATA_ROOT / "daily" / f"{yr}.parquet"
         if not p.exists():
@@ -219,7 +220,7 @@ def _daily_closes(symbol: str, start: date, end: date) -> list[tuple[date, float
         try:
             df = pd.read_parquet(p, engine="pyarrow", filters=[("symbol", "==", symbol)])
         except Exception as exc:
-            logger.warning("daily closes %s %d unreadable: %s", symbol, yr, exc)
+            logger.warning("daily closes %s %d unreadable: %s", symbol, yr, exc, exc_info=True)
             continue
         for dd, c in zip(df["date"], df["close"], strict=True):
             out.append((date.fromisoformat(str(dd)[:10]), float(c)))

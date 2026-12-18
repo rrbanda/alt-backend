@@ -56,7 +56,8 @@ def split_factor(row: Any) -> Decimal:
             return Decimal(1)
         r, a = Decimal(str(raw)), Decimal(str(adj))
         return r / a if a > 0 and r > 0 else Decimal(1)
-    except Exception:
+    except (ArithmeticError, ValueError, TypeError):
+        # unparseable / NaN closes (decimal.InvalidOperation): factor unknown -> 1, as documented
         return Decimal(1)
 
 

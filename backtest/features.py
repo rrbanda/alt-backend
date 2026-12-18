@@ -303,7 +303,7 @@ class AltAgiFeatureSource:
             fetch = self._fetch or self._http_get
             try:
                 items = self._fetch_all_pages(fetch, params, headers)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 — alt-agi input fails open: day reported UNAVAILABLE
                 logger.warning("alt_agi features %s UNAVAILABLE: %s — reported, not cached", d, exc)
                 self.unavailable_days.add(d)
                 self._mem[d] = []

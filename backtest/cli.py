@@ -443,13 +443,8 @@ def cmd_data_report(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 
 
-def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        prog="python -m backtest.cli",
-        description="ALT-ORB backtest tool",
-    )
-    sub = parser.add_subparsers(dest="command", required=True)
-
+def _add_download_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    """download-regime, download."""
     # download
     dr_ = sub.add_parser("download-regime",
                          help="Download SPY / VIXY daily closes from 2014-06 (regime SMA200 history)")
@@ -489,6 +484,10 @@ def _build_parser() -> argparse.ArgumentParser:
              "first downloaded, so the $5 floor uses unadjusted closes",
     )
 
+
+
+def _add_backtest_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    """data-report, run, sweep-costs."""
     # data-report
     sub.add_parser("data-report", help="Write backtest_runs/data_report.md")
 
@@ -511,6 +510,10 @@ def _build_parser() -> argparse.ArgumentParser:
     sc_p.add_argument("--start", type=_parse_date, metavar="YYYY-MM-DD")
     sc_p.add_argument("--end", type=_parse_date, metavar="YYYY-MM-DD")
 
+
+
+def _add_variant_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    """download-premarket, variants."""
     # download-premarket (variants data)
     dp = sub.add_parser("download-premarket",
                         help="Premarket 5-min summaries + 1-min bars for worker_current universe")
@@ -548,6 +551,10 @@ def _build_parser() -> argparse.ArgumentParser:
                     help="Directory caching alt-agi responses per day (default: run dir)")
     vp.add_argument("--name", default=None, help="Run name (default: variants-<start>-<end>)")
 
+
+
+def _add_experiment_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    """experiments loop, internal arm/forward commands, PR bots."""
     # experiments (alt-agi experiment loop runner)
     ep = sub.add_parser("experiments", help="Claim and run alt-agi experiments (nightly)")
     ep.add_argument("--once", action="store_true", help="Run at most one experiment")
@@ -599,6 +606,10 @@ def _build_parser() -> argparse.ArgumentParser:
     lg.add_argument("--repo-dir", default=None,
                     help="Local alt-backend clone used for the temporary worktree")
 
+
+
+def _add_drift_and_stage3_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    """drift and the stage-3 placeholders."""
     dr = sub.add_parser("drift",
                         help="Backtest-vs-live drift report for one live session (read-only)")
     dr.add_argument("--date", type=_parse_date, default=None, metavar="YYYY-MM-DD",
@@ -617,6 +628,21 @@ def _build_parser() -> argparse.ArgumentParser:
     for cmd in ("ablation", "holdout"):
         p = sub.add_parser(cmd, help=f"[Stage 3] {cmd}")
         p.add_argument("rest", nargs=argparse.REMAINDER)
+
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m backtest.cli",
+        description="ALT-ORB backtest tool",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    _add_download_parsers(sub)
+    _add_backtest_parsers(sub)
+    _add_variant_parsers(sub)
+    _add_experiment_parsers(sub)
+    _add_drift_and_stage3_parsers(sub)
 
     return parser
 
