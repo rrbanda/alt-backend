@@ -130,7 +130,7 @@ async def _adopt_bracket_legs(
     try:
         entry_os = await executor.get_order_state(position_id)
     except Exception as exc:
-        logger.debug("bracket_leg_lookup_failed pos=%s err=%s", position_id[:8], exc)
+        logger.debug("bracket_leg_lookup_failed pos=%s err=%s", position_id[:8], exc, exc_info=True)
         return False
     if entry_os is None or not entry_os.stop_leg_id:
         return False
@@ -216,7 +216,7 @@ async def _cover_oversold(
     try:
         held = await executor.get_symbol_holding(sym)
     except Exception as exc:
-        logger.error("oversold_holding_check_failed sym=%s err=%s", sym, exc)
+        logger.error("oversold_holding_check_failed sym=%s err=%s", sym, exc, exc_info=True)
         return
     if held is None or held >= 0:
         return
@@ -224,7 +224,7 @@ async def _cover_oversold(
     try:
         accepted = await executor.close_position(sym)
     except Exception as exc:
-        logger.error("short_cover_failed sym=%s qty=%d err=%s — MANUAL ACTION", sym, held, exc)
+        logger.error("short_cover_failed sym=%s qty=%d err=%s — MANUAL ACTION", sym, held, exc, exc_info=True)
         return
     if accepted:
         logger.error("short_cover_submitted sym=%s qty=%d", sym, -held)
@@ -241,7 +241,8 @@ def _pnl_fallback_prices(
     def _d(v: Any) -> Decimal:
         try:
             return Decimal(str(v)) if v not in (None, "") else Decimal("0")
-        except Exception:
+        except (ArithmeticError, ValueError, TypeError):
+            logger.debug("pnl_fallback_price_unparseable value=%r", v)
             return Decimal("0")
 
     planned_entry = _d(pos_row.get("planned_entry_price"))
@@ -251,6 +252,145 @@ def _pnl_fallback_prices(
     if avg_exit <= 0 and stop > 0 and entry > 0:
         exit_ = min(stop, entry)
     return entry, exit_
+
+
+def _book_session_pnl(
+    sess: ORBSessionState,
+    sym: str,
+    pnl_gross: Decimal,
+    cum_buy_qty: int,
+    sell_fills_by_type: dict[str, int],
+) -> None:
+    """Accumulate a first-close trade into the session P&L and dashboard counters."""
+    sess.realized_pnl += pnl_gross
+    orb_session_pnl.set(float(sess.realized_pnl))
+    sess.session_stats["gross_pnl"] = sess.session_stats.get("gross_pnl", 0) + int(
+        round(pnl_gross * 100)
+    )
+    # Exit counters (stopped / eod / emergency / target_hit / unknown) come from
+    # which sell order actually filled, never from the P&L sign. "losses" is the
+    # displayed total of losing closes, whatever the exit; "consecutive_losses" is
+    # the current losing streak fed to the LIVE-only run_all_live_guards() circuit
+    # breaker. An entry that never filled closes with no shares: no exit to count.
+    reason = classify_exit(sell_fills_by_type) if cum_buy_qty > 0 else "no_fill"
+    if cum_buy_qty > 0:
+        sess.session_stats[reason] = sess.session_stats.get(reason, 0) + 1
+    if pnl_gross < 0:
+        sess.session_stats["losses"] = sess.session_stats.get("losses", 0) + 1
+    sess.session_stats["consecutive_losses"] = next_consecutive_losses(
+        int(sess.session_stats.get("consecutive_losses", 0)), pnl_gross, cum_buy_qty
+    )
+    logger.info(
+        "session_pnl_update symbol=%s trade_pnl=%s cumulative=%s exit_reason=%s",
+        sym,
+        pnl_gross,
+        sess.realized_pnl,
+        reason,
+    )
+
+
+async def _close_and_account(
+    position_id: str,
+    sym: str,
+    pos_row: Any,
+    cum_buy_qty: int,
+    cum_sell_qty: int,
+    avg_entry: Decimal,
+    avg_exit: Decimal,
+    sell_fills_by_type: dict[str, int],
+    executor: Executor,
+    sess: ORBSessionState,
+) -> None:
+    """Flat position with every entry terminal: CLOSED + P&L + release reservations."""
+    if cum_buy_qty > 0 and not (avg_exit > 0 and avg_entry > 0):
+        # Never book 0: the daily loss limit sums these. Fall back to the conservative
+        # known prices (planned entry, protective stop) so a missing price cannot hide
+        # a loss.
+        fb_entry, fb_exit = _pnl_fallback_prices(pos_row, avg_entry, avg_exit)
+        logger.error(
+            "pnl_missing_fill_price pos=%s sym=%s avg_entry=%s avg_exit=%s"
+            " buy_qty=%d sell_qty=%d — using conservative entry=%s exit=%s",
+            position_id[:8], sym, avg_entry, avg_exit, cum_buy_qty, cum_sell_qty,
+            fb_entry, fb_exit,
+        )
+        avg_entry, avg_exit = fb_entry, fb_exit
+    pnl_gross = (
+        (avg_exit - avg_entry) * cum_buy_qty if avg_exit > 0 and avg_entry > 0 else Decimal("0")
+    )
+    was_first_close = await _process_position_close(
+        position_id,
+        sym,
+        cum_buy_qty,
+        avg_entry,
+        pnl_gross,
+        pos_row,
+        sess.active_positions,
+        executor,
+    )
+    # Accumulate session P&L only when this call performed the first CLOSED transition.
+    # Concurrent reconcile_position tasks can both reach this branch before either
+    # commits the CLOSED transition — _process_position_close returns False for the
+    # duplicate, preventing P&L double-counting that would skew the daily loss limit.
+    if was_first_close:
+        _book_session_pnl(sess, sym, pnl_gross, cum_buy_qty, sell_fills_by_type)
+
+
+async def _confirm_protected(
+    position_id: str,
+    sym: str,
+    pos_row: Any,
+    all_entries_terminal: bool,
+    active_stop_broker_id: str | None,
+    sess: ORBSessionState,
+) -> None:
+    """A stop is confirmed working: mark the position PROTECTED in memory and in the DB."""
+    # If a prior race (fill event vs bracket commit) left the position in RECOVERING
+    # but the stop is now confirmed active, restore PROTECTED so EOD and the
+    # RECOVERING watchdog operate correctly.
+    # active_stop_broker_id may be None when has_active_stop was set via the
+    # conservative exception path (fix #2) — use stop_order_id from pos_row as fallback.
+    _stop_evidence = active_stop_broker_id or pos_row.get("stop_order_id")
+    # Entry complete and a stop is working: the position is protected. OTO entries are
+    # kept SUBMITTED in memory until here (so the TTL cancel can fire on no fill);
+    # without this transition breakeven, which requires PROTECTED, never ran for them.
+    _mem = sess.active_positions.get(position_id)
+    if (
+        all_entries_terminal
+        and _mem is not None
+        and _stop_evidence
+        and _mem.state in (ORBPositionState.SUBMITTED, ORBPositionState.RECOVERING)
+        and not getattr(_mem, "eod_exit_attempted", False)
+    ):
+        _mem.transition(ORBPositionState.PROTECTED)
+        logger.info("position_protected pid=%s sym=%s stop=%s", position_id[:8], sym,
+                    (_stop_evidence or "?")[:8])
+    if pos_row.get("state") == "RECOVERING" and _stop_evidence:
+        async with _sessions.begin() as _db:
+            await _db.execute(
+                text(
+                    "UPDATE orb_positions SET state='PROTECTED'"
+                    " WHERE id=:pid AND state='RECOVERING'"
+                ),
+                {"pid": position_id},
+            )
+        logger.info(
+            "reconcile_recovering_restored pid=%s sym=%s stop=%s"
+            " — stop confirmed active, state→PROTECTED",
+            position_id[:8], sym,
+            active_stop_broker_id[:8] if active_stop_broker_id else "?",
+        )
+
+
+async def _load_and_adopt(
+    position_id: str, executor: Executor, sess: ORBSessionState
+) -> tuple[list[Any], Any]:
+    """Load the position's records, adopting unrecorded bracket legs (then reloading)."""
+    cmd_rows, pos_row = await _load_position_records(position_id)
+    if not pos_row:
+        return cmd_rows, pos_row
+    if await _adopt_bracket_legs(position_id, cmd_rows, pos_row, executor, sess):
+        cmd_rows, pos_row = await _load_position_records(position_id)
+    return cmd_rows, pos_row
 
 
 async def reconcile_position(
@@ -271,26 +411,12 @@ async def reconcile_position(
     client_order_id for broker_order_id in DB records.
     """
     sess = session if session is not None else _sess()
-    cmd_rows, pos_row = await _load_position_records(position_id)
+    cmd_rows, pos_row = await _load_and_adopt(position_id, executor, sess)
     if not pos_row:
         return
 
-    if await _adopt_bracket_legs(position_id, cmd_rows, pos_row, executor, sess):
-        cmd_rows, pos_row = await _load_position_records(position_id)
-        if not pos_row:
-            return
-
     sym = pos_row["symbol"]
-
-    cum_buy_qty = 0
-    cum_buy_cost = Decimal("0")
-    cum_sell_qty = 0
-    cum_sell_proceeds = Decimal("0")
-    all_entries_terminal = True
-    has_active_stop = False
-    active_stop_broker_id: str | None = None
     sell_fills_by_type: dict[str, int] = {}
-
     (
         cum_buy_qty,
         cum_buy_cost,
@@ -330,61 +456,10 @@ async def reconcile_position(
     )
 
     if remaining_shares == 0 and all_entries_terminal:
-        if cum_buy_qty > 0 and not (avg_exit > 0 and avg_entry > 0):
-            # Never book 0: the daily loss limit sums these. Fall back to the conservative
-            # known prices (planned entry, protective stop) so a missing price cannot hide
-            # a loss.
-            fb_entry, fb_exit = _pnl_fallback_prices(pos_row, avg_entry, avg_exit)
-            logger.error(
-                "pnl_missing_fill_price pos=%s sym=%s avg_entry=%s avg_exit=%s"
-                " buy_qty=%d sell_qty=%d — using conservative entry=%s exit=%s",
-                position_id[:8], sym, avg_entry, avg_exit, cum_buy_qty, cum_sell_qty,
-                fb_entry, fb_exit,
-            )
-            avg_entry, avg_exit = fb_entry, fb_exit
-        pnl_gross = (
-            (avg_exit - avg_entry) * cum_buy_qty if avg_exit > 0 and avg_entry > 0 else Decimal("0")
+        await _close_and_account(
+            position_id, sym, pos_row, cum_buy_qty, cum_sell_qty, avg_entry, avg_exit,
+            sell_fills_by_type, executor, sess,
         )
-        was_first_close = await _process_position_close(
-            position_id,
-            sym,
-            cum_buy_qty,
-            avg_entry,
-            pnl_gross,
-            pos_row,
-            sess.active_positions,
-            executor,
-        )
-        # Accumulate session P&L only when this call performed the first CLOSED transition.
-        # Concurrent reconcile_position tasks can both reach this branch before either
-        # commits the CLOSED transition — _process_position_close returns False for the
-        # duplicate, preventing P&L double-counting that would skew the daily loss limit.
-        if was_first_close:
-            sess.realized_pnl += pnl_gross
-            orb_session_pnl.set(float(sess.realized_pnl))
-            sess.session_stats["gross_pnl"] = sess.session_stats.get("gross_pnl", 0) + int(
-                round(pnl_gross * 100)
-            )
-            # Exit counters (stopped / eod / emergency / target_hit / unknown) come from
-            # which sell order actually filled, never from the P&L sign. "losses" is the
-            # displayed total of losing closes, whatever the exit; "consecutive_losses" is
-            # the current losing streak fed to the LIVE-only run_all_live_guards() circuit
-            # breaker. An entry that never filled closes with no shares: no exit to count.
-            reason = classify_exit(sell_fills_by_type) if cum_buy_qty > 0 else "no_fill"
-            if cum_buy_qty > 0:
-                sess.session_stats[reason] = sess.session_stats.get(reason, 0) + 1
-            if pnl_gross < 0:
-                sess.session_stats["losses"] = sess.session_stats.get("losses", 0) + 1
-            sess.session_stats["consecutive_losses"] = next_consecutive_losses(
-                int(sess.session_stats.get("consecutive_losses", 0)), pnl_gross, cum_buy_qty
-            )
-            logger.info(
-                "session_pnl_update symbol=%s trade_pnl=%s cumulative=%s exit_reason=%s",
-                sym,
-                pnl_gross,
-                sess.realized_pnl,
-                reason,
-            )
         return
 
     if remaining_shares > 0 and all_entries_terminal and not has_active_stop:
@@ -408,41 +483,9 @@ async def reconcile_position(
         )
 
     elif remaining_shares > 0 and has_active_stop:
-        # If a prior race (fill event vs bracket commit) left the position in RECOVERING
-        # but the stop is now confirmed active, restore PROTECTED so EOD and the
-        # RECOVERING watchdog operate correctly.
-        # active_stop_broker_id may be None when has_active_stop was set via the
-        # conservative exception path (fix #2) — use stop_order_id from pos_row as fallback.
-        _stop_evidence = active_stop_broker_id or pos_row.get("stop_order_id")
-        # Entry complete and a stop is working: the position is protected. OTO entries are
-        # kept SUBMITTED in memory until here (so the TTL cancel can fire on no fill);
-        # without this transition breakeven, which requires PROTECTED, never ran for them.
-        _mem = sess.active_positions.get(position_id)
-        if (
-            all_entries_terminal
-            and _mem is not None
-            and _stop_evidence
-            and _mem.state in (ORBPositionState.SUBMITTED, ORBPositionState.RECOVERING)
-            and not getattr(_mem, "eod_exit_attempted", False)
-        ):
-            _mem.transition(ORBPositionState.PROTECTED)
-            logger.info("position_protected pid=%s sym=%s stop=%s", position_id[:8], sym,
-                        (_stop_evidence or "?")[:8])
-        if pos_row.get("state") == "RECOVERING" and _stop_evidence:
-            async with _sessions.begin() as _db:
-                await _db.execute(
-                    text(
-                        "UPDATE orb_positions SET state='PROTECTED'"
-                        " WHERE id=:pid AND state='RECOVERING'"
-                    ),
-                    {"pid": position_id},
-                )
-            logger.info(
-                "reconcile_recovering_restored pid=%s sym=%s stop=%s"
-                " — stop confirmed active, state→PROTECTED",
-                position_id[:8], sym,
-                active_stop_broker_id[:8] if active_stop_broker_id else "?",
-            )
+        await _confirm_protected(
+            position_id, sym, pos_row, all_entries_terminal, active_stop_broker_id, sess
+        )
         await _update_active_position_quantity(
             position_id,
             sym,
@@ -470,7 +513,7 @@ async def strategy_remaining_shares(position_id: str, executor: Executor) -> int
             return None
         acc = await _accumulate_fill_data(list(cmd_rows), pos_row, executor)
     except Exception as exc:
-        logger.warning("strategy_remaining_failed pid=%s err=%s", position_id[:8], exc)
+        logger.warning("strategy_remaining_failed pid=%s err=%s", position_id[:8], exc, exc_info=True)
         return None
     return max(0, acc[0] - acc[2])
 
@@ -506,7 +549,7 @@ async def _cancel_partial_entry_remainder(
         try:
             entry = await executor.get_order_state_by_broker_id(bid)
         except Exception as exc:
-            logger.warning("partial_entry_check_failed sym=%s err=%s", sym, exc)
+            logger.warning("partial_entry_check_failed sym=%s err=%s", sym, exc, exc_info=True)
             sess.partial_entry_cancels.discard(position_id)  # let a later reconcile retry
             return
         if entry is None or entry.status in ORDER_TERMINAL_STATUSES or entry.filled_qty <= 0:
@@ -520,7 +563,7 @@ async def _cancel_partial_entry_remainder(
         try:
             await executor.cancel_order(bid)
         except Exception as exc:  # the poll below still confirms the terminal state
-            logger.warning("partial_entry_cancel_failed sym=%s err=%s", sym, exc)
+            logger.warning("partial_entry_cancel_failed sym=%s err=%s", sym, exc, exc_info=True)
         # Poll to terminal, then reconcile (places the standalone stop for the filled
         # shares). Reconcile again shortly after: the cancelled leg may still be
         # pending_cancel on the first pass.
@@ -528,7 +571,7 @@ async def _cancel_partial_entry_remainder(
             await asyncio.sleep(1)
             try:
                 os = await executor.get_order_state_by_broker_id(bid)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 — transient poll miss; retried next second
                 logger.debug("partial_entry_poll_failed sym=%s err=%s", sym, exc)
                 continue
             if os is not None and os.status in ORDER_TERMINAL_STATUSES:
@@ -613,7 +656,7 @@ async def _poll_orders_fallback(
         except asyncio.CancelledError:
             return
         except Exception as exc:
-            logger.debug("order_poll_error err=%s", exc)
+            logger.debug("order_poll_error err=%s", exc, exc_info=True)
         await asyncio.sleep(5)
 
 
@@ -623,10 +666,115 @@ async def _guarded_stale_sweep(sweep: Any, executor: Executor, sess: ORBSessionS
     except asyncio.CancelledError:
         raise
     except Exception as exc:
-        logger.warning("stale_entry_sweep_failed err=%s", exc)
+        logger.warning("stale_entry_sweep_failed err=%s", exc, exc_info=True)
 
 
-async def _periodic_reconciliation(  # noqa: C901 — refactor debt (split this function)
+async def _write_heartbeat(sess: ORBSessionState) -> None:
+    """Heartbeat (last_active_at + dashboard stats) for /live/worker-status."""
+    try:
+        async with _sessions.begin() as db:
+            await db.execute(
+                text(
+                    "UPDATE orb_sessions"
+                    " SET last_active_at=now(), session_stats=:stats"
+                    " WHERE id=:sid"
+                ),
+                {
+                    "sid": sess.session_id,
+                    "stats": json.dumps({
+                        k: round(v / 100, 2) if k == "gross_pnl" else v
+                        for k, v in sess.session_stats.items()
+                    }),
+                },
+            )
+    except Exception as exc:  # noqa: BLE001 — telemetry only; retried next cycle
+        logger.debug("heartbeat_write_failed err=%s", exc)
+
+
+async def _breakeven_tick(pid: str, executor: Executor, sess: ORBSessionState) -> None:
+    """Breakeven check: move stop to entry price after 1R profit."""
+    _pos_check = sess.active_positions.get(pid)
+    if (
+        _pos_check
+        and _pos_check.state == ORBPositionState.PROTECTED
+        and not _pos_check.eod_exit_attempted
+    ):
+        try:
+            await _check_and_move_breakeven(pid, executor, session=sess)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("breakeven_check_failed pid=%s err=%s", pid[:8], exc, exc_info=True)
+
+
+async def _recovering_db_quantity(pid: str) -> int:
+    db_qty_row = None
+    try:
+        async with _sessions() as _db:
+            db_qty_row = await _db.scalar(
+                text("SELECT actual_quantity FROM orb_positions WHERE id=:pid"),
+                {"pid": pid},
+            )
+    except Exception as _exc:
+        logger.warning(
+            "recovering_qty_lookup_failed pid=%s err=%s", pid[:8], _exc, exc_info=True
+        )
+    return int(db_qty_row or 0)
+
+
+async def _recovering_watchdog(pid: str, executor: Executor, sess: ORBSessionState) -> None:
+    """RECOVERING watchdog: escalate a position stuck in RECOVERING > 2 minutes."""
+    pos = sess.active_positions.get(pid)
+    if pos and pos.state == ORBPositionState.RECOVERING and is_halted(sess, pos.symbol):
+        # Orders cannot execute during a halt — restart the clock on resume.
+        pos.recovering_since = None
+        return
+    if not (pos and pos.state == ORBPositionState.RECOVERING):
+        return
+    recovering_since = pos.recovering_since
+    if recovering_since is None:
+        sess.active_positions[pid].recovering_since = datetime.now(UTC)
+        return
+    if (datetime.now(UTC) - recovering_since).total_seconds() <= 120:
+        return
+    logger.error(
+        "recovering_watchdog_alert pid=%s symbol=%s — RECOVERING for >2min,"
+        " escalating to emergency close",
+        pid[:8],
+        pos.symbol,
+    )
+    orb_reconcile_errors.inc()
+    # _place_or_restore_stop has already failed repeatedly — emergency
+    # close is the last resort to get the position off the books.
+    from app.orb_stops import _emergency_close
+
+    db_qty = await _recovering_db_quantity(pid)
+    # Restart the clock: escalate again only if still stuck later,
+    # not every 30 s cycle.
+    pos.recovering_since = datetime.now(UTC)
+    if db_qty > 0:
+        asyncio.create_task(
+            _emergency_close(pid, pos.symbol, db_qty, executor, session=sess),
+            name=f"recovering-emergency-{pid[:8]}",
+        )
+    else:
+        await _release_recovering_without_order(pid, pos, executor, sess)
+
+
+async def _reconcile_tick(pid: str, executor: Executor, sess: ORBSessionState) -> None:
+    """One periodic pass for one position: reconcile, breakeven, RECOVERING watchdog."""
+    try:
+        await reconcile_position(pid, executor, session=sess)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logger.debug("periodic_reconcile_error pid=%s err=%s", pid[:8], exc, exc_info=True)
+        orb_reconcile_errors.inc()
+    await _breakeven_tick(pid, executor, sess)
+    await _recovering_watchdog(pid, executor, sess)
+
+
+async def _periodic_reconciliation(
     executor: Executor,
     session: ORBSessionState | None = None,
 ) -> None:
@@ -654,24 +802,7 @@ async def _periodic_reconciliation(  # noqa: C901 — refactor debt (split this 
             # Write heartbeat every cycle (every 30s) while session is active
             _heartbeat_cycle += 1
             if sess.session_id and _heartbeat_cycle % 2 == 0:  # every 60s
-                try:
-                    async with _sessions.begin() as db:
-                        await db.execute(
-                            text(
-                                "UPDATE orb_sessions"
-                                " SET last_active_at=now(), session_stats=:stats"
-                                " WHERE id=:sid"
-                            ),
-                            {
-                                "sid": sess.session_id,
-                                "stats": json.dumps({
-                                    k: round(v / 100, 2) if k == "gross_pnl" else v
-                                    for k, v in sess.session_stats.items()
-                                }),
-                            },
-                        )
-                except Exception as exc:
-                    logger.debug("heartbeat_write_failed err=%s", exc)
+                await _write_heartbeat(sess)
             # Absolute count (inc/dec alone drifts to 0 after a worker restart).
             orb_positions_open.set(
                 sum(1 for p in sess.active_positions.values() if not p.is_terminal())
@@ -686,68 +817,7 @@ async def _periodic_reconciliation(  # noqa: C901 — refactor debt (split this 
                     name="orb-stale-entry-sweep",
                 )
             for pid in active_pids:
-                try:
-                    await reconcile_position(pid, executor, session=sess)
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:
-                    logger.debug("periodic_reconcile_error pid=%s err=%s", pid[:8], exc)
-                    orb_reconcile_errors.inc()
-                # Breakeven check: move stop to entry price after 1R profit
-                _pos_check = sess.active_positions.get(pid)
-                if (
-                    _pos_check
-                    and _pos_check.state == ORBPositionState.PROTECTED
-                    and not _pos_check.eod_exit_attempted
-                ):
-                    try:
-                        await _check_and_move_breakeven(pid, executor, session=sess)
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as exc:
-                        logger.debug("breakeven_check_failed pid=%s err=%s", pid[:8], exc)
-
-                # RECOVERING watchdog: alert if position stuck in RECOVERING > 2 minutes
-                pos = sess.active_positions.get(pid)
-                if pos and pos.state == ORBPositionState.RECOVERING and is_halted(sess, pos.symbol):
-                    # Orders cannot execute during a halt — restart the clock on resume.
-                    pos.recovering_since = None
-                elif pos and pos.state == ORBPositionState.RECOVERING:
-                    recovering_since = pos.recovering_since
-                    if recovering_since is None:
-                        sess.active_positions[pid].recovering_since = datetime.now(UTC)
-                    elif (datetime.now(UTC) - recovering_since).total_seconds() > 120:
-                        logger.error(
-                            "recovering_watchdog_alert pid=%s symbol=%s — RECOVERING for >2min,"
-                            " escalating to emergency close",
-                            pid[:8],
-                            pos.symbol,
-                        )
-                        orb_reconcile_errors.inc()
-                        # _place_or_restore_stop has already failed repeatedly — emergency
-                        # close is the last resort to get the position off the books.
-                        from app.orb_stops import _emergency_close
-                        db_qty_row = None
-                        try:
-                            async with _sessions() as _db:
-                                db_qty_row = await _db.scalar(
-                                    text("SELECT actual_quantity FROM orb_positions WHERE id=:pid"),
-                                    {"pid": pid},
-                                )
-                        except Exception as _exc:
-                            logger.warning("recovering_qty_lookup_failed pid=%s err=%s", pid[:8], _exc)
-                        db_qty = int(db_qty_row or 0)
-                        # Restart the clock: escalate again only if still stuck later,
-                        # not every 30 s cycle.
-                        pos.recovering_since = datetime.now(UTC)
-                        if db_qty > 0:
-                            asyncio.create_task(
-                                _emergency_close(pid, pos.symbol, db_qty, executor, session=sess),
-                                name=f"recovering-emergency-{pid[:8]}",
-                            )
-                        else:
-                            await _release_recovering_without_order(pid, pos, executor, sess)
-
+                await _reconcile_tick(pid, executor, sess)
                 # Stagger positions: spread DB round-trips across the 30s cycle
                 # to avoid N simultaneous sessions exhausting the connection pool.
                 await asyncio.sleep(0.1)
@@ -755,7 +825,7 @@ async def _periodic_reconciliation(  # noqa: C901 — refactor debt (split this 
         except asyncio.CancelledError:
             break
         except Exception as exc:
-            logger.warning("periodic_reconciliation_loop_error err=%s", exc)
+            logger.warning("periodic_reconciliation_loop_error err=%s", exc, exc_info=True)
 
 
 async def _release_recovering_without_order(
@@ -767,7 +837,7 @@ async def _release_recovering_without_order(
     try:
         entry_os = await executor.get_order_state(pid)
     except Exception as exc:
-        logger.warning("recovering_entry_lookup_failed pid=%s err=%s", pid[:8], exc)
+        logger.warning("recovering_entry_lookup_failed pid=%s err=%s", pid[:8], exc, exc_info=True)
         return
     if entry_os is not None:
         return  # the order exists: reconcile_position adopts it
@@ -810,14 +880,14 @@ async def _resolve_exit_quantity(
                 if os:
                     qty = os.filled_qty
             except Exception as exc:
-                logger.debug("order_state_lookup_failed broker_id=%s err=%s", broker_order_id[:8], exc)
+                logger.debug("order_state_lookup_failed broker_id=%s err=%s", broker_order_id[:8], exc, exc_info=True)
     if not qty or qty <= 0:
         try:
             held = await executor.get_symbol_holding(sym)
             if held is not None:
                 qty = held
         except Exception as exc:
-            logger.warning("eod_holding_check_failed symbol=%s err=%s — using DB qty", sym, exc)
+            logger.warning("eod_holding_check_failed symbol=%s err=%s — using DB qty", sym, exc, exc_info=True)
     return qty or 0
 
 
@@ -858,9 +928,9 @@ async def _eod_cancel_target_order(position_id: str, sym: str, executor: Executo
                     else:
                         logger.debug("eod_target_already_terminal symbol=%s", sym)
             except Exception as exc:
-                logger.debug("eod_target_cancel_failed symbol=%s err=%s", sym, exc)
+                logger.debug("eod_target_cancel_failed symbol=%s err=%s", sym, exc, exc_info=True)
     except Exception as exc:
-        logger.debug("eod_target_cancel_error symbol=%s err=%s", sym, exc)
+        logger.debug("eod_target_cancel_error symbol=%s err=%s", sym, exc, exc_info=True)
 
 
 async def _eod_cancel_stop_and_wait(
@@ -916,7 +986,7 @@ async def _eod_cancel_stop_and_wait(
             "eod_stop_cancel_timeout symbol=%s — 30s elapsed, proceeding with market exit", sym
         )
     except Exception as exc:
-        logger.warning("eod_stop_cancel_failed symbol=%s err=%s", sym, exc)
+        logger.warning("eod_stop_cancel_failed symbol=%s err=%s", sym, exc, exc_info=True)
     return False
 
 
@@ -962,7 +1032,7 @@ async def _eod_submit_market_exit(
         # The stop was already cancelled. Undo the EXITING mark and EOD ownership so
         # reconcile re-protects the shares with a stop now; the liquidation retry loops
         # (ensure_flat_before_close / flatten-until-flat) re-attempt the exit.
-        logger.error("eod_exit_failed symbol=%s err=%s — restoring stop protection", sym, exc)
+        logger.error("eod_exit_failed symbol=%s err=%s — restoring stop protection", sym, exc, exc_info=True)
         try:
             async with _sessions.begin() as db:
                 await db.execute(
@@ -971,7 +1041,7 @@ async def _eod_submit_market_exit(
                     {"pid": position_id},
                 )
         except Exception as db_exc:
-            logger.error("eod_exit_revert_failed symbol=%s err=%s", sym, db_exc)
+            logger.error("eod_exit_revert_failed symbol=%s err=%s", sym, db_exc, exc_info=True)
         mem = sess.active_positions.get(position_id)
         if mem is not None:
             mem.eod_exit_attempted = False
@@ -1014,7 +1084,7 @@ async def _eod_exit_one_position(
             await executor.close_position(sym)
             logger.info("eod_fallback_close_submitted symbol=%s", sym)
         except Exception as exc:
-            logger.error("eod_fallback_close_failed symbol=%s err=%s", sym, exc)
+            logger.error("eod_fallback_close_failed symbol=%s err=%s", sym, exc, exc_info=True)
         return
 
     # Mark EOD ownership FIRST — blocks reconcile_position from re-placing the stop
@@ -1038,7 +1108,8 @@ async def _eod_exit_one_position(
         qty = min(qty, held)
     except Exception as exc:
         logger.warning(
-            "eod_holding_check_failed symbol=%s err=%s — proceeding with DB qty", sym, exc
+            "eod_holding_check_failed symbol=%s err=%s — proceeding with DB qty", sym, exc,
+            exc_info=True,
         )
     # Never sell more than this position still owns per its own fills (a prior partial
     # exit, or unrelated shares of the same symbol in the account).
