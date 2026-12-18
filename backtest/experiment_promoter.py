@@ -7,9 +7,11 @@ textual edit at the production locations in ``experiment_catalog.PROMOTION_MAP``
 posts the URL to ``/promotion-pr``. For PR_OPENED ones it syncs merged/closed state to
 ``/promotion-status``. Idempotent: an existing PR is found by its head branch
 ``experiment/<id>`` whose body carries the exact marker
-``<!-- alt-agi-experiment-id: <id> -->`` (no body search: body text is partly
-agent-written). Agent text (the hypothesis) is fenced in a code block with mentions,
-references and markers neutralised. An existing remote branch is never force-pushed
+``<!-- alt-agi-experiment-id: <id> -->`` (no body search). The PR body embeds alt-agi's
+server-rendered proof card; the agent's hypothesis is never copied from the item (it can
+carry account data from the proposing run) and appears only inside the proof card when
+that run read public data only. No proof card, no PR (fail closed, retried nightly).
+An existing remote branch is never force-pushed
 over: reused if its tree is identical, otherwise a conflict.
 
 Unmapped parameters, drifted production values or non-matching patterns fail safe:
@@ -182,7 +184,17 @@ def _result_section(title: str, result: Any) -> list[str]:
     return out + [""]
 
 
-def render_pr_body(item: dict[str, Any], edits: dict[str, str]) -> str:
+def _proof_section(proof_md: str | None) -> list[str]:
+    """alt-agi's proof card (server-rendered, public-safe). The agent's hypothesis is NOT
+    copied from the promotion item: it can carry account data from the proposing run's
+    context, so it appears only via the proof card, which withholds it unless that run
+    read public data only."""
+    if not proof_md:
+        return ["## Proof card", "", "_alt-agi proof card unavailable._", ""]
+    return ["## Proof card (alt-agi, server-rendered)", "", proof_md.strip(), ""]
+
+
+def render_pr_body(item: dict[str, Any], edits: dict[str, str], proof_md: str | None = None) -> str:
     exp_id = str(item.get("experiment_id"))
     variant = item.get("variant") or {}
     overrides = variant.get("overrides") or {}
@@ -196,10 +208,6 @@ def render_pr_body(item: dict[str, Any], edits: dict[str, str]) -> str:
         "non-overlapping replication window. **Never merged by automation** — merging "
         "this PR is the promotion (alt-agi records PROMOTED); closing it records REJECTED.",
         "",
-        "## Hypothesis (agent-written; mentions, references and markers neutralised)",
-        "",
-        neutralize(item.get("hypothesis")),
-        "",
         "## Change (production preset overrides)",
         "",
         "| parameter | current | new | production location(s) |",
@@ -210,6 +218,7 @@ def render_pr_body(item: dict[str, Any], edits: dict[str, str]) -> str:
         lines.append(f"| `{name}` | `{json.dumps(cur.get(name))}` | `{json.dumps(v)}` | {locs} |")
     lines += ["", f"Files touched: {', '.join(f'`{p}`' for p in sorted(edits))}", "",
               f"- catalog_version: `{variant.get('catalog_version')}`", ""]
+    lines += _proof_section(proof_md)
     lines += ["## Evidence", ""]
     lines += _result_section("Primary window", item.get("primary_result"))
     lines += _result_section("Replication window", item.get("replication_result"))
@@ -243,7 +252,7 @@ def _safe_pr_url(v: Any) -> str | None:
     return m.group(0) if m else None
 
 
-def render_revert_body(item: dict[str, Any], edits: dict[str, str]) -> str:
+def render_revert_body(item: dict[str, Any], edits: dict[str, str], proof_md: str | None = None) -> str:
     exp_id = str(item.get("experiment_id"))
     promoted = item.get("promoted_values") or {}
     revert_to = item.get("revert_to") or {}
@@ -268,10 +277,6 @@ def render_revert_body(item: dict[str, Any], edits: dict[str, str]) -> str:
         lines += [f"- per-corner verdicts: `{json.dumps(mv, sort_keys=True)}`"]
     lines += [
         "",
-        "## Original hypothesis (agent-written; mentions, references and markers neutralised)",
-        "",
-        neutralize(item.get("hypothesis")),
-        "",
         "## Change (restores the pre-promotion values)",
         "",
         "| parameter | promoted (now) | restored | production location(s) |",
@@ -283,6 +288,7 @@ def render_revert_body(item: dict[str, Any], edits: dict[str, str]) -> str:
                      f"`{json.dumps(revert_to[name])}` | {locs} |")
     lines += ["", f"Files touched: {', '.join(f'`{p}`' for p in sorted(edits))} (the exact "
               "inverse of the promotion edit)", ""]
+    lines += _proof_section(proof_md)
     lines += ["## Evidence", ""]
     lines += _result_section("Latest forward window", item.get("forward_result"))
     hist = item.get("forward_history")
@@ -359,6 +365,13 @@ class Promoter:
         return str(json.loads(out).get("state", "")).upper()
 
     # -- create --------------------------------------------------------------
+    def _proof(self, exp_id: str) -> str:
+        """Fail closed: no proof card, no PR (retried on the next nightly run)."""
+        try:
+            return self.client.get_proof_markdown(exp_id)
+        except Exception as exc:
+            raise PromotionError(f"alt-agi proof card unavailable for {exp_id}: {exc}") from exc
+
     def open_pr(self, item: dict[str, Any]) -> str:
         exp_id = str(item["experiment_id"])
         overrides = (item.get("variant") or {}).get("overrides") or {}
@@ -371,10 +384,11 @@ class Promoter:
                 raise PromotionError(
                     f"{name}: experiment baseline {want!r} != production {cur[name]!r}")
         summary = ", ".join(f"{k}={json.dumps(v)}" for k, v in overrides.items())
+        proof = self._proof(exp_id)
         return self._open_branch_pr(
             branch_for(exp_id), prefix="exp-promote-",
             edit=lambda read: plan_edits(overrides, read),
-            body=lambda edits: render_pr_body(item, edits),
+            body=lambda edits: render_pr_body(item, edits, proof),
             title=f"experiment({exp_id}): {summary}"[:240],
             commit_body=f"{MARKER}: {exp_id}\n\nAutomated promotion of an alt-agi experiment "
                         "that passed primary + replication evaluation (BAR_MODELED).")
@@ -389,10 +403,11 @@ class Promoter:
         if unknown:
             raise PromotionError(f"unknown parameters {unknown}")
         summary = ", ".join(f"{k}={json.dumps(v)}" for k, v in sorted(revert_to.items()))
+        proof = self._proof(exp_id)
         return self._open_branch_pr(
             revert_branch_for(exp_id), prefix="exp-revert-",
             edit=lambda read: plan_revert_edits(revert_to, promoted, read),
-            body=lambda edits: render_revert_body(item, edits),
+            body=lambda edits: render_revert_body(item, edits, proof),
             title=f"revert experiment({exp_id}): {summary}"[:240],
             commit_body=f"{REVERT_MARKER}: {exp_id}\n\nAutomated revert of a promoted alt-agi "
                         "experiment that the forward confirmation found WORSE at every "

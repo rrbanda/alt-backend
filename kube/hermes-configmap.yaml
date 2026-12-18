@@ -114,6 +114,7 @@ data:
             - list_experiments
             - get_experiment
             - get_experiment_catalog
+            - get_experiment_proof
             - get_market_data
             - calc
             - publish_advisory_analysis
