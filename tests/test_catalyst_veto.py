@@ -191,3 +191,21 @@ async def test_restore_keeps_catalyst_vetoes():
             await _restore_session_state_from_db("sid", session=s)
         assert s.catalyst_vetoed == expected
         assert s.session_stats["catalyst_veto"] == cv
+
+
+
+async def test_repeated_poll_failures_alert_once(monkeypatch):
+    from app import alerting
+    from app.orb_session import refresh_catalyst_vetoes
+
+    fired = []
+    monkeypatch.setattr(alerting, "fire", lambda event, msg, severity="critical", **kw: fired.append(event))
+    s = _sess()
+    s.intel_consumer = MagicMock()
+    s.intel_consumer.fetch_catalyst_vetoes = AsyncMock(side_effect=httpx.ConnectError("down"))
+    for _ in range(5):
+        await refresh_catalyst_vetoes(session=s)
+    assert fired == ["catalyst_veto_unavailable"]
+    s.intel_consumer.fetch_catalyst_vetoes = AsyncMock(return_value={})
+    await refresh_catalyst_vetoes(session=s)
+    assert s.session_stats["catalyst_veto"]["consecutive_errors"] == 0

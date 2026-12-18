@@ -1124,6 +1124,9 @@ async def _session_or_collection_branch(
     return finalized_at or datetime.now(UTC), stream_task
 
 
+_CATALYST_VETO_ALERT_AFTER = 3   # consecutive failed polls → one warning alert
+
+
 def _catalyst_stats(sess: ORBSessionState) -> dict[str, Any]:
     stats = sess.session_stats.get("catalyst_veto")
     if not isinstance(stats, dict):
@@ -1150,9 +1153,17 @@ async def refresh_catalyst_vetoes(session: ORBSessionState | None = None) -> dic
         found = await sess.intel_consumer.fetch_catalyst_vetoes(sess.session_date.isoformat(), pending)
     except Exception as exc:  # noqa: BLE001 — fail open
         stats["errors"] = int(stats.get("errors") or 0) + 1
+        stats["consecutive_errors"] = int(stats.get("consecutive_errors") or 0) + 1
         stats["last_error"] = type(exc).__name__
         logger.warning("catalyst_veto_poll_failed err=%s (fail-open: no veto)", type(exc).__name__)
+        if stats["consecutive_errors"] == _CATALYST_VETO_ALERT_AFTER:
+            from app.alerting import fire  # noqa: PLC0415
+            fire("catalyst_veto_unavailable",
+                 f"catalyst veto polls failed {stats['consecutive_errors']}x in a row "
+                 f"({type(exc).__name__}) — fail-open, entries are not vetoed",
+                 severity="warning")
         return {}
+    stats["consecutive_errors"] = 0
     new = {s: r for s, r in found.items() if s in pending}
     for sym, reasons in sorted(new.items()):
         sess.catalyst_vetoed[sym] = list(reasons)
