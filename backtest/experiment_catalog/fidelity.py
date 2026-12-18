@@ -228,11 +228,11 @@ _GAPS_COMMON: tuple[str, ...] = (
 #   -> bracketed by agi (it would otherwise affect "all": it changes quantities and so the
 #   dollar loss limit, the 5-share minimum and the portfolio-risk / notional caps).
 #   Re-verified against the deployed config (kube/configmap.yaml): ALT_AGI_CONSUMER_MODE=
-#   active_paper with ALT_AGI_LEVERS_DISABLED="doubtful_sizing,predicted_return_scaling"
-#   (the tier cuts are paused until measured; if re-enabled, this bracket no longer covers
-#   live and needs tier modelling), so live's only active_paper
-#   effects are the direction/tail factors (clamped to [0.5, 1] by the regime floor) and
-#   the 85% heavy-deployment haircut — exactly the off / max_haircut range. Live keeps
+#   active_paper with every alt-agi lever active (ALT_AGI_LEVERS_DISABLED=""), each floored
+#   at the minimum quantity. Live sizes therefore lie between "off" (factor 1) and
+#   "max_haircut" (doubtful ×0.5, direction/tail at the 0.5 regime floor, the 85%
+#   heavy-deployment haircut; predicted-return scaling >= 0.8 sits inside that range,
+#   all with the same min-quantity floor) — exactly the off / max_haircut bracket. Live keeps
 #   ALTOGUARDA_ORB_MAX_DAILY_LOSS_USD=500 (= the code default production() reads) and sets
 #   no capital ceiling (effective_equity = account equity).
 #

@@ -41,6 +41,20 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+**AI levers: active with a minimum-quantity floor (2026-12-18)**
+
+- Every alt-agi lever is active again (`ALT_AGI_LEVERS_DISABLED=""`, owner decision). This
+  supersedes the earlier pause of `doubtful_sizing` and `predicted_return_scaling`.
+- New floor (`orb_entry._agi_floor`): an alt-agi cut may shrink an entry down to the
+  minimum tradable size, never out of the trade. The doubtful cut, which runs before the
+  regime rule, floors at the smallest size that still clears the minimum after the rule.
+  Invariant, tested over the 20k-case grid: whenever the no-AI path trades, the AI path
+  trades too, at a size between the minimum and the no-AI size. Only the strategy's own
+  rules (regime rule, risk cap) reject. `BELOW_MIN_QUANTITY_AFTER_INTEL` no longer occurs,
+  and floored steps are marked `floored_at_min=true` in `lever_effects`.
+- The backtest's `agi_sizing=max_haircut` corner models the doubtful tier, so experiment
+  brackets still cover live sizes.
+
 **Strategy review and adversarial audit (2026-12-18)**
 
 - Strategy decisions:

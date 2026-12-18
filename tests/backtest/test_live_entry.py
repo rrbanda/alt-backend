@@ -593,11 +593,12 @@ def test_agi_sizing_max_haircut_uses_live_compute_entry_size() -> None:
     q = base[0].qty
     es = compute_entry_size(
         base_qty=q, base_planned_risk=(LIMIT - OR_LOW) * q, risk_budget=None,
-        gate_active=True, intel_tier="unranked", spy_below_sma200=False, vix_stress=False,
+        # max_haircut = the smallest live size: doubtful tier (×0.5) + regime floor (×0.5)
+        gate_active=True, intel_tier="doubtful", spy_below_sma200=False, vix_stress=False,
         agi_direction_multiplier=0.5, agi_tail_multiplier=0.5, predicted_return_pct=None,
         intel_model_tier="deterministic", open_positions=0, max_open_positions=20,
     )
-    assert cut[0].qty == es.quantity == q // 2
+    assert cut[0].qty == es.quantity == (q // 2) // 2
     with pytest.raises(ValueError, match="agi_sizing"):
         _run_day(_cfg(agi_sizing="half"), [_engine_cand("AAA", 1)], _breakout_day("AAA"))
 

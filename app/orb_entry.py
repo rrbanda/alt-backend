@@ -166,6 +166,37 @@ class EntrySizing:
     lever_effects: tuple[LeverEffect, ...] = ()
 
 
+def _agi_floor(qty_before: int, cut_qty: int, floor_qty: int) -> tuple[int, bool]:
+    """An alt-agi lever may shrink an entry down TO ``floor_qty`` (the minimum tradable
+    size, or for a cut ahead of the regime rule the smallest size that still clears the
+    minimum after it), never out of the trade: (quantity, floored). Reduce-only either way
+    (result <= qty_before). Already below the floor: no cut at all, so any rejection comes
+    from the strategy's own rules (regime rule, risk cap) with their reason."""
+    if cut_qty >= floor_qty:
+        return cut_qty, False
+    if qty_before <= floor_qty:
+        return qty_before, qty_before != cut_qty
+    return floor_qty, True
+
+
+def _floor_note(detail: str, floored: bool) -> str:
+    """Lever detail, marked when the min-quantity floor (``_agi_floor``) applied."""
+    return f"{detail},floored_at_min=true" if floored else detail
+
+
+def _min_before_rule(min_quantity: int, spy_below_sma200: bool, vix_stress: bool) -> int:
+    """Smallest pre-regime-rule size whose rule-scaled size still reaches min_quantity."""
+    rule_f = max(_REGIME_HAIRCUT_FLOOR, min(
+        _SPY_BELOW_SMA200_FACTOR if spy_below_sma200 else Decimal("1"),
+        _VIX_STRESS_FACTOR if vix_stress else Decimal("1")))
+    if rule_f >= 1:
+        return min_quantity
+    q = min_quantity
+    while _floor_scaled(q, rule_f) < min_quantity:
+        q += 1
+    return q
+
+
 def _floor_scaled(qty: int, factor: Decimal) -> int:
     with localcontext() as ctx:
         ctx.prec = 60
@@ -259,19 +290,18 @@ def compute_entry_size(
         doubtful_cf = _floor_scaled(qty, _DOUBTFUL_FACTOR)
     doubtful_fires = doubtful_on and intel_tier == "doubtful"
     qty_before = qty
+    floored = False
     if doubtful_fires:
-        qty = _floor_scaled(qty, _DOUBTFUL_FACTOR)
+        # the strategy's regime rule (step 2) still follows: floor at the smallest size that
+        # clears the minimum AFTER the rule, so this AI cut can never cause the rejection
+        qty, floored = _agi_floor(qty, _floor_scaled(qty, _DOUBTFUL_FACTOR),
+                                  _min_before_rule(min_quantity, spy_below_sma200, vix_stress))
     effects.append(LeverEffect(
         LEVER_DOUBTFUL_SIZING, LEVER_SOURCE_AGI, "active" if doubtful_on else "off",
-        applied=doubtful_fires, qty_before=qty_before, qty_after=qty,
-        factor=str(_DOUBTFUL_FACTOR) if doubtful_fires else None, detail=f"tier={intel_tier}",
+        applied=qty != qty_before, qty_before=qty_before, qty_after=qty,
+        factor=str(_DOUBTFUL_FACTOR) if qty != qty_before else None,
+        detail=_floor_note(f"tier={intel_tier}", floored),
     ))
-    if doubtful_fires and qty < min_quantity:
-        return EntrySizing(
-            qty, Decimal("0"), f"BELOW_MIN_QUANTITY_AFTER_INTEL:{qty}",
-            doubtful_counterfactual_qty=doubtful_cf,
-            lever_effects=tuple(effects),
-        )
 
     # 2. ONE regime haircut. SPY<SMA200, alt-agi direction (largely SPY vs
     #    SMA50/SMA200 — the same trend signal), VIX stress and alt-agi
@@ -297,14 +327,17 @@ def compute_entry_size(
     ))
     qty_regime = _floor_scaled(qty, regime_f) if regime_f < 1 else qty
     agi_binding = regime_f < rule_f
+    regime_floored = False
+    if agi_binding:
+        # the alt-agi part of the cut may not take the entry out of the trade on its own
+        qty_regime, regime_floored = _agi_floor(qty_rule, qty_regime, min_quantity)
     effects.append(LeverEffect(
         LEVER_REGIME_SIZING, LEVER_SOURCE_AGI, "active" if regime_on else "off",
-        applied=agi_binding, qty_before=qty_rule, qty_after=qty_regime,
-        factor=str(regime_f) if agi_binding else None,
-        detail=(
+        applied=agi_binding and qty_regime != qty_rule, qty_before=qty_rule, qty_after=qty_regime,
+        factor=str(regime_f) if agi_binding and qty_regime != qty_rule else None,
+        detail=_floor_note(
             f"direction={_as_factor(agi_direction_multiplier)},"
-            f"tail={_as_factor(agi_tail_multiplier)},rule_factor={rule_f}"
-        ),
+            f"tail={_as_factor(agi_tail_multiplier)},rule_factor={rule_f}", regime_floored),
     ))
     if regime_f < 1:
         qty = qty_regime
@@ -329,14 +362,17 @@ def compute_entry_size(
     pred_on = _on(LEVER_PREDICTED_RETURN_SCALING)
     pred_fires = pred_on and scale is not None and scale < 1
     qty_before = qty
+    pred_floored = False
     if pred_fires:
         assert scale is not None
-        qty = _floor_scaled(qty, scale)
+        qty, pred_floored = _agi_floor(qty, _floor_scaled(qty, scale), min_quantity)
     effects.append(LeverEffect(
         LEVER_PREDICTED_RETURN_SCALING, LEVER_SOURCE_AGI, "active" if pred_on else "off",
-        applied=pred_fires, qty_before=qty_before, qty_after=qty,
-        factor=str(scale) if pred_fires else None,
-        detail=f"tier={intel_tier},predicted_return_pct={predicted_return_pct},scale={scale}",
+        applied=qty != qty_before, qty_before=qty_before, qty_after=qty,
+        factor=str(scale) if qty != qty_before else None,
+        detail=_floor_note(
+            f"tier={intel_tier},predicted_return_pct={predicted_return_pct},scale={scale}",
+            pred_floored),
     ))
 
     # 4. Deterministic-model haircut when heavily deployed
@@ -347,16 +383,17 @@ def compute_entry_size(
         and open_positions >= max_open_positions * 0.6
     )
     qty_before = qty
+    haircut_floored = False
     if haircut_fires:
-        qty = _floor_scaled(qty, _DETERMINISTIC_HAIRCUT_FACTOR)
+        qty, haircut_floored = _agi_floor(
+            qty, _floor_scaled(qty, _DETERMINISTIC_HAIRCUT_FACTOR), min_quantity)
     effects.append(LeverEffect(
         LEVER_MODEL_HAIRCUT, LEVER_SOURCE_AGI, "active" if haircut_on else "off",
-        applied=haircut_fires, qty_before=qty_before, qty_after=qty,
-        factor=str(_DETERMINISTIC_HAIRCUT_FACTOR) if haircut_fires else None,
-        detail=(
+        applied=qty != qty_before, qty_before=qty_before, qty_after=qty,
+        factor=str(_DETERMINISTIC_HAIRCUT_FACTOR) if qty != qty_before else None,
+        detail=_floor_note(
             f"model_tier={intel_model_tier},open_positions={open_positions},"
-            f"max_open_positions={max_open_positions}"
-        ),
+            f"max_open_positions={max_open_positions}", haircut_floored),
     ))
 
     # 5. Final invariant: never above the risk-budget allocation

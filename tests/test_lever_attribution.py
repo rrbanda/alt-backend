@@ -269,6 +269,10 @@ def test_identical_to_pre_registry_code_when_doubtful_and_pred_levers_do_not_fir
         if _pred_fires(kw):
             continue
         got = compute_entry_size(**kw)
+        if any("floored_at_min=true" in (e.detail or "") for e in got.lever_effects):
+            # the min-quantity floor (2026-12-18): an alt-agi cut shrinks an entry down to
+            # what still trades, never out of it; covered by test_ai_levers_never_cause_a_rejection
+            continue
         if not _doubtful_fires(kw):
             # identical to the old production default (doubtful log-only)
             ref = _reference_compute_entry_size(**{**kw, "doubtful_sizing_enabled": False})
@@ -289,10 +293,28 @@ def test_final_qty_never_above_pre_lever_qty():
         old = _reference_compute_entry_size(**{**kw, "doubtful_sizing_enabled": False})
         no_ai = _reference_compute_entry_size(**{**kw, "gate_active": False})
         assert got.quantity <= max(kw["base_qty"], 0)
-        assert got.quantity <= old.quantity <= no_ai.quantity, kw
-        assert got.planned_risk <= old.planned_risk <= no_ai.planned_risk
+        # reduce-only vs trading without AI (the floor can make got > the old code's
+        # AI-caused rejection, never larger than the no-AI size)
+        assert got.quantity <= no_ai.quantity and old.quantity <= no_ai.quantity, kw
+        assert got.planned_risk <= no_ai.planned_risk and old.planned_risk <= no_ai.planned_risk
         if kw["risk_budget"] is not None:
             assert got.planned_risk <= kw["risk_budget"]
+
+
+def test_ai_levers_never_cause_a_rejection():
+    """The min-quantity floor: whenever the no-AI path trades, the AI path trades too, at a
+    size between the minimum and the no-AI size (reduce-only, never zeroed out)."""
+    checked = 0
+    for row in GRID:
+        kw = _grid_kw(row)
+        got = compute_entry_size(**kw)
+        no_ai = _reference_compute_entry_size(**{**kw, "gate_active": False})
+        if no_ai.rejection_reason is None:
+            assert got.rejection_reason is None, kw
+            assert min(kw.get("min_quantity", _MIN_QUANTITY), no_ai.quantity) <= got.quantity
+            assert got.quantity <= no_ai.quantity, kw
+            checked += 1
+    assert checked > 1000
 
 
 def test_kill_switch_equals_no_ai_path():
@@ -368,9 +390,11 @@ def test_doubtful_sizing(gate, flag, disabled, mode, applied, qty):
 def test_doubtful_sizing_new_quantities_and_min_rejection():
     r = _size(base_qty=101, intel_tier="doubtful")
     assert (r.quantity, r.planned_risk) == (50, Decimal("85.00"))
-    r = _size(base_qty=9, intel_tier="doubtful")
-    assert r.rejection_reason == "BELOW_MIN_QUANTITY_AFTER_INTEL:4"
-    assert [e.lever_id for e in r.lever_effects] == ["doubtful_sizing"]
+    r = _size(base_qty=9, intel_tier="doubtful")      # floor(9 * 0.5) = 4 < 5 → floored at 5
+    assert r.rejection_reason is None and r.quantity == 5
+    e = _by_id(r)["doubtful_sizing"]
+    assert (e.applied, e.qty_before, e.qty_after, e.factor) == (True, 9, 5, "0.5")
+    assert e.detail is not None and "floored_at_min=true" in e.detail
 
 
 def test_doubtful_sizing_untriggered_for_other_tiers():
@@ -500,8 +524,9 @@ def test_rejection_truncates_lever_list():
     r = _size(base_qty=9, spy_below_sma200=True)
     assert r.rejection_reason == "BELOW_MIN_QUANTITY_BEAR_REGIME:4"
     assert [e.lever_id for e in r.lever_effects] == ORDER[:3]
+    # an alt-agi cut below the minimum is floored, not a rejection: floor(6 * 0.8) = 4 → 5
     r = _size(base_qty=6, intel_tier="approved", predicted_return_pct=0.6)
-    assert r.rejection_reason == "BELOW_MIN_QUANTITY_FINAL:4"  # floor(6 * 0.8)
+    assert r.rejection_reason is None and r.quantity == 5
     assert [e.lever_id for e in r.lever_effects] == ORDER
 
 

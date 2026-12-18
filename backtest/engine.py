@@ -425,9 +425,10 @@ def _run_day_production(  # noqa: C901 — refactor debt (split this function)
             # alt-agi records): "off" = gate inactive (factor 1); "max_haircut" = the
             # smallest size live can produce — direction/tail factors at the 0.5 regime
             # floor and the 85% deterministic-model haircut when heavily deployed.
-            # Tier levers (doubtful 0.5, approved predicted-return >= 0.8) are not
-            # modelled: no historical tiers, so intel_tier is "unranked".
-            gate_active=agi_max, intel_tier="unranked",
+            # max_haircut also takes the doubtful tier (×0.5, floored at the minimum
+            # quantity like live) — the smallest live size; there are no historical tiers,
+            # so "off" stays "unranked".
+            gate_active=agi_max, intel_tier="doubtful" if agi_max else "unranked",
             spy_below_sma200=bear_regime, vix_stress=vix_stress_flag,
             agi_direction_multiplier=0.5 if agi_max else 1.0,
             agi_tail_multiplier=0.5 if agi_max else 1.0,

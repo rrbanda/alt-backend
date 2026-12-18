@@ -105,11 +105,11 @@ def test_doubtful_in_shadow_mode_no_counterfactual_no_change():
     assert r.doubtful_counterfactual_qty is None
 
 
-def test_doubtful_below_min_rejected_only_when_enabled():
-    assert _size(base_qty=9, base_planned_risk=PER_SHARE * 9, intel_tier="doubtful",
-                 doubtful_sizing_enabled=True).rejection_reason == (
-        "BELOW_MIN_QUANTITY_AFTER_INTEL:4"
-    )
+def test_doubtful_cut_floors_at_min_quantity_instead_of_rejecting():
+    # an alt-agi cut shrinks an entry down TO the minimum, never out of the trade
+    r = _size(base_qty=9, base_planned_risk=PER_SHARE * 9, intel_tier="doubtful",
+              doubtful_sizing_enabled=True)
+    assert r.rejection_reason is None and r.quantity == 5
     r = _size(base_qty=9, base_planned_risk=PER_SHARE * 9, intel_tier="doubtful")
     assert r.rejection_reason is None and r.quantity == 9
 
@@ -165,12 +165,17 @@ def test_worst_case_compounding_bounded():
     [
         (dict(spy_below_sma200=True), "BELOW_MIN_QUANTITY_BEAR_REGIME:4"),
         (dict(vix_stress=True), "BELOW_MIN_QUANTITY_VIX_STRESS:4"),
-        (dict(agi_direction_multiplier=0.5), "BELOW_MIN_QUANTITY_REGIME:4"),
     ],
 )
 def test_regime_rejection_reasons(kw, reason):
+    # the strategy's own regime rules keep their right to reject below the minimum
     r = _size(base_qty=9, base_planned_risk=PER_SHARE * 9, **kw)
     assert r.rejection_reason == reason
+
+
+def test_alt_agi_regime_cut_floors_at_min_quantity():
+    r = _size(base_qty=9, base_planned_risk=PER_SHARE * 9, agi_direction_multiplier=0.5)
+    assert r.rejection_reason is None and r.quantity == 5
 
 
 def test_deterministic_haircut_only_in_active_paper():

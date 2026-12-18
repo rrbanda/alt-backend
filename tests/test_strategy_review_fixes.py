@@ -81,14 +81,13 @@ async def test_live_vix_stress_ignores_drops():
 
 # ── paused tier levers (deployed config) ─────────────────────────────────────
 
-def test_deployed_config_pauses_unvalidated_tier_cuts():
+def test_deployed_config_runs_every_ai_lever():
     from pathlib import Path
 
     import yaml
     cm = next(d for d in yaml.safe_load_all(Path("kube/configmap.yaml").read_text()) if d)
-    disabled = set(cm["data"]["ALT_AGI_LEVERS_DISABLED"].split(","))
-    assert disabled == {"doubtful_sizing", "predicted_return_scaling"}
-    assert cm["data"]["ALT_AGI_LEVERS_ENABLED"] == "true"     # the other levers stay on
+    assert cm["data"]["ALT_AGI_LEVERS_DISABLED"] == ""          # all alt-agi levers active
+    assert cm["data"]["ALT_AGI_LEVERS_ENABLED"] == "true"
 
 
 # ── playbook validator bounds ────────────────────────────────────────────────

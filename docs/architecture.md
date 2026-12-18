@@ -454,6 +454,12 @@ holding condition (`spy_below_sma200`, then `vix_stress`) to that session's entr
 EOD liquidation start and breakeven (`alt_orb.apply_session_playbook`; module-level values,
 reset every session; logged as `regime_playbook` and in `session_stats`).
 
+**Minimum-quantity floor:** an alt-agi cut may shrink an entry down to the minimum
+tradable size, never out of the trade (`orb_entry._agi_floor`). The doubtful cut runs before
+the regime rule, so it floors at the smallest size that still clears the minimum after that
+rule. Whenever the no-AI path would trade, the AI path trades too; only the strategy's own
+rules reject. Floored steps carry `floored_at_min=true` in `lever_effects`.
+
 **Kill switch and per-lever disable** (read once at session start, `orb_utilities.disabled_agi_levers()`):
 
 - `ALT_AGI_LEVERS_ENABLED=false` bypasses every alt-agi lever (`mode: "off"`). Rule levers are unaffected.
