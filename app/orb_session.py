@@ -1145,9 +1145,7 @@ async def _collect_and_freeze_candidates(
     # Collect OR data via REST batch + finalize from stream (or REST fallback)
     if not _full:
         await _collect_or_rest_batch(session_date, universe, executor, session=sess)
-    await _finalize_or_from_stream(
-        stream, symbols_with_baseline, session_date, session=sess, prefer_batch=_full
-    )
+    await _finalize_or_from_stream(stream, symbols_with_baseline, session_date, session=sess)
 
     # Step 3: compute and persist candidates  (F2: no db.commit inside)
     async with _sessions.begin() as db:

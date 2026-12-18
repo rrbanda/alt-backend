@@ -79,12 +79,6 @@ NFP_RELEASE_DATES: frozenset[date] = frozenset({
     date(2027, 9, 3), date(2027, 10, 8), date(2027, 11, 5), date(2027, 12, 3),
 })
 
-# All high-impact macro release dates combined.
-MACRO_BLACKOUT_DATES: frozenset[date] = (
-    FOMC_ANNOUNCEMENT_DATES | CPI_RELEASE_DATES | NFP_RELEASE_DATES
-)
-
-
 # Alert when the macro calendar's coverage ends within this many days.
 MACRO_CALENDAR_WARN_DAYS = 60
 
@@ -99,11 +93,6 @@ def macro_calendar_coverage_end() -> date:
     return min(
         max(FOMC_ANNOUNCEMENT_DATES), max(CPI_RELEASE_DATES), max(NFP_RELEASE_DATES)
     )
-
-
-def is_fomc_announcement_day(session_date: date) -> bool:
-    """True if session_date is an FOMC rate-decision day — no new ORB entries."""
-    return session_date in FOMC_ANNOUNCEMENT_DATES
 
 
 def is_macro_blackout_day(session_date: date) -> str | None:
@@ -340,10 +329,6 @@ async def _wait_until(target: datetime) -> None:
 # (waiting *until* a moment vs sleeping *until* a moment), but the implementation
 # is identical. A single implementation prevents drift between the two.
 _sleep_until = _wait_until
-
-
-def _today_et() -> date:
-    return datetime.now(ET).date()
 
 
 def _et(d: date, t: time) -> datetime:

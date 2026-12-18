@@ -117,7 +117,7 @@ we use exact 09:30–09:34 one-minute bars instead.
    export returns it as `payload.universe_source`.
    The stream is then re-pointed with `ORBStream.replace_symbols()`, which
    unsubscribes the old symbols first and stays on one connection. The REST bars
-   that did the ranking become the finalized OR (`prefer_batch=True`). From here,
+   that did the ranking become the finalized OR. From here,
    `finalize_candidates` and the rest of the entry path are unchanged.
 5. **Fallback.** Any of the following keeps the premarket universe and stream:
    * preparation not finished, failed or empty;

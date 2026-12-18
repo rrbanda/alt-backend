@@ -17,7 +17,6 @@ from app.config import settings
 from app.execution.intents import ORBSessionState
 from app.orb_full_universe import (
     FullUniverse,
-    expected_baseline_requests,
     expected_or_requests,
     fetch_or_bars_batched,
     looks_like_etp,
@@ -117,10 +116,6 @@ def test_request_math_for_1500_and_3000_symbols():
     assert expected_or_requests(1500) == 15
     assert expected_or_requests(3000) == 30
     assert expected_or_requests(2501) == 26
-    # cold baseline cache: ~16 weekdays walked back × 30 chunks
-    assert expected_baseline_requests(3000, 16) == 480
-    # warm cache: only yesterday is missing
-    assert expected_baseline_requests(3000, 1) == 30
 
 
 def test_etp_name_heuristic():

@@ -32,7 +32,6 @@ from app.execution.intents import (
 from app.orb_utilities import (
     CPI_RELEASE_DATES,
     FOMC_ANNOUNCEMENT_DATES,
-    MACRO_BLACKOUT_DATES,
     NFP_RELEASE_DATES,
     is_macro_blackout_day,
 )
@@ -592,13 +591,11 @@ async def test_fake_broker_share_accounting():
 
 
 def test_session_state_spy_regime_field():
-    """ORBSessionState has spy_below_sma200 field, defaults False, resettable."""
+    """ORBSessionState has spy_below_sma200 field, defaults False."""
     sess = ORBSessionState(session_id="x", session_date=date(2026, 12, 15))
     assert sess.spy_below_sma200 is False
     sess.spy_below_sma200 = True
     assert sess.spy_below_sma200 is True
-    sess.reset()
-    assert sess.spy_below_sma200 is False
 
 
 # ---------------------------------------------------------------------------
@@ -643,7 +640,7 @@ async def test_nfp_day_blocks_entries():
 
 
 def test_macro_blackout_counts():
-    """MACRO_BLACKOUT_DATES should contain FOMC + CPI + NFP dates."""
+    """The macro blackout calendar covers FOMC + CPI + NFP dates."""
     fomc_2026 = {d for d in FOMC_ANNOUNCEMENT_DATES if d.year == 2026}
     cpi_2026 = {d for d in CPI_RELEASE_DATES if d.year == 2026}
     nfp_2026 = {d for d in NFP_RELEASE_DATES if d.year == 2026}
@@ -651,7 +648,7 @@ def test_macro_blackout_counts():
     assert len(cpi_2026) == 12
     assert len(nfp_2026) == 12
     # Some dates may overlap (e.g., CPI + FOMC on same day)
-    all_2026 = {d for d in MACRO_BLACKOUT_DATES if d.year == 2026}
+    all_2026 = fomc_2026 | cpi_2026 | nfp_2026
     assert len(all_2026) >= 28  # at least 28 unique days
 
 
@@ -669,13 +666,11 @@ def test_is_macro_blackout_day_returns_event_name():
 
 
 def test_session_state_vix_stress_field():
-    """ORBSessionState has vix_stress field, defaults False, resettable."""
+    """ORBSessionState has vix_stress field, defaults False."""
     sess = ORBSessionState(session_id="x", session_date=date(2026, 12, 15))
     assert sess.vix_stress is False
     sess.vix_stress = True
     assert sess.vix_stress is True
-    sess.reset()
-    assert sess.vix_stress is False
 
 
 def test_vix_stress_halves_size():
@@ -692,13 +687,11 @@ def test_vix_stress_halves_size():
 
 
 def test_fill_deduplication_field():
-    """ORBSessionState has processed_fill_ids, starts empty, resets correctly."""
+    """ORBSessionState has processed_fill_ids, starts empty."""
     sess = ORBSessionState(session_id="x", session_date=date(2026, 12, 15))
     assert len(sess.processed_fill_ids) == 0
     sess.processed_fill_ids.add("fill-001:10:150.00")
     assert "fill-001:10:150.00" in sess.processed_fill_ids
-    sess.reset()
-    assert len(sess.processed_fill_ids) == 0
 
 
 def test_fill_key_uniqueness():

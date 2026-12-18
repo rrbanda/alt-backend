@@ -316,7 +316,7 @@ def test_active_paper_mode_allowed():
     """active_paper mode is a valid mode (no ValueError)."""
     consumer = IntelligenceConsumer("http://localhost", "", mode="active_paper")
     assert consumer.enabled
-    assert consumer.active_paper
+    assert consumer.gate_active
     assert consumer.gate_active
 
 

@@ -208,67 +208,6 @@ class ORBSessionState:
     # Entry cutoff / EOD start / breakeven in force (RULE_MANIFEST or a regime playbook).
     rules: SessionRules = BASE_RULES
 
-    def reset(self) -> None:
-        """Clear all mutable state for a new session. Call at session start."""
-        self.active_positions.clear()
-        self.session_entries.clear()
-        self.or_data.clear()
-        self.candidates.clear()
-        self.intel_tier.clear()
-        self.pending_confirmations.clear()
-        self.session_rearm_count.clear()
-        self.session_stats.clear()
-        self.sector_sma_state.clear()
-        self.new_entries_open = True
-        self.realized_pnl = Decimal("0")
-        self.spy_prior_close = None
-        self.spy_below_sma200 = False
-        self.vix_stress = False
-        self.regime_multiplier = 1.0
-        self.agi_direction_multiplier = 1.0
-        self.agi_tail_multiplier = 1.0
-        self.regime_fetched_at = None
-        self.ranking_details.clear()
-        self.intel_model_tier = "deterministic"
-        self.intel_consumer = None
-        self.intel_fetch_time = None
-        self.cand_snap_id = None
-        self.cand_digest = None
-        self.intel_refresh_task = None
-        if self.full_universe_task is not None and not self.full_universe_task.done():
-            self.full_universe_task.cancel()
-        self.full_universe_task = None
-        self.universe_source = "premarket"
-        self.full_universe_sectors.clear()
-        self.eligibility_excluded.clear()
-        self.catalyst_vetoed.clear()
-        self.eligibility_dropped.clear()
-        self.partial_entry_cancels.clear()
-        self.emergency_exhausted.clear()
-        if self.flatten_task is not None and not self.flatten_task.done():
-            self.flatten_task.cancel()
-        self.flatten_task = None
-        self.risk_degraded_reason = ""
-        self.risk_degraded = set()
-        self.unrealized_fresh_at = None
-        self.risk_tick_failures = 0
-        for _t in self.reserved_retry_tasks:
-            _t.cancel()
-        self.reserved_retry_tasks = set()
-        self.attribution_tasks.clear()
-        self.processed_fill_ids.clear()
-        self.short_cover_attempted.clear()
-        self.halted_symbols.clear()
-        self.suspected_halts.clear()
-        self.halt_started_at.clear()
-        self.entries_halt_reason = None
-        self.unrealized_pnl = Decimal("0")
-        self.last_flatten_at = None
-        self.last_recon_at = None
-        self.stop_forbidden_count.clear()
-        self.background_tasks.clear()
-        self.session_close = None
-
 
 @dataclass(frozen=True)
 class BuyIntent:

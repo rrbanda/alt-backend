@@ -303,13 +303,8 @@ class IntelligenceConsumer:
         return self._mode != "disabled"
 
     @property
-    def active_paper(self) -> bool:
-        """True when intelligence gate is active (doubtful candidates excluded)."""
-        return self._mode == "active_paper"
-
-    @property
     def gate_active(self) -> bool:
-        """Alias for active_paper — True when doubtful candidates are excluded."""
+        """True in active_paper mode — doubtful candidates are excluded."""
         return self._mode == "active_paper"
 
     def _headers(self) -> dict[str, str]:

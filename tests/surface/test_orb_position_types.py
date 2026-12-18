@@ -144,23 +144,6 @@ def test_session_state_defaults():
     assert state.candidates == []
 
 
-def test_session_state_reset():
-    from datetime import date
-    state = ORBSessionState(session_id="sess-abc", session_date=date(2026, 12, 4))
-    pos = ORBPosition(position_id="p1", symbol="SPY", state=ORBPositionState.PROTECTED)
-    state.active_positions["p1"] = pos
-    state.session_entries.add("SPY")
-    state.realized_pnl = Decimal("42.00")
-    state.new_entries_open = False
-
-    state.reset()
-
-    assert state.active_positions == {}
-    assert state.session_entries == set()
-    assert state.realized_pnl == Decimal("0")
-    assert state.new_entries_open is True
-
-
 def test_session_state_active_positions_typed():
     """active_positions should contain ORBPosition objects with typed attributes."""
     from datetime import date

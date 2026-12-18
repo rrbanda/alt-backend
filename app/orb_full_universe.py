@@ -114,13 +114,6 @@ def expected_or_requests(n_symbols: int, per_request: int = BARS_SYMBOLS_PER_REQ
     return math.ceil(max(0, n_symbols) / max(1, per_request))
 
 
-def expected_baseline_requests(
-    n_symbols: int, sessions_missing: int, per_request: int = BARS_SYMBOLS_PER_REQUEST
-) -> int:
-    """fetch_or_baseline cost: one request per missing weekday per 100 symbols."""
-    return sessions_missing * math.ceil(max(0, n_symbols) / max(1, per_request))
-
-
 # ---------------------------------------------------------------------------
 # Premarket preparation
 # ---------------------------------------------------------------------------

@@ -378,12 +378,11 @@ async def _finalize_or_from_stream(
     symbols_with_baseline: list[Any],
     session_date: date,
     session: ORBSessionState | None = None,
-    prefer_batch: bool = False,
 ) -> None:
     """Finalize opening range data from the IEX WebSocket stream or REST fallback (F1).
 
     REST bars are authoritative whenever available (always, not only for the full-universe
-    selection); prefer_batch is kept for call compatibility.
+    selection).
 
     Two-step process to ensure correct finalization:
     1. Call stream.finalize_opening_range() to move accumulator → finalized state.
