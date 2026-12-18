@@ -52,6 +52,8 @@ from app.orb_signal import (
     _latest_trade_price,
     _query_live_exposure,
     _worst_entry_price,
+    effective_entry_ttl,
+    entry_cutoff_too_close,
 )
 from app.orb_universe import is_sector_allowed
 from app.orb_utilities import (
@@ -809,6 +811,16 @@ async def process_breakout_signal(
             logger.info("signal_duplicate symbol=%s existing_state=%s", sym, existing)
             return
 
+        # Checked as late as possible (after the quote fetch and the lock wait): an entry
+        # whose unfilled-cancel cannot fire before the entry cutoff is not submitted.
+        if entry_cutoff_too_close(datetime.now(UTC), session_close):
+            logger.info("signal_rejected symbol=%s reason=ENTRY_CUTOFF_TOO_CLOSE", sym)
+            await _persist_signal_rejection(
+                session_id, candidate, trigger_price, trigger_time, "ENTRY_CUTOFF_TOO_CLOSE",
+                session=sess,
+            )
+            return
+
         # F8: allocate position size + enforce live guards inside the advisory lock
         _alloc_result = await _compute_entry_allocation(
             db=db,
@@ -1137,13 +1149,22 @@ async def _cancel_if_unfilled(
     entry_retest_ttl_seconds (600s = 10min) so the stock has time to
     pull back to the OR_high support level before giving up.
 
+    The TTL is capped so the cancel fires no later than the entry cutoff (early-close
+    aware, via sess.session_close): an entry must not rest and fill after the cutoff.
+    Every scheduling path (submission, restart re-arm, adopted lost-ack) goes through here.
+
     A cancel request is not confirmation — delegates to _poll_cancel_until_terminal
     to handle fill/partial-fill/canceled/still-pending scenarios.
     """
     sess = session if session is not None else _sess()
     if ttl is None:
         ttl = int(alt_orb.RULE_MANIFEST["entry_ttl_seconds"][0])
-    await asyncio.sleep(ttl)
+    capped = effective_entry_ttl(ttl, datetime.now(UTC), sess.session_close)
+    if capped < ttl:
+        logger.info(
+            "entry_ttl_capped_at_cutoff symbol=%s ttl=%ds capped=%ds", sym, ttl, capped
+        )
+    await asyncio.sleep(capped)
     pos = sess.active_positions.get(position_id)
     if pos is None:
         return

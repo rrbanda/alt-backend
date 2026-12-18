@@ -165,6 +165,7 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
                 logger.info("market_closed date=%s — skipping session", session_date)
                 return
             session_close = schedule.close_utc
+            sess.session_close = session_close
 
             # Verify account identity (paper uses PAPER_ACCOUNT_ID; live uses LIVE_ACCOUNT_ID)
             account = await executor.get_account()

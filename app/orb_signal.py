@@ -113,6 +113,34 @@ def _worst_entry_price(
     return max(entry_limit, last + buffer)
 
 
+# Minimum working life an entry order must have before the entry cutoff. With less than
+# this left, the entry is refused (ENTRY_CUTOFF_TOO_CLOSE) instead of submitted.
+ENTRY_CUTOFF_MIN_TTL_SECONDS = 10
+
+
+def seconds_until_entry_cutoff(now: datetime, session_close: datetime) -> float:
+    """Seconds from `now` until the entry cutoff (early-close aware: `session_close` is
+    the exchange calendar close). Negative once the cutoff has passed. Pure."""
+    return (alt_orb.entry_cutoff_time(session_close) - now).total_seconds()
+
+
+def effective_entry_ttl(ttl: int, now: datetime, session_close: datetime | None) -> int:
+    """Cap an entry order's unfilled-cancel TTL so the cancel fires no later than the entry
+    cutoff. A resting entry (e.g. the 600 s retest TTL) must not stay live and fill after
+    the cutoff. Rounds down; never negative. `session_close=None` (no schedule known)
+    leaves the TTL unchanged. Pure."""
+    if session_close is None:
+        return max(0, ttl)
+    remaining = int(seconds_until_entry_cutoff(now, session_close))
+    return max(0, min(ttl, remaining))
+
+
+def entry_cutoff_too_close(now: datetime, session_close: datetime) -> bool:
+    """True when less than ENTRY_CUTOFF_MIN_TTL_SECONDS remain before the entry cutoff,
+    so a new entry order must not be submitted. Pure."""
+    return seconds_until_entry_cutoff(now, session_close) < ENTRY_CUTOFF_MIN_TTL_SECONDS
+
+
 def _check_entry_preconditions(
     candidate: dict[str, Any],
     trigger_price: Decimal,
