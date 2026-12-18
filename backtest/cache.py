@@ -5,8 +5,8 @@ Design:
 - Writes are atomic: data goes to a temp file, then renamed into place.
 - ``Manifest`` tracks which date/year chunks have been fetched so downloads
   resume without re-fetching completed work.
-- ``--force`` semantics: ``Manifest.force_range`` marks a range incomplete
-  so the downloader re-fetches it.
+- ``--force`` semantics: the downloader skips the manifest completeness check
+  and re-fetches.
 """
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
-from datetime import UTC, date, datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -122,22 +122,6 @@ class Manifest:
         if dataset in self._data and key in self._data[dataset]:
             del self._data[dataset][key]
             self._save()
-
-    def force_range(self, dataset: str, start: date, end: date) -> None:
-        """Mark every date/year key in [start, end] as incomplete.
-
-        Covers both per-year keys ("2024") and per-day keys ("2024-01-15").
-        The downloader will re-fetch any cleared key.
-        """
-        years = set(range(start.year, end.year + 1))
-        for yr in years:
-            self.clear(dataset, str(yr))
-
-        d = start
-        while d <= end:
-            self.clear(dataset, d.isoformat())
-            # advance one day
-            d = date.fromordinal(d.toordinal() + 1)
 
     def all_keys(self, dataset: str) -> list[str]:
         """Return all known keys for a dataset."""

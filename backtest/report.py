@@ -11,7 +11,6 @@ All reports state BAR_MODELED prominently.
 
 from __future__ import annotations
 
-import csv
 import json
 from dataclasses import asdict
 from datetime import UTC, datetime
@@ -38,31 +37,6 @@ def write_config_json(config: RunConfig, output_dir: Path) -> None:
     data["config_hash"] = config_hash(config)
     path = output_dir / "config.json"
     path.write_text(json.dumps(data, indent=2, default=_default), encoding="utf-8")
-
-
-def write_trades_csv(trades: list[Any], path: Path) -> None:
-    """Write trades to CSV (if not already written by engine incrementally)."""
-    if not trades:
-        path.write_text("", encoding="utf-8")
-        return
-    fields = [f for f in vars(trades[0]) if not f.startswith("_")]
-    with open(path, "w", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=fields)
-        w.writeheader()
-        for t in trades:
-            w.writerow({f: getattr(t, f) for f in fields})
-
-
-def write_rejections_csv(rejections: list[Any], path: Path) -> None:
-    """Write rejections to CSV."""
-    if not rejections:
-        path.write_text("date,symbol,time,reason\n", encoding="utf-8")
-        return
-    with open(path, "w", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=["date", "symbol", "time", "reason"])
-        w.writeheader()
-        for r in rejections:
-            w.writerow({"date": r.date, "symbol": r.symbol, "time": r.time, "reason": r.reason})
 
 
 def _metrics_lines(metrics: Metrics) -> list[str]:

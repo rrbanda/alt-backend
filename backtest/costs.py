@@ -63,33 +63,3 @@ def slippage_dollars(
         bps = model.slippage_bps_extra * Decimal("0.0001") * price * Decimal(qty)
         return base + bps
     return base
-
-
-def entry_slippage_price(
-    model: CostModel, fill_price: Decimal, side: str
-) -> Decimal:
-    """Adjust fill price for entry slippage (increases cost).
-
-    Long: price moves up by slippage_ticks_entry ticks.
-    Short: price moves down (worse for short entries).
-    """
-    tick = tick_size(fill_price)
-    adj = tick * Decimal(model.slippage_ticks_entry)
-    if side == "long":
-        return fill_price + adj
-    return fill_price - adj
-
-
-def exit_slippage_price(
-    model: CostModel, fill_price: Decimal, side: str
-) -> Decimal:
-    """Adjust fill price for exit slippage (decreases proceeds).
-
-    Long exit (sell): price moves down.
-    Short exit (buy): price moves up.
-    """
-    tick = tick_size(fill_price)
-    adj = tick * Decimal(model.slippage_ticks_exit)
-    if side == "long":
-        return fill_price - adj
-    return fill_price + adj

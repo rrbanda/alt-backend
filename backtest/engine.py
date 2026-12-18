@@ -153,11 +153,6 @@ def _bars_after_ts(bars: list[dict], ts: str) -> list[dict]:  # type: ignore[typ
     return [b for b in bars if b["ts"] > ts]
 
 
-def _bars_from_ts(bars: list[dict], ts: str) -> list[dict]:  # type: ignore[type-arg]
-    """Return bars with ts >= given ts."""
-    return [b for b in bars if b["ts"] >= ts]
-
-
 def _or_finalization_ts(d: date) -> str:
     """Return the UTC ISO timestamp of OR finalization (09:35 ET)."""
     from zoneinfo import ZoneInfo  # noqa: PLC0415

@@ -72,7 +72,6 @@ _SAFE_ID = SAFE_ID  # one definition, shared with the runner (filesystem paths)
 _PR_URL = re.compile(r"https://github\.com/[^/\s]+/[^/\s]+/pull/\d+")
 _MARKER_RE = re.compile(r"<!-- " + re.escape(MARKER) + r": ([^\s<>]+) -->")
 _REVERT_MARKER_RE = re.compile(r"<!-- " + re.escape(REVERT_MARKER) + r": ([^\s<>]+) -->")
-_ZWSP = "\u200b"
 
 Runner = Callable[[Sequence[str], Path | None], str]
 
@@ -101,23 +100,6 @@ def revert_marker_line(experiment_id: str) -> str:
 
 def body_has_revert_marker(body: str | None, experiment_id: str) -> bool:
     return experiment_id in _REVERT_MARKER_RE.findall(body or "")
-
-
-def neutralize(text: Any, limit: int = 4000) -> str:
-    """Agent-written text fenced in a code block that cannot ping, link or carry a
-    marker: @-mentions and #/GH- references get a zero-width space, HTML comments and
-    the experiment-id marker word are broken, and the fence is longer than any
-    backtick run in the text (so it cannot be closed early)."""
-    t = str(text or "").strip()[:limit] or "(none given)"
-    t = t.replace("<!--", "<" + _ZWSP + "!--").replace("@", "@" + _ZWSP)
-    t = re.sub(re.escape(MARKER), MARKER[:7] + _ZWSP + MARKER[7:], t, flags=re.IGNORECASE)
-    t = re.sub(re.escape(REVERT_MARKER), REVERT_MARKER[:7] + _ZWSP + REVERT_MARKER[7:], t,
-               flags=re.IGNORECASE)
-    t = re.sub(r"#(?=[0-9A-Za-z])", "#" + _ZWSP, t)
-    t = re.sub(r"\b(GH)-(?=\d)", "\\1-" + _ZWSP, t, flags=re.IGNORECASE)
-    longest = max((len(m) for m in re.findall(r"`+", t)), default=0)
-    fence = "`" * max(3, longest + 1)
-    return f"{fence}text\n{t}\n{fence}"
 
 
 def branch_for(experiment_id: str) -> str:

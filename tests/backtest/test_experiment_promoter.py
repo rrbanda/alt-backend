@@ -17,7 +17,6 @@ from backtest.experiment_promoter import (
     Promoter,
     body_has_marker,
     branch_for,
-    neutralize,
     render_pr_body,
 )
 
@@ -260,9 +259,6 @@ def test_hypothesis_mentions_and_references_neutralised() -> None:
     assert "cc @" not in body and "rrbanda and" not in body   # agent text not copied at all
     assert body_has_marker(body, "exp-42") and not body_has_marker(body, "exp-99")
     assert f"{MARKER}: exp-99" not in body
-    fenced = neutralize("x ``` y ```` z")
-    assert fenced.startswith("`````text\n") and fenced.endswith("\n`````")
-    assert "(none given)" in neutralize("")
 
 
 def test_no_proof_card_no_pr() -> None:

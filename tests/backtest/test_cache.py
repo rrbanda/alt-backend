@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import importlib.util
 import os
-from datetime import date
 from decimal import Decimal
 from pathlib import Path
 
@@ -131,26 +130,6 @@ def test_manifest_clear_makes_incomplete(tmp_path: Path) -> None:
     assert m.is_complete("daily", "2023")
     m.clear("daily", "2023")
     assert not m.is_complete("daily", "2023")
-
-
-def test_manifest_force_range_clears_years(tmp_path: Path) -> None:
-    m = Manifest(tmp_path / "manifest.json")
-    m.mark_complete("daily", "2022")
-    m.mark_complete("daily", "2023")
-    m.force_range("daily", date(2022, 6, 1), date(2023, 3, 31))
-    assert not m.is_complete("daily", "2022")
-    assert not m.is_complete("daily", "2023")
-
-
-def test_manifest_force_range_clears_dates(tmp_path: Path) -> None:
-    m = Manifest(tmp_path / "manifest.json")
-    m.mark_complete("opening5", "2024-01-10")
-    m.mark_complete("opening5", "2024-01-11")
-    m.mark_complete("opening5", "2024-01-15")
-    m.force_range("opening5", date(2024, 1, 10), date(2024, 1, 11))
-    assert not m.is_complete("opening5", "2024-01-10")
-    assert not m.is_complete("opening5", "2024-01-11")
-    assert m.is_complete("opening5", "2024-01-15")  # outside range
 
 
 def test_manifest_resume_skips_completed(tmp_path: Path) -> None:

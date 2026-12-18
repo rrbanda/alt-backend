@@ -435,7 +435,6 @@ def cmd_data_report(args: argparse.Namespace) -> int:
     logger.info("Data report written to %s", out_path)
     print(f"Report written: {out_path}")
     return 0
-    return 0
 
 
 # ---------------------------------------------------------------------------

@@ -12,7 +12,6 @@ from backtest.fills import (
     buy_limit_fills,
     sell_limit_fills,
     try_exit,
-    try_limit_entry,
     try_stop_entry,
 )
 
@@ -299,16 +298,6 @@ def test_limit_fill_predicates_touch_vs_through():
     # sub-dollar tick
     assert buy_limit_fills(Decimal("0.4999"), Decimal("0.5000"), "through")
     assert not buy_limit_fills(Decimal("0.5000"), Decimal("0.5000"), "through")
-
-
-def test_limit_entry_touch_vs_through():
-    bars = [_bar("2024-01-02T14:36:00+00:00", "50.20", "50.30", "50.05", "50.10"),
-            _bar("2024-01-02T14:37:00+00:00", "50.10", "50.12", "50.04", "50.06")]
-    touch = try_limit_entry(bars, "long", Decimal("50.05"), "2024-01-02T14:46:00+00:00")
-    thru = try_limit_entry(bars, "long", Decimal("50.05"), "2024-01-02T14:46:00+00:00",
-                           fill_mode="through")
-    assert touch.bar_ts == "2024-01-02T14:36:00+00:00" and touch.price == Decimal("50.05")
-    assert thru.bar_ts == "2024-01-02T14:37:00+00:00" and thru.price == Decimal("50.05")
 
 
 def test_target_touch_fills_only_in_touch_mode():

@@ -162,37 +162,6 @@ def try_stop_entry(
     return EntryFill(False, None, None, "NO_TRIGGER")
 
 
-def try_limit_entry(
-    bars: list[dict],  # type: ignore[type-arg]
-    side: str,
-    limit_price: Decimal,
-    ttl_end_ts: str,
-    fill_mode: str = "touch",
-) -> EntryFill:
-    """Production limit entry: fill on first bar with low <= limit (long; ``fill_mode``
-    "through" needs low <= limit - 1 tick).
-
-    Fill price = min(limit_price, bar.open). No slippage on limit fills.
-    Returns TTL_EXPIRED if no fill within TTL.
-    Only for long side currently (production is long-only confirm mode).
-    """
-    check_fill_mode(fill_mode)
-    for bar in bars:
-        ts = bar["ts"]
-        if ts >= ttl_end_ts:
-            return EntryFill(False, None, None, "TTL_EXPIRED")
-        lo = _to_dec(bar["low"])
-        o = _to_dec(bar["open"])
-        if side == "long" and buy_limit_fills(lo, limit_price, fill_mode):
-            fill_price = min(limit_price, o)
-            return EntryFill(True, fill_price, ts, None)
-        if side == "short" and sell_limit_fills(_to_dec(bar["high"]), limit_price, fill_mode):
-            fill_price = max(limit_price, o)
-            return EntryFill(True, fill_price, ts, None)
-
-    return EntryFill(False, None, None, "TTL_EXPIRED")
-
-
 @dataclass(frozen=True)
 class _ExitRules:
     """Per-position exit parameters and the pure bar tests ``try_exit`` applies."""
@@ -402,8 +371,3 @@ def breakeven_stop(entry_price: Decimal, long: bool = True) -> Decimal:
     from decimal import ROUND_DOWN, ROUND_UP  # noqa: PLC0415
     return entry_price.quantize(tick_size(entry_price),
                                 rounding=ROUND_UP if long else ROUND_DOWN)
-
-
-def tick_round_down_simple(price: Decimal, tick: Decimal) -> Decimal:
-    """Round price down to the nearest tick."""
-    return (price // tick) * tick
