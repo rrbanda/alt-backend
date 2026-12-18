@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any
 
@@ -17,7 +18,7 @@ from sqlalchemy import text
 
 from app.database import async_session_factory as _sessions
 from app.execution.base import Executor
-from app.execution.intents import ORBPositionState, ORBSessionState
+from app.execution.intents import ORBPositionState, ORBSessionState, OrderState
 from app.metrics import orb_fills, orb_positions_open
 from app.orb_cleanup import _cancel_residual_order
 from app.orb_utilities import ORDER_TERMINAL_STATUSES, ORDER_WORKING_STATUSES
@@ -41,7 +42,163 @@ async def reconcile_position(
     await _real(position_id, executor, session=session)
 
 
-async def _accumulate_fill_data(  # noqa: C901 — refactor debt (split this function)
+@dataclass
+class _FillAccumulator:
+    """Running totals for ``_accumulate_fill_data`` (one per reconcile pass)."""
+
+    cum_buy_qty: int = 0
+    cum_buy_cost: Decimal = Decimal("0")
+    cum_sell_qty: int = 0
+    cum_sell_proceeds: Decimal = Decimal("0")
+    all_entries_terminal: bool = True
+    has_active_stop: bool = False
+    active_stop_broker_id: str | None = None
+    # Several command rows can resolve to the same broker order (e.g. the original OTO
+    # stop row follows replaced_by to the breakeven replacement, which also has its own
+    # row). Fills must be counted once per broker order or sold qty is double-counted.
+    counted_broker_ids: set[str] = field(default_factory=set)
+
+    def mark_unknown(self, ctype: str) -> None:
+        """Order state could not be read: assume the conservative outcome."""
+        if ctype == "ENTRY":
+            self.all_entries_terminal = False
+        elif ctype in ("STOP", "EXIT"):
+            # Lookup error (e.g. 403 rate-limit on order GET) — cannot determine stop
+            # status. Assume active to prevent duplicate stop placement; the next
+            # periodic reconcile will confirm once the API recovers.
+            self.has_active_stop = True
+
+    def as_tuple(self) -> tuple[int, Decimal, int, Decimal, bool, bool, str | None]:
+        return (
+            self.cum_buy_qty,
+            self.cum_buy_cost,
+            self.cum_sell_qty,
+            self.cum_sell_proceeds,
+            self.all_entries_terminal,
+            self.has_active_stop,
+            self.active_stop_broker_id,
+        )
+
+
+def _command_payload(cmd: Any) -> dict[str, Any]:
+    payload: dict[str, Any] = (
+        cmd["payload"] if isinstance(cmd["payload"], dict) else json.loads(cmd["payload"] or "{}")
+    )
+    return payload
+
+
+async def _lookup_command_order(
+    cmd: Any, payload: dict[str, Any], pos_row: Any, executor: Executor
+) -> OrderState | None:
+    """Order state for a command: by client_order_id, then by a recorded broker id."""
+    os = await executor.get_order_state(cmd["id"])
+    if os is None:
+        # Fallback chain: try broker_order_id from various sources.
+        # Bracket stop/target commands record their broker ID as payload["broker_id"]
+        # (not "broker_order_id") — check both keys to avoid a false None.
+        broker_oid = (
+            payload.get("broker_order_id")  # standard key for all orb_commands
+            or payload.get("broker_id")  # legacy key — kept for forward compat
+            or (pos_row["broker_order_id"] if cmd["command_type"] == "ENTRY" else None)
+            or (pos_row["stop_order_id"] if cmd["command_type"] not in ("ENTRY", "TARGET") else None)
+        )
+        if broker_oid:
+            os = await executor.get_order_state_by_broker_id(broker_oid)
+    return os
+
+
+def _note_order_not_found(
+    acc: _FillAccumulator, cmd: Any, payload: dict[str, Any], client_oid: str
+) -> None:
+    if cmd["command_type"] == "ENTRY":
+        acc.all_entries_terminal = False
+    elif cmd["command_type"] in ("STOP", "EXIT"):
+        _diag_bid = payload.get("broker_order_id", "?")
+        logger.info(
+            "reconcile_stop_not_found cmd=%s broker_oid=%s — stop may have been"
+            " replaced or canceled by bracket activation",
+            client_oid[:8], _diag_bid[:8] if _diag_bid else "?",
+        )
+
+
+def _apply_order_state(
+    acc: _FillAccumulator,
+    ctype: str,
+    os: OrderState,
+    client_oid: str,
+    sell_fills_by_type: dict[str, int] | None,
+) -> None:
+    """Fold one broker order (one hop of a replace chain) into the totals."""
+    status = os.status
+    filled = os.filled_qty
+    avg_p = os.avg_price or Decimal("0")
+    is_terminal = status in ORDER_TERMINAL_STATUSES
+
+    # Key by side + broker id: buys and sells are separate orders, so only
+    # duplicate rows on the same side are collapsed.
+    dedup_key = f"{'buy' if ctype == 'ENTRY' else 'sell'}:{os.broker_order_id}"
+    first_visit = not os.broker_order_id or dedup_key not in acc.counted_broker_ids
+    if os.broker_order_id:
+        acc.counted_broker_ids.add(dedup_key)
+    if ctype == "ENTRY":
+        if first_visit:
+            acc.cum_buy_qty += filled
+            if avg_p > 0:
+                acc.cum_buy_cost += avg_p * filled
+        if not is_terminal:
+            acc.all_entries_terminal = False
+    elif ctype in ("STOP", "EXIT", "EMERGENCY_EXIT", "TARGET"):
+        if first_visit:
+            acc.cum_sell_qty += filled
+            if avg_p > 0:
+                acc.cum_sell_proceeds += avg_p * filled
+            if sell_fills_by_type is not None and filled:
+                sell_fills_by_type[ctype] = sell_fills_by_type.get(ctype, 0) + filled
+        # ORDER_WORKING_STATUSES includes "held" and "pending_replace" (CLAUDE.md invariant).
+        if ctype != "TARGET" and status in ORDER_WORKING_STATUSES:
+            # "held" is the status Alpaca assigns to bracket stop/target legs
+            # before the bracket entry order fills. Recognising it as active
+            # prevents _place_or_restore_stop from firing in the narrow window
+            # between entry fill and bracket leg activation (which caused 403 storms).
+            if status == "suspended":
+                logger.warning(
+                    "stop_suspended cmd=%s broker_id=%s — counted as active, not re-placed",
+                    client_oid[:8], os.broker_order_id[:8],
+                )
+            acc.has_active_stop = True
+            acc.active_stop_broker_id = os.broker_order_id
+
+
+async def _accumulate_order_chain(
+    acc: _FillAccumulator,
+    ctype: str,
+    os: OrderState,
+    client_oid: str,
+    executor: Executor,
+    sell_fills_by_type: dict[str, int] | None,
+) -> None:
+    """Follow replace chains: the original keeps its own fills, the replacement carries
+    the remaining quantity and may still be working."""
+    hops = 0
+    while True:
+        _apply_order_state(acc, ctype, os, client_oid, sell_fills_by_type)
+        if os.status != "replaced" or not os.replaced_by or hops >= 3:
+            break
+        hops += 1
+        try:
+            nxt = await executor.get_order_state_by_broker_id(os.replaced_by)
+        except Exception as exc:
+            logger.debug(
+                "replacement_fetch_failed cmd=%s err=%s", client_oid[:8], exc, exc_info=True
+            )
+            acc.mark_unknown(ctype)
+            break
+        if nxt is None:
+            break
+        os = nxt
+
+
+async def _accumulate_fill_data(
     cmd_rows: list[Any],
     pos_row: Any,
     executor: Executor,
@@ -60,129 +217,23 @@ async def _accumulate_fill_data(  # noqa: C901 — refactor debt (split this fun
     (command ID) as the primary lookup, with broker_order_id as a fallback for
     orders submitted before the client_order_id convention was established.
     """
-    cum_buy_qty = 0
-    cum_buy_cost = Decimal("0")
-    cum_sell_qty = 0
-    cum_sell_proceeds = Decimal("0")
-    all_entries_terminal = True
-    has_active_stop = False
-    active_stop_broker_id: str | None = None
-    # Several command rows can resolve to the same broker order (e.g. the original OTO
-    # stop row follows replaced_by to the breakeven replacement, which also has its own
-    # row). Fills must be counted once per broker order or sold qty is double-counted.
-    counted_broker_ids: set[str] = set()
-
+    acc = _FillAccumulator()
     for cmd in cmd_rows:
-        payload = (
-            cmd["payload"]
-            if isinstance(cmd["payload"], dict)
-            else json.loads(cmd["payload"] or "{}")
-        )
+        payload = _command_payload(cmd)
         client_oid = cmd["id"]
         try:
-            os = await executor.get_order_state(client_oid)
+            os = await _lookup_command_order(cmd, payload, pos_row, executor)
             if os is None:
-                # Fallback chain: try broker_order_id from various sources.
-                # Bracket stop/target commands record their broker ID as payload["broker_id"]
-                # (not "broker_order_id") — check both keys to avoid a false None.
-                broker_oid = (
-                    payload.get("broker_order_id")  # standard key for all orb_commands
-                    or payload.get("broker_id")  # legacy key — kept for forward compat
-                    or (pos_row["broker_order_id"] if cmd["command_type"] == "ENTRY" else None)
-                    or (pos_row["stop_order_id"] if cmd["command_type"] not in ("ENTRY", "TARGET") else None)
-                )
-                if broker_oid:
-                    os = await executor.get_order_state_by_broker_id(broker_oid)
-            if os is None:
-                if cmd["command_type"] == "ENTRY":
-                    all_entries_terminal = False
-                elif cmd["command_type"] in ("STOP", "EXIT"):
-                    _diag_bid = payload.get("broker_order_id", "?")
-                    logger.info(
-                        "reconcile_stop_not_found cmd=%s broker_oid=%s — stop may have been"
-                        " replaced or canceled by bracket activation",
-                        client_oid[:8], _diag_bid[:8] if _diag_bid else "?",
-                    )
+                _note_order_not_found(acc, cmd, payload, client_oid)
                 continue
         except Exception as exc:
-            logger.debug("reconcile_fetch_failed cmd=%s err=%s", client_oid[:8], exc)
-            if cmd["command_type"] == "ENTRY":
-                all_entries_terminal = False
-            elif cmd["command_type"] in ("STOP", "EXIT"):
-                # Lookup error (e.g. 403 rate-limit on order GET) — cannot determine stop
-                # status. Assume active to prevent duplicate stop placement; the next
-                # periodic reconcile will confirm once the API recovers.
-                has_active_stop = True
+            logger.debug("reconcile_fetch_failed cmd=%s err=%s", client_oid[:8], exc, exc_info=True)
+            acc.mark_unknown(cmd["command_type"])
             continue
-
-        ctype = cmd["command_type"]
-        # Follow replace chains: the original keeps its own fills, the replacement carries
-        # the remaining quantity and may still be working.
-        hops = 0
-        while True:
-            status = os.status
-            filled = os.filled_qty
-            avg_p = os.avg_price or Decimal("0")
-            is_terminal = status in ORDER_TERMINAL_STATUSES
-
-            # Key by side + broker id: buys and sells are separate orders, so only
-            # duplicate rows on the same side are collapsed.
-            dedup_key = f"{'buy' if ctype == 'ENTRY' else 'sell'}:{os.broker_order_id}"
-            first_visit = not os.broker_order_id or dedup_key not in counted_broker_ids
-            if os.broker_order_id:
-                counted_broker_ids.add(dedup_key)
-            if ctype == "ENTRY":
-                if first_visit:
-                    cum_buy_qty += filled
-                    if avg_p > 0:
-                        cum_buy_cost += avg_p * filled
-                if not is_terminal:
-                    all_entries_terminal = False
-            elif ctype in ("STOP", "EXIT", "EMERGENCY_EXIT", "TARGET"):
-                if first_visit:
-                    cum_sell_qty += filled
-                    if avg_p > 0:
-                        cum_sell_proceeds += avg_p * filled
-                    if sell_fills_by_type is not None and filled:
-                        sell_fills_by_type[ctype] = sell_fills_by_type.get(ctype, 0) + filled
-                if ctype != "TARGET" and status in ORDER_WORKING_STATUSES:
-                    # "held" is the status Alpaca assigns to bracket stop/target legs
-                    # before the bracket entry order fills. Recognising it as active
-                    # prevents _place_or_restore_stop from firing in the narrow window
-                    # between entry fill and bracket leg activation (which caused 403 storms).
-                    if status == "suspended":
-                        logger.warning(
-                            "stop_suspended cmd=%s broker_id=%s — counted as active, not re-placed",
-                            client_oid[:8], os.broker_order_id[:8],
-                        )
-                    has_active_stop = True
-                    active_stop_broker_id = os.broker_order_id
-
-            if status != "replaced" or not os.replaced_by or hops >= 3:
-                break
-            hops += 1
-            try:
-                nxt = await executor.get_order_state_by_broker_id(os.replaced_by)
-            except Exception as exc:
-                logger.debug("replacement_fetch_failed cmd=%s err=%s", client_oid[:8], exc)
-                if ctype == "ENTRY":
-                    all_entries_terminal = False
-                elif ctype in ("STOP", "EXIT"):
-                    has_active_stop = True
-                break
-            if nxt is None:
-                break
-            os = nxt
-
-    return (
-        cum_buy_qty,
-        cum_buy_cost,
-        cum_sell_qty,
-        cum_sell_proceeds,
-        all_entries_terminal,
-        has_active_stop,
-        active_stop_broker_id,
-    )
+        await _accumulate_order_chain(
+            acc, cmd["command_type"], os, client_oid, executor, sell_fills_by_type
+        )
+    return acc.as_tuple()
 
 
 async def _cancel_residual_target(
@@ -224,9 +275,11 @@ async def _cancel_residual_target(
                     logger.info("residual_target_cancelled symbol=%s broker_id=%s ok=%s",
                                 sym, broker_id[:8], cancelled)
             except Exception as exc:
-                logger.debug("residual_target_cancel_failed symbol=%s err=%s", sym, exc)
+                logger.debug("residual_target_cancel_failed symbol=%s err=%s", sym, exc, exc_info=True)
     except Exception as exc:
-        logger.debug("residual_target_lookup_failed pos=%s err=%s", position_id[:8], exc)
+        logger.debug(
+            "residual_target_lookup_failed pos=%s err=%s", position_id[:8], exc, exc_info=True
+        )
 
 
 async def _process_position_close(
@@ -336,7 +389,10 @@ async def handle_fill(
                     {"oid": broker_order_id},
                 )
         except Exception as exc:
-            logger.warning("position_lookup_failed broker_id=%s err=%s", broker_order_id[:8], exc)
+            logger.warning(
+                "position_lookup_failed broker_id=%s err=%s", broker_order_id[:8], exc,
+                exc_info=True,
+            )
 
     if not position_id:
         # Unknown order — reconcile all active positions to find it
@@ -386,7 +442,10 @@ async def _handle_order_terminal(
                     {"oid": broker_order_id},
                 )
         except Exception as exc:
-            logger.warning("position_lookup_failed broker_id=%s err=%s", broker_order_id[:8], exc)
+            logger.warning(
+                "position_lookup_failed broker_id=%s err=%s", broker_order_id[:8], exc,
+                exc_info=True,
+            )
 
     if position_id and executor:
         asyncio.create_task(
