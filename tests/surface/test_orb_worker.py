@@ -555,16 +555,8 @@ async def test_submitted_positions_recoverable_on_restart(db):
 
 
 # ---------------------------------------------------------------------------
-# Group 10 — Strategy discovery
+# Group 10 — Strategy config
 # ---------------------------------------------------------------------------
-
-def test_orb_in_versions_registry():
-    """ALT-ORB-01 must be in versions() for strategy discovery."""
-    from app.services import strategy_catalog
-    from app.services.strategy_catalog import ORB
-    versions = [v["version"] for v in strategy_catalog.versions()]
-    assert ORB in versions
-
 
 def test_live_flag_absent_from_orb_config():
     """ALT-ORB-01 config does not contain Live authorization fields."""

@@ -297,13 +297,6 @@ def test_cancel_does_rest_get_after_delete():
     assert "get_order_state" in combined, "_cancel_if_unfilled must fetch order state to confirm cancel (GET)"
 
 
-def test_orb_in_versions_registry():
-    from app.services import strategy_catalog
-    from app.services.strategy_catalog import ORB
-    versions = [v["version"] for v in strategy_catalog.versions()]
-    assert ORB in versions
-
-
 def test_live_flag_permanently_blocked():
     from pydantic import ValidationError
     with pytest.raises((ValidationError, ValueError)):

@@ -1,13 +1,11 @@
 """WP-1: single enrolled owner, scope-bound short-lived desk assertions.
 
-The publisher credential is accepted exclusively by the publication route.
 The backend never treats browser cookies as owner or transaction signatures.
 """
 
-import secrets
 from dataclasses import dataclass
 
-from fastapi import Depends, Header, HTTPException
+from fastapi import Depends, HTTPException
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jose import JWTError, jwt
 
@@ -60,17 +58,3 @@ def require_auth(credentials: HTTPAuthorizationCredentials | None = Depends(_bea
         raise HTTPException(403, {"error": "FORBIDDEN"})
     return User(claims["sub"], None, settings.gate_scope)
 
-
-def require_publisher(
-    key: str | None = Header(None, alias="X-API-Key"),
-    credentials: HTTPAuthorizationCredentials | None = Depends(_bearer),
-) -> User:
-    supplied = key or (credentials.credentials if credentials else "")
-    if not (
-        settings.INSTALLATION_ID
-        and settings.AGENT_API_KEY
-        and supplied
-        and secrets.compare_digest(supplied.encode(), settings.AGENT_API_KEY.encode())
-    ):
-        raise HTTPException(403, {"error": "PUBLISHER_REQUIRED"})
-    return User("briefing-publisher", None, settings.gate_scope)

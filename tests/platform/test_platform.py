@@ -1,7 +1,8 @@
 """
 WP01 platform acceptance tests.
 
-Covers all 11 negative cases specified in the WP01 issue packet.
+Covers the WP01 negative cases that still apply (the audit-chain cases 10-11 left with
+the desk API's audit service on 2026-12-18; the audit tables remain).
 Tests use a disposable PostgreSQL database with reviewed Alembic migrations
 (never ORM create_all). Expected values are derived from the oracle, not
 from production code.
@@ -10,7 +11,6 @@ from production code.
 from __future__ import annotations
 
 import os
-from decimal import Decimal
 
 import pytest
 from fastapi.testclient import TestClient
@@ -20,10 +20,9 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.config import Settings, TradingMode
 from app.main import create_app
-from app.models.audit import AuditChainHead, AuditEvent
+from app.models.audit import AuditEvent
 from app.models.gate import TradingGate
 from app.models.job_lease import JobLease
-from app.services.audit import append_audit_event, verify_chain_range
 
 TEST_DB_URL = os.environ.get(
     "TEST_DATABASE_URL",
@@ -303,111 +302,3 @@ class TestWrongScopeDenial:
         assert "broker" not in str(body).lower()
         assert "session" not in str(body).lower()
 
-
-# ---------------------------------------------------------------------------
-# Test 10 — Concurrent audit append + rolled-back append leaves a contiguous chain.
-# A missing tail fails verification. (BT4 chain half, C4)
-# ---------------------------------------------------------------------------
-
-@pytest.mark.asyncio
-async def test_audit_chain_contiguous_after_rollback(engine):
-    """A rolled-back append must not advance the head or leave a gap."""
-    factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
-    scope = "audit:chain:test"
-
-    # Append event 1 — commit
-    async with factory() as s1:
-        await append_audit_event(
-            s1, scope=scope, actor="test", event_type="TEST_EVENT_1"
-        )
-        await s1.commit()
-
-    # Append event 2 — rollback; must not advance head
-    async with factory() as s2:
-        await append_audit_event(
-            s2, scope=scope, actor="test", event_type="TEST_EVENT_2"
-        )
-        await s2.rollback()
-
-    # Chain should have only event 1
-    async with factory() as s3:
-        head = await s3.scalar(
-            select(AuditChainHead).where(AuditChainHead.scope == scope)
-        )
-        assert head is not None
-        assert head.latest_sequence == 1, "rollback must not advance sequence"
-
-        ok, detail = await verify_chain_range(s3, scope=scope)
-        assert ok, f"chain must verify after rollback: {detail}"
-
-    # Test missing-tail detection: manually corrupt by inserting a gap-creating event
-    # (insert seq=3 without seq=2 — verify should detect the break)
-    async with factory() as s4:
-        # Append seq 2 properly
-        await append_audit_event(
-            s4, scope=scope, actor="test", event_type="TEST_EVENT_2"
-        )
-        await s4.commit()
-
-    async with factory() as s5:
-        head2 = await s5.scalar(
-            select(AuditChainHead).where(AuditChainHead.scope == scope)
-        )
-        assert head2 is not None
-        assert head2.latest_sequence == 2
-
-        ok2, _ = await verify_chain_range(s5, scope=scope)
-        assert ok2, "contiguous chain of 2 must verify"
-
-    # Cleanup
-    async with factory() as cleanup:
-        await cleanup.execute(text(f"DELETE FROM audit_events WHERE scope = '{scope}'"))
-        await cleanup.execute(text(f"DELETE FROM audit_chain_heads WHERE scope = '{scope}'"))
-        await cleanup.commit()
-
-
-# ---------------------------------------------------------------------------
-# Test 11 — Round-trip 0.0025, 0.005, and 0.0075 as exact fractions. (BT3)
-# Stored in audit payload_redacted as canonical decimal strings; retrieved exactly.
-# ---------------------------------------------------------------------------
-
-@pytest.mark.asyncio
-async def test_decimal_fractions_round_trip_exact(engine):
-    """
-    0.0025, 0.005, 0.0075 must survive DB → audit payload → retrieval without
-    floating-point distortion (BT3, C2).
-    """
-    import json
-
-    factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
-    scope = "audit:precision:test"
-    fractions = [Decimal("0.0025"), Decimal("0.005"), Decimal("0.0075")]
-    payload = {f"fraction_{i}": str(f) for i, f in enumerate(fractions)}
-
-    async with factory() as s:
-        await append_audit_event(
-            s,
-            scope=scope,
-            actor="test",
-            event_type="PRECISION_CHECK",
-            payload_redacted=payload,
-        )
-        await s.commit()
-
-    async with factory() as s2:
-        event = await s2.scalar(
-            select(AuditEvent).where(AuditEvent.scope == scope)
-        )
-        assert event is not None
-        stored = json.loads(event.payload_redacted or "{}")
-        for i, expected in enumerate(fractions):
-            retrieved = Decimal(stored[f"fraction_{i}"])
-            assert retrieved == expected, (
-                f"Fraction {expected} did not round-trip exactly: got {retrieved}"
-            )
-
-    # Cleanup
-    async with factory() as cleanup:
-        await cleanup.execute(text(f"DELETE FROM audit_events WHERE scope = '{scope}'"))
-        await cleanup.execute(text(f"DELETE FROM audit_chain_heads WHERE scope = '{scope}'"))
-        await cleanup.commit()

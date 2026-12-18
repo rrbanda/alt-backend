@@ -136,9 +136,8 @@ curl -s -H "APCA-API-KEY-ID: $ALPACA_KEY_ID" -H "APCA-API-SECRET-KEY: $ALPACA_SE
 Outside market hours the trade will be older than 60 seconds, so rejections then are
 expected and not a format problem.
 
-## Known gap: IBKR adapter
+## IBKR adapter
 
-`app/brokers/ibkr_gateway.py` was not updated for the new `adjustment` argument to
-`get_bars` or the new `get_latest_trade` method. ALT-ORB-01 runs only on Alpaca Paper
-and does not use the IBKR adapter, so this has no effect today. Update it before ever
-pointing the ORB worker at IBKR.
+The unused `app/brokers/ibkr_gateway.py` adapter was removed on 2026-12-18. ALT-ORB-01 runs
+only on Alpaca Paper; a future non-Alpaca executor must implement the `Executor` protocol in
+`app/execution/base.py`.

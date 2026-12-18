@@ -10,7 +10,7 @@ This repo contains one trading strategy: **ALT-ORB-01**.
 **Code:** `app/orb_*.py`  
 **Worker:** `orb_worker.py` → deployed as `orb-worker` pod  
 **Authorization:** `ALTOGUARDA_PAPER_AUTONOMOUS_APPROVED=true`  
-**Catalog:** `app/services/strategy_catalog.py` (the only registered version, `ALT-ORB-01.1.0.0`)  
+**Version:** `app.research.alt_orb.VERSION` (sessions record `ALT-ORB-01.1.0.0`); the unused `/api/v1/strategies` catalog was removed on 2026-12-18  
 **Docs:** `docs/` — architecture, module-map, data-model, runbook, testing-guide  
 
 Deployed by `ansible/deploy.yml`.

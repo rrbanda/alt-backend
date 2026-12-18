@@ -236,8 +236,8 @@ From `app.research.orb_portfolio`:
 `allocate`, `COST_RESERVE_PER_SHARE`, and the constants `RISK_PER_TRADE`, `MAX_PORTFOLIO_RISK`,
 `MAX_SYMBOL_NOTIONAL`, `LIQUIDITY_CAP_PCT`.
 
-Do **not** import `app.research.orb_replay` — it is unmaintained and does not match production
-or the paper.
+The old `app.research.orb_replay` module (unmaintained, did not match production or the paper)
+was removed on 2026-12-18; do not resurrect it.
 
 Production sizing constants are module-level and not parameterizable. Therefore `sizing.py`
 implements its own parameterized `allocate_params(params, ...)` and a **parity test** (§9)
