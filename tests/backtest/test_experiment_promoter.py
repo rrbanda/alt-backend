@@ -46,6 +46,10 @@ def _item(status: str = "PROMOTABLE", overrides: dict[str, Any] | None = None,
     return item
 
 
+PROOF_MD = ("<!-- alt-agi-proof-card: exp-42 sha256:abc -->\n## Proof card\n"
+            "**Promotable: yes**\n_Agent rationale withheld (the proposing run read account data)_\n")
+
+
 class FakeAgi:
     def __init__(self, items: list[dict[str, Any]]):
         self.items = items
@@ -56,6 +60,8 @@ class FakeAgi:
         self.calls.append((req.method, req.url.path, body))
         if req.url.path == "/v1/experiments/promotions":
             return httpx.Response(200, json={"items": self.items})
+        if req.url.path.endswith("/proof"):
+            return httpx.Response(200, text=PROOF_MD)
         return httpx.Response(200, json={"created": True})
 
     def client(self) -> er.AltAgiClient:
@@ -112,7 +118,9 @@ def test_opens_pr_and_records_url() -> None:
     assert '"eod_liquidation_min_before_close": (10,' in sh.pushed_files["app/research/alt_orb.py"]
     assert "candidates_raw[:15]" in sh.pushed_files["app/orb_or_collection.py"]
     body = sh.pushed_files["__body__"]
-    assert f"{MARKER}: exp-42" in body and "Higher RVOL floor" in body
+    assert f"{MARKER}: exp-42" in body
+    assert "Higher RVOL floor" not in body          # hypothesis only via the proof card
+    assert "alt-agi-proof-card: exp-42" in body and "Agent rationale withheld" in body
     assert "BAR_MODELED" in body and "IMPROVED" in body and "Replication window" in body
     assert sh.worktree is not None and not sh.worktree.exists()
 
@@ -249,10 +257,37 @@ def test_hypothesis_mentions_and_references_neutralised() -> None:
     body = render_pr_body(_item(hypothesis=hyp), {"app/research/alt_orb.py": ""})
     assert "@rrbanda" not in body and "@org/team" not in body
     assert "#12" not in body and "alt-backend#3" not in body and "GH-7" not in body
-    assert "@\u200brrbanda" in body and "#\u200b12" in body
+    assert "cc @" not in body and "rrbanda and" not in body   # agent text not copied at all
     assert body_has_marker(body, "exp-42") and not body_has_marker(body, "exp-99")
-    assert f"{MARKER}: exp-99" not in body  # even the plain marker word is broken
-    assert "```text\ncc @\u200brrbanda" in body
+    assert f"{MARKER}: exp-99" not in body
     fenced = neutralize("x ``` y ```` z")
     assert fenced.startswith("`````text\n") and fenced.endswith("\n`````")
     assert "(none given)" in neutralize("")
+
+
+def test_no_proof_card_no_pr() -> None:
+    """Fail closed: if alt-agi can't serve the proof card, no branch is pushed and no PR
+    is opened (the agent's hypothesis must never reach the public PR body unguarded)."""
+    class NoProof(FakeAgi):
+        def handler(self, req: httpx.Request) -> httpx.Response:
+            if req.url.path.endswith("/proof"):
+                return httpx.Response(503, text="unavailable")
+            return super().handler(req)
+
+    agi = NoProof([_item()])
+    sh = FakeShell([])
+    assert Promoter(client=agi.client(), run=sh).run_all() != 0
+    assert not any("push" in c for c in sh.cmds)
+    assert not any(c[:3] == ["gh", "pr", "create"] for c in sh.cmds)
+
+
+def test_proof_card_markdown_must_carry_its_marker() -> None:
+    class Bogus(FakeAgi):
+        def handler(self, req: httpx.Request) -> httpx.Response:
+            if req.url.path.endswith("/proof"):
+                return httpx.Response(200, text="## not a proof card")
+            return super().handler(req)
+
+    sh = FakeShell([])
+    assert Promoter(client=Bogus([_item()]).client(), run=sh).run_all() != 0
+    assert not any(c[:3] == ["gh", "pr", "create"] for c in sh.cmds)

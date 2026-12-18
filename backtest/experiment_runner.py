@@ -165,6 +165,9 @@ def _p(experiment_id: str) -> str:
 # ---------------------------------------------------------------------------
 
 
+PROOF_CARD_MARKER = "alt-agi-proof-card:"
+
+
 class AltAgiClient:
     """Thin HTTP client. The token is held only in the Authorization header and is
     never logged or included in error messages."""
@@ -232,6 +235,16 @@ class AltAgiClient:
     def post_promotion_status(self, experiment_id: str, pr_url: str, state: str) -> None:
         self._req("POST", f"/v1/experiments/{_p(experiment_id)}/promotion-status",
                   {"pr_url": pr_url, "state": state})
+
+    def get_proof_markdown(self, experiment_id: str) -> str:
+        """alt-agi's proof card rendered for a PR body (GET /proof?format=markdown).
+
+        Server-rendered from stored, server-computed fields only; the agent's hypothesis
+        appears in it only when the proposing run read no non-public evidence."""
+        text = self._req("GET", f"/v1/experiments/{_p(experiment_id)}/proof?format=markdown").text
+        if PROOF_CARD_MARKER not in text:
+            raise AltAgiHTTPError("alt-agi proof card markdown has no proof-card marker", 502)
+        return text
 
     # contract v1.7: forward-confirmation reversals
     def get_reversals(self) -> list[dict[str, Any]]:

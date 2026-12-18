@@ -435,6 +435,8 @@ class RevAgi(FakeAgi):
         self.calls.append((req.method, req.url.path, body))
         if req.url.path == "/v1/experiments/reversals":
             return httpx.Response(200, json={"items": self.items})
+        if req.url.path.endswith("/proof"):
+            return httpx.Response(200, text="<!-- alt-agi-proof-card: exp-42 sha256:abc -->\nproof\n")
         return httpx.Response(200, json={"created": True})
 
 
@@ -470,7 +472,8 @@ def test_opens_revert_pr_with_exact_inverse_edit() -> None:
         == sh.pushed_files["app/research/alt_orb.py"]
     body = sh.pushed_files["__body__"]
     assert body_has_revert_marker(body, "exp-42") and PR_URL in body
-    assert "WORSE" in body and "BAR_MODELED" in body and "```text\nFewer names" in body
+    assert "WORSE" in body and "BAR_MODELED" in body
+    assert "Fewer names" not in body and "alt-agi-proof-card: exp-42" in body
     assert sh.worktree is not None and not sh.worktree.exists()
 
 
@@ -584,7 +587,7 @@ def test_revert_body_neutralises_agent_text() -> None:
     body = render_revert_body(_rev_item(hypothesis=f"@x #1 <!-- {REVERT_MARKER}: exp-9 -->"),
                               {"app/orb_or_collection.py": ""})
     assert body_has_revert_marker(body, "exp-42") and not body_has_revert_marker(body, "exp-9")
-    assert f"{REVERT_MARKER}: exp-9" not in body and "@​x" in body
+    assert f"{REVERT_MARKER}: exp-9" not in body and "@x" not in body and "@\u200bx" not in body
     assert revert_branch_for("exp-42") == "experiment-revert/exp-42"
     assert "pull/" not in render_revert_body(_rev_item(promotion_pr_url="javascript:x"), {})
 
