@@ -31,9 +31,27 @@ def test_legacy_writers_absent_and_product_reads_present():
         # FastAPI and the candidate contract use different path parameter names.
         return re.sub(r"\{[^}]+\}", "{}", p)
 
+    # The unused desk API (accounts, orders, household, risk, ops, ...) was removed on 2026-12-18.
+    assert not any(
+        path.startswith(tuple("/api/v1/" + p for p in (
+            "accounts", "orders", "positions", "household", "employer-plans", "plan-",
+            "risk", "controls", "strategies", "backtests", "research", "alerts", "briefings",
+            "notification-preferences", "threads", "audit", "home", "activity", "session",
+            "capabilities", "events", "diagnostics", "reconciliations", "settlements",
+        )))
+        for path in paths
+    )
+
     for path in (
-        "/api/v1/household",
-        "/api/v1/accounts",
-        "/api/v1/employer-plans/{account_id}/menu",
+        "/api/v1/health",
+        "/api/v1/market/watchlists",
+        "/api/v1/market/watchlists/sync",
+        "/api/v1/market/watchlists/{watchlist_id}",
+        "/api/v1/market/instruments/{instrument_id}",
+        "/api/v1/market/instruments/{instrument_id}/bars/latest",
+        "/api/v1/market/corporate-actions",
+        "/api/v1/live/account",
+        "/api/v1/live/positions",
+        "/api/v1/intelligence-export/sessions",
     ):
         assert norm(path) in {norm(x) for x in paths}

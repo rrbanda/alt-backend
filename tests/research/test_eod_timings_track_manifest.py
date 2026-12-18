@@ -1,14 +1,12 @@
-"""The research replay and alt_orb EOD timings come from RULE_MANIFEST, as live does
-(app/orb_eod.py). No hard-coded 30/15-minute values may drift from the manifest."""
+"""The alt_orb EOD timings come from RULE_MANIFEST, as live does (app/orb_eod.py).
+No hard-coded 30/15-minute values may drift from the manifest."""
 from __future__ import annotations
 
-import inspect
-import re
 from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from app.research import alt_orb, orb_replay
+from app.research import alt_orb
 
 CLOSE = datetime(2030, 1, 2, 21, 0, tzinfo=UTC)
 
@@ -19,6 +17,7 @@ def test_deltas_equal_manifest_values():
         minutes=int(m["entry_cutoff_min_before_close"][0]))
     assert alt_orb.EOD_LIQUIDATION_DELTA == timedelta(
         minutes=int(m["eod_liquidation_min_before_close"][0]))
+    assert not hasattr(alt_orb, "_EOD_LIQUIDATION_DELTA")  # the hard-coded duplicate is gone
 
 
 @pytest.mark.parametrize("cutoff_min,eod_min", [(30, 15), (45, 10)])
@@ -32,12 +31,3 @@ def test_time_helpers_follow_the_deltas(monkeypatch, cutoff_min, eod_min):
         CLOSE - timedelta(hours=6))
     assert (ok, reason) == (False, "ENTRY_WINDOW_CLOSED")
 
-
-def test_replay_uses_manifest_helpers_not_literals():
-    for fn, helper in ((orb_replay.simulate_session_entries,
-                        "alt_orb.entry_cutoff_time(session_close)"),
-                       (orb_replay.simulate_exits, "alt_orb.eod_liquidation_time(session_close)")):
-        src = inspect.getsource(fn)
-        assert helper in src
-        assert not re.search(r"session_close\s*-\s*timedelta\(minutes=", src)
-    assert not hasattr(alt_orb, "_EOD_LIQUIDATION_DELTA")  # the hard-coded duplicate is gone

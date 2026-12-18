@@ -91,10 +91,8 @@ extend-immutable-calls = [
 
 [tool.ruff.lint.per-file-ignores]
 
-# Legacy financial service files with intentional long SQL queries and variable names
+# Service files with intentionally long SQL queries and variable names
 "app/services/*.py" = ["E501", "E741"]
-"app/research/orb_replay.py" = ["E501"]
-"app/routers/controls.py" = ["E501"]
 # New orb modules: SQL strings are inherently long — wrap at SQL keywords not Python 100-char limit
 "app/orb_eod.py" = ["E501"]
 "app/orb_fills.py" = ["E501"]
@@ -107,7 +105,6 @@ extend-immutable-calls = [
 "app/orb_entry.py" = ["E501"]
 "app/orb_signal.py" = ["E501"]
 "app/orb_persist_entry.py" = ["E501"]
-"app/brokers/ibkr_gateway.py" = ["E501"]
 # Tests, research and ops scripts: fixtures, payloads and SQL make long lines the norm.
 "tests/**/*.py" = ["E501"]
 "backtest/*.py" = ["E501"]
@@ -120,14 +117,12 @@ python_version = "3.12"
 strict = true
 ignore_missing_imports = true
 
-# Type-check debt: modules with known errors (mostly the legacy wealth/desk services and
-# broker adapters). CI type-checks ALL of app/ and backtest/; these are exempt until fixed
+# Type-check debt: modules with known errors (mostly legacy ORM models and broker
+# adapters). CI type-checks ALL of app/ and backtest/; these are exempt until fixed
 # or removed — remove a module from this list as soon as it is clean. Never add to it.
 [[tool.mypy.overrides]]
 module = [
-    "app.brokers.alpaca_order_terms",
     "app.brokers.alpaca_paper",
-    "app.brokers.ibkr_gateway",
     "app.main",
     "app.models.account",
     "app.models.backtest",
@@ -143,33 +138,9 @@ module = [
     "app.models.risk",
     "app.models.strategy",
     "app.models.ticket",
-    "app.research.decisions",
-    "app.research.orb_replay",
-    "app.routers.accounts",
-    "app.routers.audit_api",
-    "app.routers.chat",
-    "app.routers.controls",
-    "app.routers.decision_replays",
-    "app.routers.employer_plans",
-    "app.routers.home",
-    "app.routers.household",
     "app.routers.intelligence_export",
     "app.routers.market",
-    "app.routers.ops",
-    "app.routers.orders",
-    "app.routers.risk",
-    "app.routers.strategies",
     "app.services.alpaca_market",
-    "app.services.chat_service",
-    "app.services.desk_commands",
-    "app.services.desk_household",
-    "app.services.funding_evidence",
-    "app.services.historical_trials",
-    "app.services.ops_service",
-    "app.services.paper_sync",
-    "app.services.statement_intake",
-    "app.services.strategy_catalog",
-    "app.services.wealth_decisions",
 ]
 ignore_errors = true
 
@@ -186,7 +157,6 @@ omit = [
     # Legacy services with no active tests — excluded so threshold reflects
     # the ORB trading path and other maintained code, not untested legacy.
     "app/standing_read_api.py",
-    "app/services/wealth_decisions.py",
 ]
 
 [tool.coverage.report]

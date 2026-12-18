@@ -9,6 +9,36 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Removed
+
+**Dead-code removal: unused desk API (2026-12-18)**
+
+- The desk API routers nobody calls are gone from the api process: `accounts`, `orders`
+  (`/orders`, `/positions`), `risk`, `ops` (`/diagnostics`, `/reconciliations`,
+  `/settlements`), `home` (`/home`, `/activity`, `/session`, `/capabilities`,
+  `/events/stream`), `household`, `employer_plans` (`/employer-plans/*`, `/plan-*`),
+  `decision_replays`, `chat` (`/threads`), `alerts` (`/alerts`, `/briefings`,
+  `/notification-preferences`), `audit_api`, `controls` and `strategies`
+  (`/strategies`, `/backtests`, `/research-reports`). These requests now return 404.
+- The services and schemas only they used: `account_service`, `paper_sync`, `ops_service`,
+  `funding_evidence`, `projection_service`, `desk_commands`, `desk_household`,
+  `plan_service`, `wealth_decisions`, `statement_intake`, `book_service`,
+  `employer_plan_service`, `audit`, `chat_service`, `alert_service`, `risk_service`,
+  `strategy_catalog`, `historical_trials`, `brokers/alpaca_order_terms`,
+  `research/decisions`, all of `app/schemas/`, and `auth.require_publisher`.
+- Never-imported modules: `brokers/ibkr_gateway.py`, `brokers/fake.py`, `brokers/port.py`,
+  `research/orb_replay.py`.
+- Still served: `/health`, `/api/v1/health[/ready]`, `/metrics`, `/api/v1/live/*`,
+  `/api/v1/intelligence-export/*` and `/api/v1/market/*` (the alt-ui desk proxy uses
+  watchlists, instruments and corporate actions). The worker and the reader are unchanged.
+- ORM models, migrations and DB tables are untouched. Dropping the orphaned tables will be a
+  separate migration after a data check.
+- `contracts/openapi.yaml` now describes only `/health` and the `/market/*` reads.
+  `tests/surface/test_curl_desk.py` checks those against a real uvicorn process and no
+  longer needs a database. `tests/platform/test_private_boundaries.py` checks the desk
+  assertion boundaries (foreign scope or subject gives 403, a publisher key gives 401) on the
+  market routes and also runs without a database.
+
 ### Added
 
 **Strategy review and adversarial audit (2026-12-18)**

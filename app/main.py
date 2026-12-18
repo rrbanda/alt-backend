@@ -47,23 +47,10 @@ structlog.configure(
 )
 
 from app.routers import (  # noqa: E402  — must import after structlog.configure()
-    accounts,
-    alerts,
-    audit_api,
-    chat,
-    controls,
-    decision_replays,
-    employer_plans,
     health,
-    home,
-    household,
     intelligence_export,
     live,
     market,
-    ops,
-    orders,
-    risk,
-    strategies,
 )
 
 _V1 = "/api/v1"
@@ -152,24 +139,8 @@ def create_app() -> FastAPI:
             content={"error": "INTERNAL_ERROR", "detail": "An unexpected error occurred"},
         )
 
-    # All authenticated routes under /api/v1
-    for router in [
-        accounts.router,
-        decision_replays.router,
-        household.router,
-        employer_plans.router,
-        orders.router,
-        strategies.router,
-        risk.router,
-        controls.router,
-        market.router,
-        alerts.router,
-        chat.router,
-        home.router,
-        audit_api.router,
-        ops.router,
-    ]:
-        app.include_router(router, prefix=_V1)
+    # Desk market data under /api/v1 (alt-ui desk proxy: watchlists, instruments, corporate actions)
+    app.include_router(market.router, prefix=_V1)
 
     # Read-only intelligence export (no prefix — router defines its own full path)
     app.include_router(intelligence_export.router)
