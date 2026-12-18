@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from typing import Any
 
 from sqlalchemy import JSON, CheckConstraint, DateTime, ForeignKey, Numeric, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
@@ -12,7 +13,7 @@ _NUMERIC = Numeric(38, 18)
 
 class RiskSnapshot(Base):
     __tablename__ = "risk_snapshots"
-    momentum_marks: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
+    momentum_marks: Mapped[dict[str, Any] | None] = mapped_column(JSON(none_as_null=True))
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     scope: Mapped[str] = mapped_column(String(256), nullable=False, index=True)

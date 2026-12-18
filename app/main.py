@@ -12,8 +12,9 @@ from __future__ import annotations
 import os
 import time
 import uuid
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from typing import Any
 
 import structlog
 from fastapi import FastAPI, Request
@@ -21,6 +22,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException
+from starlette.responses import Response
 
 # ---------------------------------------------------------------------------
 # Structlog — configure once at import time.
@@ -89,7 +91,9 @@ def create_app() -> FastAPI:
     )
 
     @app.middleware("http")
-    async def request_logging_middleware(request: Request, call_next):
+    async def request_logging_middleware(
+        request: Request, call_next: Callable[[Request], Awaitable[Response]]
+    ) -> Response:
         """Attach a request_id to every log line within this request."""
         structlog.contextvars.clear_contextvars()
         request_id = str(uuid.uuid4())[:8]
@@ -113,7 +117,7 @@ def create_app() -> FastAPI:
 
     @app.exception_handler(HTTPException)
     async def safe_error(request: Request, exc: HTTPException) -> JSONResponse:
-        detail = exc.detail if isinstance(exc.detail, dict) else {}
+        detail: dict[str, Any] = exc.detail if isinstance(exc.detail, dict) else {}
         return JSONResponse(
             status_code=exc.status_code,
             headers=exc.headers,

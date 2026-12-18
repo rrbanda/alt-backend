@@ -1,5 +1,7 @@
 """Private input from the account underwriter. No HTTP writer."""
 
+from typing import Any
+
 from sqlalchemy import JSON, DateTime, ForeignKey, String
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -11,7 +13,7 @@ class DayPreflight(Base):
     run_id: Mapped[str] = mapped_column(ForeignKey("strategy_agent_runs.id"), primary_key=True)
     sid: Mapped[str] = mapped_column(ForeignKey("signals.id"), primary_key=True)
     risk_id: Mapped[str] = mapped_column(ForeignKey("risk_snapshots.id"))
-    terms: Mapped[dict] = mapped_column(JSON)
+    terms: Mapped[dict[str, Any]] = mapped_column(JSON)
 
 
 class FundingDelivery(Base):

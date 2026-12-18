@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import UTC, date, datetime
+from typing import Any
 
 from sqlalchemy import (
     JSON,
@@ -55,10 +56,10 @@ class ResearchTrial(Base):
     scope: Mapped[str] = mapped_column(String(256))
     mode: Mapped[str] = mapped_column(String(8))
     registry_id: Mapped[str] = mapped_column(String(256))
-    terms: Mapped[dict] = mapped_column(JSON)
+    terms: Mapped[dict[str, Any]] = mapped_column(JSON)
     state: Mapped[str] = mapped_column(String(32))
-    report: Mapped[dict | None] = mapped_column(JSON)
-    trace: Mapped[dict | None] = mapped_column(JSON)
+    report: Mapped[dict[str, Any] | None] = mapped_column(JSON)
+    trace: Mapped[dict[str, Any] | None] = mapped_column(JSON)
 
 
 class RegisteredWindow(Base):
@@ -75,4 +76,4 @@ class RegisteredWindow(Base):
     registry_id: Mapped[str] = mapped_column(String(256))
     dataset: Mapped[str] = mapped_column(String(64))
     phase: Mapped[str] = mapped_column(String(32))
-    terms: Mapped[dict] = mapped_column(JSON)
+    terms: Mapped[dict[str, Any]] = mapped_column(JSON)
