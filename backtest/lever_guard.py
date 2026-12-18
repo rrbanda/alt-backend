@@ -218,15 +218,11 @@ class LeverGuard:
             title=f"levers: switch off {lid} (alt-agi verdict HURTS)",
             commit_body=f"{GUARD_MARKER}: {lid}\n\nalt-agi lever registry verdict HURTS for an "
                         "active alt-agi lever; reduce-only switch-off, never merged automatically.")
+        # The PR (GitHub notifies the repo owner) is the durable signal. alt-agi's ops-alert
+        # endpoint is not available to the promoter (role principals may not raise worker
+        # alerts), so the guard logs instead of paging.
         logger.warning("lever_guard_pr_opened lever=%s url=%s", lid, url)
         self.actions.append(f"{lid}: opened {url}")
-        try:  # best effort: the PR itself is the durable signal
-            self.promoter.client.post_alert(
-                "lever_guard_switch_off_proposed",
-                f"alt-agi measured AI lever {lid} as HURTS; switch-off PR opened (never merged "
-                f"automatically): {url}", severity="warning", lever_id=lid, pr_url=url)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("lever_guard_alert_failed lever=%s err=%s", lid, type(exc).__name__)
 
     def run(self) -> int:
         report = self.promoter.client.get_levers(self.environment)

@@ -124,19 +124,7 @@ def test_hurts_active_lever_opens_switch_off_pr() -> None:
     assert "HURTS" in body and "[-25.1, -8.4]" in body and "2030-01-02" in body
     assert "Never merged automatically" in body
     assert any("regime_sizing: opened" in a for a in g.actions)
-    alert = agi.alerts[0]
-    assert alert["event"] == "lever_guard_switch_off_proposed" and alert["severity"] == "warning"
-    assert alert["lever_id"] == "regime_sizing" and alert["pr_url"] == PR_URL
-
-
-def test_alert_failure_never_fails_the_guard() -> None:
-    sh = FakeShell()
-    g, agi = _guard(_report(_lever("regime_sizing")), sh)
-
-    def _fail(*a, **k):
-        raise RuntimeError("alerts down")
-    g.promoter.client.post_alert = _fail  # type: ignore[method-assign]
-    assert g.run() == 0 and any("opened" in a for a in g.actions)
+    assert not getattr(agi, "alerts", [])        # no ops alert call (not permitted)
 
 
 @pytest.mark.parametrize("lever", [
