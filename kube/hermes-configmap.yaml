@@ -28,9 +28,9 @@ data:
     #   API_SERVER_ENABLED / API_SERVER_KEY / API_SERVER_HOST — Hermes API server (port 8642)
     #
     # The agent tier is MANDATORY in alt-agi production deployments (ALT_AGI_AGENT_REQUIRED)
-    # and advisory only. Cost is bounded by alt-agi, not by this profile: a daily token
-    # budget and per-run cap (ALT_AGI_AGENT_DAILY_TOKEN_BUDGET / _MAX_TOKENS_PER_RUN) and
-    # compact, summarised MCP read payloads.
+    # and advisory only. Runs are bounded in wall-clock time (alt-agi's run timeout, with
+    # agent.run_budget_seconds below as a second guard) and use compact, summarised MCP read
+    # payloads; there is no token budget.
     #
     # The agent reaches alt-agi ONLY through the typed MCP tools below. It has no terminal,
     # code-execution, file, browser or web tools, so it never sees the alt-agi token and
@@ -52,10 +52,16 @@ data:
       # pipeline-audit reads ~6 list_intelligence + one get_intelligence/get_snapshot per
       # judged record + calcs + the publish (~20-30 tool calls); 30 turns cut audits short.
       # 60 leaves headroom. Nothing caps tokens per run: alt-agi's run timeout
-      # (AGENT_RUN_TIMEOUT_SECONDS) bounds wall-clock time, and AGENT_MAX_TOKENS_PER_RUN, when
-      # set, only flags a run as over_token_cap after it finishes (unset in production).
+      # (AGENT_RUN_TIMEOUT_SECONDS, default 900) bounds wall-clock time.
       # Mirror in alt-backend kube/hermes-configmap.yaml.
       max_turns: 60
+      # Second wall-clock guard, just under alt-agi's AGENT_RUN_TIMEOUT_SECONDS (900): Hermes
+      # injects a one-time "wrap up and publish now" notice at 80 % (~696 s) and caps implicit
+      # provider stale timeouts at max(60, remaining x 0.5), so a run finishes (or fails)
+      # before alt-agi stops it. Soft: Hermes does not kill the run; alt-agi's timeout still
+      # does. Per turn (one alt-agi run = one turn). Hermes config key agent.run_budget_seconds
+      # (hermes_cli/config_defaults.py; default null = off).
+      run_budget_seconds: 870
       verbose: false
       # Toolset names: Hermes docs reference/toolsets-reference.md. Global disable applies
       # after per-platform config (user-guide/configuration.mdx "Global Toolset Disable").
@@ -79,12 +85,13 @@ data:
         # enabled `todo` and `vision` (vision_analyze can fetch arbitrary URLs = an egress path).
         - vision
         - todo
-        # No skill CRUD: alt-agi delivers the reviewed skill text inline in each run. A live
+        # No skill CRUD: alt-agi delivers the reviewed skill text with each run (the
+        # /v1/runs `instructions` field). A live
         # run showed the agent editing its own SKILL.md via skill_manage (same toolset as
         # skill_view/skills_list), so the whole `skills` toolset is disabled.
         - skills
 
-    # No skill discovery: skills are delivered inline by alt-agi (see disabled_toolsets).
+    # No skill discovery: skills are delivered by alt-agi with each run (see disabled_toolsets).
 
     # alt-agi MCP server — streamable HTTP (the default transport for url-based servers;
     # Hermes docs reference/mcp-config-reference.md). ${VAR} is resolved from the
