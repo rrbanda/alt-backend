@@ -21,6 +21,29 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 - A lost-ack entry now moves to RECOVERING in memory as well as in the DB, so the
   RECOVERING watchdog releases an entry that never reached the broker instead of it
   holding a slot and reservation all session.
+- Order path decomposed with no behaviour change (pinned by `tests/characterization/`):
+  `process_breakout_signal`, `reconcile_position`, `_periodic_reconciliation`,
+  `_accumulate_fill_data`, `_restore_session_state_from_db`, `run_session`,
+  `_session_or_collection_branch`, `_emergency_close`, `_place_or_restore_stop`,
+  `intraday_sweep`, `fetch_or_baseline`, EOD helpers. Entry sizing moved to `app/orb_sizing.py`
+  (re-exported from `orb_entry`). Backtest hotspots split with byte-identical outputs
+  (engine digest changes once).
+- Standards: no `noqa: C901` left; the mypy debt list is empty (all of `app/` strict);
+  ruff `BLE001` enforced on `app/` and `backtest/` — every broad except narrows, re-raises,
+  logs a traceback, or states its fail-open reason.
+
+### Fixed
+
+- Fire-and-forget worker tasks are held by a loop task factory until done (the loop keeps
+  only weak references, so a reconcile / recovery task could be garbage-collected).
+- F9 restore: one failing RESERVED row no longer aborts the restart; the RECOVERING watchdog
+  failure for one position no longer skips the others that cycle; EOD teardown propagates its
+  own cancellation.
+- Decisions export: the pre-0068 fallback query runs in a savepoint (it could never run after
+  the failed first statement on Postgres).
+- Failed signal-rejection writes and market-stream handler bugs log at WARNING (were DEBUG);
+  an invalid `sector_sma_period_days` logs instead of being ignored.
+- `download_opening5` no longer marks a day complete when a batch failed.
 
 ### Removed
 

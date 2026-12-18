@@ -245,7 +245,7 @@ All signals fail open — if alt-agi is unavailable, the system trades normally 
 
 ## Position Sizing Stack
 
-Modifiers after allocation may only **reduce** size (`orb_entry.compute_entry_size`).
+Modifiers after allocation may only **reduce** size (`orb_sizing.compute_entry_size`).
 Each fails open (1.0×) when unavailable:
 
 ```
@@ -303,7 +303,7 @@ python -m pytest -q \
   --ignore=tests/test_intelligence_export_integration.py \
   -k "not (worker_and_exporter or content_digest_covers or attribution_readable)"
 
-# Type check (all 18 ORB modules)
+# Type check (strict, all of app/ and backtest/)
 python -m mypy app/orb_*.py --ignore-missing-imports
 
 # Lint

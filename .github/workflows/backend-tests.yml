@@ -47,7 +47,7 @@ jobs:
       - name: Lint (ruff)
         run: python -m ruff check app/ tests/ backtest/ scripts/ ops/
 
-      - name: Type check (mypy strict — all of app/ and backtest/; debt list in pyproject.toml)
+      - name: Type check (mypy strict — all of app/ and backtest/)
         run: python -m mypy app/ backtest/
 
       - name: Run tests with coverage

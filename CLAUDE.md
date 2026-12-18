@@ -19,7 +19,7 @@ Autonomous paper trading backend for the **ALT-ORB-01** opening range breakout s
 | `was_first_close` guards P&L accumulation against concurrent closes | `orb_monitor.reconcile_position` |
 | `"held"`, `"pending_replace"` in `has_active_stop` status set | `orb_fills._accumulate_fill_data:115` |
 | All ORB functions accept `session: ORBSessionState \| None = None` | every `app/orb_*.py` |
-| alt-agi levers only **reduce** size or **skip**; never add risk, never touch stops / exits / open positions | `orb_entry.compute_entry_size`, `orb_risk.check_entry_allowed` |
+| alt-agi levers only **reduce** size or **skip**; never add risk, never touch stops / exits / open positions | `orb_sizing.compute_entry_size`, `orb_risk.check_entry_allowed` |
 | Every alt-agi input fails open (unavailable → trade on the strategy's own rules) | `services/intelligence_consumer.py`, `orb_session.refresh_catalyst_vetoes` |
 | `setup_db.py` expected schema version must match alembic head | `ops/portable/setup_db.py:126` |
 
@@ -27,13 +27,13 @@ Autonomous paper trading backend for the **ALT-ORB-01** opening range breakout s
 
 ## One strategy
 
-**ALT-ORB-01**: `app/orb_*.py` — 18 modules, deployed via `ansible/deploy.yml`.
+**ALT-ORB-01**: `app/orb_*.py` — 19 modules, deployed via `ansible/deploy.yml`.
 
 ALT-MOM-01 was removed on 2026-12-17; migration `0078_drop_alt_mom_tables` dropped its tables and ORM models. See `STRATEGIES.md`.
 
 ---
 
-## Module map (18 ORB modules)
+## Module map (19 ORB modules)
 
 | Module | Responsibility | Phase |
 |--------|---------------|-------|
@@ -42,7 +42,8 @@ ALT-MOM-01 was removed on 2026-12-17; migration `0078_drop_alt_mom_tables` dropp
 | `orb_scan.py` | Pre-market scan universe, catalyst ranking, ETF floor | Pre-market |
 | `orb_or_collection.py` | OR data collection, candidate freeze, intel tiers | 9:30–9:35 |
 | `orb_universe.py` | ADV-based universe, sector SMA filter, OR baseline | Pre-market |
-| `orb_entry.py` | Breakout handler, `process_breakout_signal`, `_cancel_if_unfilled` | Entry window |
+| `orb_entry.py` | Breakout handler, `process_breakout_signal` (orchestrator over small helpers), `_cancel_if_unfilled` | Entry window |
+| `orb_sizing.py` | `compute_entry_size`: the AI lever chain (reduce-only, min-quantity floor), `LeverEffect`, `EntrySizing` | Entry window |
 | `orb_signal.py` | Signal validation, entry-limit pricing, preconditions, RS check | Entry window |
 | `orb_persist_entry.py` | Entry DB writes, attribution, bracket submission records | Entry window |
 | `orb_stops.py` | Stop submission (OTO stop leg; no profit target, ADR-008), emergency close, breakeven management | Post-fill |
@@ -126,7 +127,7 @@ as named **levers**, each reduce-only or skip-only, recorded per entry, and swit
 
 | Lever | Effect | Where |
 |---|---|---|
-| `doubtful_sizing`, `regime_sizing`, `predicted_return_scaling`, `model_haircut` | shrink the size (never grow) | `orb_entry.compute_entry_size` → `orb_decision_attribution.lever_effects` |
+| `doubtful_sizing`, `regime_sizing`, `predicted_return_scaling`, `model_haircut` | shrink the size (never grow) | `orb_sizing.compute_entry_size` → `orb_decision_attribution.lever_effects` |
 | `eligibility_exclusion` | skip a symbol alt-agi marks ineligible (pre-freeze + entry gate) | `orb_session`, `orb_risk` |
 | `catalyst_veto` | skip a remaining candidate on a negative SEC filing (polled every 60 s after 09:35) | `orb_session.refresh_catalyst_vetoes`, `orb_risk` |
 
@@ -150,8 +151,7 @@ python -m pytest -q \
   --ignore=tests/test_intelligence_export_integration.py \
   -k "not (worker_and_exporter or content_digest_covers or attribution_readable)"
 
-# Type check — strict, all of app/ and backtest/ (same as CI). Modules with known errors are
-# listed in pyproject.toml [[tool.mypy.overrides]] — shrink that list, never add to it.
+# Type check — strict, all of app/ and backtest/ (same as CI); no per-module exemptions.
 python -m mypy app/ backtest/
 
 # Lint
@@ -191,10 +191,14 @@ Patching only `app.orb_worker._sessions` will hit the real DB in other modules a
 
 Every commit must pass:
 - `python -m ruff check app/ tests/ backtest/ scripts/ ops/` — zero errors
-- `python -m mypy app/ backtest/` — zero errors (strict; debt list in pyproject.toml)
-- ruff selects `E, F, I, UP, B, C901` (complexity ≤ 15 for new code; existing hotspots carry
-  `# noqa: C901 — refactor debt`, remove the marker when the function is split)
-- `python -m pytest -q ...` — 1700+ tests passing
+- `python -m mypy app/ backtest/` — zero errors (strict, no per-module exemptions)
+- ruff selects `E, F, I, UP, B, C901, BLE`: complexity ≤ 15 everywhere (no `noqa: C901`);
+  in `app/` and `backtest/` a broad `except Exception` must narrow, re-raise, log with
+  traceback (`exc_info=True` / `logger.exception`), or carry `# noqa: BLE001 — <reason>`
+  for a deliberate fail-open boundary
+- `python -m pytest -q ...` — 1900+ tests passing; `tests/characterization/` pins the order
+  path (`process_breakout_signal`, `reconcile_position`, F9 restore) — change those pins only
+  for a deliberate behaviour change
 
 CI also enforces coverage ≥ 60% on `app/` (ORB modules exceed 72%).
 
