@@ -19,6 +19,11 @@ spec:
         name: altoguarda-ui-config
     - secretRef:
         name: altoguarda-ui-env      # ALT_UI_AGI_TOKEN, ALT_UI_READER_KEY, DESK_ASSERTION_SECRET
+    env:
+    # Next.js binds to $HOSTNAME; podman sets it to the pod name, which binds only the pod IP
+    # (no loopback for the probe). Listen on all interfaces; the host port is 127.0.0.1-only.
+    - name: HOSTNAME
+      value: "0.0.0.0"
     ports:
     - containerPort: 3000
       hostPort: 3000

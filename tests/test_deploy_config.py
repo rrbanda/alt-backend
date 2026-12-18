@@ -1270,6 +1270,7 @@ def test_alt_ui_is_a_pinned_unit_on_loopback_with_vault_secrets():
     assert c["ports"] == [{"containerPort": 3000, "hostPort": 3000, "hostIP": "127.0.0.1",
                            "protocol": "TCP"}]
     assert c["securityContext"]["readOnlyRootFilesystem"] is True
+    assert {"name": "HOSTNAME", "value": "0.0.0.0"} in c["env"]   # podman sets HOSTNAME to the pod name
     assert {"configMapRef": {"name": "altoguarda-ui-config"}} in c["envFrom"]
     assert {"secretRef": {"name": "altoguarda-ui-env"}} in c["envFrom"]
 
