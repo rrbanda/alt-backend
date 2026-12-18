@@ -51,7 +51,7 @@ async def _cancel_residual_order(
                 broker_order_id[:8],
             )
     except Exception as exc:
-        logger.debug("residual_%s_cancel_failed symbol=%s err=%s", label, sym, exc)
+        logger.debug("residual_%s_cancel_failed symbol=%s err=%s", label, sym, exc, exc_info=True)
 
 
 _TERMINAL_ORDER_STATUSES = ("canceled", "expired", "rejected", "filled", "replaced")
@@ -101,7 +101,7 @@ async def _cancel_residual_stop_and_target(
             try:
                 st = await executor.get_order_state(cmd["id"])
                 bid = st.broker_order_id if st is not None else None
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 — best-effort id lookup; order skipped if unknown
                 logger.debug(
                     "residual_cancel_lookup_failed symbol=%s type=%s err=%s",
                     sym, cmd["command_type"], exc,
@@ -128,7 +128,8 @@ async def _cancel_residual_stop_and_target(
                     label, sym, live[:8],
                 )
         except Exception as exc:
-            logger.debug("residual_cancel_failed symbol=%s type=%s err=%s", sym, label, exc)
+            logger.debug("residual_cancel_failed symbol=%s type=%s err=%s", sym, label, exc,
+                         exc_info=True)
     if targets:
         await asyncio.sleep(2)
 
@@ -180,7 +181,7 @@ async def _submit_residual_exit(
             sym, qty, session_date, exit_id[:8],
         )
     except Exception as exc:
-        logger.error("residual_close_failed symbol=%s err=%s", sym, exc)
+        logger.error("residual_close_failed symbol=%s err=%s", sym, exc, exc_info=True)
 
 
 async def _close_one_residual_position(p: Any, executor: Executor) -> None:
@@ -248,7 +249,7 @@ async def _close_one_residual_position(p: Any, executor: Executor) -> None:
                 )
             return
         qty = min(qty, held) if qty > 0 else held
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 — fail safe: no holding data → do not sell
         logger.warning("residual_holding_check_failed symbol=%s err=%s — skipping", sym, exc)
         return
     # Cap at what the position still owns per its own fills (bought - sold): the DB
@@ -390,6 +391,7 @@ async def _close_prior_session_residuals(executor: Executor, today: date) -> Non
                     fire("orphan_closed", f"{sym}: closed {qty} untracked shares left "
                                  "from a prior session", severity="warning", symbol=sym, qty=qty)
                 except Exception as exc:
-                    logger.error("orphan_position_close_failed symbol=%s err=%s", sym, exc)
+                    logger.error("orphan_position_close_failed symbol=%s err=%s", sym, exc,
+                                 exc_info=True)
     except Exception as exc:
-        logger.warning("orphan_position_check_failed err=%s", exc)
+        logger.warning("orphan_position_check_failed err=%s", exc, exc_info=True)

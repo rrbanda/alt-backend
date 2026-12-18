@@ -196,7 +196,7 @@ async def _fetch(consumer: Any, kind: str, session_date: str) -> object:
         )
     except TimeoutError:
         return _Unavailable("TIMEOUT")
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 — observe-only input; failure recorded as UNAVAILABLE
         return _Unavailable(f"UNAVAILABLE: {exc!r}"[:200])
 
 
@@ -296,7 +296,7 @@ async def log_event_risk(
         )
         await _persist(sess)
         return snapshot
-    except Exception as exc:  # defensive: recording must never surface
+    except Exception as exc:  # noqa: BLE001 — observe-only recording must never surface
         logger.warning("event_risk_log_failed stage=%s err=%r — ignored", stage, exc)
         return {}
 
@@ -322,7 +322,7 @@ async def _persist(sess: ORBSessionState) -> None:
 
     try:
         await asyncio.wait_for(_write(), timeout=_PERSIST_TIMEOUT_SECONDS)
-    except Exception as exc:  # includes TimeoutError
+    except Exception as exc:  # noqa: BLE001 — observe-only persist (incl. TimeoutError)
         logger.warning("event_risk_persist_failed err=%r — continuing", exc)
 
 
@@ -342,7 +342,7 @@ def start_event_risk_log(
         sess.background_tasks.add(task)
         task.add_done_callback(sess.background_tasks.discard)
         return task
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 — observe-only; never blocks the session
         logger.warning("event_risk_log_start_failed stage=%s err=%r — ignored", stage, exc)
         return None
 
@@ -367,5 +367,5 @@ def log_attribution_event_risk(sess: ORBSessionState, symbol: str, signal_id: st
             view["high_importance_premarket"], view["is_early_close"],
             view["earnings_affects_session_open"], view["event_calendar_status"],
         )
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 — observe-only attribution log line
         logger.debug("attribution_event_risk_failed symbol=%s err=%r", symbol, exc)
