@@ -75,9 +75,10 @@ target-version = "py312"
 line-length = 100
 
 [tool.ruff.lint]
-# B: bugbear (likely bugs); C901: complexity ceiling for NEW code — existing hotspots carry an
-# explicit `# noqa: C901` (tracked refactor debt; remove the marker when a function is split)
-select = ["E", "F", "I", "UP", "B", "C901"]
+# B: bugbear (likely bugs); C901: complexity ceiling (no exemptions); BLE: blind except — a
+# broad catch must narrow, re-raise, log with traceback (exc_info / logger.exception), or carry
+# `# noqa: BLE001 — <reason>` for a deliberate fail-open boundary. Tests may probe broadly.
+select = ["E", "F", "I", "UP", "B", "C901", "BLE"]
 
 [tool.ruff.lint.mccabe]
 max-complexity = 15
@@ -106,7 +107,7 @@ extend-immutable-calls = [
 "app/orb_signal.py" = ["E501"]
 "app/orb_persist_entry.py" = ["E501"]
 # Tests, research and ops scripts: fixtures, payloads and SQL make long lines the norm.
-"tests/**/*.py" = ["E501"]
+"tests/**/*.py" = ["E501", "BLE001"]
 "backtest/*.py" = ["E501"]
 "scripts/*.py" = ["E501"]
 "ops/**/*.py" = ["E501"]

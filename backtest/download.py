@@ -588,6 +588,7 @@ def download_opening5(
 
         rows: list[dict] = []  # type: ignore[type-arg]
         req_count = 0
+        failed_batches = 0
         for i in range(0, len(day_syms), BARS_BATCH):
             batch = day_syms[i : i + BARS_BATCH]
             try:
@@ -616,6 +617,8 @@ def download_opening5(
                         })
                     # else: no bar = no trades in window; don't store (spec §3.5)
             except Exception as exc:
+                # counted: the day is not marked complete, so the next run retries it
+                failed_batches += 1
                 logger.warning("opening5 %s: batch %d failed: %s", d_iso, i, exc,
                                exc_info=True)
 
@@ -631,6 +634,10 @@ def download_opening5(
             else:
                 write_parquet(df, path)
 
+        if failed_batches:
+            logger.error("opening5 %s: %d batch(es) failed — NOT marked complete; re-run to retry",
+                         d_iso, failed_batches)
+            continue
         manifest.mark_complete("opening5", d_iso, requests=req_count)
         logger.info("opening5 %s: %d symbols", d_iso, len(rows))
 
