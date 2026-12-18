@@ -355,6 +355,8 @@ def _configure_worker_logging() -> None:
             _structlog.contextvars.merge_contextvars,
             _structlog.stdlib.add_log_level,
             _structlog.stdlib.add_logger_name,
+            # interpolate %-style args (logger.info("x=%s", v)); without it the values are lost
+            _structlog.stdlib.PositionalArgumentsFormatter(),
             _structlog.stdlib.ExtraAdder(),
             _structlog.processors.TimeStamper(fmt="iso"),
             _structlog.dev.ConsoleRenderer(),
