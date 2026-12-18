@@ -179,14 +179,15 @@ async def test_breakeven_stop_winner_counts_stopped_without_a_loss() -> None:
     assert (st["stopped"], st["target_hit"], st["losses"]) == (1, 0, 0)
 
 
-def test_circuit_breaker_reads_losses_counter() -> None:
-    """Every losing close (stop, EOD or emergency) must still feed the breaker."""
+def test_circuit_breaker_reads_streak_not_total() -> None:
+    """The LIVE-only breaker gets the losing streak; the "losses" total never resets."""
     import inspect
 
     from app import orb_entry
 
     src = inspect.getsource(orb_entry)
-    assert 'consecutive_losses=sess.session_stats.get("losses", 0)' in src
+    assert 'consecutive_losses=sess.session_stats.get("losses", 0)' not in src
+    assert 'session_stats.get("consecutive_losses", 0)' in src
 
 
 @pytest.mark.asyncio

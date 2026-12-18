@@ -95,7 +95,14 @@ def check_circuit_breaker(
     session_realized_pnl: Decimal,
     equity: Decimal,
 ) -> str | None:
-    """Return rejection reason if circuit breaker is triggered."""
+    """Return rejection reason if circuit breaker is triggered.
+
+    LIVE-only: called from run_all_live_guards(), which ORB runs only when
+    TRADING_MODE is LIVE (permanently disabled), so it has no paper effect.
+    `consecutive_losses` is the current losing streak (ORB passes
+    session_stats["consecutive_losses"]: +1 per losing close, reset to 0 by a
+    winning close), not the session's total number of losses.
+    """
     if consecutive_losses >= _CIRCUIT_BREAKER_CONSECUTIVE_LOSSES:
         return (
             f"CIRCUIT_BREAKER: {consecutive_losses} consecutive losing trades. "

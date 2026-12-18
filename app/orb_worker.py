@@ -204,7 +204,9 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
                 "target_hit": 0,  # legacy TARGET legs only — no profit target (ADR-008)
                 "eod": 0,
                 "emergency": 0,
-                "losses": 0,  # every losing close, any exit — circuit breaker input
+                "losses": 0,  # total losing closes, any exit (displayed)
+                # current losing streak: LIVE-only circuit breaker input (reset on a win)
+                "consecutive_losses": 0,
                 "gross_pnl": 0,  # stored as int (cents * 100) to avoid Decimal in dict[str, int]
                 "spy_below_sma200": sess.spy_below_sma200,
                 "vix_stress": sess.vix_stress,

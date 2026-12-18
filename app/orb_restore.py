@@ -26,7 +26,7 @@ from app.orb_entry import _cancel_if_unfilled, on_breakout_handler
 from app.orb_monitor import _handle_order_terminal, handle_fill
 from app.orb_or_collection import _fetch_intel_tiers_at_freeze
 from app.orb_risk import on_trading_status
-from app.orb_utilities import ORDER_DEAD_STATUSES, classify_exit
+from app.orb_utilities import ORDER_DEAD_STATUSES, classify_exit, trailing_losing_streak
 from app.research import alt_orb
 from app.services.orb_snapshot import candidate_content_digest, candidate_snap_id
 
@@ -307,7 +307,7 @@ async def _restore_session_state_from_db(
                     # sell_types: which sell command types exist for the position. The
                     # broker fills are not stored, so the restored exit counter uses the
                     # same priority as classify_exit (EXIT > EMERGENCY_EXIT > STOP).
-                    text("""SELECT p.state, p.realized_pnl_usd, p.actual_quantity,
+                    text("""SELECT p.state, p.realized_pnl_usd, p.actual_quantity, p.closed_at,
                                    array_remove(array_agg(DISTINCT c.command_type)
                                      FILTER (WHERE c.command_type IN
                                        ('STOP', 'EXIT', 'EMERGENCY_EXIT', 'TARGET')),
@@ -315,13 +315,16 @@ async def _restore_session_state_from_db(
                             FROM orb_positions p
                             LEFT JOIN orb_commands c ON c.position_id = p.id
                             WHERE p.session_id=:sid AND p.state NOT IN ('CANDIDATE')
-                            GROUP BY p.id, p.state, p.realized_pnl_usd, p.actual_quantity"""),
+                            GROUP BY p.id, p.state, p.realized_pnl_usd, p.actual_quantity,
+                                     p.closed_at
+                            ORDER BY p.closed_at NULLS LAST, p.id"""),
                     {"sid": existing_sid},
                 )
             )
             .mappings()
             .all()
         )
+        closes: list[tuple[datetime | None, Decimal, int]] = []
         for sr in stat_rows:
             sess.session_stats["attempted"] = sess.session_stats.get("attempted", 0) + 1
             # An entry that never filled (e.g. a TTL-cancelled limit) closes with 0 shares:
@@ -338,6 +341,14 @@ async def _restore_session_state_from_db(
                 sess.session_stats[reason] = sess.session_stats.get(reason, 0) + 1
                 if pnl < 0:
                     sess.session_stats["losses"] = sess.session_stats.get("losses", 0) + 1
+                closes.append((sr.get("closed_at"), pnl, bought))
+        # Losing streak (LIVE-only circuit breaker input) from the closes in close order.
+        # Sorted here too, so the result never depends on the row order the DB returned.
+        _epoch = datetime.min.replace(tzinfo=UTC)
+        closes.sort(key=lambda c: c[0] or _epoch)
+        sess.session_stats["consecutive_losses"] = trailing_losing_streak(
+            (pnl, bought) for _, pnl, bought in closes
+        )
         # Restore realized_pnl from gross_pnl so the daily loss limit is correctly enforced
         # after a crash-restart mid-session. Without this, sess.realized_pnl stays at Decimal("0")
         # and the system can take additional trades beyond what the daily loss limit should allow.
