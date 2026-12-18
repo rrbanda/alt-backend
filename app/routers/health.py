@@ -70,7 +70,7 @@ async def probe_readiness(x_api_key: str | None = Header(None, alias="X-API-Key"
         async with async_session_factory() as db:
             await db.execute(text("SELECT 1"))
         checks["database"] = {"status": "ok"}
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 — health probe reports any DB failure in the payload
         checks["database"] = {"status": "error", "detail": str(exc)[:100]}
         healthy = False
 
@@ -90,7 +90,7 @@ async def probe_readiness(x_api_key: str | None = Header(None, alias="X-API-Key"
             else:
                 checks["alpaca"] = {"status": "error", "http_status": r.status_code}
                 healthy = False
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 — health probe reports any broker failure in the payload
             checks["alpaca"] = {"status": "error", "detail": str(exc)[:100]}
             healthy = False
     else:

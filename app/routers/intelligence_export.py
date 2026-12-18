@@ -23,6 +23,7 @@ import structlog
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
@@ -122,8 +123,8 @@ async def capabilities(db: AsyncSession = Depends(_db_session)) -> dict[str, Any
     try:
         result = await db.execute(text("SELECT COUNT(*) FROM orb_sessions WHERE scope IS NOT NULL"))
         real_sessions = result.scalar() or 0
-    except Exception:
-        pass
+    except SQLAlchemyError as exc:
+        logger.warning("capabilities_session_count_failed", err=str(exc)[:200])
 
     return {
         "schema_version": "v1",
@@ -770,7 +771,8 @@ async def decision_attribution_snapshot(
     # Check if attribution table exists
     try:
         await db.execute(text("SELECT COUNT(*) FROM orb_decision_attribution LIMIT 0"))
-    except Exception:
+    except SQLAlchemyError as exc:
+        logger.info("decision_attribution_table_unavailable", err=str(exc)[:200])
         return {
             "snapshot_type": "DECISION",
             "quality": "UNAVAILABLE",
@@ -803,7 +805,8 @@ async def decision_attribution_snapshot(
                 )
             ).scalar()
         )
-    except Exception:
+    except SQLAlchemyError as exc:
+        logger.info("decision_lever_effects_probe_failed", err=str(exc)[:200])
         has_lever_effects = False
     lever_col = ", d.lever_effects" if has_lever_effects else ""
 
@@ -825,7 +828,8 @@ async def decision_attribution_snapshot(
             {"sid": session_id},
         )
         has_gate_columns = True
-    except Exception:
+    except SQLAlchemyError as exc:
+        logger.info("decision_gate_columns_unavailable", err=str(exc)[:200])
         # Pre-0068 schema: intelligence_tier and watchlist_included don't exist yet
         attr_q = await db.execute(
             text("""
@@ -938,7 +942,8 @@ async def signals_snapshot(
                 )
             ).scalar()
         )
-    except Exception:
+    except SQLAlchemyError as exc:
+        logger.info("signal_lever_effects_probe_failed", err=str(exc)[:200])
         has_sig_levers = False
     sig_lever_col = ", s.lever_effects" if has_sig_levers else ""
     rows = (
