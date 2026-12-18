@@ -188,6 +188,15 @@ RULE_MANIFEST: dict[str, tuple[Any, ...]] = {
         "only on backtest evidence (experiment runner); the original OR-low stop bounds "
         "the loss either way.",
     ),
+    # Regime playbooks (ALT_ADAPTATION): {condition: {rule: value}}. At session start the
+    # worker applies the FIRST condition in PLAYBOOK_CONDITIONS order that holds (its own
+    # pre-session SPY/VIX regime check) to entry_cutoff_min_before_close /
+    # eod_liquidation_min_before_close / breakeven_at_r for that session only. Empty = no
+    # playbook (every session uses the values above). Written only by a merged,
+    # backtest-validated experiment promotion (backtest/experiment_promoter); keep this
+    # entry on ONE line — the promotion edits it textually. breakeven_at_r values are
+    # strings ("1.0") or None.
+    "regime_playbooks": ({}, ALT_ADAPTATION),  # noqa: E501 — one line: promotion edits it
     # ── Sector rotation filter (ALT_ADAPTATION) ──────────────────────────────
     # Block individual stock entries when their sector ETF is below its 5-day SMA.
     # Rationale: ORB breakouts in stocks within weak sectors have significantly lower
@@ -544,6 +553,83 @@ def signal_id(
         sort_keys=True,
     )
     return hashlib.sha256(payload.encode()).hexdigest()
+
+
+# ── Regime playbooks ──────────────────────────────────────────────────────────
+PLAYBOOK_CONDITIONS: tuple[str, ...] = ("spy_below_sma200", "vix_stress")
+PLAYBOOK_RULES: tuple[str, ...] = (
+    "entry_cutoff_min_before_close", "eod_liquidation_min_before_close", "breakeven_at_r",
+)
+_BASE_ENTRY_CUTOFF_DELTA = _ENTRY_CUTOFF_DELTA
+_BASE_EOD_LIQUIDATION_DELTA = EOD_LIQUIDATION_DELTA
+_session_breakeven_at_r: Decimal | None = RULE_MANIFEST["breakeven_at_r"][0]
+
+
+def active_playbook(
+    spy_below_sma200: bool, vix_stress: bool,
+    playbooks: dict[str, dict[str, Any]] | None = None,
+) -> tuple[str | None, dict[str, Any]]:
+    """(condition, rule values) of the playbook that applies to a session, or (None, {}).
+
+    The first condition in PLAYBOOK_CONDITIONS order that holds AND has a non-empty
+    playbook wins (one playbook per session; no stacking)."""
+    books = RULE_MANIFEST["regime_playbooks"][0] if playbooks is None else playbooks
+    flags = {"spy_below_sma200": bool(spy_below_sma200), "vix_stress": bool(vix_stress)}
+    for cond in PLAYBOOK_CONDITIONS:
+        book = books.get(cond) if isinstance(books, dict) else None
+        if flags[cond] and isinstance(book, dict) and book:
+            return cond, dict(book)
+    return None, {}
+
+
+def validate_playbook_values(values: dict[str, Any]) -> list[str]:
+    """Problems with one playbook's rule values ([] = valid)."""
+    errors: list[str] = []
+    for k, v in values.items():
+        if k not in PLAYBOOK_RULES:
+            errors.append(f"{k}: not a playbook rule {PLAYBOOK_RULES}")
+        elif k == "breakeven_at_r":
+            if v is not None:
+                try:
+                    if not Decimal(str(v)) > 0:
+                        errors.append("breakeven_at_r must be > 0 or None")
+                except Exception:  # noqa: BLE001
+                    errors.append("breakeven_at_r must be a decimal string or None")
+        elif isinstance(v, bool) or not isinstance(v, int) or v <= 0:
+            errors.append(f"{k} must be a positive integer (minutes)")
+    cut = values.get("entry_cutoff_min_before_close",
+                     int(_BASE_ENTRY_CUTOFF_DELTA.total_seconds() // 60))
+    eod = values.get("eod_liquidation_min_before_close",
+                     int(_BASE_EOD_LIQUIDATION_DELTA.total_seconds() // 60))
+    if not errors and cut < eod:
+        errors.append("entry cutoff must not be later than the EOD liquidation start")
+    return errors
+
+
+def apply_session_playbook(values: dict[str, Any] | None) -> dict[str, Any]:
+    """Set this session's effective entry cutoff / EOD liquidation / breakeven from a
+    playbook (``active_playbook``), resetting first to the RULE_MANIFEST values. Invalid
+    values are refused (the base rules stay in force). Returns the values applied."""
+    global _ENTRY_CUTOFF_DELTA, EOD_LIQUIDATION_DELTA, _session_breakeven_at_r
+    _ENTRY_CUTOFF_DELTA = _BASE_ENTRY_CUTOFF_DELTA
+    EOD_LIQUIDATION_DELTA = _BASE_EOD_LIQUIDATION_DELTA
+    _session_breakeven_at_r = RULE_MANIFEST["breakeven_at_r"][0]
+    values = dict(values or {})
+    if not values or validate_playbook_values(values):
+        return {}
+    if "entry_cutoff_min_before_close" in values:
+        _ENTRY_CUTOFF_DELTA = timedelta(minutes=int(values["entry_cutoff_min_before_close"]))
+    if "eod_liquidation_min_before_close" in values:
+        EOD_LIQUIDATION_DELTA = timedelta(minutes=int(values["eod_liquidation_min_before_close"]))
+    if "breakeven_at_r" in values:
+        v = values["breakeven_at_r"]
+        _session_breakeven_at_r = None if v is None else Decimal(str(v))
+    return values
+
+
+def session_breakeven_at_r() -> Decimal | None:
+    """The breakeven trigger in force this session (RULE_MANIFEST or a regime playbook)."""
+    return _session_breakeven_at_r
 
 
 def eod_liquidation_time(session_close: datetime) -> datetime:

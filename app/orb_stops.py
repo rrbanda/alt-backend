@@ -858,7 +858,7 @@ async def _check_and_move_breakeven(
     sess = session if session is not None else _sess()
     from app.research import alt_orb  # noqa: PLC0415
 
-    _be_r = alt_orb.RULE_MANIFEST["breakeven_at_r"][0]
+    _be_r = alt_orb.session_breakeven_at_r()  # RULE_MANIFEST, or this session's playbook
     if _be_r is None:
         return  # disabled by RULE_MANIFEST (matches the validated backtest)
     _ap = sess.active_positions.get(position_id)

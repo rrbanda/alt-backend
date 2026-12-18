@@ -317,12 +317,14 @@ def test_detect_engine_features_from_sources(tmp_path: Path, live: bool, modes: 
 
 
 def test_detect_engine_features_on_this_tree() -> None:
-    """The real engine: live-parity entry path with ambiguity_mode (alt-backend #54)."""
+    """The real engine: live-parity entry path with ambiguity_mode (alt-backend #54),
+    fidelity brackets and regime playbooks."""
     fields = {f.name for f in dataclasses.fields(StrategyParams)}
     f = ec.detect_engine_features()
     assert f.ambiguity_mode == ("ambiguity_mode" in fields)
     if (REPO / "backtest" / "live_entry.py").exists():
-        assert f == BRACKETED_ENGINE
+        assert f == ec.PLAYBOOK_ENGINE
+        assert dataclasses.replace(f, playbooks=False) == BRACKETED_ENGINE
 
 
 def test_build_run_config_sets_ambiguity_mode() -> None:

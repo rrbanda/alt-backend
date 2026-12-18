@@ -46,6 +46,7 @@ from pathlib import Path
 from typing import Any
 
 from backtest.experiment_catalog import (
+    PLAYBOOK_LIVE_RULES,
     PROMOTION_MAP,
     SPECS_BY_NAME,
     PromotionError,
@@ -55,6 +56,8 @@ from backtest.experiment_catalog import (
     fidelity_gaps,
     not_backtestable,
     plan_edits,
+    plan_playbook_edits,
+    plan_playbook_revert,
     plan_revert_edits,
 )
 from backtest.experiment_runner import REPO_ROOT, SAFE_ID, AltAgiClient
@@ -216,6 +219,24 @@ def render_pr_body(item: dict[str, Any], edits: dict[str, str], proof_md: str | 
     for name, v in overrides.items():
         locs = ", ".join(f"`{loc.file}` {loc.symbol}" for loc in PROMOTION_MAP[name].locations)
         lines.append(f"| `{name}` | `{json.dumps(cur.get(name))}` | `{json.dumps(v)}` | {locs} |")
+    playbook = variant.get("playbook")
+    if isinstance(playbook, dict):
+        when = str(playbook.get("when"))
+        lines = lines[:-4] + [
+            f"## Change (regime playbook — only on `{when}` sessions)",
+            "",
+            f"Adds a `{when}` entry to `RULE_MANIFEST[\"regime_playbooks\"]` "
+            "(`app/research/alt_orb.py`). The worker applies it at session start when its own "
+            f"pre-session regime check reports `{when}`; every other session is unchanged. "
+            "The experiment measured both arms on those sessions only.",
+            "",
+            "| parameter | current | on regime sessions | live rule |",
+            "|---|---|---|---|",
+        ]
+        for name, v in (playbook.get("set") or {}).items():
+            rule = PLAYBOOK_LIVE_RULES.get(name, name)
+            lines.append(f"| `{name}` | `{json.dumps(cur.get(name))}` | `{json.dumps(v)}` | "
+                         f"`{rule}` |")
     lines += ["", f"Files touched: {', '.join(f'`{p}`' for p in sorted(edits))}", "",
               f"- catalog_version: `{variant.get('catalog_version')}`", ""]
     lines += _proof_section(proof_md)
@@ -374,6 +395,9 @@ class Promoter:
 
     def open_pr(self, item: dict[str, Any]) -> str:
         exp_id = str(item["experiment_id"])
+        playbook = (item.get("variant") or {}).get("playbook")
+        if isinstance(playbook, dict):
+            return self._open_playbook_pr(item, playbook)
         overrides = (item.get("variant") or {}).get("overrides") or {}
         if not overrides:
             raise PromotionError("promotion item has no variant.overrides")
@@ -393,8 +417,35 @@ class Promoter:
             commit_body=f"{MARKER}: {exp_id}\n\nAutomated promotion of an alt-agi experiment "
                         "that passed primary + replication evaluation (BAR_MODELED).")
 
+    def _open_playbook_pr(self, item: dict[str, Any], playbook: dict[str, Any]) -> str:
+        exp_id = str(item["experiment_id"])
+        if (item.get("variant") or {}).get("overrides"):
+            raise PromotionError("a playbook promotion has empty variant.overrides")
+        summary = f"playbook {playbook.get('when')}: " + ", ".join(
+            f"{k}={json.dumps(v)}" for k, v in sorted((playbook.get("set") or {}).items()))
+        proof = self._proof(exp_id)
+        return self._open_branch_pr(
+            branch_for(exp_id), prefix="exp-promote-",
+            edit=lambda read: plan_playbook_edits(playbook, read),
+            body=lambda edits: render_pr_body(item, edits, proof),
+            title=f"experiment({exp_id}): {summary}"[:240],
+            commit_body=f"{MARKER}: {exp_id}\n\nAutomated promotion of an alt-agi regime "
+                        "playbook that passed primary + replication evaluation on its regime "
+                        "sessions (BAR_MODELED).")
+
     def open_revert_pr(self, item: dict[str, Any]) -> str:
         exp_id = str(item["experiment_id"])
+        playbook = item.get("playbook") or (item.get("variant") or {}).get("playbook")
+        if isinstance(playbook, dict):
+            proof = self._proof(exp_id)
+            return self._open_branch_pr(
+                revert_branch_for(exp_id), prefix="exp-revert-",
+                edit=lambda read: plan_playbook_revert(playbook, read),
+                body=lambda edits: render_revert_body(item, edits, proof),
+                title=f"revert experiment({exp_id}): remove {playbook.get('when')} playbook"[:240],
+                commit_body=f"{REVERT_MARKER}: {exp_id}\n\nAutomated revert of a promoted "
+                            "regime playbook the forward confirmation found WORSE at every "
+                            "corner (BAR_MODELED).")
         promoted = item.get("promoted_values")
         revert_to = item.get("revert_to")
         if not isinstance(promoted, dict) or not isinstance(revert_to, dict) or not revert_to:

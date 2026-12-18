@@ -9,6 +9,7 @@ Results are labelled BAR_MODELED throughout.
 from __future__ import annotations
 
 import csv
+import dataclasses
 import logging
 from bisect import bisect_right
 from collections.abc import Callable
@@ -573,11 +574,23 @@ def run_backtest(
 
     output_dir.mkdir(parents=True, exist_ok=True)
     params = config.params
+    base_params = params
+    base_config = config
     costs = config.costs
 
     days = trading_days(config.start, config.end)
     if not days:
         return []
+
+    # Regime playbook: the same point-in-time flags the experiment runner measures on.
+    playbook_flags: dict[date, dict[str, bool]] = {}
+    if config.playbook_when:
+        from backtest.regime import CONDITIONS, regime_flags  # noqa: PLC0415
+        if config.playbook_when not in CONDITIONS:
+            raise ValueError(f"unknown playbook condition {config.playbook_when!r}")
+        if not config.playbook_set:
+            raise ValueError("a playbook needs at least one parameter")
+        playbook_flags = regime_flags(config.start, config.end, days)
 
     # Initialize CSV writers
     trades_path = output_dir / "trades.csv"
@@ -614,6 +627,11 @@ def run_backtest(
         missing_bar_candidates = 0
 
         for d in days:
+            # per-session parameters: the playbook's values on its regime sessions
+            params, config = base_params, base_config
+            if playbook_flags.get(d, {}).get(str(base_config.playbook_when)):
+                params = dataclasses.replace(base_params, **dict(base_config.playbook_set))
+                config = dataclasses.replace(base_config, params=params)
             day_result = DayResult(date=d.isoformat(), equity_start=equity, equity_end=equity)
             # sizing equity: the running equity (compounding) or, with compounding off, the
             # fixed initial equity every session (experiments pin it to the live account

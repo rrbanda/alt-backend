@@ -37,8 +37,13 @@ def _decimal_default(obj: Any) -> str:
 
 
 def config_hash(cfg: RunConfig) -> str:
-    """Stable SHA-256 of a RunConfig, hex-encoded."""
-    blob = json.dumps(asdict(cfg), default=_decimal_default, sort_keys=True)
+    """Stable SHA-256 of a RunConfig, hex-encoded. The playbook fields are hashed only
+    when a playbook is set, so every playbook-free config keeps its pre-playbook hash."""
+    doc = asdict(cfg)
+    if not cfg.playbook_when:
+        doc.pop("playbook_when", None)
+        doc.pop("playbook_set", None)
+    blob = json.dumps(doc, default=_decimal_default, sort_keys=True)
     return hashlib.sha256(blob.encode()).hexdigest()
 
 
@@ -142,6 +147,11 @@ class RunConfig:
     compounding: bool = True
     params: StrategyParams = field(default_factory=StrategyParams)
     costs: CostModel = field(default_factory=CostModel)
+    # Regime playbook (experiment catalog "playbook"): on sessions where the regime
+    # condition ``playbook_when`` (backtest/regime.CONDITIONS) holds, the StrategyParams
+    # fields in ``playbook_set`` replace ``params``; every other session uses ``params``.
+    playbook_when: str | None = None
+    playbook_set: tuple[tuple[str, Any], ...] = ()
 
 
 # ---------------------------------------------------------------------------

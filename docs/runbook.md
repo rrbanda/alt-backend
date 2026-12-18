@@ -219,6 +219,17 @@ statistics.
 Rule levers (`market_regime_rule`, `risk_budget_cap`) are never touched. Log:
 `~/Library/Logs/alt-backend-experiments.log` (`lever guard: verdicts {...}`).
 
+### Regime playbooks
+
+`RULE_MANIFEST["regime_playbooks"]` (`app/research/alt_orb.py`) is empty by default. It is
+written only by a merged experiment-promotion PR (a backtest-validated playbook). At session
+start, after the SPY/VIX regime check, the worker applies the first condition that holds
+(`spy_below_sma200`, then `vix_stress`) to that session's entry cutoff, EOD liquidation
+start and breakeven. The next session starts from the base rules again. Startup logs
+`regime_playbook condition=... values=...`, and `session_stats.regime_playbook` records it.
+An invalid entry logs `regime_playbook_invalid` and keeps the base rules. To remove a
+playbook, delete its entry (keep the line on one line) and deploy.
+
 ## 4b. Other entry blocks
 
 | Log reason | Meaning |

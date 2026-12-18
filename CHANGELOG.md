@@ -11,6 +11,20 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+**Regime playbooks, phase 5 (propose levers through the experiment loop)**
+
+- Engine: `RunConfig.playbook_when` / `playbook_set` apply 1–3 parameters only on sessions where
+  `spy_below_sma200` or `vix_stress` held. The point-in-time flags come from `backtest/regime.py`,
+  which the runner also uses. `config_hash` is unchanged for configs without a playbook.
+- Catalog: a `playbook` block (conditions, the fidelity-ok live-switchable params entry cutoff /
+  EOD exit / breakeven, `max_set`). `validate_playbook` and `build_run_config(playbook=...)`.
+- Runner: playbook claims (overrides empty) measure **both arms on regime sessions only** (every
+  segment and `daily`). Forward compares production without the playbook against production with it.
+- Live: `RULE_MANIFEST["regime_playbooks"]` (empty, one line). `active_playbook` /
+  `apply_session_playbook` set the session's entry cutoff, EOD start and breakeven, and reset them
+  each session. `orb_stops` reads `session_breakeven_at_r()`.
+- Promoter: a passing playbook opens a PR adding the condition's entry; a revert removes it (exact inverse).
+
 **AI lever `catalyst_veto`, phase 3 (intraday, skip-only)**
 
 - After the freeze, the worker polls alt-agi `GET /v1/market-data/catalyst-vetoes` for the remaining

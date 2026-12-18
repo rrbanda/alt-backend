@@ -69,6 +69,7 @@ from backtest.experiment_catalog import (
     engine_features,
     forward_arm_overrides,
     validate_overrides,
+    validate_playbook,
 )
 from backtest.experiment_metrics import (  # noqa: F401 — re-exported
     PROFIT_FACTOR_CAP,
@@ -292,6 +293,9 @@ class Claim:
     # contract v1.7 forward runs: the old (pre-promotion) values the baseline restores;
     # ``overrides`` then holds the promoted values. None for primary / replication.
     baseline_overrides: dict[str, Any] | None = None
+    # regime playbook variant ({"when", "set"}; overrides then empty). Both arms are
+    # measured on the sessions where ``when`` held only (backtest/regime.py).
+    playbook: dict[str, Any] | None = None
 
     @property
     def expires_at(self) -> datetime | None:
@@ -349,8 +353,13 @@ def parse_claim(payload: dict[str, Any]) -> Claim:
     overrides = variant.get("overrides") if isinstance(variant, dict) else None
     if not isinstance(overrides, dict):
         raise ClaimError("claim has no variant.overrides")
+    playbook = variant.get("playbook") if isinstance(variant, dict) else None
+    if playbook is not None and (not isinstance(playbook, dict) or overrides):
+        raise ClaimError("a playbook claim needs variant.playbook {when, set} and empty overrides")
     baseline_overrides: dict[str, Any] | None = None
-    if phase == "forward":
+    if phase == "forward" and playbook:
+        pass  # forward playbook: baseline = no playbook, variant = the playbook
+    elif phase == "forward":
         # v1.7: baseline = the old values, variant = the promoted values (alt-agi never
         # hands out a forward claim without an old value for every promoted parameter)
         base = payload.get("baseline")
@@ -383,7 +392,7 @@ def parse_claim(payload: dict[str, Any]) -> Claim:
         catalog_version=(payload.get("catalog_version")
                          or (variant.get("catalog_version") if isinstance(variant, dict)
                              else None)),
-        raw=payload, baseline_overrides=baseline_overrides,
+        raw=payload, baseline_overrides=baseline_overrides, playbook=playbook or None,
     )
 
 
@@ -935,7 +944,16 @@ def compute_arms(claim: Claim, *, runs_dir: Path, deadline: datetime,
                          f"runner {catalog_version[:12]}")
     base_ov: dict[str, Any] | None
     var_ov: dict[str, Any] | None
-    if claim.phase == "forward":
+    if claim.playbook:
+        # regime playbook: baseline = production, variant = production + the playbook on
+        # its regime sessions (forward too: the backtest preset never holds a playbook)
+        if claim.overrides:
+            raise ValueError("a playbook claim has empty overrides")
+        _, _, errors = validate_playbook(claim.playbook)
+        if errors:
+            raise ValueError("playbook rejected by runner catalog: " + "; ".join(errors))
+        base_ov, var_ov = None, None
+    elif claim.phase == "forward":
         # v1.7: the current preset already holds the promoted values; each arm overrides
         # only what differs from it (baseline: the old values)
         base_ov, var_ov, errors = forward_arm_overrides(claim.baseline_overrides,
@@ -947,7 +965,8 @@ def compute_arms(claim: Claim, *, runs_dir: Path, deadline: datetime,
         _, errors = validate_overrides(claim.overrides)
         if errors:
             raise ValueError("overrides rejected by runner catalog: " + "; ".join(errors))
-    corners: tuple[Corner, ...] = tuple(deps.corners(claim.overrides))
+    corners: tuple[Corner, ...] = tuple(deps.corners(
+        (claim.playbook or {}).get("set") if claim.playbook else claim.overrides))
     if len(corners) == 1:
         raise ValueError("a bracketed run needs >= 2 corners (contract v1.6)")
     if corners and _v15_mode(corners[0]) not in (None, "conservative"):
@@ -966,7 +985,8 @@ def compute_arms(claim: Claim, *, runs_dir: Path, deadline: datetime,
         return (build_run_config(base_ov, claim.start, claim.end, "experiment-baseline", mode,
                                  corner, account_equity=equity),
                 build_run_config(var_ov, claim.start, claim.end,
-                                 "experiment-variant", mode, corner, account_equity=equity))
+                                 "experiment-variant", mode, corner, account_equity=equity,
+                                 playbook=claim.playbook))
 
     def _key_name(c: Corner | None) -> str:
         return "plain" if c is None else c.name
@@ -980,6 +1000,29 @@ def compute_arms(claim: Claim, *, runs_dir: Path, deadline: datetime,
     if not _SHA64.match(edigest):
         raise ValueError(f"engine_digest {edigest!r} is not 64 hex")
     notes: list[str] = []
+
+    # Playbook claims are measured on the regime sessions only (both arms, every segment).
+    metric_day = deps.is_trading_day
+    regime_days: set[str] = set()
+    if claim.playbook:
+        from backtest.regime import regime_flags  # noqa: PLC0415
+        when = str(claim.playbook["when"])
+        sessions = _window_days(claim.start, claim.end, deps.is_trading_day)
+        flags = regime_flags(claim.start, claim.end, sessions)
+        regime_days = {d.isoformat() for d, f in flags.items() if f.get(when)}
+        if not regime_days:
+            raise ValueError(f"no {when} sessions in {claim.start}..{claim.end} — a playbook "
+                             "for this condition cannot be measured on this window")
+
+        def metric_day(d: date) -> bool:
+            return deps.is_trading_day(d) and d.isoformat() in regime_days
+
+        notes.append(f"regime playbook {when}: both arms measured on the {len(regime_days)} "
+                     f"of {len(sessions)} sessions where {when} held (point-in-time SPY / "
+                     "VIXY daily bars)")
+
+    def _in_regime(day: Any) -> bool:
+        return str(day)[:10] in regime_days
 
     # baseline (cached by engine_digest + baseline_digest + window + corner)
     cacheable = digest is not None and bool(_SHA40.match(ref))
@@ -1058,8 +1101,11 @@ def compute_arms(claim: Claim, *, runs_dir: Path, deadline: datetime,
             if st.missing_minute_bars:
                 notes.append(f"{name}{tag}: {st.missing_minute_bars}/{st.candidates} "
                              "candidates had no cached minute bars (recorded as NO_TRIGGER)")
-        arms_by_corner[k] = {"baseline": arm_metrics(base_days, claim, deps.is_trading_day),
-                             "variant": arm_metrics(var_days, claim, deps.is_trading_day)}
+        if claim.playbook:
+            base_days = [dr for dr in base_days if _in_regime(dr.date)]
+            var_days = [dr for dr in var_days if _in_regime(dr.date)]
+        arms_by_corner[k] = {"baseline": arm_metrics(base_days, claim, metric_day),
+                             "variant": arm_metrics(var_days, claim, metric_day)}
     rate.record(budget, runs_dir)
 
     feats = engine_features()
@@ -1083,7 +1129,10 @@ def compute_arms(claim: Claim, *, runs_dir: Path, deadline: datetime,
         notes.append("ambiguity robustness unavailable: engine has no ambiguity_mode, only "
                      "arms posted")
     notes.append("data: Alpaca SIP bars (live RVOL is IEX)")
-    if claim.phase == "forward":
+    if claim.phase == "forward" and claim.playbook:
+        notes.append("forward: baseline = production without the playbook, variant = the "
+                     "promoted playbook " + json.dumps(claim.playbook, sort_keys=True))
+    elif claim.phase == "forward":
         old_v = json.dumps(claim.baseline_overrides, sort_keys=True)
         new_v = json.dumps(claim.overrides, sort_keys=True)
         notes.append(f"forward: baseline = old values {old_v}, variant = promoted values {new_v}"
@@ -1414,7 +1463,8 @@ def _claim_request(claim: Claim, runs_dir: Path, deadline: datetime, sha: str) -
             "account_equity": (None if claim.account_equity is None
                                else str(claim.account_equity)),
             "equity_note": claim.equity_note,
-            "baseline_overrides": claim.baseline_overrides}
+            "baseline_overrides": claim.baseline_overrides,
+            "playbook": claim.playbook}
 
 
 def run_pinned_arms(claim: Claim, runs_dir: Path, deadline: datetime, *,
@@ -1481,7 +1531,8 @@ def run_arm_request(request: Path, out: Path, deps: RunnerDeps | None = None) ->
                       equity_note=str(req.get("equity_note") or ""),
                       baseline_overrides=(dict(req["baseline_overrides"])
                                           if req.get("baseline_overrides") is not None
-                                          else None))
+                                          else None),
+                      playbook=(dict(req["playbook"]) if req.get("playbook") else None))
         deps = dataclasses.replace(deps or RunnerDeps(), engine_ref=lambda: sha)
         part = compute_arms(claim, runs_dir=Path(req["runs_dir"]),
                             deadline=datetime.fromisoformat(req["deadline"]), deps=deps,
@@ -1619,8 +1670,10 @@ def run_once(client: AltAgiClient, *, runs_dir: Path, deadline: datetime,
         if claim.phase not in wanted:
             raise ClaimError(f"alt-agi handed out a {claim.phase} claim; this runner asked "
                              f"for {wanted}")
-        logger.info("claimed %s phase=%s window=%s..%s overrides=%s", claim.experiment_id,
-                    claim.phase, claim.start, claim.end, sorted(claim.overrides))
+        logger.info("claimed %s phase=%s window=%s..%s overrides=%s%s", claim.experiment_id,
+                    claim.phase, claim.start, claim.end, sorted(claim.overrides),
+                    f" playbook={json.dumps(claim.playbook, sort_keys=True)}"
+                    if claim.playbook else "")
         execute_claim(claim, runs_dir=runs_dir, deadline=deadline, deps=deps,
                       catalog_version=catalog["catalog_version"])
     except Exception as exc:  # noqa: BLE001 — every failure is reported to alt-agi

@@ -227,6 +227,19 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
                 "vix_stress": sess.vix_stress,
                 "macro_blackout": is_macro_blackout_day(session_date),
             }
+            # Regime playbook: applied once per session, before any entry or EOD timing is
+            # computed; always reset (a previous session's playbook never carries over).
+            _pb_cond, _pb_values = alt_orb.active_playbook(sess.spy_below_sma200, sess.vix_stress)
+            _pb_applied = alt_orb.apply_session_playbook(_pb_values)
+            sess.session_stats["regime_playbook"] = (
+                {"condition": _pb_cond, "values": _pb_applied} if _pb_applied else None
+            )
+            if _pb_cond and not _pb_applied:
+                logger.error("regime_playbook_invalid condition=%s values=%s — base rules kept",
+                             _pb_cond, _pb_values)
+            else:
+                logger.info("regime_playbook condition=%s values=%s", _pb_cond or "-",
+                            _pb_applied or "-")
 
             # F9: Restart recovery — check for existing frozen session in DB
             version = f"{alt_orb.ID}.{alt_orb.VERSION}"
