@@ -15,7 +15,8 @@
 #     -e reader_image=ghcr.io/rrbanda/alt-backend-reader@sha256:<digest> \
 #     -e hermes_image=docker.io/nousresearch/hermes-agent@sha256:<digest> \
 #     -e prometheus_image=docker.io/prom/prometheus@sha256:<digest> \
-#     -e alertmanager_image=docker.io/prom/alertmanager@sha256:<digest>
+#     -e alertmanager_image=docker.io/prom/alertmanager@sha256:<digest> \
+#     -e ui_image=ghcr.io/rrbanda/alt-ui@sha256:<digest>
 #
 # Optional:
 #   -e force_market_hours=true   deploy inside 07:30-16:15 ET (restarts orb-worker!)
@@ -48,17 +49,22 @@
     verify_agi_provenance: true
     agi_provenance_repo: rrbanda/alt-agi
     agi_provenance_signer: rrbanda/alt-agi/.github/workflows/build.yml
+    # alt-ui CI (build.yml on main) attests every pushed image.
+    verify_ui_provenance: true
+    ui_provenance_repo: rrbanda/alt-ui
+    ui_provenance_signer: rrbanda/alt-ui/.github/workflows/build.yml
     paper_image: ""
     agi_image: ""
     reader_image: ""
     hermes_image: ""   # third-party (Nous Research): the digest pin is the control
     prometheus_image: ""     # third-party (official prom/*): the digest pin is the control
     alertmanager_image: ""
+    ui_image: ""
     force_market_hours: false
     force_recreate: false
     digest_re: '^[a-z0-9.-]+(:[0-9]+)?/[a-z0-9._/-]+@sha256:[0-9a-f]{64}$'
     stack_pods: [alt-agi, db, api, orb-worker, alt-backend-reader, db-maintenance, hermes,
-                 alertmanager, prometheus]
+                 alertmanager, prometheus, alt-ui]
     # Deploy units: kube source → rendered per-pod file(s). `split` sources hold several
     # Pods; each becomes its own file so it can be recreated alone.
     units:
@@ -74,6 +80,8 @@
       # posts every alert to alt-agi (POST /v1/ops/alerts/webhook). Podman only.
       - { name: alertmanager,   src: alertmanager.yaml, configmap: monitoring-configmap.yaml, networks: [intelligence-bridge] }
       - { name: prometheus,     src: prometheus.yaml,   configmap: monitoring-configmap.yaml, networks: [intelligence-bridge] }
+      # Operator dashboard: 127.0.0.1:3000; its desk proxy reaches the api on altoguarda-paper.
+      - { name: alt-ui,         src: ui.yaml,           configmap: ui-configmap.yaml, networks: [altoguarda-paper] }
     # Pods holding DB connections: recreated whenever db is.
     db_clients: [api, orb-worker, alt-backend-reader]
     # Pods that discover alt-agi's MCP tools at startup: recreated whenever alt-agi is.
@@ -134,6 +142,7 @@
           - hermes_image is match(digest_re)
           - prometheus_image is match(digest_re)
           - alertmanager_image is match(digest_re)
+          - ui_image is match(digest_re)
         fail_msg: >-
           Pin images by digest: -e paper_image=ghcr.io/rrbanda/alt-backend-paper@sha256:<digest>
           -e reader_image=ghcr.io/rrbanda/alt-backend-reader@sha256:<digest>
@@ -141,6 +150,7 @@
           -e hermes_image=docker.io/nousresearch/hermes-agent@sha256:<digest>
           -e prometheus_image=docker.io/prom/prometheus@sha256:<digest>
           -e alertmanager_image=docker.io/prom/alertmanager@sha256:<digest>
+          -e ui_image=ghcr.io/rrbanda/alt-ui@sha256:<digest>
           (current digests: ops/DEPLOYMENT.md, Monitoring).
           Latest paper digest: gh api 'users/rrbanda/packages/container/alt-backend-paper/versions?per_page=1' --jq '.[0].name'
         quiet: true
@@ -154,6 +164,8 @@
           - { image: "{{ reader_image }}", repo: "{{ provenance_repo }}", signer: "{{ reader_provenance_signer }}", enabled: true }
           - { image: "{{ agi_image }}",    repo: "{{ agi_provenance_repo }}", signer: "{{ agi_provenance_signer }}",
               enabled: "{{ verify_agi_provenance | bool and agi_image is not match('^localhost/') }}" }
+          - { image: "{{ ui_image }}",     repo: "{{ ui_provenance_repo }}", signer: "{{ ui_provenance_signer }}",
+              enabled: "{{ verify_ui_provenance | bool }}" }
       when: verify_provenance | bool
 
     - name: Assert scoped alt-agi tokens are defined in the vault
@@ -161,6 +173,15 @@
 
     - name: Assert Hermes credentials are defined in the vault
       ansible.builtin.include_tasks: tasks/assert_hermes_vault.yml
+
+    # alt-ui's desk proxy signs owner assertions the api verifies (DESK_ASSERTION_SECRET).
+    - name: Assert the desk assertion secret is defined in the vault
+      ansible.builtin.assert:
+        that: lookup('vars', 'vault_desk_assertion_secret', default='') is match('^[A-Za-z0-9_-]{32,}$')
+        fail_msg: >-
+          vault_desk_assertion_secret is missing or too short in ansible/vault/secrets.yml
+          (random, >= 32 url-safe chars). See ansible/vault/README.md.
+        quiet: true
 
     - name: Ensure the Podman machine is running
       ansible.builtin.script: "{{ playbook_dir }}/ensure_podman_running.sh"
@@ -173,7 +194,7 @@
         name: "{{ item }}"
         state: present
         force: false
-      loop: "{{ [paper_image, reader_image, hermes_image, prometheus_image, alertmanager_image] + ([] if agi_image is match('^localhost/') else [agi_image]) }}"
+      loop: "{{ [paper_image, reader_image, hermes_image, prometheus_image, alertmanager_image, ui_image] + ([] if agi_image is match('^localhost/') else [agi_image]) }}"
 
     - name: Check local alt-agi image exists
       containers.podman.podman_image_info:
@@ -323,6 +344,7 @@
                   | replace('HERMES_IMAGE_PLACEHOLDER', hermes_image)
                   | replace('PROMETHEUS_IMAGE_PLACEHOLDER', prometheus_image)
                   | replace('ALERTMANAGER_IMAGE_PLACEHOLDER', alertmanager_image)
+                  | replace('UI_IMAGE_PLACEHOLDER', ui_image)
                   | replace('BACKUP_DIR_PLACEHOLDER', backup_dir)
                   | from_yaml_all | select | list -%}
           {%-   if u.split | default(false) -%}
@@ -651,6 +673,7 @@
           - running_images.stdout is search('hermes-hermes ' + (hermes_image | regex_escape))
           - running_images.stdout is search('prometheus-prometheus ' + (prometheus_image | regex_escape))
           - running_images.stdout is search('alertmanager-alertmanager ' + (alertmanager_image | regex_escape))
+          - running_images.stdout is search('alt-ui-alt-ui ' + (ui_image | regex_escape))
         fail_msg: "A pod is not running the pinned image:\n{{ running_images.stdout }}"
         quiet: true
       when: not ansible_check_mode
@@ -671,7 +694,7 @@
         line: >-
           {{ lookup('pipe', 'date -u +%Y-%m-%dT%H:%M:%SZ') }}
           paper={{ paper_image }} agi={{ agi_image }} reader={{ reader_image }} hermes={{ hermes_image }}
-          prometheus={{ prometheus_image }} alertmanager={{ alertmanager_image }}
+          prometheus={{ prometheus_image }} alertmanager={{ alertmanager_image }} ui={{ ui_image }}
           schema={{ schema.stdout | default('?') }}
           recreated={{ recreate | join(',') }}
           backup={{ pre_deploy_backup.stdout | default('none') }}
@@ -686,6 +709,7 @@
           - "hermes:   {{ hermes_image }}"
           - "prometheus:   {{ prometheus_image }}"
           - "alertmanager: {{ alertmanager_image }}"
+          - "alt-ui:   {{ ui_image }}"
           - "schema:   {{ schema.stdout | default('?') }}"
           - "recreated: {{ recreate | join(', ') or 'nothing' }}"
           - "pre-deploy backup: {{ pre_deploy_backup.stdout | default('not needed') }}"

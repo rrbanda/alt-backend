@@ -45,7 +45,8 @@ operator    ──► ansible-playbook ansible/deploy.yml -e paper_image=…@sha
      -e agi_image=ghcr.io/rrbanda/alt-agi@sha256:<digest> \
      -e hermes_image=docker.io/nousresearch/hermes-agent@sha256:<digest> \
      -e prometheus_image=docker.io/prom/prometheus@sha256:<digest> \
-     -e alertmanager_image=docker.io/prom/alertmanager@sha256:<digest>
+     -e alertmanager_image=docker.io/prom/alertmanager@sha256:<digest> \
+     -e ui_image=ghcr.io/rrbanda/alt-ui@sha256:<digest>
    ```
    Before a real run, `--check` shows the plan without changing anything.
 

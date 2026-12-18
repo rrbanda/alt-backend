@@ -15,6 +15,7 @@ tokens described below):
 | `vault_db_admin_password` | `alpharadar-basic-observe-postgres-password` |
 | `vault_executor_db_password` | `alt-paper-executor-db` |
 | `vault_reader_db_password` | `alt-paper-reader-db` |
+| `vault_desk_assertion_secret` | `altoguarda-api-env` / `altoguarda-ui-env` `DESK_ASSERTION_SECRET` (alt-ui desk proxy → api owner assertions) |
 | `vault_alpaca_key_id` | `alpharadar-paper-conformance-alpaca-key-id` |
 | `vault_alpaca_secret_key` | `alpharadar-paper-conformance-alpaca-secret-key` |
 | `vault_alpaca_account_number` | `alpharadar-paper-conformance-alpaca-expected-account-number` |

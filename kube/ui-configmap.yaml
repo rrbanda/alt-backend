@@ -1,0 +1,23 @@
+# alt-ui runtime configuration (non-secret). Read by the alt-ui server at request time and
+# served to the browser via /runtime-config.js (alt-ui src/lib/env.ts). Keys and tokens come
+# from the altoguarda-ui-env secret, rendered from the vault.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: altoguarda-ui-config
+data:
+  # Browser-facing URLs: the operator's browser on this Mac reaches the published host ports.
+  ALT_UI_BACKEND_URL: "http://localhost:18849"
+  ALT_UI_AGI_URL: "http://localhost:8090"
+  # Server-side desk proxy -> api on the altoguarda-paper network.
+  ALT_UI_BACKEND_INTERNAL_URL: "http://api:8000"
+  ALT_UI_STRATEGY_ID: "ALT-ORB-01"
+  ALT_UI_ENVIRONMENT: "paper"
+  ALT_UI_MARKET_OPEN_ET: "09:30"
+  ALT_UI_MARKET_CLOSE_ET: "16:00"
+  # Owner assertion claims; must match the api (kube/configmap.yaml ENVIRONMENT,
+  # INSTALLATION_ID, OWNER_SUBJECT, TRADING_MODE).
+  DESK_ENVIRONMENT: "paper"
+  INSTALLATION_ID: "local-strategy-shadow"
+  OWNER_SUBJECT: "local-shadow-owner"
+  TRADING_MODE: "PAPER"

@@ -72,6 +72,7 @@ def _vault() -> dict[str, str]:
         "vault_llm_base_url": "https://llm.example.invalid/v1",
         "vault_llm_model": "some-org/some-model",
         "vault_llm_api_key": 'sk-"quoted"\\key: with# chars',
+        "vault_desk_assertion_secret": "desk-assertion-key-" + "d" * 32,
     }
     for name in EXPECTED_SCOPES:
         v[f"vault_alt_agi_token_{name.replace('-', '_')}"] = f"tok-{name}-".ljust(43, "x")
@@ -114,6 +115,7 @@ def test_template_renders_pod_secrets_with_scoped_tokens():
         "altoguarda-hermes-env",
         "altoguarda-monitoring-env",                          # prometheus + alertmanager
         "altoguarda-maintenance-env",                         # db-maintenance alert bearer
+        "altoguarda-ui-env",                                  # alt-ui runtime keys
     }
     assert secrets["altoguarda-backup-env"]["BACKUP_S3_BUCKET"] == ""   # disabled by default
     for secret, var in (("altoguarda-worker-env", "orb_worker"), ("altoguarda-api-env", "api"),
@@ -350,7 +352,7 @@ def test_rendering_is_normalized_and_per_pod():
     units = {u["name"]: u for u in doc["vars"]["units"]}
     assert units["services"]["split"] is True
     assert set(units) == {"alt-agi", "db", "services", "db-maintenance", "hermes",
-                          "alertmanager", "prometheus"}
+                          "alertmanager", "prometheus", "alt-ui"}
     assert units["hermes"]["networks"] == ["intelligence-bridge"]     # bridge only
     assert units["hermes"]["configmap"] == "hermes-configmap.yaml"
     assert "replace('HERMES_IMAGE_PLACEHOLDER', hermes_image)" in build
@@ -382,7 +384,7 @@ def test_recreate_decision_covers_files_configmaps_secrets_liveness_and_db_clien
     assert doc["vars"]["agi_clients"] == ["hermes"]   # alt-agi restart → re-discover MCP tools
     # the secretKeyRef regex finds every pod secret the manifests reference
     manifests = ("agi.yaml", "db.yaml", "services.yaml", "maintenance.yaml", "hermes.yaml",
-                 "prometheus.yaml", "alertmanager.yaml")
+                 "prometheus.yaml", "alertmanager.yaml", "ui.yaml")
     text = "".join((ROOT / "kube" / f).read_text() for f in manifests)
     refs = set(re.findall(r"altoguarda-[a-z]+(?:-[a-z]+)*-env", text))
     rendered = {d["metadata"]["name"] for d in _render(_vault())}
@@ -1232,3 +1234,51 @@ def test_db_host_port_is_loopback_only():
     pod = next(d for d in docs if d.get("kind") == "Pod")
     ports = [p for c in pod["spec"]["containers"] for p in c.get("ports", []) if "hostPort" in p]
     assert ports == [{"containerPort": 5432, "hostPort": 18855, "hostIP": "127.0.0.1", "protocol": "TCP"}]
+
+
+# ── alt-ui (operator dashboard) ───────────────────────────────────────────────
+
+
+def test_alt_ui_is_a_pinned_unit_on_loopback_with_vault_secrets():
+    doc = _play("deploy.yml")
+    units = {u["name"]: u for u in doc["vars"]["units"]}
+    assert units["alt-ui"] == {"name": "alt-ui", "src": "ui.yaml",
+                               "configmap": "ui-configmap.yaml", "networks": ["altoguarda-paper"]}
+    assert "alt-ui" in doc["vars"]["stack_pods"] and doc["vars"]["ui_image"] == ""
+    text = (ROOT / "ansible" / "deploy.yml").read_text()
+    assert "ui_image is match(digest_re)" in text
+    assert "replace('UI_IMAGE_PLACEHOLDER', ui_image)" in text
+    assert "search('alt-ui-alt-ui ' + (ui_image | regex_escape))" in text
+    assert doc["vars"]["verify_ui_provenance"] is True
+    checks = {c["image"]: c for c in _task(doc, "Verify image provenance")["vars"]["provenance_checks"]}
+    assert checks["{{ ui_image }}"]["signer"] == "{{ ui_provenance_signer }}"
+    assert doc["vars"]["ui_provenance_signer"] == "rrbanda/alt-ui/.github/workflows/build.yml"
+    pod = yaml.safe_load((ROOT / "kube" / "ui.yaml").read_text())
+    c = pod["spec"]["containers"][0]
+    assert c["image"].startswith("UI_IMAGE_PLACEHOLDER")
+    assert c["ports"] == [{"containerPort": 3000, "hostPort": 3000, "hostIP": "127.0.0.1",
+                           "protocol": "TCP"}]
+    assert c["securityContext"]["readOnlyRootFilesystem"] is True
+    assert {"configMapRef": {"name": "altoguarda-ui-config"}} in c["envFrom"]
+    assert {"secretRef": {"name": "altoguarda-ui-env"}} in c["envFrom"]
+
+
+def test_alt_ui_secret_and_api_share_the_desk_key_and_scoped_token():
+    vault = _vault()
+    docs = {d["metadata"]["name"]: d["stringData"] for d in _render(vault) if d.get("kind") == "Secret"}
+    ui = docs["altoguarda-ui-env"]
+    assert ui == {
+        "ALT_UI_AGI_TOKEN": vault["vault_alt_agi_token_alt_ui"],   # scoped read-only token
+        "ALT_UI_READER_KEY": vault["vault_agent_api_key"],
+        "DESK_ASSERTION_SECRET": vault["vault_desk_assertion_secret"],
+    }
+    assert docs["altoguarda-api-env"]["DESK_ASSERTION_SECRET"] == ui["DESK_ASSERTION_SECRET"]
+    # the UI's owner-assertion claims match what the api checks
+    ui_cm = yaml.safe_load((ROOT / "kube" / "ui-configmap.yaml").read_text())["data"]
+    api_cm = next(d for d in yaml.safe_load_all((ROOT / "kube" / "configmap.yaml").read_text())
+                  if d and d.get("kind") == "ConfigMap")["data"]
+    for ui_key, api_key in (("DESK_ENVIRONMENT", "ENVIRONMENT"), ("INSTALLATION_ID", "INSTALLATION_ID"),
+                            ("OWNER_SUBJECT", "OWNER_SUBJECT"), ("TRADING_MODE", "TRADING_MODE")):
+        assert ui_cm[ui_key] == api_cm[api_key]
+    # no secret material in the configmap
+    assert not any(k.endswith(("TOKEN", "KEY", "SECRET")) for k in ui_cm)

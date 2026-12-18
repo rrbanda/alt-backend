@@ -224,8 +224,13 @@ gh api 'users/rrbanda/packages/container/alt-backend-paper/versions?per_page=1' 
 ansible-playbook -i ansible/inventory.ini ansible/deploy.yml \
   --vault-password-file ~/.altoguarda-vault-pass \
   -e paper_image=ghcr.io/rrbanda/alt-backend-paper@sha256:<digest> \
-  -e agi_image=ghcr.io/rrbanda/alt-agi@sha256:<digest>
+  -e agi_image=ghcr.io/rrbanda/alt-agi@sha256:<digest> \
+  -e ui_image=ghcr.io/rrbanda/alt-ui@sha256:<digest>
 ```
+
+One deploy converges the whole stack, including the alt-ui dashboard (`kube/ui.yaml`, image
+built and attested by rrbanda/alt-ui's `build.yml`, served on 127.0.0.1:3000, runtime config
+from `kube/ui-configmap.yaml` + the `altoguarda-ui-env` secret).
 
 Re-running with the same inputs is a no-op (`changed=0`). Stop: `ansible/down.yml` (keeps data).
 

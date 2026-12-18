@@ -9,6 +9,17 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+**alt-ui in the single deploy (2026-12-18)**
+
+- `kube/ui.yaml` + `kube/ui-configmap.yaml`: the alt-ui dashboard runs as a pod (127.0.0.1:3000,
+  read-only root fs, non-root), pinned by `ui_image` and provenance-verified
+  (rrbanda/alt-ui `build.yml`). Runtime config only: no URL or key is baked into the image.
+- `altoguarda-ui-env` (scoped alt-agi `alt-ui` token, reader key, desk assertion key) and
+  `DESK_ASSERTION_SECRET` on the api, from the new vault key `vault_desk_assertion_secret`:
+  the api's desk endpoints (instruments, watchlists, bars) now work for the UI.
+
 ### Removed
 
 **Desk-era schema and dead code (2026-12-18)**
