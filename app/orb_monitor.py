@@ -626,7 +626,7 @@ async def _guarded_stale_sweep(sweep: Any, executor: Executor, sess: ORBSessionS
         logger.warning("stale_entry_sweep_failed err=%s", exc)
 
 
-async def _periodic_reconciliation(
+async def _periodic_reconciliation(  # noqa: C901 — refactor debt (split this function)
     executor: Executor,
     session: ORBSessionState | None = None,
 ) -> None:

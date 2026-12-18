@@ -265,7 +265,7 @@ def test_rate_limiter_does_not_exceed_limit() -> None:
                     timestamps.append(now)
 
     # In any rolling 60 s window, never more than 5 tokens
-    for i, ts in enumerate(timestamps):
+    for _i, ts in enumerate(timestamps):
         window = [t for t in timestamps if ts - 60.0 < t <= ts]
         assert len(window) <= 5, f"Window violation at ts={ts}: {window}"
 

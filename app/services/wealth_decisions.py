@@ -115,7 +115,7 @@ async def current(db, user, record):
     ) < datetime.fromisoformat(record["plan"]["expiresAt"])
 
 
-async def compare(db, user, request):
+async def compare(db, user, request):  # noqa: C901 — refactor debt (split this function)
     await db.execute(
         select(func.pg_advisory_xact_lock(func.hashtextextended("mandate:" + user.scope, 0)))
     )

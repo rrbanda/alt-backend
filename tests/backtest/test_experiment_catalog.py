@@ -206,7 +206,7 @@ def test_plan_edits_minimal_textual_change() -> None:
     assert set(edits) == {"app/research/alt_orb.py", "app/orb_or_collection.py"}
     assert "candidates_raw[:15]" in edits["app/orb_or_collection.py"]
     # nothing but the two value lines changed
-    diff = [a for a, b in zip(ao.splitlines(), FIXTURE_ALT_ORB.splitlines()) if a != b]
+    diff = [a for a, b in zip(ao.splitlines(), FIXTURE_ALT_ORB.splitlines(), strict=True) if a != b]
     assert len(diff) == 2 and len(ao.splitlines()) == len(FIXTURE_ALT_ORB.splitlines())
 
 

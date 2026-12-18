@@ -114,7 +114,7 @@ async def _usable_stop_client_id(position_id: str, qty: int, executor: Executor)
     return await usable_client_id(f"stop:{position_id}:{qty}", executor)
 
 
-async def _emergency_close(
+async def _emergency_close(  # noqa: C901 — refactor debt (split this function)
     position_id: str,
     sym: str,
     qty: int,
@@ -371,7 +371,7 @@ async def _submit_stop_and_persist(
     return broker_stop_id
 
 
-async def _place_or_restore_stop(
+async def _place_or_restore_stop(  # noqa: C901 — refactor debt (split this function)
     position_id: str,
     sym: str,
     remaining_shares: int,

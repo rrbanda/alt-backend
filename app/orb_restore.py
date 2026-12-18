@@ -218,7 +218,7 @@ async def _resolve_reserved_after_restart(
             sess.session_entries.discard(sym)
 
 
-async def _restore_session_state_from_db(
+async def _restore_session_state_from_db(  # noqa: C901 — refactor debt (split this function)
     existing_sid: str, session: ORBSessionState | None = None
 ) -> None:
     """Restore candidates, positions, and session stats from DB into sess.

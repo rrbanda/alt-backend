@@ -47,7 +47,7 @@ class TestMissingConfig:
 
     def test_live_mode_with_paper_auto_approve_raises(self):
         """PAPER_AUTO_APPROVE=true in LIVE mode must fail closed (C10)."""
-        with pytest.raises(Exception):
+        with pytest.raises(ValueError):  # pydantic ValidationError
             Settings(
                 TRADING_MODE=TradingMode.LIVE,
                 PAPER_AUTO_APPROVE=True,

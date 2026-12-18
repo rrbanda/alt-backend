@@ -75,7 +75,7 @@ async def test_record_submission_inserts_stop_command_only_and_marks_protected()
         )
     sql = [str(c.args[0]) for c in db.execute.call_args_list]
     params = [c.args[1] for c in db.execute.call_args_list]
-    inserts = [p for s, p in zip(sql, params) if "INSERT INTO orb_commands" in s]
+    inserts = [p for s, p in zip(sql, params, strict=True) if "INSERT INTO orb_commands" in s]
     assert [p["ctype"] for p in inserts] == ["STOP"]
     assert json.loads(inserts[0]["payload"]) == {
         "symbol": "NVDA", "qty": 8, "stop_price": "127.00", "broker_order_id": "stop-leg-1",

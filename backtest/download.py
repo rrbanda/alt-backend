@@ -436,7 +436,7 @@ def download_regime_daily(
 # ---------------------------------------------------------------------------
 
 
-def download_prefilter(
+def download_prefilter(  # noqa: C901 — refactor debt (split this function)
     manifest: Manifest,
     start: date,
     end: date,

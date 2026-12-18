@@ -41,7 +41,7 @@ async def reconcile_position(
     await _real(position_id, executor, session=session)
 
 
-async def _accumulate_fill_data(
+async def _accumulate_fill_data(  # noqa: C901 — refactor debt (split this function)
     cmd_rows: list[Any],
     pos_row: Any,
     executor: Executor,

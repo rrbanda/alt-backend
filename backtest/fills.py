@@ -193,7 +193,7 @@ def try_limit_entry(
     return EntryFill(False, None, None, "TTL_EXPIRED")
 
 
-def try_exit(
+def try_exit(  # noqa: C901 — refactor debt (split this function)
     bars: list[dict],  # type: ignore[type-arg]
     side: str,
     entry_bar_ts: str,

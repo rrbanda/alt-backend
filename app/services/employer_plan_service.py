@@ -96,7 +96,7 @@ def _record_amounts(amounts: dict[str, Decimal]) -> dict[str, str]:
     return {fund: format(amount, "f") for fund, amount in sorted(amounts.items())}
 
 
-def _adjudicate(
+def _adjudicate(  # noqa: C901 — refactor debt (split this function)
     batch: PaycheckBatch,
     lines: list[Posting],
     elections: list[PlanElection],

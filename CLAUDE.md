@@ -150,8 +150,9 @@ python -m pytest -q \
   --ignore=tests/test_intelligence_export_integration.py \
   -k "not (worker_and_exporter or content_digest_covers or attribution_readable)"
 
-# Type check — ORB modules and everything they depend on (same set as CI)
-python -m mypy app/orb_*.py app/execution/ app/metrics.py app/alerting.py app/services/intelligence_consumer.py app/brokers/orb_stream.py app/research/alt_orb.py app/research/orb_portfolio.py --ignore-missing-imports
+# Type check — strict, all of app/ and backtest/ (same as CI). Modules with known errors are
+# listed in pyproject.toml [[tool.mypy.overrides]] — shrink that list, never add to it.
+python -m mypy app/ backtest/
 
 # Lint
 python -m ruff check app/ tests/ backtest/ scripts/ ops/
@@ -190,7 +191,9 @@ Patching only `app.orb_worker._sessions` will hit the real DB in other modules a
 
 Every commit must pass:
 - `python -m ruff check app/ tests/ backtest/ scripts/ ops/` — zero errors
-- `python -m mypy app/orb_*.py app/execution/ app/metrics.py app/alerting.py app/services/intelligence_consumer.py app/brokers/orb_stream.py app/research/alt_orb.py app/research/orb_portfolio.py --ignore-missing-imports` — zero errors
+- `python -m mypy app/ backtest/` — zero errors (strict; debt list in pyproject.toml)
+- ruff selects `E, F, I, UP, B, C901` (complexity ≤ 15 for new code; existing hotspots carry
+  `# noqa: C901 — refactor debt`, remove the marker when the function is split)
 - `python -m pytest -q ...` — 1700+ tests passing
 
 CI also enforces coverage ≥ 60% on `app/` (ORB modules exceed 72%).

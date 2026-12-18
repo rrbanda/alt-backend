@@ -89,7 +89,7 @@ def _opening5_lookup(path: str, mtime_ns: int) -> dict[tuple[str, str], dict[str
     return out
 
 
-def build_candidates(
+def build_candidates(  # noqa: C901 — refactor debt (split this function)
     d: date,
     params: StrategyParams,  # type: ignore[name-defined]  # noqa: F821
     restrict_to: set[str] | frozenset[str] | None = None,
@@ -297,7 +297,7 @@ def build_candidates(
     top = scored[:params.top_n]
 
     candidates = []
-    for rank, (rv, sym, data) in enumerate(top, start=1):
+    for rank, (_rv, sym, data) in enumerate(top, start=1):
         candidates.append(Candidate(
             symbol=sym,
             side=data["side"],

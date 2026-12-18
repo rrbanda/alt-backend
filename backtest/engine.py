@@ -229,7 +229,7 @@ def _daily_closes(symbol: str, start: date, end: date) -> list[tuple[date, float
     return out
 
 
-def _run_day_production(
+def _run_day_production(  # noqa: C901 — refactor debt (split this function)
     *,
     config: RunConfig,  # type: ignore[name-defined]  # noqa: F821
     d: date,
@@ -561,7 +561,7 @@ def _run_day_production(
     return trades, counters, n_missing
 
 
-def run_backtest(
+def run_backtest(  # noqa: C901 — refactor debt (split this function)
     config: RunConfig,  # type: ignore[name-defined]  # noqa: F821
     output_dir: Path,
     candidate_fn: Callable[[date, Any], list[Any]] | None = None,
@@ -678,9 +678,11 @@ def run_backtest(
 
             all_bars = _load_minute_bars(d)
 
-            def _reject(sym: str, ts: str, reason: str) -> None:
-                rec = RejectionRecord(d.isoformat(), sym, ts, reason)
-                day_result.rejections.append(rec)
+            # loop values bound as defaults: the closure must never see a later iteration
+            def _reject(sym: str, ts: str, reason: str, _d: date = d,
+                        _day: DayResult = day_result) -> None:
+                rec = RejectionRecord(_d.isoformat(), sym, ts, reason)
+                _day.rejections.append(rec)
                 rw.writerow({
                     "date": rec.date, "symbol": rec.symbol,
                     "time": rec.time, "reason": rec.reason,

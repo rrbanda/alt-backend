@@ -544,7 +544,7 @@ def sim_from_engine_output(trades: Sequence[Any],
                            rejections: Sequence[tuple[str, str, str]]) -> dict[str, SimSymbol]:
     """Engine TradeRecords + (symbol, ts, reason) rejections -> per-symbol outcome. Pure."""
     out: dict[str, SimSymbol] = {}
-    for sym, _ts_, reason in rejections:
+    for sym, _, reason in rejections:
         s = out.setdefault(sym, SimSymbol())
         s.rejections.append(reason)
         if reason in SIM_ORDER_CANCELLED:

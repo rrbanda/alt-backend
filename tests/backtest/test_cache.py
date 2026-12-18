@@ -37,7 +37,7 @@ def test_decimal_roundtrip_exact(tmp_path: Path) -> None:
     path = tmp_path / "test.parquet"
     write_parquet(df, path)
     df2 = read_parquet(path)
-    for orig, loaded in zip(prices, df2["price"].tolist()):
+    for orig, loaded in zip(prices, df2["price"].tolist(), strict=True):
         assert Decimal(str(loaded)) == Decimal(orig), (
             f"Round-trip failed: {orig!r} → {loaded!r}"
         )
@@ -52,7 +52,7 @@ def test_write_parquet_creates_parent_dirs(tmp_path: Path) -> None:
 
 
 def test_read_parquet_raises_on_missing(tmp_path: Path) -> None:
-    with pytest.raises(Exception):  # FileNotFoundError or OSError
+    with pytest.raises(OSError):  # FileNotFoundError or OSError
         read_parquet(tmp_path / "nonexistent.parquet")
 
 

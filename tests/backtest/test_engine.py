@@ -253,9 +253,9 @@ def test_engine_3day_synthetic(
     results2 = run_backtest(cfg, output_dir2)
 
     assert len(results) == len(results2)
-    for dr1, dr2 in zip(results, results2):
+    for dr1, dr2 in zip(results, results2, strict=True):
         assert len(dr1.trades) == len(dr2.trades)
-        for t1, t2 in zip(dr1.trades, dr2.trades):
+        for t1, t2 in zip(dr1.trades, dr2.trades, strict=True):
             assert t1.entry_price == t2.entry_price
             assert t1.exit_price == t2.exit_price
             assert t1.exit_reason == t2.exit_reason

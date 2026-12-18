@@ -283,7 +283,7 @@ def atr14(bars: Sequence[Any]) -> Decimal:
     with localcontext() as ctx:
         ctx.prec = 60
         ranges = []
-        for a, b in zip(bars, bars[1:]):
+        for a, b in zip(bars, bars[1:], strict=False):  # consecutive pairs
             h, lo, pc = Decimal(str(b.high)), Decimal(str(b.low)), Decimal(str(a.close))
             if h < lo:
                 raise ValueError(f"bar high {h} < low {lo}")

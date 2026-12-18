@@ -492,7 +492,7 @@ async def risk_tick(executor: Executor, sess: ORBSessionState) -> None:
     await flatten_session(executor, sess, reason)
 
 
-async def intraday_sweep(executor: Executor, sess: ORBSessionState) -> None:
+async def intraday_sweep(executor: Executor, sess: ORBSessionState) -> None:  # noqa: C901 — refactor debt (split this function)
     """Compare broker state with the DB for symbols ORB traded today and repair drift.
 
     Only symbols with an orb_positions row in this session are touched — other

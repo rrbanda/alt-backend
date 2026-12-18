@@ -75,9 +75,24 @@ target-version = "py312"
 line-length = 100
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP"]
+# B: bugbear (likely bugs); C901: complexity ceiling for NEW code — existing hotspots carry an
+# explicit `# noqa: C901` (tracked refactor debt; remove the marker when a function is split)
+select = ["E", "F", "I", "UP", "B", "C901"]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 15
+
+[tool.ruff.lint.flake8-bugbear]
+# FastAPI dependency / parameter markers are evaluated once by design
+extend-immutable-calls = [
+    "fastapi.Depends", "fastapi.Query", "fastapi.Header", "fastapi.Path", "fastapi.Body",
+    "fastapi.File", "fastapi.Form", "fastapi.Security", "fastapi.params.Depends",
+]
 
 [tool.ruff.lint.per-file-ignores]
+# temporary: being split into packages (C901 markers added after the split lands)
+"backtest/experiment_runner.py" = ["C901"]
+"backtest/experiment_catalog.py" = ["C901"]
 # Legacy financial service files with intentional long SQL queries and variable names
 "app/services/*.py" = ["E501", "E741"]
 "app/research/orb_replay.py" = ["E501"]
@@ -106,6 +121,59 @@ explicit_package_bases = true
 python_version = "3.12"
 strict = true
 ignore_missing_imports = true
+
+# Type-check debt: modules with known errors (mostly the legacy wealth/desk services and
+# broker adapters). CI type-checks ALL of app/ and backtest/; these are exempt until fixed
+# or removed — remove a module from this list as soon as it is clean. Never add to it.
+[[tool.mypy.overrides]]
+module = [
+    "app.brokers.alpaca_order_terms",
+    "app.brokers.alpaca_paper",
+    "app.brokers.ibkr_gateway",
+    "app.main",
+    "app.models.account",
+    "app.models.backtest",
+    "app.models.book_snapshot",
+    "app.models.chat",
+    "app.models.day_review",
+    "app.models.employer_plan",
+    "app.models.mandate",
+    "app.models.opening",
+    "app.models.protection",
+    "app.models.rebalance",
+    "app.models.replay",
+    "app.models.risk",
+    "app.models.strategy",
+    "app.models.ticket",
+    "app.research.decisions",
+    "app.research.orb_replay",
+    "app.routers.accounts",
+    "app.routers.audit_api",
+    "app.routers.chat",
+    "app.routers.controls",
+    "app.routers.decision_replays",
+    "app.routers.employer_plans",
+    "app.routers.home",
+    "app.routers.household",
+    "app.routers.intelligence_export",
+    "app.routers.market",
+    "app.routers.ops",
+    "app.routers.orders",
+    "app.routers.risk",
+    "app.routers.strategies",
+    "app.services.alpaca_market",
+    "app.services.chat_service",
+    "app.services.desk_commands",
+    "app.services.desk_household",
+    "app.services.funding_evidence",
+    "app.services.historical_trials",
+    "app.services.ops_service",
+    "app.services.paper_sync",
+    "app.services.statement_intake",
+    "app.services.strategy_catalog",
+    "app.services.wealth_decisions",
+]
+ignore_errors = true
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

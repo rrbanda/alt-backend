@@ -44,7 +44,7 @@ def _parse_date(s: str) -> date:
     try:
         return datetime.strptime(s, "%Y-%m-%d").date()
     except ValueError:
-        raise argparse.ArgumentTypeError(f"Date must be YYYY-MM-DD, got: {s!r}")
+        raise argparse.ArgumentTypeError(f"Date must be YYYY-MM-DD, got: {s!r}") from None
 
 
 # ---------------------------------------------------------------------------
@@ -82,7 +82,7 @@ def cmd_download(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_data_report(args: argparse.Namespace) -> int:
+def cmd_data_report(args: argparse.Namespace) -> int:  # noqa: C901 — refactor debt (split this function)
     """Write backtest_runs/data_report.md with stage-1 coverage statistics."""
 
     import pandas as pd  # noqa: PLC0415
@@ -136,7 +136,7 @@ def cmd_data_report(args: argparse.Namespace) -> int:
     for yr_path in sorted(PREFILTER_DIR.glob("*.parquet")):
         try:
             pf = read_parquet(yr_path)
-            for d_iso, grp in pf.groupby("date"):
+            for _d_iso, grp in pf.groupby("date"):
                 sym_counts.append(len(grp))
         except Exception as exc:
             lines.append(f"  Warning: could not read {yr_path}: {exc}")
@@ -170,7 +170,7 @@ def cmd_data_report(args: argparse.Namespace) -> int:
         for pq_path in sorted(yr_dir.glob("*.parquet")):
             try:
                 df = read_parquet(pq_path)
-                for sym, grp in df.groupby("symbol"):
+                for _sym, grp in df.groupby("symbol"):
                     # Filter to 09:30 → 15:59 ET window (approximation using ts)
                     # ts is UTC ISO string; 09:30 ET = 13:30 UTC (EST) or 14:30 (EDT)
                     # We just count bars and check for gaps by sorting timestamps
@@ -273,7 +273,7 @@ def cmd_data_report(args: argparse.Namespace) -> int:
     for yr_path in sorted(DAILY_DIR.glob("*.parquet")):
         try:
             df = read_parquet(yr_path)
-            for sym, grp in df.groupby("symbol"):
+            for _sym, grp in df.groupby("symbol"):
                 dates = sorted(grp["date"].tolist())
                 closes = grp.set_index("date")["close"]
                 for i in range(1, len(dates)):
@@ -790,7 +790,7 @@ def _parse_override(raw: str) -> tuple[str, object]:
         return name, value
 
 
-def cmd_experiments(args: argparse.Namespace) -> int:
+def cmd_experiments(args: argparse.Namespace) -> int:  # noqa: C901 — refactor debt (split this function)
     import json  # noqa: PLC0415
 
     from backtest import experiment_runner as er  # noqa: PLC0415
@@ -962,7 +962,7 @@ def cmd_forward_download(args: argparse.Namespace) -> int:
     return 0 if result.get("ok") else 1
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None) -> int:  # noqa: C901 — refactor debt (split this function)
     parser = _build_parser()
     args = parser.parse_args(argv)
 

@@ -815,7 +815,7 @@ async def _submit_bracket_with_recovery(
         )
 
 
-async def process_breakout_signal(
+async def process_breakout_signal(  # noqa: C901 — refactor debt (split this function)
     session_id: str,
     candidate: dict[str, Any],
     trigger_price: Decimal,

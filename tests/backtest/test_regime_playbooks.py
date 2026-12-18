@@ -196,7 +196,7 @@ def test_plan_playbook_edits_round_trip_and_refusals() -> None:
     orig = (REPO / cat.PLAYBOOK_FILE).read_text()
     edits = cat.plan_playbook_edits(PB, lambda p: orig)
     new = edits[cat.PLAYBOOK_FILE]
-    changed = [(a, b) for a, b in zip(orig.splitlines(), new.splitlines()) if a != b]
+    changed = [(a, b) for a, b in zip(orig.splitlines(), new.splitlines(), strict=True) if a != b]
     assert len(changed) == 1 and len(orig.splitlines()) == len(new.splitlines())
     assert '"spy_below_sma200": {"breakeven_at_r": "1.0", "eod_liquidation_min_before_close": 25}' in changed[0][1]
     assert changed[0][1].rstrip().endswith("# noqa: E501 — one line: promotion edits it")

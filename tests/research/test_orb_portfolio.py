@@ -373,7 +373,7 @@ def test_allocate_all_constraint_values_accessible():
 
 def test_allocate_equity_sizes():
     """Different equity sizes produce proportionally different quantities."""
-    for equity, expected_q_symbol in [
+    for equity, _expected_q_symbol in [
         ("10000",  20),   # 10% of 10k / 50 = 20
         ("25000",  50),   # 10% of 25k / 50 = 50
         ("100000", 200),  # 10% of 100k / 50 = 200

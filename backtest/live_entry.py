@@ -315,7 +315,7 @@ OnFill = Callable[[EntryFillEvent], None]
 OnReject = Callable[[str, datetime, str], None]
 
 
-def simulate_entries(
+def simulate_entries(  # noqa: C901 — refactor debt (split this function)
     cands: Sequence[EntryCandidate],
     bars_by_symbol: dict[str, list[dict]],  # type: ignore[type-arg]
     spy_bars: dict[datetime, dict],  # type: ignore[type-arg]

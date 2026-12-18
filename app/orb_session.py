@@ -976,7 +976,7 @@ async def _apply_full_universe_selection(
     return sel.universe, new_syms, sel.baseline, True
 
 
-async def _session_or_collection_branch(
+async def _session_or_collection_branch(  # noqa: C901 — refactor debt (split this function)
     session_date: date,
     executor: Executor,
     session_close: datetime,

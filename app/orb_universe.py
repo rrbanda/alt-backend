@@ -534,7 +534,7 @@ async def _write_baseline_cache(
         logger.warning("or_baseline_cache_write_error err=%s — trading continues", exc)
 
 
-async def fetch_or_baseline(
+async def fetch_or_baseline(  # noqa: C901 — refactor debt (split this function)
     symbols: list[str],
     session_date: date,
     executor: Any,  # AlpacaExecutor at runtime; get_bars not on base Executor

@@ -113,7 +113,7 @@ def test_hurts_active_lever_opens_switch_off_pr() -> None:
     assert disabled_in(cm) == sorted({*before, "regime_sizing"})
     # only that one line changed
     orig = (REPO / CONFIGMAP).read_text().splitlines()
-    changed = [a for a, b in zip(orig, cm.splitlines()) if a != b]
+    changed = [a for a, b in zip(orig, cm.splitlines(), strict=True) if a != b]
     assert len(changed) == 1 and changed[0].strip().startswith("ALT_AGI_LEVERS_DISABLED:")
     gen = [d for d in yaml.safe_load_all(sh.pushed[GENERATED]) if d]
     paper_cm = next(d for d in gen if d.get("kind") == "ConfigMap"

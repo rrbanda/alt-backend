@@ -38,7 +38,7 @@ class Metrics:
     by_year: dict[int, dict[str, Any]] = field(default_factory=dict)
 
 
-def compute_metrics(
+def compute_metrics(  # noqa: C901 — refactor debt (split this function)
     day_results: list[Any],  # list[DayResult]
     initial_equity: Decimal,
 ) -> Metrics:
@@ -163,7 +163,7 @@ def compute_metrics(
     by_year: dict[int, dict[str, Any]] = {}
     year_trades: dict[int, list] = {}  # type: ignore[type-arg]
     year_returns: dict[int, list[float]] = {}
-    for dr, ret in zip(day_results, daily_returns):
+    for dr, ret in zip(day_results, daily_returns, strict=False):
         yr = int(dr.date[:4])
         year_trades.setdefault(yr, []).extend(dr.trades)
         year_returns.setdefault(yr, []).append(ret)

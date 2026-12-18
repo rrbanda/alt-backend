@@ -222,7 +222,7 @@ def _compute_atr14(daily_bars: list[dict]) -> Decimal | None:
     with localcontext() as ctx:
         ctx.prec = 60
         ranges = []
-        for a, b in zip(daily_bars, daily_bars[1:]):
+        for a, b in zip(daily_bars, daily_bars[1:], strict=False):  # consecutive pairs
             h = Decimal(str(b["h"]))
             lo = Decimal(str(b["l"]))
             pc = Decimal(str(a["c"]))
@@ -243,7 +243,7 @@ def _compute_atr14(daily_bars: list[dict]) -> Decimal | None:
 # ── Session simulation ────────────────────────────────────────────────────────
 
 
-def simulate_session_entries(
+def simulate_session_entries(  # noqa: C901 — refactor debt (split this function)
     candidates: list[dict],
     all_bars: dict[str, list[dict]],
     equity: Decimal,
@@ -478,7 +478,7 @@ def simulate_exits(
 # ── Main replay loop ──────────────────────────────────────────────────────────
 
 
-async def replay_period(
+async def replay_period(  # noqa: C901 — refactor debt (split this function)
     start_date: date,
     end_date: date,
     symbols: list[str],
