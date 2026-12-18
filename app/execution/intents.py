@@ -176,6 +176,10 @@ class ORBSessionState:
     # alt-agi EligibilityAssessment hard exclusions (ALTOGUARDA_ORB_ELIGIBILITY_EXCLUSIONS):
     # symbol → alt-agi reason codes. Removed from the universe at freeze; entries refused.
     eligibility_excluded: dict[str, list[str]] = field(default_factory=dict)
+    # alt-agi catalyst_veto lever: symbol → alt-agi reason codes (SEC filings since the
+    # previous close, e.g. OFFERING_PRICED). Sticky for the session; entries refused.
+    # Restored on F9 from session_stats["catalyst_veto"].
+    catalyst_vetoed: dict[str, list[str]] = field(default_factory=dict)
     # alt-agi levers bypassed for this session (orb_utilities.disabled_agi_levers(),
     # read once at session start from ALT_AGI_LEVERS_ENABLED / ALT_AGI_LEVERS_DISABLED /
     # ALT_AGI_DOUBTFUL_SIZING_ENABLED). Not restored from DB: re-read from config on F9.
@@ -233,6 +237,7 @@ class ORBSessionState:
         self.universe_source = "premarket"
         self.full_universe_sectors.clear()
         self.eligibility_excluded.clear()
+        self.catalyst_vetoed.clear()
         self.eligibility_dropped.clear()
         self.partial_entry_cancels.clear()
         self.emergency_exhausted.clear()

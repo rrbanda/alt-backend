@@ -164,11 +164,16 @@ class Settings(BaseSettings):
     # False bypasses it, like listing doubtful_sizing in ALT_AGI_LEVERS_DISABLED.
     ALT_AGI_DOUBTFUL_SIZING_ENABLED: bool = True
     # AI lever kill switch: False bypasses every alt-agi lever (doubtful_sizing,
-    # regime_sizing, predicted_return_scaling, model_haircut, eligibility_exclusion).
+    # regime_sizing, predicted_return_scaling, model_haircut, eligibility_exclusion,
+    # catalyst_veto).
     # Rule levers (SPY<SMA200, VIX stress) are unaffected. Read at session start.
     ALT_AGI_LEVERS_ENABLED: bool = True
     # Comma-separated alt-agi lever ids to bypass individually (read at session start).
     ALT_AGI_LEVERS_DISABLED: str = ""
+    # catalyst_veto lever: poll alt-agi /v1/market-data/catalyst-vetoes for the remaining
+    # candidates every N seconds after the freeze while entries are open (skip-only).
+    ALT_AGI_CATALYST_VETO_POLL_SECONDS: float = 60.0
+    ALT_AGI_CATALYST_VETO_TIMEOUT_SECONDS: float = 20.0
 
     # --- CONFIG.md parameters (exact fractions, do not alter units) ---
     AUTOPILOT_DRIFT_THRESHOLD_PCT: Decimal = Decimal("5.0")  # percentage points, not fraction

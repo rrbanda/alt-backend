@@ -318,9 +318,11 @@ class IntelligenceConsumer:
             h["Authorization"] = f"Bearer {self._token}"
         return h
 
-    async def _get(self, path: str, params: dict[str, Any] | None = None) -> Any:
+    async def _get(self, path: str, params: dict[str, Any] | None = None,
+                   timeout: float | None = None) -> Any:
         url = f"{self._base}{path}"
-        timeout = float(getattr(settings, "ALT_AGI_REQUEST_TIMEOUT_SECONDS", 5.0) or 5.0)
+        if timeout is None:
+            timeout = float(getattr(settings, "ALT_AGI_REQUEST_TIMEOUT_SECONDS", 5.0) or 5.0)
         try:
             async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
                 resp = await client.get(url, headers=self._headers(), params=params or {})
@@ -669,6 +671,33 @@ class IntelligenceConsumer:
                 halt_status=parse_eligibility_halt_status(item.get("typed_output")),
             )
         return fallback
+
+    async def fetch_catalyst_vetoes(self, session_date: str, symbols: list[str]) -> dict[str, list[str]]:
+        """GET /v1/market-data/catalyst-vetoes → {SYMBOL: [reason, ...]} for vetoed symbols.
+
+        Skip-only input for the catalyst_veto lever. Raises on transport / HTTP / shape
+        errors (the caller fails open: no veto). Symbols alt-agi could not check are
+        not vetoed (alt-agi status UNAVAILABLE).
+        """
+        if not self.api_configured:
+            raise RuntimeError("ALT_AGI_API_URL not configured")
+        syms = sorted({str(s).upper() for s in symbols if s})[:30]
+        if not syms:
+            return {}
+        timeout = float(getattr(settings, "ALT_AGI_CATALYST_VETO_TIMEOUT_SECONDS", 20.0) or 20.0)
+        body = await self._get("/v1/market-data/catalyst-vetoes",
+                               {"session_date": session_date, "symbols": ",".join(syms)},
+                               timeout=timeout)
+        per = body.get("symbols") if isinstance(body, dict) else None
+        if not isinstance(per, dict):
+            raise ValueError("malformed catalyst-vetoes response: no symbols map")
+        out: dict[str, list[str]] = {}
+        for sym, row in per.items():
+            s = str(sym).upper()
+            if s in syms and isinstance(row, dict) and row.get("veto") is True:
+                reasons = row.get("reasons")
+                out[s] = sorted({str(r) for r in reasons if str(r)}) if isinstance(reasons, list) else []
+        return out
 
     async def fetch_market_data_record(self, kind: str, session_date: str) -> dict[str, Any]:
         """GET /v1/market-data/{eligibility|event-calendar}?session_date= (published path).

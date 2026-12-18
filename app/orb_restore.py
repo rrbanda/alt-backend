@@ -27,6 +27,7 @@ from app.orb_monitor import _handle_order_terminal, handle_fill
 from app.orb_or_collection import _fetch_intel_tiers_at_freeze
 from app.orb_risk import on_trading_status
 from app.orb_utilities import (
+    LEVER_CATALYST_VETO,
     LEVER_ELIGIBILITY_EXCLUSION,
     ORDER_DEAD_STATUSES,
     classify_exit,
@@ -398,6 +399,24 @@ async def _restore_session_state_from_db(
                 sess.eligibility_excluded.update(
                     {str(k): [str(r) for r in v] if isinstance(v, list) else []
                      for k, v in _excl.items()}
+                )
+        # catalyst_veto lever: vetoes are sticky for the session; keep them after F9.
+        try:
+            _cv_raw = await db.scalar(
+                text("SELECT session_stats->'catalyst_veto' FROM orb_sessions WHERE id=:sid"),
+                {"sid": existing_sid},
+            )
+            _cv = json.loads(_cv_raw) if isinstance(_cv_raw, str) else _cv_raw
+        except Exception as exc:
+            logger.debug("restore_catalyst_veto_failed err=%s", exc)
+            _cv = None
+        if isinstance(_cv, dict):
+            sess.session_stats["catalyst_veto"] = _cv
+            _vet = _cv.get("vetoed")
+            if isinstance(_vet, dict) and LEVER_CATALYST_VETO not in sess.agi_levers_disabled:
+                sess.catalyst_vetoed.update(
+                    {str(k): [str(r) for r in v] if isinstance(v, list) else []
+                     for k, v in _vet.items()}
                 )
 
 

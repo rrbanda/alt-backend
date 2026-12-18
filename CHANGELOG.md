@@ -11,6 +11,16 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+**AI lever `catalyst_veto`, phase 3 (intraday, skip-only)**
+
+- After the freeze, the worker polls alt-agi `GET /v1/market-data/catalyst-vetoes` for the remaining
+  candidates (every `ALT_AGI_CATALYST_VETO_POLL_SECONDS`, default 60). SEC filings since the
+  previous close that are negative catalysts (priced or registered offering, PIPE, delisting,
+  non-reliance, bankruptcy, late filing) veto the symbol for the session. The entry is refused as
+  `CATALYST_VETO:<reasons>` and persisted in `orb_signals.decision`.
+- Vetoes are sticky and kept across F9 via `session_stats.catalyst_veto`. Fail-open. Switch off with
+  `ALT_AGI_LEVERS_DISABLED=catalyst_veto` or the global kill switch.
+
 **AI lever guard, phase 2 (nightly, never merges)**
 
 - `backtest.cli levers-guard` (nightly step g) reads alt-agi `GET /v1/analytics/levers`. For an

@@ -25,7 +25,11 @@ from app.config import settings
 from app.database import async_session_factory as _sessions
 from app.execution.base import Executor
 from app.execution.intents import AccountState, ORBSessionState
-from app.orb_utilities import LEVER_ELIGIBILITY_EXCLUSION, is_macro_blackout_day
+from app.orb_utilities import (
+    LEVER_CATALYST_VETO,
+    LEVER_ELIGIBILITY_EXCLUSION,
+    is_macro_blackout_day,
+)
 
 logger = structlog.get_logger(__name__)
 
@@ -245,6 +249,20 @@ def entry_blocking_degraded_reason(
 ELIGIBILITY_EXCLUDED = "ELIGIBILITY_EXCLUDED"
 
 
+CATALYST_VETO = "CATALYST_VETO"
+
+
+def catalyst_veto_rejection_reason(reasons: Any) -> str:
+    """Signal rejection reason for the alt-agi catalyst_veto lever (skip-only):
+    "CATALYST_VETO:<reason>[,<reason>...]" (alt-agi codes, sorted) or bare
+    "CATALYST_VETO". Persisted as orb_signals.decision like ELIGIBILITY_EXCLUDED."""
+    try:
+        codes = sorted({str(r) for r in reasons if str(r)})
+    except TypeError:
+        codes = []
+    return f"{CATALYST_VETO}:{','.join(codes)}" if codes else CATALYST_VETO
+
+
 def eligibility_rejection_reason(reasons: Any) -> str:
     """Signal rejection reason for the alt-agi eligibility_exclusion lever (a veto).
 
@@ -289,6 +307,14 @@ async def check_entry_allowed(
     ):
         logger.info("entry_refused_eligibility sym=%s reasons=%s", sym, ",".join(_elig[sym]))
         return eligibility_rejection_reason(_elig[sym])
+    _cat = getattr(sess, "catalyst_vetoed", None)
+    if (
+        isinstance(_cat, dict)
+        and sym in _cat
+        and LEVER_CATALYST_VETO not in sess.agi_levers_disabled
+    ):
+        logger.info("entry_refused_catalyst_veto sym=%s reasons=%s", sym, ",".join(_cat[sym]))
+        return catalyst_veto_rejection_reason(_cat[sym])
     if account.trading_blocked or account.account_blocked:
         return "ACCOUNT_BLOCKED"
     if _pdt_blocked(account):

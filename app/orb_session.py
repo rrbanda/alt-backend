@@ -52,7 +52,7 @@ from app.orb_universe import (
     fetch_or_baseline,
     fetch_sector_sma_state,
 )
-from app.orb_utilities import LEVER_ELIGIBILITY_EXCLUSION, _et, _wait_until
+from app.orb_utilities import LEVER_CATALYST_VETO, LEVER_ELIGIBILITY_EXCLUSION, _et, _wait_until
 from app.research import alt_orb
 from app.services.intelligence_consumer import (
     EligibilityFetch,
@@ -1089,6 +1089,18 @@ async def _session_or_collection_branch(
         sess.background_tasks.add(_fast)
         _fast.add_done_callback(sess.background_tasks.discard)
 
+    # catalyst_veto lever: SEC filings that land after the freeze (priced offering,
+    # PIPE, delisting, ...) veto the symbol for the rest of the session. Skip-only,
+    # fail-open, bypassed when the lever is disabled.
+    if (
+        LEVER_CATALYST_VETO not in sess.agi_levers_disabled
+        and sess.intel_consumer is not None
+        and getattr(sess.intel_consumer, "api_configured", False)
+    ):
+        _cv = asyncio.create_task(_poll_catalyst_vetoes(session=sess), name="catalyst-veto-poll")
+        sess.background_tasks.add(_cv)
+        _cv.add_done_callback(sess.background_tasks.discard)
+
     # Delayed re-fetch: schedule a second tier refresh 4 minutes after freeze.
     # By then alt-agi will have imported the CANDIDATES snapshot and completed
     # the opportunity-ranking pipeline (~2-3 min total). The re-fetch updates
@@ -1110,6 +1122,54 @@ async def _session_or_collection_branch(
         )
 
     return finalized_at or datetime.now(UTC), stream_task
+
+
+def _catalyst_stats(sess: ORBSessionState) -> dict[str, Any]:
+    stats = sess.session_stats.get("catalyst_veto")
+    if not isinstance(stats, dict):
+        stats = {"polls": 0, "errors": 0, "vetoed": {}, "last_poll": None, "last_error": None}
+        sess.session_stats["catalyst_veto"] = stats
+    return stats
+
+
+async def refresh_catalyst_vetoes(session: ORBSessionState | None = None) -> dict[str, list[str]]:
+    """One catalyst-veto poll: ask alt-agi about candidates not yet entered or vetoed and
+    merge new vetoes into sess.catalyst_vetoed (sticky). Returns the new vetoes. Never
+    raises: on any failure nothing is vetoed (fail-open) and the error is counted."""
+    sess = session if session is not None else _sess()
+    stats = _catalyst_stats(sess)
+    pending = sorted({
+        str(c.get("symbol")).upper() for c in sess.candidates if c.get("symbol")
+    } - set(sess.session_entries) - set(sess.catalyst_vetoed))
+    if not pending:
+        return {}
+    stats["polls"] = int(stats.get("polls") or 0) + 1
+    stats["last_poll"] = datetime.now(UTC).isoformat()
+    try:
+        assert sess.intel_consumer is not None
+        found = await sess.intel_consumer.fetch_catalyst_vetoes(sess.session_date.isoformat(), pending)
+    except Exception as exc:  # noqa: BLE001 — fail open
+        stats["errors"] = int(stats.get("errors") or 0) + 1
+        stats["last_error"] = type(exc).__name__
+        logger.warning("catalyst_veto_poll_failed err=%s (fail-open: no veto)", type(exc).__name__)
+        return {}
+    new = {s: r for s, r in found.items() if s in pending}
+    for sym, reasons in sorted(new.items()):
+        sess.catalyst_vetoed[sym] = list(reasons)
+        logger.warning("catalyst_veto symbol=%s reasons=%s", sym, ",".join(reasons) or "-")
+    stats["vetoed"] = {s: list(r) for s, r in sorted(sess.catalyst_vetoed.items())}
+    return new
+
+
+async def _poll_catalyst_vetoes(session: ORBSessionState | None = None) -> None:
+    """Poll every ALT_AGI_CATALYST_VETO_POLL_SECONDS while entries are open."""
+    sess = session if session is not None else _sess()
+    interval = max(15.0, float(settings.ALT_AGI_CATALYST_VETO_POLL_SECONDS or 60.0))
+    while sess.new_entries_open:
+        await refresh_catalyst_vetoes(session=sess)
+        await asyncio.sleep(interval)
+    logger.info("catalyst_veto_poll: entries closed — stopping (vetoed=%s)",
+                ",".join(sorted(sess.catalyst_vetoed)) or "-")
 
 
 async def _poll_intel_tiers_after_freeze(

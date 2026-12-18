@@ -189,7 +189,7 @@ change applies from the next session (or after a worker restart, which re-reads 
 
 | Setting | Effect |
 |---|---|
-| `ALT_AGI_LEVERS_ENABLED: "false"` | Kill switch: every alt-agi lever bypassed (`doubtful_sizing`, `regime_sizing`, `predicted_return_scaling`, `model_haircut`, `eligibility_exclusion`). SPY<SMA200 / VIX rules still apply |
+| `ALT_AGI_LEVERS_ENABLED: "false"` | Kill switch: every alt-agi lever bypassed (`doubtful_sizing`, `regime_sizing`, `predicted_return_scaling`, `model_haircut`, `eligibility_exclusion`, `catalyst_veto`). SPY<SMA200 / VIX rules still apply |
 | `ALT_AGI_LEVERS_DISABLED: "model_haircut,regime_sizing"` | Bypass only the listed levers |
 
 Startup logs `alt_agi_levers enabled=... disabled=...`; an unknown id logs
@@ -224,6 +224,7 @@ Rule levers (`market_regime_rule`, `risk_budget_cap`) are never touched. Log:
 | Log reason | Meaning |
 |---|---|
 | `SYMBOL_HALTED` | Trading halt / LULD pause from the status stream, or a broker "halted" rejection in the last 5 min |
+| `CATALYST_VETO:<reasons>` | alt-agi `catalyst_veto` lever. After the freeze, the worker polls alt-agi `/v1/market-data/catalyst-vetoes` every 60 s for candidates that have no entry yet. A symbol is vetoed for the rest of the session when its SEC filings since the previous close include a negative catalyst: `OFFERING_PRICED` (424B1/4/5), `OFFERING_REGISTERED` (S-1/F-1), `UNREGISTERED_EQUITY_SALE` (8-K 3.02), `DELISTING`, `NON_RELIANCE`, `BANKRUPTCY` or `LATE_FILING`. Fail-open: no veto when alt-agi or EDGAR is unavailable (`session_stats.catalyst_veto.errors`). Off with `ALT_AGI_LEVERS_DISABLED=catalyst_veto` |
 | `ELIGIBILITY_EXCLUDED:<reasons>` | alt-agi `eligibility_exclusion` lever: the symbol is excluded (e.g. `HALTED`, `SPLIT_WITHIN_2_SESSIONS`); reasons are alt-agi codes, sorted. Off with `ALTOGUARDA_ORB_ELIGIBILITY_EXCLUSIONS=false` or the AI lever settings in 4a-ii |
 | `MAX_OPEN_POSITIONS` | `ALTOGUARDA_ORB_MAX_OPEN_POSITIONS` (default 20) non-terminal positions this session |
 | `INSUFFICIENT_BUYING_POWER` | Order notional exceeds broker buying power minus RESERVED notional |
