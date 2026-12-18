@@ -21,7 +21,6 @@ if TYPE_CHECKING:
 
 ET = ZoneInfo("America/New_York")
 IEX_WS_URL = "wss://stream.data.alpaca.markets/v2/iex"
-SIP_WS_URL = "wss://stream.data.alpaca.markets/v2/sip"  # requires Algo Trader Plus + live account
 DATA_REST = "https://data.alpaca.markets"
 _OR_START = time(9, 30, 0)
 _OR_END = time(9, 35, 0)  # exclusive
@@ -32,25 +31,6 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 # Data types
 # ---------------------------------------------------------------------------
-
-
-@dataclass
-class Trade:
-    symbol: str
-    price: Decimal
-    size: int
-    timestamp: datetime  # always timezone-aware UTC
-
-
-@dataclass
-class Bar:
-    symbol: str
-    open: Decimal
-    high: Decimal
-    low: Decimal
-    close: Decimal
-    volume: int
-    timestamp: datetime
 
 
 @dataclass
@@ -73,7 +53,6 @@ class BreakoutEvent:
     trigger_time: datetime
     observed_at: datetime
     or_high: Decimal
-    or_rank: int | None = None  # RVOL rank from frozen candidate list
 
 
 # ---------------------------------------------------------------------------
@@ -95,7 +74,7 @@ class ORBStream:
         api_secret: str,
         on_breakout: Callable[[BreakoutEvent], Awaitable[None]],
         on_range_update: Callable[[str, "OROpeningRange"], Awaitable[None]] | None = None,
-        ws_url: str = IEX_WS_URL,  # pass SIP_WS_URL for live trading with Algo Trader Plus
+        ws_url: str = IEX_WS_URL,
         symbol_cap: int = 30,  # IEX: 30, SIP: unlimited
         on_status: Callable[[str, str], Awaitable[None]] | None = None,
     ) -> None:
@@ -112,12 +91,10 @@ class ORBStream:
         self._status_sub_pending = False
         self.status_feed_available: bool | None = None  # None until the reply arrives
 
-        # Per-session state — reset by reset_session()
         self._accum: dict[str, dict[str, Any]] = {}  # live accumulator during OR window
         self._finalized: dict[str, OROpeningRange] = {}  # frozen after finalize
         self._prev_price: dict[str, Decimal | None] = {}
         self._armed: dict[str, bool] = {}  # True = crossing detector active
-        self._session_entries: set[str] = set()  # symbols with accepted entries
 
         self._connected: bool = False
         self._ws: ClientConnection | None = None  # active websockets connection
@@ -321,11 +298,6 @@ class ORBStream:
             return
 
         or_range = self._finalized[symbol]
-        if symbol in self._session_entries:
-            # Already entered this symbol this session — no duplicate signal
-            self._prev_price[symbol] = price
-            return
-
         prev = self._prev_price.get(symbol)
         # Crossing: prev was at-or-below OR high AND current is above
         crossed = (prev is None or prev <= or_range.or_high) and price > or_range.or_high
@@ -426,30 +398,9 @@ class ORBStream:
         logger.info("ORBStream symbols replaced live added=%s removed=%d total=%d",
                     added, len(removed), len(self._symbols))
 
-    def mark_entry_accepted(self, symbol: str) -> None:
-        """Call after broker accepts an entry order — prevents duplicate signals."""
-        self._session_entries.add(symbol)
-
-    def reset_session(self) -> None:
-        """Clear all per-session state at end of day."""
-        self._accum.clear()
-        self._finalized.clear()
-        self._prev_price.clear()
-        self._armed.clear()
-        self._session_entries.clear()
-
     def get_opening_range(self, symbol: str) -> "OROpeningRange | None":
         return self._finalized.get(symbol)
 
-    def is_connected(self) -> bool:
-        return self._connected
-
-    def set_symbol_rank(self, symbol: str, rank: int) -> None:
-        """Set RVOL rank on pending breakout events (called after candidate freeze)."""
-        # Stored for use in future BreakoutEvent construction
-        if not hasattr(self, "_ranks"):
-            self._ranks: dict[str, int] = {}
-        self._ranks[symbol] = rank
 
 
 # ---------------------------------------------------------------------------
