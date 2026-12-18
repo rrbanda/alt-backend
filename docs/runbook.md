@@ -219,6 +219,17 @@ statistics.
 Rule levers (`market_regime_rule`, `risk_budget_cap`) are never touched. Log:
 `~/Library/Logs/alt-backend-experiments.log` (`lever guard: verdicts {...}`).
 
+### Skip-lever replays and regime history (nightly host job)
+
+- The drift step (`backtest.cli drift`, about 20:05 ET) replays the last live session. For
+  symbols live refused as `CATALYST_VETO:*` / `ELIGIBILITY_EXCLUDED:*` (never entered), it
+  posts the simulated outcome to alt-agi (`skip-replays`). The log line is
+  `drift <date> skip-lever replays: posted N item(s)`. Failures are best effort: the drift
+  report is still written.
+- `backtest.cli download-regime [--end YYYY-MM-DD]` refreshes `backtest_data/daily_regime/`
+  (SPY from 2014-06 with pre-2016 closes from Yahoo, and VIXY), so the SMA200 bear flag is
+  defined from the first backtest day. Re-run it after extending the bar cache.
+
 ### Regime playbooks
 
 `RULE_MANIFEST["regime_playbooks"]` (`app/research/alt_orb.py`) is empty by default. It is

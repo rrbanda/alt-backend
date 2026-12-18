@@ -8,22 +8,24 @@ The ALT-ORB-01 trading engine is split across **15 focused modules**, each with 
 
 | Module | Lines | Responsibility |
 |--------|-------|----------------|
-| `orb_worker.py` | 441 | **Session orchestrator.** `run_session()` + `main()` + startup. Zero business logic — delegates everything. |
-| `orb_session.py` | 415 | **Session lifecycle.** Universe orchestration, DB persistence, OR collection branch, SPY regime check. |
-| `orb_scan.py` | 290 | **Pre-market scan.** Catalyst-first universe from TradingView + alt-agi. Pure functions + bar refinement. |
-| `orb_universe.py` | 386 | **ADV universe.** Sector SMA filter, OR baselines, pre-market scan fetch from alt-agi API. |
-| `orb_or_collection.py` | 370 | **OR data.** WebSocket + REST OR collection, candidate ranking, intel tier fetch at freeze. |
-| `orb_entry.py` | 694 | **Entry execution engine.** Breakout handler → 60s confirmation → signal processing → order submission. |
-| `orb_signal.py` | 235 | **Signal validation.** Pure preconditions, pricing, quote classification, exposure checks. No DB writes. |
-| `orb_persist_entry.py` | 365 | **Entry DB writes.** FK-ordered inserts (signal → position → reservation → command), attribution. |
-| `orb_stops.py` | 578 | **Stop protection.** Stop/target submission, emergency close, breakeven management, stop coverage. |
-| `orb_fills.py` | 338 | **Fill events.** Fill accumulation, position close, residual cancel, fill/terminal routing. |
-| `orb_monitor.py` | 555 | **Reconciliation.** `reconcile_position` (source of truth), periodic polling, EOD exit helpers. |
-| `orb_eod.py` | 254 | **EOD phase.** `_session_eod_phase` orchestrator, `eod_liquidation`, entry cutoff, post-cleanup. |
-| `orb_restore.py` | 325 | **F9 restart.** DB → memory restore, broker state reconciliation, IEX stream recreation. |
-| `orb_cleanup.py` | 288 | **Prior session cleanup.** Close residual positions from crashed prior sessions at startup. |
-| `orb_utilities.py` | 97 | **Pure helpers.** `ET` timezone, `_authorized()`, `_position_id()`, `_et()`, `_wait_until()`, order-status sets, `classify_broker_rejection()`. |
-| `orb_risk.py` | 330 | **Risk controls.** Kill switch (`orb_controls`), entry gate (halts, PDT, account blocks, position cap), loss-limit monitor incl. unrealized + flatten, halt tracking, intraday broker/DB sweep. |
+| `orb_worker.py` | 717 | **Session orchestrator.** `run_session()` + `main()` + startup. Zero business logic — delegates everything. |
+| `orb_session.py` | 1209 | **Session lifecycle.** Universe orchestration, DB persistence, OR collection branch, SPY regime check, eligibility exclusions, intel-tier fast poll, catalyst-veto poll (`refresh_catalyst_vetoes`). |
+| `orb_scan.py` | 348 | **Pre-market scan.** Catalyst-first universe from TradingView + alt-agi. Pure functions + bar refinement. |
+| `orb_universe.py` | 641 | **ADV universe.** Sector SMA filter, OR baselines, pre-market scan fetch from alt-agi API. |
+| `orb_or_collection.py` | 455 | **OR data.** WebSocket + REST OR collection, candidate ranking, intel tier fetch at freeze. |
+| `orb_entry.py` | 1391 | **Entry execution engine.** Breakout handler → 60s confirmation → signal processing → order submission. |
+| `orb_signal.py` | 306 | **Signal validation.** Pure preconditions, pricing, quote classification, exposure checks. No DB writes. |
+| `orb_persist_entry.py` | 382 | **Entry DB writes.** FK-ordered inserts (signal → position → reservation → command), attribution. |
+| `orb_stops.py` | 928 | **Stop protection.** Stop/target submission, emergency close, breakeven management, stop coverage. |
+| `orb_fills.py` | 401 | **Fill events.** Fill accumulation, position close, residual cancel, fill/terminal routing. |
+| `orb_monitor.py` | 1052 | **Reconciliation.** `reconcile_position` (source of truth), periodic polling, EOD exit helpers. |
+| `orb_eod.py` | 566 | **EOD phase.** `_session_eod_phase` orchestrator, `eod_liquidation`, entry cutoff, post-cleanup. |
+| `orb_restore.py` | 548 | **F9 restart.** DB → memory restore, broker state reconciliation, IEX stream recreation. |
+| `orb_cleanup.py` | 395 | **Prior session cleanup.** Close residual positions from crashed prior sessions at startup. |
+| `orb_utilities.py` | 350 | **Pure helpers.** `ET` timezone, `_authorized()`, `_position_id()`, `_et()`, `_wait_until()`, order-status sets, `classify_broker_rejection()`. |
+| `orb_risk.py` | 607 | **Risk controls.** Kill switch (`orb_controls`), entry gate (halts, PDT, account blocks, position cap, `ELIGIBILITY_EXCLUDED` / `CATALYST_VETO` refusals), loss-limit monitor incl. unrealized + flatten, halt tracking, intraday broker/DB sweep. |
+| `orb_full_universe.py` | 483 | **Full-universe RVOL (opt-in).** `ALTOGUARDA_ORB_FULL_UNIVERSE_RVOL`: rank every eligible symbol by opening-range RVOL at 09:35 (the paper's selection). |
+| `orb_event_risk_log.py` | 371 | **Event-risk log (observe-only).** Records alt-agi eligibility / event calendar at 09:25 and 09:35:30; never read by a trading path. |
 
 ---
 
@@ -208,6 +210,10 @@ I need to change session persistence           → orb_session.py
 I need to change the main session loop         → orb_worker.py
 I need to change prior session cleanup         → orb_cleanup.py
 I need to change shared timing helpers         → orb_utilities.py
+I need to change an AI lever (sizing)          → orb_entry.py compute_entry_size (+ orb_utilities AGI_LEVERS)
+I need to change the catalyst-veto poll        → orb_session.py refresh_catalyst_vetoes / orb_risk.py
+I need to change regime-playbook application   → research/alt_orb.py apply_session_playbook (+ orb_worker.py)
+I need to change full-universe RVOL selection  → orb_full_universe.py
 ```
 
 ---

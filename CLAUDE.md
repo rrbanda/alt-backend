@@ -19,24 +19,26 @@ Autonomous paper trading backend for the **ALT-ORB-01** opening range breakout s
 | `was_first_close` guards P&L accumulation against concurrent closes | `orb_monitor.reconcile_position` |
 | `"held"`, `"pending_replace"` in `has_active_stop` status set | `orb_fills._accumulate_fill_data:115` |
 | All ORB functions accept `session: ORBSessionState \| None = None` | every `app/orb_*.py` |
-| `setup_db.py` expected schema version must match alembic head | `ops/portable/setup_db.py:125` |
+| alt-agi levers only **reduce** size or **skip**; never add risk, never touch stops / exits / open positions | `orb_entry.compute_entry_size`, `orb_risk.check_entry_allowed` |
+| Every alt-agi input fails open (unavailable → trade on the strategy's own rules) | `services/intelligence_consumer.py`, `orb_session.refresh_catalyst_vetoes` |
+| `setup_db.py` expected schema version must match alembic head | `ops/portable/setup_db.py:126` |
 
 ---
 
 ## One strategy
 
-**ALT-ORB-01**: `app/orb_*.py` — 16 modules, deployed via `ansible/deploy.yml`.
+**ALT-ORB-01**: `app/orb_*.py` — 18 modules, deployed via `ansible/deploy.yml`.
 
 ALT-MOM-01 was removed on 2026-12-17; migration `0078_drop_alt_mom_tables` dropped its tables and ORM models. See `STRATEGIES.md`.
 
 ---
 
-## Module map (16 ORB modules)
+## Module map (18 ORB modules)
 
 | Module | Responsibility | Phase |
 |--------|---------------|-------|
 | `orb_worker.py` | Session orchestrator — `run_session()`, `main()` | All |
-| `orb_session.py` | Session persistence, universe orchestration, OR collection branch | Pre-market, OR |
+| `orb_session.py` | Session persistence, universe orchestration, OR collection branch, eligibility exclusions, intel-tier fast poll, catalyst-veto poll | Pre-market, OR, entry window |
 | `orb_scan.py` | Pre-market scan universe, catalyst ranking, ETF floor | Pre-market |
 | `orb_or_collection.py` | OR data collection, candidate freeze, intel tiers | 9:30–9:35 |
 | `orb_universe.py` | ADV-based universe, sector SMA filter, OR baseline | Pre-market |
@@ -50,7 +52,9 @@ ALT-MOM-01 was removed on 2026-12-17; migration `0078_drop_alt_mom_tables` dropp
 | `orb_restore.py` | F9 restart path — restore session from DB | Startup |
 | `orb_cleanup.py` | Prior-session residuals, orphan close | Startup |
 | `orb_utilities.py` | ET timezone, `_et()`, `_wait_until()`, `_authorized()`, order-status sets, broker rejection classifier | Shared |
-| `orb_risk.py` | Kill switch, entry gate, loss-limit flatten, halts, intraday sweep | Entry window, continuous |
+| `orb_risk.py` | Kill switch, entry gate (incl. `ELIGIBILITY_EXCLUDED` / `CATALYST_VETO` refusals), loss-limit flatten, halts, intraday sweep | Entry window, continuous |
+| `orb_full_universe.py` | Opt-in full-universe RVOL selection (`ALTOGUARDA_ORB_FULL_UNIVERSE_RVOL`) | Pre-market, 9:35 |
+| `orb_event_risk_log.py` | Observe-only premarket eligibility / event-calendar recording | Pre-market, 9:35 |
 
 Full import DAG: see `docs/module-map.md`. Diagram: `diagrams/orb-module-dependencies.png`.
 
@@ -115,6 +119,28 @@ Diagram: `diagrams/orb-position-states.png`.
 
 ---
 
+## AI levers (alt-agi influence on the order path)
+
+alt-agi never places orders; the worker reads its deterministic outputs and applies them
+as named **levers**, each reduce-only or skip-only, recorded per entry, and switchable:
+
+| Lever | Effect | Where |
+|---|---|---|
+| `doubtful_sizing`, `regime_sizing`, `predicted_return_scaling`, `model_haircut` | shrink the size (never grow) | `orb_entry.compute_entry_size` → `orb_decision_attribution.lever_effects` |
+| `eligibility_exclusion` | skip a symbol alt-agi marks ineligible (pre-freeze + entry gate) | `orb_session`, `orb_risk` |
+| `catalyst_veto` | skip a remaining candidate on a negative SEC filing (polled every 60 s after 09:35) | `orb_session.refresh_catalyst_vetoes`, `orb_risk` |
+
+- Switches: `ALT_AGI_LEVERS_ENABLED=false` (all), `ALT_AGI_LEVERS_DISABLED=<ids>` (some), read at session start.
+- Records: `orb_decision_attribution.lever_effects` (accepted entries), `orb_signals.lever_effects`
+  (sizing refusals, migration 0080), refusal reasons in `orb_signals.decision`.
+- Value: alt-agi `GET /v1/analytics/levers`; the nightly lever guard (`backtest/lever_guard.py`)
+  opens a switch-off PR for a lever measured HURTS — never merges.
+- **Regime playbooks** (`RULE_MANIFEST["regime_playbooks"]`, empty by default) are *propose*
+  levers: only a merged, backtest-validated experiment PR writes one. `alt_orb.apply_session_playbook`
+  sets the session's entry cutoff / EOD start / breakeven (module-level, reset every session).
+
+---
+
 ## Running tests
 
 ```bash
@@ -155,7 +181,7 @@ Patching only `app.orb_worker._sessions` will hit the real DB in other modules a
 
 1. `alembic revision --autogenerate -m "description"` → review generated file
 2. Add `GRANT INSERT, UPDATE ON new_table TO alt_paper_executor;` in the upgrade function
-3. Update `ops/portable/setup_db.py:125` → change expected schema version string
+3. Update `ops/portable/setup_db.py:126` and `ansible/test.yml` → change expected schema version string
 4. Run tests with a live DB to confirm migrations apply cleanly
 
 ---
@@ -165,7 +191,7 @@ Patching only `app.orb_worker._sessions` will hit the real DB in other modules a
 Every commit must pass:
 - `python -m ruff check app/ tests/ backtest/ scripts/ ops/` — zero errors
 - `python -m mypy app/orb_*.py app/execution/ app/metrics.py app/alerting.py app/services/intelligence_consumer.py app/brokers/orb_stream.py app/research/alt_orb.py app/research/orb_portfolio.py --ignore-missing-imports` — zero errors
-- `python -m pytest -q ...` — 896+ tests passing
+- `python -m pytest -q ...` — 1700+ tests passing
 
 CI also enforces coverage ≥ 60% on `app/` (ORB modules exceed 72%).
 

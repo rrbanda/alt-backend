@@ -432,12 +432,27 @@ re-checked after all levers.
 | `model_haircut` | alt-agi | veto (size down) | active | × 0.85 when alt-agi fell back to its deterministic model and ≥ 60% of max positions are open |
 | `risk_budget_cap` | rule | invariant | always active | clamp to the risk budget (should never fire) |
 | `eligibility_exclusion` | alt-agi | veto (skip) | active | halted / split / illiquid symbols removed from the universe and refused at the entry gate |
+| `catalyst_veto` | alt-agi | veto (skip) | active | `/v1/market-data/catalyst-vetoes` polled every 60 s after the freeze for candidates without an entry: a negative SEC filing since the prior close (S-1/F-1, 8-K 3.02 / 4.02 / 1.03, NT filings) refuses the symbol for the session (`CATALYST_VETO:<reasons>`). Debt-ambiguous filings (424B5, Form 25, 8-K 3.01) are log-only at alt-agi. Sticky, restored on F9, fail-open; 3 failed polls in a row → `catalyst_veto_unavailable` alert |
 
 alt-agi levers act only in `active_paper`. Each entry records every lever's effect in
 `orb_decision_attribution.lever_effects` (see `docs/data-model.md`), exported in the
 DECISION snapshot, so alt-agi can measure whether each lever helps. An
 `eligibility_exclusion` veto is recorded as the signal rejection
-`ELIGIBILITY_EXCLUDED:<reasons>`; its counterfactual is not measurable yet (no trade).
+`ELIGIBILITY_EXCLUDED:<reasons>` (catalyst vetoes as `CATALYST_VETO:<reasons>`). Skip
+levers have no trade; the nightly drift monitor replays the vetoed breakouts with the
+engine and posts the simulated outcomes to alt-agi (`/v1/analytics/levers/skip-replays`),
+which scores them as BAR_MODELED counterfactuals.
+
+Sizing refusals (`BELOW_MIN_QUANTITY_*`) store the levers evaluated up to the rejecting
+step in `orb_signals.lever_effects` (migration 0080, exported in SIGNALS), so alt-agi
+counts the entries each lever blocked outright.
+
+**Regime playbooks** (*propose* levers): `RULE_MANIFEST["regime_playbooks"]` (empty by
+default) holds `{condition: {rule: value}}`, written only by a merged, backtest-validated
+experiment PR. At session start (after `_check_spy_regime`) the worker applies the first
+holding condition (`spy_below_sma200`, then `vix_stress`) to that session's entry cutoff,
+EOD liquidation start and breakeven (`alt_orb.apply_session_playbook`; module-level values,
+reset every session; logged as `regime_playbook` and in `session_stats`).
 
 **Kill switch and per-lever disable** (read once at session start, `orb_utilities.disabled_agi_levers()`):
 
@@ -445,7 +460,10 @@ DECISION snapshot, so alt-agi can measure whether each lever helps. An
 - `ALT_AGI_LEVERS_DISABLED="lever_a,lever_b"` bypasses individual alt-agi levers. Unknown ids are logged and ignored; rule levers cannot be disabled.
 - `ALT_AGI_DOUBTFUL_SIZING_ENABLED=false` (default `true`) is equivalent to disabling `doubtful_sizing`.
 
-Phase 2 will disable a lever whose verdict is HURTS by writing `ALT_AGI_LEVERS_DISABLED`.
+The nightly lever guard (`backtest/lever_guard.py`, host launchd job) reads alt-agi's lever
+registry and, for an active alt-agi lever whose verdict is HURTS, opens a PR adding it to
+`ALT_AGI_LEVERS_DISABLED` (and raises an ops alert). It never merges; a closed PR counts as
+declined.
 
 ### Attribution
 

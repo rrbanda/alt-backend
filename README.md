@@ -185,6 +185,18 @@ graph LR
 | **Candidate scoring** | Ranks frozen candidates as `approved` or `doubtful` using market context, catalysts, and sentiment | All candidates trade at equal size — no differentiation |
 | **Market regime** | Assesses whether today is bullish, neutral, or bearish with tail-risk detection | Uses only SPY SMA200 — a single lagging indicator |
 
+**Every AI influence is a named, measured lever** (details: `docs/architecture.md`, CLAUDE.md):
+
+| Lever | Direction | Measured by |
+|---|---|---|
+| doubtful tier / regime / predicted return / model haircut | reduce size only | per-entry `lever_effects` joined to realized P&L |
+| eligibility exclusion, catalyst veto (SEC filings after 09:35) | skip only | nightly replay of the skipped breakouts (BAR_MODELED) |
+| regime playbooks | propose only (experiment → replication → human-merged PR) | the experiment loop's proof card |
+
+alt-agi's lever registry (`GET /v1/analytics/levers`) gives each lever a HELPS / HURTS /
+COLLECTING verdict; the nightly **lever guard** opens a PR to switch off a lever that
+hurts (a human merges it). `ALT_AGI_LEVERS_ENABLED=false` turns them all off.
+
 **The feedback loop is what makes it truly agentic:**
 
 After every trading session, the system publishes trade outcomes back to alt-agi. The AI agent uses these results to evaluate which of its predictions were correct, learns from mistakes, and adjusts its next-day rankings. Over time, the `approved` tier should concentrate on stocks that actually follow through on breakouts, and `doubtful` should catch false setups earlier.
@@ -223,6 +235,9 @@ sequenceDiagram
 | **MarketRegimeAssessment** | Folded into the single regime haircut (BEARISH 0.5, NEUTRAL 0.75, tail risk 0.5; min with local checks, floor 0.5) — `active_paper` only |
 | **CandidateRanking tiers** | `doubtful` → 50% qty; `predicted_return_pct` scales approved size down only (≥ 0.8×, never up). AI levers: see docs/architecture.md |
 | **TRADE_OUTCOME publish** | Closes the feedback loop — alt-agi learns from results |
+| **Eligibility** (09:25 / 09:30) | Hard exclusions (halted, split near the session, …) removed before the freeze; refused as `ELIGIBILITY_EXCLUDED:*` |
+| **Catalyst vetoes** (every 60 s after 09:35) | Negative SEC filings since the prior close skip a remaining candidate (`CATALYST_VETO:*`); debt-ambiguous filings are log-only |
+| **DECISION / SIGNALS exports** | Per-entry `lever_effects` and every breakout's decision, imported post-close for the lever registry and the Operator Copilot |
 
 All signals fail open — if alt-agi is unavailable, the system trades normally with local regime detection.
 
@@ -288,7 +303,7 @@ python -m pytest -q \
   --ignore=tests/test_intelligence_export_integration.py \
   -k "not (worker_and_exporter or content_digest_covers or attribution_readable)"
 
-# Type check (all 16 ORB modules)
+# Type check (all 18 ORB modules)
 python -m mypy app/orb_*.py --ignore-missing-imports
 
 # Lint
@@ -301,7 +316,7 @@ See [`CONTRIBUTING.md`](CONTRIBUTING.md) for the full contributor guide.
 
 ## Module Map
 
-16 focused modules, split from a 3,900-line monolith:
+18 focused modules (16 split from a 3,900-line monolith, plus `orb_full_universe` and the observe-only `orb_event_risk_log`):
 
 ```mermaid
 graph TD
@@ -323,6 +338,9 @@ graph TD
     FILLS --> MONITOR["orb_monitor<br/>Reconciliation"]
 
     ENTRY --> RISK["orb_risk<br/>Kill switch + limits"]
+
+    SESSION --> FULLU["orb_full_universe<br/>Opt-in full-universe RVOL"]
+    SESSION --> EVRISK["orb_event_risk_log<br/>Observe-only event risk"]
 
     UTILS["orb_utilities<br/>Shared helpers"]
 
