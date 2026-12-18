@@ -51,7 +51,7 @@ def _size(**kw):
     return compute_entry_size(**args)
 
 
-# ── Item 1: predicted_return_pct can never change quantity ──────────────────
+# ── Item 1: predicted_return_pct can only reduce quantity (never upsize) ────
 
 
 def test_predicted_return_high_volatility_does_not_upsize():
@@ -62,9 +62,10 @@ def test_predicted_return_high_volatility_does_not_upsize():
     assert r.rejection_reason is None
 
 
-def test_predicted_return_low_volatility_does_not_downsize():
-    r = _size(intel_tier="approved", predicted_return_pct=0.6)  # old: x0.8 → 80
-    assert r.quantity == 100
+def test_predicted_return_low_volatility_downsizes_reduce_only():
+    r = _size(intel_tier="approved", predicted_return_pct=0.6)  # x0.8 → 80 (active lever)
+    assert r.quantity == 80
+    assert r.planned_risk == Decimal("136.00")
     assert r.predicted_return_counterfactual_qty == 80
 
 
@@ -74,10 +75,10 @@ def test_predicted_return_counterfactual_not_computed_outside_active_paper():
     assert r.predicted_return_counterfactual_qty is None
 
 
-# ── B: doubtful 50% is log-only unless explicitly enabled ───────────────────
+# ── B: doubtful 50% is an active lever; doubtful_sizing_enabled=False bypasses it ──
 
 
-def test_doubtful_is_log_only_by_default():
+def test_doubtful_bypassed_when_flag_off():
     r = _size(intel_tier="doubtful")
     assert r.quantity == 100
     assert r.planned_risk == Decimal("170.00")
@@ -332,5 +333,5 @@ def test_process_breakout_signal_routes_sizing_through_compute_entry_size():
 
     src = inspect.getsource(orb_entry.process_breakout_signal)
     assert "compute_entry_size(" in src
-    assert "doubtful_sizing_enabled=" in src
+    assert "disabled_levers=sess.agi_levers_disabled" in src
     assert "_scale" not in src  # no inline predicted-return scaling left

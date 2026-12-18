@@ -411,6 +411,8 @@ def _run_day_production(
             # alt-agi records): "off" = gate inactive (factor 1); "max_haircut" = the
             # smallest size live can produce — direction/tail factors at the 0.5 regime
             # floor and the 85% deterministic-model haircut when heavily deployed.
+            # Tier levers (doubtful 0.5, approved predicted-return >= 0.8) are not
+            # modelled: no historical tiers, so intel_tier is "unranked".
             gate_active=agi_max, intel_tier="unranked",
             spy_below_sma200=bear_regime, vix_stress=vix_stress_flag,
             agi_direction_multiplier=0.5 if agi_max else 1.0,

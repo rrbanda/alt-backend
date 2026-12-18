@@ -90,15 +90,17 @@ async def _persist_attribution_safe(
     candidate_content_digest: str | None,
     session: ORBSessionState | None = None,
     shadow_quantity: int | None = None,
+    lever_effects: list[dict[str, Any]] | None = None,
 ) -> None:
     """Persist decision attribution in a SEPARATE transaction.
 
     Records which intelligence tier (approved/doubtful/unranked) this symbol was
     classified as at freeze time, and what consumption result was recorded.
-    shadow_quantity is the counterfactual quantity the doubtful-tier 50% reduction
-    WOULD have produced (set for doubtful symbols in active_paper; None otherwise).
-    When ALT_AGI_DOUBTFUL_SIZING_ENABLED is False, actual == baseline and
-    shadow_quantity carries the counterfactual for out-of-sample evaluation.
+    shadow_quantity is the quantity the doubtful-tier 50% reduction produces (set for
+    doubtful symbols in active_paper; None otherwise), whether or not doubtful_sizing
+    was applied (it is unless disabled; see lever_effects).
+    lever_effects is the ordered per-lever attribution from compute_entry_size
+    (LeverEffect.as_dict() each), stored as JSONB (migration 0079; '[]' if None).
 
     Failure here MUST NOT abort or interrupt the trading transaction.
     Uses its own DB session so a rollback cannot affect orb_positions/commands.
@@ -124,7 +126,7 @@ async def _persist_attribution_safe(
                         intelligence_receipt_time, decision_timestamp,
                         policy_id, policy_version,
                         baseline_quantity, shadow_quantity, actual_quantity,
-                        consumption_result, reason_code
+                        consumption_result, reason_code, lever_effects
                     ) VALUES (
                         :id, :session_id, :signal_id, :account_id, :symbol,
                         :cand_snap_id, :cand_digest,
@@ -132,7 +134,8 @@ async def _persist_attribution_safe(
                         :receipt_time, now(),
                         :policy_id, :policy_version,
                         :baseline_qty, :shadow_qty, :actual_qty,
-                        :consumption_result, :reason_code
+                        :consumption_result, :reason_code,
+                        CAST(:lever_effects AS jsonb)
                     )
                     ON CONFLICT DO NOTHING
                 """),
@@ -154,6 +157,7 @@ async def _persist_attribution_safe(
                     "actual_qty": actual_quantity,
                     "consumption_result": consumption_result,
                     "reason_code": intelligence_tier,  # tier name as the reason code
+                    "lever_effects": json.dumps(lever_effects or []),
                 },
             )
             await _attr_db.commit()
