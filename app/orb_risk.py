@@ -25,7 +25,7 @@ from app.config import settings
 from app.database import async_session_factory as _sessions
 from app.execution.base import Executor
 from app.execution.intents import AccountState, ORBSessionState
-from app.orb_utilities import is_macro_blackout_day
+from app.orb_utilities import LEVER_ELIGIBILITY_EXCLUSION, is_macro_blackout_day
 
 logger = structlog.get_logger(__name__)
 
@@ -242,6 +242,27 @@ def entry_blocking_degraded_reason(
     return ",".join(sorted(reasons))
 
 
+ELIGIBILITY_EXCLUDED = "ELIGIBILITY_EXCLUDED"
+
+
+def eligibility_rejection_reason(reasons: Any) -> str:
+    """Signal rejection reason for the alt-agi eligibility_exclusion lever (a veto).
+
+    "ELIGIBILITY_EXCLUDED:<reason>[,<reason>...]" (alt-agi reason codes, sorted), or
+    bare "ELIGIBILITY_EXCLUDED" when alt-agi gave none. Persisted as orb_signals.decision
+    by process_breakout_signal, so alt-agi can count its vetoes per reason.
+
+    The counterfactual outcome of this lever is unknown: the trade never happened, so
+    there is no realised P&L to compare against. alt-agi treats it as not yet
+    measurable (a later phase can replay the skipped breakout from bars).
+    """
+    try:
+        codes = sorted({str(r) for r in reasons if str(r)})
+    except TypeError:
+        codes = []
+    return f"{ELIGIBILITY_EXCLUDED}:{','.join(codes)}" if codes else ELIGIBILITY_EXCLUDED
+
+
 async def check_entry_allowed(
     sym: str, account: AccountState, sess: ORBSessionState
 ) -> str | None:
@@ -261,9 +282,13 @@ async def check_entry_allowed(
     if is_halted(sess, sym):
         return "SYMBOL_HALTED"
     _elig = getattr(sess, "eligibility_excluded", None)
-    if isinstance(_elig, dict) and sym in _elig:
+    if (
+        isinstance(_elig, dict)
+        and sym in _elig
+        and LEVER_ELIGIBILITY_EXCLUSION not in sess.agi_levers_disabled
+    ):
         logger.info("entry_refused_eligibility sym=%s reasons=%s", sym, ",".join(_elig[sym]))
-        return "ELIGIBILITY_EXCLUDED"
+        return eligibility_rejection_reason(_elig[sym])
     if account.trading_blocked or account.account_blocked:
         return "ACCOUNT_BLOCKED"
     if _pdt_blocked(account):

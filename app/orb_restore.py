@@ -26,7 +26,12 @@ from app.orb_entry import _cancel_if_unfilled, on_breakout_handler
 from app.orb_monitor import _handle_order_terminal, handle_fill
 from app.orb_or_collection import _fetch_intel_tiers_at_freeze
 from app.orb_risk import on_trading_status
-from app.orb_utilities import ORDER_DEAD_STATUSES, classify_exit, trailing_losing_streak
+from app.orb_utilities import (
+    LEVER_ELIGIBILITY_EXCLUSION,
+    ORDER_DEAD_STATUSES,
+    classify_exit,
+    trailing_losing_streak,
+)
 from app.research import alt_orb
 from app.services.orb_snapshot import candidate_content_digest, candidate_snap_id
 
@@ -387,7 +392,9 @@ async def _restore_session_state_from_db(
         if isinstance(_elig, dict):
             sess.session_stats["eligibility"] = _elig
             _excl = _elig.get("excluded")
-            if isinstance(_excl, dict) and settings.ALTOGUARDA_ORB_ELIGIBILITY_EXCLUSIONS:
+            if isinstance(_excl, dict) and settings.ALTOGUARDA_ORB_ELIGIBILITY_EXCLUSIONS and (
+                LEVER_ELIGIBILITY_EXCLUSION not in sess.agi_levers_disabled
+            ):
                 sess.eligibility_excluded.update(
                     {str(k): [str(r) for r in v] if isinstance(v, list) else []
                      for k, v in _excl.items()}

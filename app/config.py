@@ -160,10 +160,15 @@ class Settings(BaseSettings):
     ALT_AGI_GATE_THRESHOLD: float = (
         0.5  # approved iff contextual_rank/n <= threshold; <=0 or >=1 = all approved
     )
-    # When False (default) the 'doubtful' tier is LOG-ONLY: the baseline quantity is
-    # traded and the 50% quantity is recorded as a counterfactual. Set True only once
-    # out-of-sample attribution shows doubtful-tier trades underperform.
-    ALT_AGI_DOUBTFUL_SIZING_ENABLED: bool = False
+    # The 'doubtful' tier is sized x0.5 in active_paper (an active alt-agi lever).
+    # False bypasses it, like listing doubtful_sizing in ALT_AGI_LEVERS_DISABLED.
+    ALT_AGI_DOUBTFUL_SIZING_ENABLED: bool = True
+    # AI lever kill switch: False bypasses every alt-agi lever (doubtful_sizing,
+    # regime_sizing, predicted_return_scaling, model_haircut, eligibility_exclusion).
+    # Rule levers (SPY<SMA200, VIX stress) are unaffected. Read at session start.
+    ALT_AGI_LEVERS_ENABLED: bool = True
+    # Comma-separated alt-agi lever ids to bypass individually (read at session start).
+    ALT_AGI_LEVERS_DISABLED: str = ""
 
     # --- CONFIG.md parameters (exact fractions, do not alter units) ---
     AUTOPILOT_DRIFT_THRESHOLD_PCT: Decimal = Decimal("5.0")  # percentage points, not fraction

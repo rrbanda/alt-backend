@@ -44,6 +44,7 @@ from typing import Any
 from app.config import settings
 from app.database import async_session_factory as _sessions
 from app.execution.intents import ORBSessionState
+from app.orb_utilities import LEVER_ELIGIBILITY_EXCLUSION
 from app.services.intelligence_consumer import (
     KNOWN_ELIGIBILITY_BLOCKING_REASONS,
     parse_hard_reasons,
@@ -60,13 +61,16 @@ _MAX_EARNINGS = 100
 NOT_ASSESSED = "NOT_ASSESSED"
 
 
-def _enforced_reasons() -> frozenset[str]:
-    """Hard reasons the worker enforces (empty when ALTOGUARDA_ORB_ELIGIBILITY_EXCLUSIONS is off).
+def _enforced_reasons(sess: ORBSessionState | None = None) -> frozenset[str]:
+    """Hard reasons the worker enforces (empty when ALTOGUARDA_ORB_ELIGIBILITY_EXCLUSIONS is
+    off or the eligibility_exclusion AI lever is disabled for the session).
 
     Mirrors orb_session.eligibility_exclusions_enabled / eligibility_hard_reasons (not
     imported: orb_session imports this module).
     """
     if not bool(getattr(settings, "ALTOGUARDA_ORB_ELIGIBILITY_EXCLUSIONS", True)):
+        return frozenset()
+    if sess is not None and LEVER_ELIGIBILITY_EXCLUSION in sess.agi_levers_disabled:
         return frozenset()
     return parse_hard_reasons(getattr(settings, "ALTOGUARDA_ORB_ELIGIBILITY_HARD_REASONS", None))
 
@@ -246,7 +250,7 @@ async def log_event_risk(
         }
         per_symbol = {s: symbol_event_risk(snapshot, s)["eligibility"] for s in syms}
         snapshot["symbols"] = per_symbol
-        enforced_reasons = _enforced_reasons()
+        enforced_reasons = _enforced_reasons(sess)
         ineligible = sorted(s for s, e in per_symbol.items() if e.get("eligible") is False)
         enforced = [s for s in ineligible
                     if set(per_symbol[s].get("reasons") or []) & enforced_reasons]

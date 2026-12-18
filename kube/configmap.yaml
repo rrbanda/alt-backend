@@ -33,6 +33,10 @@ data:
   ALT_AGI_CONSUMER_MODE: "active_paper"
   ALT_AGI_GATE_THRESHOLD: "0.5"
   ALT_AGI_PREMARKET_SCAN_ENABLED: "true"
+  # AI levers (docs/architecture.md "AI levers"): kill switch + per-lever disable,
+  # read at session start. Rule levers (SPY<SMA200, VIX) are never affected.
+  ALT_AGI_LEVERS_ENABLED: "true"
+  ALT_AGI_LEVERS_DISABLED: ""
 
   # API
   API_HOST: "0.0.0.0"
