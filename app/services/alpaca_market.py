@@ -135,59 +135,6 @@ async def bars(
     return dict(items=items, nextCursor=data.get("next_page_token"))
 
 
-async def snapshots(symbols: list[str]) -> dict[str, Any]:
-    configured()
-    if not symbols or len(symbols) > 50:
-        fail("SNAPSHOT_SYMBOL_LIMIT", 400)
-    for sym in symbols:
-        if not _SYMBOL_RE.match(sym):
-            fail("INVALID_SYMBOL", 400)
-    feed = settings.ALPACA_DATA_FEED
-    data = await read(
-        "/stocks/snapshots",
-        {"symbols": ",".join(symbols), "feed": feed},
-        market=True,
-    )
-    if not isinstance(data, dict):
-        fail()
-    items = []
-    for sym in symbols:
-        snap = data.get(sym)
-        if not isinstance(snap, dict):
-            continue
-        lt = snap.get("latestTrade") or {}
-        lq = snap.get("latestQuote") or {}
-        db = snap.get("dailyBar") or {}
-        pb = snap.get("prevDailyBar") or {}
-        try:
-            last_price = float(lt.get("p") or 0)
-            prev_close = float(pb.get("c") or 0)
-            change_pct = round((last_price - prev_close) / prev_close * 100, 4) if prev_close else None
-            items.append(dict(
-                symbol=sym,
-                lastPrice=amount(lt.get("p")) if lt.get("p") is not None else None,
-                lastTradeAt=stamp(lt["t"]).isoformat() if lt.get("t") else None,
-                bidPrice=amount(lq.get("bp")) if lq.get("bp") is not None else None,
-                askPrice=amount(lq.get("ap")) if lq.get("ap") is not None else None,
-                quoteAt=stamp(lq["t"]).isoformat() if lq.get("t") else None,
-                dailyOpen=amount(db.get("o")) if db.get("o") is not None else None,
-                dailyHigh=amount(db.get("h")) if db.get("h") is not None else None,
-                dailyLow=amount(db.get("l")) if db.get("l") is not None else None,
-                dailyClose=amount(db.get("c")) if db.get("c") is not None else None,
-                dailyVolume=amount(db.get("v")) if db.get("v") is not None else None,
-                prevClose=amount(pb.get("c")) if pb.get("c") is not None else None,
-                changePct=change_pct,
-            ))
-        except (KeyError, TypeError, ValueError, ZeroDivisionError):
-            continue
-    return dict(
-        items=items,
-        count=len(items),
-        feed=feed.upper(),
-        as_of=datetime.now(UTC).isoformat(),
-    )
-
-
 async def market_movers(top_type: str = "gainers") -> dict[str, Any]:
     configured()
     if top_type not in _VALID_MOVER_TYPES:

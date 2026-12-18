@@ -76,8 +76,6 @@ class Settings(BaseSettings):
     ALPACA_EXPECTED_ACCOUNT_NUMBER: str = ""
     # Dedicated operator-only paper conformance deployment. Zero disables submission.
     ALPACA_DATA_FEED: Literal["iex", "sip"] = "iex"
-    PEAD_SCAN_ARCHIVE: str = ""  # operator-mounted point-in-time session exports
-    PEAD_RESEARCH_ARCHIVE: str = ""  # content-addressed datasets for the offline worker
     ALPACA_CONNECT_TIMEOUT_SECONDS: float = Field(default=3, gt=0, le=60)
     ALPACA_READ_TIMEOUT_SECONDS: float = Field(default=8, gt=0, le=120)
     ALPACA_ORDER_LIMIT: int = Field(default=500, ge=1, le=500)
@@ -253,16 +251,6 @@ class Settings(BaseSettings):
     def gate_scope(self) -> str:
         """Canonical scope key for the trading gate row (C7 — not a singleton)."""
         return f"{self.ENVIRONMENT}:{self.INSTALLATION_ID}"
-
-    def broker_available(self) -> bool:
-        """True only when the correct key pair is configured for the active mode.
-        Never infers mode from key text (be-settings).
-        """
-        if not (self.ALPACA_KEY_ID and self.ALPACA_SECRET_KEY):
-            return False
-        if self.TRADING_MODE == TradingMode.LIVE:
-            return bool(self.ALTOGUARDA_LIVE_EXECUTION_ENABLED and self.ALTOGUARDA_LIVE_ACCOUNT_ID)
-        return True  # PAPER
 
 
 settings = Settings()

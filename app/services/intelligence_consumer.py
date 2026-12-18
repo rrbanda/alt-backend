@@ -28,18 +28,14 @@ import json
 import logging
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import httpx
 
 from app.config import settings
 
-if TYPE_CHECKING:
-    from sqlalchemy.ext.asyncio import AsyncSession
-
 logger = logging.getLogger(__name__)
 
-CONSUMER_VERSION = "candidate-gate-v1"
 POLICY_ID = "candidate-gate-research-v1"
 POLICY_VERSION = "1.0.0"
 
@@ -716,76 +712,6 @@ class IntelligenceConsumer:
         if not isinstance(body, dict):
             raise ValueError(f"malformed {kind} response: {type(body).__name__}")
         return body
-
-async def record_attribution(
-    db_session: AsyncSession,
-    *,
-    session_id: str,
-    signal_id: str | None,
-    account_id: str,
-    symbol: str,
-    intelligence_tier: str,
-    consumption_result: str,
-    baseline_quantity: int | None,
-    actual_quantity: int | None,
-    candidate_snapshot_id: str | None = None,
-    candidate_content_digest: str | None = None,
-    intelligence_id: str | None = None,
-    reason_code: str | None = None,
-) -> bool:
-    """Persist decision attribution to PostgreSQL. Never raises into caller."""
-    import uuid
-
-    from sqlalchemy import text
-
-    try:
-        attr_id = str(uuid.uuid4())
-        intel_ids = [intelligence_id] if intelligence_id else []
-
-        await db_session.execute(
-            text("""
-                INSERT INTO orb_decision_attribution (
-                    id, session_id, signal_id, account_id, symbol,
-                    candidate_snapshot_id, candidate_content_digest,
-                    intelligence_ids_considered, intelligence_ids_applied,
-                    intelligence_receipt_time, decision_timestamp,
-                    policy_id, policy_version,
-                    baseline_quantity, shadow_quantity, actual_quantity,
-                    consumption_result, reason_code
-                ) VALUES (
-                    :id, :session_id, :signal_id, :account_id, :symbol,
-                    :cand_snap_id, :cand_digest,
-                    :intel_considered, :intel_applied,
-                    :receipt_time, now(),
-                    :policy_id, :policy_version,
-                    :baseline_qty, :shadow_qty, :actual_qty,
-                    :consumption_result, :reason_code
-                )
-            """),
-            {
-                "id": attr_id,
-                "session_id": session_id,
-                "signal_id": signal_id,
-                "account_id": account_id,
-                "symbol": symbol,
-                "cand_snap_id": candidate_snapshot_id,
-                "cand_digest": candidate_content_digest,
-                "intel_considered": intel_ids,
-                "intel_applied": intel_ids if consumption_result == "GATE_APPROVED" else [],
-                "receipt_time": None,
-                "policy_id": POLICY_ID,
-                "policy_version": POLICY_VERSION,
-                "baseline_qty": baseline_quantity,
-                "shadow_qty": None,  # no longer computed — gate is binary, not graded
-                "actual_qty": actual_quantity,
-                "consumption_result": consumption_result,
-                "reason_code": reason_code or intelligence_tier,
-            },
-        )
-        return True
-    except Exception as exc:
-        logger.warning("Attribution recording failed (non-fatal): %s", exc, exc_info=True)
-        return False
 
 
 def build_consumer_from_settings() -> IntelligenceConsumer:

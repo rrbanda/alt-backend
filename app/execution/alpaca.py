@@ -32,7 +32,6 @@ from app.execution.intents import (
 )
 
 PAPER_BASE = "https://paper-api.alpaca.markets"
-LIVE_BASE = "https://api.alpaca.markets"
 DATA_BASE = "https://data.alpaca.markets"
 ET_ZONE = __import__("zoneinfo").ZoneInfo("America/New_York")
 
@@ -148,8 +147,7 @@ async def _post_with_retry(client: httpx.AsyncClient, url: str, **kwargs: Any) -
 class AlpacaExecutor(Executor):
     """Implements Executor for Alpaca REST + WebSocket APIs.
 
-    base_url defaults to Paper. Pass LIVE_BASE for live trading (separately authorized).
-    The strategy code (orb_worker.py) is identical for both — only the executor changes.
+    base_url defaults to Paper; live execution is permanently disabled.
     """
 
     def __init__(self, base_url: str = PAPER_BASE) -> None:

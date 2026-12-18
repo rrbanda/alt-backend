@@ -78,19 +78,8 @@ async def test_liveness_is_side_effect_free(engine):
 
 
 # ---------------------------------------------------------------------------
-# Test 3 — Settings with no broker keys: no broker constructed, no mode inferred.
+# Test 3 — Broker key presence never infers a trading mode.
 # ---------------------------------------------------------------------------
-
-def test_no_broker_keys_yields_unavailable():
-    """Absent broker credentials → broker_available() is False. No fallback broker."""
-    s = Settings(
-        ALPACA_KEY_ID="",
-        ALPACA_SECRET_KEY="",
-        ENVIRONMENT="paper",
-        INSTALLATION_ID="test",
-    )
-    assert s.broker_available() is False
-
 
 def test_broker_key_presence_does_not_switch_to_live():
     """Having IBKR keys while TRADING_MODE=PAPER does not auto-elect LIVE."""
@@ -101,7 +90,6 @@ def test_broker_key_presence_does_not_switch_to_live():
         INSTALLATION_ID="test",
     )
     assert s.TRADING_MODE == TradingMode.PAPER
-    assert s.broker_available() is False  # Alpaca keys still missing
 
 
 # ---------------------------------------------------------------------------

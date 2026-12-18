@@ -22,11 +22,6 @@ class _GaugeLike(Protocol):
     def set(self, value: float) -> None: ...
 
 
-class _HistogramLike(Protocol):
-    def labels(self, *labelvalues: Any, **labelkwargs: Any) -> Self: ...
-    def observe(self, amount: float) -> None: ...
-
-
 # Declared up front so both the prometheus_client branch and the no-op
 # fallback type-check whether or not prometheus_client is importable.
 orb_orders_submitted: _CounterLike
@@ -36,16 +31,14 @@ orb_reconcile_errors: _CounterLike
 orb_positions_open: _GaugeLike
 orb_session_pnl: _GaugeLike
 orb_candidates: _GaugeLike
-orb_entry_latency: _HistogramLike
 orb_worker_heartbeat: _GaugeLike
 orb_worker_lock_held: _GaugeLike
 orb_market_session_active: _GaugeLike
 orb_session_errors: _CounterLike
 orb_intel_fetch_failures: _CounterLike
-METRICS_AVAILABLE: bool
 
 try:
-    from prometheus_client import Counter, Gauge, Histogram
+    from prometheus_client import Counter, Gauge
 
     # Order lifecycle counters
     orb_orders_submitted = Counter(
@@ -84,13 +77,6 @@ try:
         "Number of frozen candidates in the current session",
     )
 
-    # Latency
-    orb_entry_latency = Histogram(
-        "orb_entry_latency_seconds",
-        "Time from breakout signal to order submitted",
-        buckets=[0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0],
-    )
-
     # Worker liveness and safety (scraped from the worker's own /metrics endpoint)
     orb_worker_heartbeat = Gauge(
         "orb_worker_heartbeat_timestamp_seconds",
@@ -114,11 +100,9 @@ try:
         ["endpoint"],
     )
 
-    METRICS_AVAILABLE = True
-
 except ImportError:
     # prometheus_client not installed — provide no-op stubs so orb_worker
-    # can call .inc()/.set()/.observe() without conditional checks everywhere.
+    # can call .inc()/.set() without conditional checks everywhere.
 
     class _Noop:
         def labels(self, *_: object, **__: object) -> _Noop:
@@ -126,7 +110,6 @@ except ImportError:
 
         def inc(self, *_: object, **__: object) -> None: ...
         def set(self, *_: object, **__: object) -> None: ...
-        def observe(self, *_: object, **__: object) -> None: ...
         def dec(self, *_: object, **__: object) -> None: ...
 
     orb_orders_submitted = _Noop()
@@ -141,6 +124,3 @@ except ImportError:
     orb_intel_fetch_failures = _Noop()
     orb_session_pnl = _Noop()
     orb_candidates = _Noop()
-    orb_entry_latency = _Noop()
-
-    METRICS_AVAILABLE = False
