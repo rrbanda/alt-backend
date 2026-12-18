@@ -15,7 +15,13 @@ from app.execution.base import Executor
 from app.execution.intents import ORBSessionState
 from app.orb_monitor import _eod_exit_one_position
 from app.orb_or_collection import _fetch_intel_tiers_at_freeze
-from app.orb_utilities import ORDER_TERMINAL_STATUSES, _et, _wait_until, classify_exit
+from app.orb_utilities import (
+    ORDER_TERMINAL_STATUSES,
+    _et,
+    _wait_until,
+    classify_exit,
+    release_reservation,
+)
 from app.research import alt_orb
 
 logger = __import__("structlog").get_logger(__name__)
@@ -73,10 +79,7 @@ async def _eod_reserved_position(p: Any, executor: Executor, sess: ORBSessionSta
             text("UPDATE orb_positions SET state='CANCELED' WHERE id=:pid AND state='RESERVED'"),
             {"pid": position_id},
         )
-        await db.execute(
-            text("UPDATE orb_reservations SET state='RELEASED', released_at=now() WHERE position_id=:pid AND state!='RELEASED'"),
-            {"pid": position_id},
-        )
+        await release_reservation(db, position_id)
     logger.info("eod_cancel_reserved symbol=%s position_id=%s", sym, position_id[:8])
 
 

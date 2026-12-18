@@ -32,6 +32,7 @@ from app.orb_utilities import (
     LEVER_ELIGIBILITY_EXCLUSION,
     ORDER_DEAD_STATUSES,
     classify_exit,
+    release_reservation,
     trailing_losing_streak,
 )
 from app.research import alt_orb
@@ -204,11 +205,7 @@ async def _resolve_reserved_after_restart(
                         WHERE id=:pid AND state='RESERVED'"""),
                 {"pid": position_id},
             )
-            await db.execute(
-                text("""UPDATE orb_reservations SET state='RELEASED', released_at=now()
-                        WHERE position_id=:pid AND state!='RELEASED'"""),
-                {"pid": position_id},
-            )
+            await release_reservation(db, position_id)
     pos = sess.active_positions.get(position_id)
     if os is not None:
         logger.warning("restart_reserved_found_at_broker symbol=%s — recovering", sym)

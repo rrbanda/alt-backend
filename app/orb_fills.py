@@ -21,7 +21,11 @@ from app.execution.base import Executor
 from app.execution.intents import ORBPositionState, ORBSessionState, OrderState
 from app.metrics import orb_fills, orb_positions_open
 from app.orb_cleanup import _cancel_residual_order
-from app.orb_utilities import ORDER_TERMINAL_STATUSES, ORDER_WORKING_STATUSES
+from app.orb_utilities import (
+    ORDER_TERMINAL_STATUSES,
+    ORDER_WORKING_STATUSES,
+    release_reservation,
+)
 
 logger = structlog.get_logger(__name__)
 
@@ -313,11 +317,7 @@ async def _process_position_close(
                     WHERE id=:pid AND state NOT IN ('CLOSED')"""),
             dict(qty=cum_buy_qty, entry=str(avg_entry), pnl=str(pnl_gross), pid=position_id),
         )
-        await db.execute(
-            text("""UPDATE orb_reservations SET state='RELEASED', released_at=now()
-                    WHERE position_id=:pid AND state!='RELEASED'"""),
-            {"pid": position_id},
-        )
+        await release_reservation(db, position_id)
     # Atomic check-and-set (no await between check and transition) — prevents
     # P&L double-counting when two concurrent reconcile_position tasks both see
     # remaining_shares==0 before either commits the CLOSED transition.

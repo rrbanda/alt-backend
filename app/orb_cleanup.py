@@ -19,6 +19,7 @@ from app.config import settings
 from app.database import async_session_factory as _sessions
 from app.execution.base import Executor
 from app.execution.intents import ExitIntent
+from app.orb_utilities import release_reservation
 
 logger = structlog.get_logger(__name__)
 
@@ -240,13 +241,7 @@ async def _close_one_residual_position(p: Any, executor: Executor) -> None:
                     ),
                     {"pid": position_id},
                 )
-                await db.execute(
-                    text(
-                        "UPDATE orb_reservations SET state='RELEASED', released_at=now()"
-                        " WHERE position_id=:pid AND state!='RELEASED'"
-                    ),
-                    {"pid": position_id},
-                )
+                await release_reservation(db, position_id)
             return
         qty = min(qty, held) if qty > 0 else held
     except Exception as exc:  # noqa: BLE001 — fail safe: no holding data → do not sell
@@ -274,11 +269,7 @@ async def _close_one_residual_position(p: Any, executor: Executor) -> None:
                             WHERE id=:pid AND state NOT IN ('CLOSED','CANCELED','REJECTED')"""),
                     {"pid": position_id},
                 )
-                await db.execute(
-                    text("""UPDATE orb_reservations SET state='RELEASED', released_at=now()
-                            WHERE position_id=:pid AND state!='RELEASED'"""),
-                    {"pid": position_id},
-                )
+                await release_reservation(db, position_id)
             return
         qty = min(qty, remaining)
 

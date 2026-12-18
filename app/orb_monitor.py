@@ -45,6 +45,7 @@ from app.orb_utilities import (
     ORDER_WORKING_STATUSES,
     classify_exit,
     next_consecutive_losses,
+    release_reservation,
 )
 
 logger = structlog.get_logger(__name__)
@@ -877,11 +878,7 @@ async def _release_recovering_without_order(
                       AND coalesce(actual_quantity, 0) = 0"""),
             {"pid": pid},
         )
-        await db.execute(
-            text("""UPDATE orb_reservations SET state='RELEASED', released_at=now()
-                    WHERE position_id=:pid AND state!='RELEASED'"""),
-            {"pid": pid},
-        )
+        await release_reservation(db, pid)
     if not pos.is_terminal():
         pos.transition(ORBPositionState.CANCELED)
     logger.warning("recovering_released_no_broker_order pid=%s symbol=%s", pid[:8], pos.symbol)

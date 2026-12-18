@@ -87,6 +87,7 @@ from app.orb_utilities import (
     REJECT_HALTED,
     _position_id,
     classify_broker_rejection,
+    release_reservation,
 )
 from app.research import alt_orb, orb_portfolio
 
@@ -507,11 +508,7 @@ async def _entry_definitively_rejected(
                     WHERE id=:pid AND state NOT IN ('CLOSED','CANCELED','REJECTED')"""),
             {"pid": position_id},
         )
-        await db.execute(
-            text("""UPDATE orb_reservations SET state='RELEASED', released_at=now()
-                    WHERE position_id=:pid AND state!='RELEASED'"""),
-            {"pid": position_id},
-        )
+        await release_reservation(db, position_id)
     if position_id in sess.active_positions:
         sess.active_positions[position_id].transition(ORBPositionState.REJECTED)
     sess.session_stats["rejected"] = sess.session_stats.get("rejected", 0) + 1
@@ -1119,11 +1116,7 @@ async def _abort_entry_before_submit(
                         WHERE id=:pid AND state IN ('RESERVED','SUBMITTED')"""),
                 {"pid": position_id},
             )
-            await db.execute(
-                text("""UPDATE orb_reservations SET state='RELEASED', released_at=now()
-                        WHERE position_id=:pid AND state!='RELEASED'"""),
-                {"pid": position_id},
-            )
+            await release_reservation(db, position_id)
     except Exception as exc:  # EOD cancels leftover RESERVED rows
         logger.error("entry_abort_persist_failed symbol=%s err=%s", sym, exc, exc_info=True)
     pos = sess.active_positions.get(position_id)

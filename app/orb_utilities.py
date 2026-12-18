@@ -16,6 +16,8 @@ from decimal import Decimal
 from zoneinfo import ZoneInfo
 
 import structlog
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 
@@ -333,3 +335,12 @@ _sleep_until = _wait_until
 
 def _et(d: date, t: time) -> datetime:
     return datetime.combine(d, t, tzinfo=ET).astimezone(UTC)
+
+
+async def release_reservation(db: AsyncSession, position_id: str) -> None:
+    """Release a position's capital reservation (idempotent), in the caller's transaction."""
+    await db.execute(
+        text("""UPDATE orb_reservations SET state='RELEASED', released_at=now()
+                WHERE position_id=:pid AND state!='RELEASED'"""),
+        {"pid": position_id},
+    )
