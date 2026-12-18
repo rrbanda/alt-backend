@@ -32,7 +32,7 @@ async def health_ready() -> JSONResponse:
         async with async_session_factory() as db:
             await db.execute(text("SELECT 1"))
         return JSONResponse({"status": "ok", "database": "ready"})
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 — readiness probe: any failure is reported as 503 + detail
         return JSONResponse(
             {"status": "degraded", "database": "unavailable", "detail": str(exc)[:120]},
             status_code=503,

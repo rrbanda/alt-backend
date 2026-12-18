@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import date
 from decimal import Decimal
+from typing import Any
 
 from sqlalchemy import JSON, CheckConstraint, Date, ForeignKey, Numeric, String, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
@@ -98,4 +99,4 @@ class ParticipantDecision(Base):
     __tablename__ = "participant_decisions"
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     comparison_id: Mapped[str] = mapped_column(ForeignKey("plan_comparisons.id"), unique=True)
-    receipt: Mapped[dict] = mapped_column(JSON)
+    receipt: Mapped[dict[str, Any]] = mapped_column(JSON)

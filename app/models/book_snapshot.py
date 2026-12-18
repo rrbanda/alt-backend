@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime
+from typing import Any
 
 from sqlalchemy import JSON, Boolean, CheckConstraint, Date, DateTime, ForeignKey, Numeric, String
 from sqlalchemy.orm import Mapped, mapped_column
@@ -35,7 +36,7 @@ class BookSnapshot(Base):
 class ImportTerms(Base):
     __tablename__ = "participant_import_terms"
     id: Mapped[str] = mapped_column(ForeignKey("book_snapshots.id"), primary_key=True)
-    rows: Mapped[list] = mapped_column(JSON)
+    rows: Mapped[list[Any]] = mapped_column(JSON)
     base: Mapped[str | None] = mapped_column(String(64))
     source_ref: Mapped[str] = mapped_column(ForeignKey("participant_sources.id"))
     observed: Mapped[date] = mapped_column(Date)

@@ -751,7 +751,8 @@ def _phase_and_next(now_et: datetime, positions_open: int) -> tuple[str, str, in
             next_open = next_open_utc.astimezone(_ET)
         else:
             raise ValueError("empty schedule")
-    except Exception:
+    except Exception as exc:  # noqa: BLE001 — optional calendar lib; weekday fallback below
+        logger.debug("next_open_calendar_fallback", err=str(exc)[:200])
         # Fallback: skip weekends (doesn't handle holidays but beats +1 day)
         nxt = now_et + timedelta(days=1)
         while nxt.weekday() >= 5:
@@ -949,7 +950,7 @@ async def _stream_live_data(
             yield await _sse_event(payload)
 
         except Exception as exc:
-            logger.warning("sse_stream_error err=%s", str(exc)[:200])
+            logger.warning("sse_stream_error err=%s", str(exc)[:200], exc_info=True)
             yield await _sse_event({"error": "upstream_error"}, event="error")
 
         await asyncio.sleep(interval_seconds)

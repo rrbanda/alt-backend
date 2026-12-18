@@ -593,7 +593,10 @@ class AlpacaExecutor(Executor):
                     await on_terminal(str(data.order.id), event, executor)
             except Exception as exc:
                 logger.error(
-                    "trade_update_handler_error event=%s err=%s", getattr(data, "event", "?"), exc
+                    "trade_update_handler_error event=%s err=%s",
+                    getattr(data, "event", "?"),
+                    exc,
+                    exc_info=True,
                 )
 
         ts.subscribe_trade_updates(_handler)

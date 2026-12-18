@@ -23,6 +23,7 @@ import structlog
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
@@ -67,7 +68,7 @@ def _snap_id(*parts: str) -> str:
     return hashlib.sha256(payload.encode()).hexdigest()
 
 
-def _context(row: Any, source_type: str = "PAPER_ACTUAL") -> dict:
+def _context(row: Any, source_type: str = "PAPER_ACTUAL") -> dict[str, Any]:
     """Build canonical StrategyContext. Uses ALTOGUARDA_PAPER_ACCOUNT_ID, not scope string.
 
     strategy_id comes from the session row's strategy_version field (e.g. "ALT-ORB-01.1.0.0")
@@ -105,7 +106,7 @@ async def _db_session() -> AsyncGenerator[AsyncSession, None]:
 
 
 @router.get("/capabilities", dependencies=[Depends(_require_reader)])
-async def capabilities(db: AsyncSession = Depends(_db_session)) -> dict:
+async def capabilities(db: AsyncSession = Depends(_db_session)) -> dict[str, Any]:
     """Available observation types. Includes deployment provenance verification."""
     installation = str(getattr(settings, "INSTALLATION_ID", ""))
     environment = str(getattr(settings, "ENVIRONMENT", "paper"))
@@ -122,8 +123,8 @@ async def capabilities(db: AsyncSession = Depends(_db_session)) -> dict:
     try:
         result = await db.execute(text("SELECT COUNT(*) FROM orb_sessions WHERE scope IS NOT NULL"))
         real_sessions = result.scalar() or 0
-    except Exception:
-        pass
+    except SQLAlchemyError as exc:
+        logger.warning("capabilities_session_count_failed", err=str(exc)[:200])
 
     return {
         "schema_version": "v1",
@@ -183,7 +184,7 @@ async def capabilities(db: AsyncSession = Depends(_db_session)) -> dict:
     }
 
 
-def _session_phase(row) -> str:
+def _session_phase(row: Any) -> str:
     """Derive the current strategy lifecycle phase from DB state alone.
 
     PRE_SESSION      — no session row for today yet (worker sleeping)
@@ -206,7 +207,7 @@ def _session_phase(row) -> str:
 async def list_sessions(
     limit: int = Query(30, ge=1, le=90),
     db: AsyncSession = Depends(_db_session),
-) -> dict:
+) -> dict[str, Any]:
     """List past sessions ordered by date descending — use for a date picker.
 
     Returns up to `limit` sessions with key metadata. Each row has session_date,
@@ -243,7 +244,7 @@ async def list_sessions(
 
 
 @router.get("/sessions/current", dependencies=[Depends(_require_reader)])
-async def current_session(db: AsyncSession = Depends(_db_session)) -> dict:
+async def current_session(db: AsyncSession = Depends(_db_session)) -> dict[str, Any]:
     """Return the most recent ORB session with lifecycle phase and session stats."""
     result = await db.execute(
         text("""
@@ -304,7 +305,7 @@ def _session_universe_source(session_stats: Any) -> str:
 async def universe_snapshot(
     session_id: str = Query(..., description="ORB session ID"),
     db: AsyncSession = Depends(_db_session),
-) -> dict:
+) -> dict[str, Any]:
     """Full premarket universe for a session — all symbols considered, with source.
 
     Returns every symbol that was included in the universe before OR collection
@@ -394,7 +395,7 @@ async def list_snapshots(
     limit: int = Query(20, ge=1, le=100),
     offset: int = Query(0, ge=0),
     db: AsyncSession = Depends(_db_session),
-) -> dict:
+) -> dict[str, Any]:
     """List available snapshots (lightweight). Retrieve full payload via /snapshots/{id}."""
     # asyncpg cannot infer type for NULL parameters; build query conditionally
     if session_date:
@@ -452,7 +453,7 @@ async def list_snapshots(
 
 
 @router.get("/snapshots/{snapshot_id}", dependencies=[Depends(_require_reader)])
-async def get_snapshot(snapshot_id: str, db: AsyncSession = Depends(_db_session)) -> dict:
+async def get_snapshot(snapshot_id: str, db: AsyncSession = Depends(_db_session)) -> dict[str, Any]:
     """Retrieve full canonical snapshot payload by deterministic ID."""
     rows_q = await db.execute(
         text("""
@@ -568,7 +569,7 @@ async def get_snapshot(snapshot_id: str, db: AsyncSession = Depends(_db_session)
 async def executions_snapshot(
     session_id: str = Query(..., description="ORB session ID"),
     db: AsyncSession = Depends(_db_session),
-) -> dict:
+) -> dict[str, Any]:
     """Export EXECUTIONS snapshot for a session. Uses orb_commands and orb_positions."""
     # Get session context
     sess_q = await db.execute(
@@ -662,7 +663,7 @@ async def executions_snapshot(
 async def performance_snapshot(
     session_id: str = Query(..., description="ORB session ID"),
     db: AsyncSession = Depends(_db_session),
-) -> dict:
+) -> dict[str, Any]:
     """Export PERFORMANCE snapshot. Gross P&L from closed positions only."""
     sess_q = await db.execute(
         text(
@@ -748,7 +749,7 @@ async def performance_snapshot(
     }
 
 
-def _lever_effects(raw: Any) -> list[dict]:
+def _lever_effects(raw: Any) -> list[dict[str, Any]]:
     """orb_decision_attribution.lever_effects as a list (asyncpg may return JSON text)."""
     if isinstance(raw, str):
         try:
@@ -762,7 +763,7 @@ def _lever_effects(raw: Any) -> list[dict]:
 async def decision_attribution_snapshot(
     session_id: str = Query(..., description="ORB session ID"),
     db: AsyncSession = Depends(_db_session),
-) -> dict:
+) -> dict[str, Any]:
     """Export DECISION snapshot from orb_decision_attribution.
 
     Available after migration 0067 and shadow worker deployment.
@@ -770,7 +771,8 @@ async def decision_attribution_snapshot(
     # Check if attribution table exists
     try:
         await db.execute(text("SELECT COUNT(*) FROM orb_decision_attribution LIMIT 0"))
-    except Exception:
+    except SQLAlchemyError as exc:
+        logger.info("decision_attribution_table_unavailable", err=str(exc)[:200])
         return {
             "snapshot_type": "DECISION",
             "quality": "UNAVAILABLE",
@@ -803,7 +805,8 @@ async def decision_attribution_snapshot(
                 )
             ).scalar()
         )
-    except Exception:
+    except SQLAlchemyError as exc:
+        logger.info("decision_lever_effects_probe_failed", err=str(exc)[:200])
         has_lever_effects = False
     lever_col = ", d.lever_effects" if has_lever_effects else ""
 
@@ -825,7 +828,8 @@ async def decision_attribution_snapshot(
             {"sid": session_id},
         )
         has_gate_columns = True
-    except Exception:
+    except SQLAlchemyError as exc:
+        logger.info("decision_gate_columns_unavailable", err=str(exc)[:200])
         # Pre-0068 schema: intelligence_tier and watchlist_included don't exist yet
         attr_q = await db.execute(
             text("""
@@ -905,7 +909,7 @@ async def decision_attribution_snapshot(
 async def signals_snapshot(
     session_id: str = Query(..., description="ORB session ID"),
     db: AsyncSession = Depends(_db_session),
-) -> dict:
+) -> dict[str, Any]:
     """Export every breakout signal for a session — approved AND rejected.
 
     orb_signals records each time a price crossed above OR high with 60-second
@@ -938,7 +942,8 @@ async def signals_snapshot(
                 )
             ).scalar()
         )
-    except Exception:
+    except SQLAlchemyError as exc:
+        logger.info("signal_lever_effects_probe_failed", err=str(exc)[:200])
         has_sig_levers = False
     sig_lever_col = ", s.lever_effects" if has_sig_levers else ""
     rows = (
@@ -1005,7 +1010,7 @@ async def signals_snapshot(
 async def premarket_scan_snapshot(
     session_id: str = Query(..., description="ORB session ID"),
     db: AsyncSession = Depends(_db_session),
-) -> dict:
+) -> dict[str, Any]:
     """Export the raw pre-market scan candidates for a session.
 
     Returns up to 200 TradingView gap movers fetched before market open,
@@ -1070,7 +1075,7 @@ async def premarket_scan_snapshot(
 
 
 @router.get("/strategy-config", dependencies=[Depends(_require_reader)])
-async def strategy_config() -> dict:
+async def strategy_config() -> dict[str, Any]:
     """Return the active strategy rule manifest (parameter values and provenance).
 
     Shows RVOL threshold, OR window duration, entry cutoff, risk per trade, and
@@ -1106,7 +1111,7 @@ async def strategy_config() -> dict:
 async def aggregate_performance(
     days: int = Query(30, ge=1, le=365, description="Lookback window in trading days"),
     db: AsyncSession = Depends(_db_session),
-) -> dict:
+) -> dict[str, Any]:
     """Cross-session aggregate performance metrics for the P&L chart and scorecard.
 
     Returns win rate, profit factor, gross P&L, and per-session breakdown
@@ -1181,7 +1186,7 @@ async def aggregate_performance(
 async def candidate_heat(
     session_id: str = Query(..., description="ORB session ID"),
     db: AsyncSession = Depends(_db_session),
-) -> dict:
+) -> dict[str, Any]:
     """OR quality heatmap — per-candidate grid for a session.
 
     For each frozen candidate: OR width, direction, RVOL rank, signal outcome,
@@ -1262,7 +1267,7 @@ async def candidate_heat(
 async def rejection_stats(
     days: int = Query(30, ge=1, le=365),
     db: AsyncSession = Depends(_db_session),
-) -> dict:
+) -> dict[str, Any]:
     """Rejection reason distribution — which parameter is the binding constraint?
 
     Shows which rejection reasons dominate over the lookback window.
@@ -1285,15 +1290,15 @@ async def rejection_stats(
         )
     ).fetchall()
 
-    total = sum(r.count for r in rows)
+    total = sum(r._mapping["count"] for r in rows)
     return {
         "days": days,
         "total_signals": total,
         "breakdown": [
             {
                 "reason": r.reason,
-                "count": r.count,
-                "pct": round(r.count / total * 100, 1) if total else 0,
+                "count": r._mapping["count"],
+                "pct": round(r._mapping["count"] / total * 100, 1) if total else 0,
             }
             for r in rows
         ],
@@ -1303,7 +1308,7 @@ async def rejection_stats(
 @router.get("/intelligence-accuracy", dependencies=[Depends(_require_reader)])
 async def intelligence_accuracy(
     db: AsyncSession = Depends(_db_session),
-) -> dict:
+) -> dict[str, Any]:
     """P&L by intelligence tier — does the AI gate actually add value?
 
     Compares average realized P&L for trades where the AI rated the candidate

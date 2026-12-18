@@ -1,5 +1,6 @@
 import re
 from datetime import UTC, date, datetime, time, timedelta
+from typing import Any
 from zoneinfo import ZoneInfo
 
 from app.brokers.alpaca_paper import amount, configured, fail, instrument, read, stamp
@@ -12,7 +13,7 @@ _VALID_BAR_TIMEFRAMES = {"1Min", "5Min", "15Min", "1H", "1Day"}
 _VALID_MOVER_TYPES = {"gainers", "losers", "most_actives"}
 
 
-async def calendar(*, single=False, cursor=None):
+async def calendar(*, single: bool = False, cursor: str | None = None) -> dict[str, Any]:
     configured()
     clock = await read("/clock")
     now = stamp(clock.get("timestamp"))
@@ -29,7 +30,7 @@ async def calendar(*, single=False, cursor=None):
     sessions = await read(
         "/calendar", {"start": start.isoformat(), "end": end.isoformat()}, shape=list
     )
-    items = []
+    items: list[dict[str, Any]] = []
     try:
         for session in sessions:
             day = date.fromisoformat(session["date"])
@@ -55,7 +56,7 @@ async def calendar(*, single=False, cursor=None):
     return dict(items=items, nextCursor=(end + timedelta(days=1)).isoformat() if items else None)
 
 
-async def quote(identifier):
+async def quote(identifier: str | None) -> dict[str, Any]:
     asset_id, symbol = await instrument(identifier)
     feed = settings.ALPACA_DATA_FEED
     data = await read(f"/stocks/{symbol}/quotes/latest", {"feed": feed}, market=True)
@@ -88,7 +89,13 @@ async def quote(identifier):
     )
 
 
-async def bars(identifier, start, end, cursor, timeframe: str = "1Day"):
+async def bars(
+    identifier: str,
+    start: date | None,
+    end: date | None,
+    cursor: str | None,
+    timeframe: str = "1Day",
+) -> dict[str, Any]:
     _, symbol = await instrument(identifier)
     if timeframe not in _VALID_BAR_TIMEFRAMES:
         fail("INVALID_TIMEFRAME", 400)
@@ -96,7 +103,7 @@ async def bars(identifier, start, end, cursor, timeframe: str = "1Day"):
     start = start or end - timedelta(days=settings.ALPACA_BAR_LOOKBACK_DAYS)
     if end < start:
         fail("INVALID_DATE_RANGE", 400)
-    params = dict(
+    params: dict[str, Any] = dict(
         start=datetime.combine(start, time.min, ET).isoformat(),
         end=datetime.combine(end, time.max, ET).isoformat(),
         timeframe=timeframe,
@@ -128,7 +135,7 @@ async def bars(identifier, start, end, cursor, timeframe: str = "1Day"):
     return dict(items=items, nextCursor=data.get("next_page_token"))
 
 
-async def snapshots(symbols: list[str]) -> dict:
+async def snapshots(symbols: list[str]) -> dict[str, Any]:
     configured()
     if not symbols or len(symbols) > 50:
         fail("SNAPSHOT_SYMBOL_LIMIT", 400)
@@ -181,7 +188,7 @@ async def snapshots(symbols: list[str]) -> dict:
     )
 
 
-async def market_movers(top_type: str = "gainers") -> dict:
+async def market_movers(top_type: str = "gainers") -> dict[str, Any]:
     configured()
     if top_type not in _VALID_MOVER_TYPES:
         fail("INVALID_MOVER_TYPE", 400)
@@ -248,7 +255,7 @@ _CA_GROUPS = {
 }
 
 
-async def asset_details(identifier: str) -> dict:
+async def asset_details(identifier: str) -> dict[str, Any]:
     """Full metadata for a single asset by symbol or UUID."""
     asset_id, symbol = await instrument(identifier)
     data = await read(f"/assets/{symbol}")
@@ -273,12 +280,12 @@ async def asset_search(
     query: str | None = None,
     tradable_only: bool = True,
     asset_class: str = "us_equity",
-) -> dict:
+) -> dict[str, Any]:
     """Browse/search the Alpaca asset universe."""
     configured()
     if asset_class not in _VALID_ASSET_CLASSES:
         fail("INVALID_ASSET_CLASS", 400)
-    params: dict = {"status": "active", "asset_class": asset_class}
+    params: dict[str, Any] = {"status": "active", "asset_class": asset_class}
     if tradable_only:
         params["tradable"] = "true"
     if query:
@@ -308,7 +315,7 @@ async def asset_search(
     return dict(items=items, count=len(items))
 
 
-async def latest_bar(identifier: str) -> dict:
+async def latest_bar(identifier: str) -> dict[str, Any]:
     """Most recent completed bar for a symbol (IEx feed)."""
     asset_id, symbol = await instrument(identifier)
     feed = settings.ALPACA_DATA_FEED
@@ -331,7 +338,7 @@ async def latest_bar(identifier: str) -> dict:
     )
 
 
-def _action_item(kind: str, row: dict) -> dict:
+def _action_item(kind: str, row: dict[str, Any]) -> dict[str, Any]:
     ca_type, ca_sub_type = _CA_GROUPS.get(kind, (kind, None))
     cash = row.get("rate") if kind in {"cash_dividends", "stock_dividends"} else row.get("cash")
     return dict(
@@ -358,7 +365,7 @@ async def corporate_actions(
     ca_types: list[str] | None = None,
     since: date | None = None,
     until: date | None = None,
-) -> dict:
+) -> dict[str, Any]:
     """Corporate actions from the Alpaca data feed."""
     selected = set(ca_types) if ca_types else None
     if selected is not None and not selected <= set(_CA_GROUPS):
@@ -367,7 +374,7 @@ async def corporate_actions(
     today = datetime.now(ET).date()
     window_start = since or today - timedelta(days=90)
     window_end = until or today
-    params: dict = {
+    params: dict[str, Any] = {
         "start": window_start.isoformat(),
         "end": window_end.isoformat(),
         "limit": 1000,
@@ -375,7 +382,7 @@ async def corporate_actions(
     if symbol:
         _, sym = await instrument(symbol)
         params["symbols"] = sym
-    items = []
+    items: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
     seen_pages: set[str] = set()
     for _ in range(20):
@@ -416,9 +423,9 @@ async def corporate_actions(
     )
 
 
-async def news(identifier, cursor):
+async def news(identifier: str | None, cursor: str | None) -> dict[str, Any]:
     configured()
-    params = {"limit": settings.ALPACA_NEWS_PAGE_SIZE}
+    params: dict[str, Any] = {"limit": settings.ALPACA_NEWS_PAGE_SIZE}
     asset_id = None
     if identifier:
         asset_id, params["symbols"] = await instrument(identifier)

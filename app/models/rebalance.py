@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from typing import Any
 
 from sqlalchemy import JSON, Boolean, CheckConstraint, DateTime, ForeignKey, Numeric, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
@@ -18,7 +19,7 @@ class WealthDecision(Base):
     scope: Mapped[str] = mapped_column(String(256))
     actor: Mapped[str] = mapped_column(String(256))
     mode: Mapped[str] = mapped_column(String(8))
-    record: Mapped[dict] = mapped_column(JSON)
+    record: Mapped[dict[str, Any]] = mapped_column(JSON)
 
 
 class RebalancePlan(Base):

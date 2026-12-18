@@ -1,6 +1,7 @@
 """Immutable per-execution sell authorization and mutable broker observations."""
 
 from decimal import Decimal
+from typing import Any
 
 from sqlalchemy import JSON, Boolean, ForeignKey, Numeric, String, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
@@ -27,9 +28,9 @@ class ManagedEntry(Base):
     __tablename__ = "managed_entries"
     leg_id: Mapped[str] = mapped_column(ForeignKey("ticket_legs.id"), primary_key=True)
     scope: Mapped[str] = mapped_column(String(256), index=True)
-    terms: Mapped[dict] = mapped_column(JSON)
+    terms: Mapped[dict[str, Any]] = mapped_column(JSON)
     state: Mapped[str] = mapped_column(String(16))
-    observation: Mapped[dict | None] = mapped_column(JSON)
+    observation: Mapped[dict[str, Any] | None] = mapped_column(JSON)
 
 
 class AuctionAttempt(Base):
@@ -38,7 +39,7 @@ class AuctionAttempt(Base):
     __tablename__ = "auction_attempts"
     id: Mapped[str] = mapped_column(String(48), primary_key=True)
     leg_id: Mapped[str] = mapped_column(ForeignKey("managed_entries.leg_id"), index=True)
-    terms: Mapped[dict] = mapped_column(JSON)
+    terms: Mapped[dict[str, Any]] = mapped_column(JSON)
 
 
 class ProtectionLot(Base):
@@ -51,8 +52,8 @@ class ProtectionLot(Base):
     account_id: Mapped[str] = mapped_column(ForeignKey("accounts.id"))
     leg_id: Mapped[str] = mapped_column(ForeignKey("ticket_legs.id"), index=True)
     execution_id: Mapped[str] = mapped_column(String(256))
-    terms: Mapped[dict] = mapped_column(JSON)
+    terms: Mapped[dict[str, Any]] = mapped_column(JSON)
     qty: Mapped[Decimal] = mapped_column(Numeric(38, 18))
     state: Mapped[str] = mapped_column(String(16))
     native_id: Mapped[str | None] = mapped_column(String(64))
-    observed: Mapped[dict | None] = mapped_column(JSON)
+    observed: Mapped[dict[str, Any] | None] = mapped_column(JSON)

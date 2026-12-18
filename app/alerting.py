@@ -75,7 +75,7 @@ async def notify(event: str, message: str, severity: str = "critical", **fields:
             r.raise_for_status()
         _last_sent[key] = time.monotonic()  # throttle only what was delivered
         return True
-    except Exception as exc:  # alerting must never take trading down
+    except Exception as exc:  # noqa: BLE001 — alerting must never take trading down; logged
         logger.warning("alert_delivery_failed event=%s err=%r", event, exc)
         return False
     finally:

@@ -376,7 +376,7 @@ class IntelligenceConsumer:
                     "limit": 5,
                 },
             )
-        except (httpx.HTTPError, Exception) as exc:
+        except Exception as exc:  # noqa: BLE001 — alt-agi input fails open (unavailable → strategy rules)
             logger.debug("Intelligence unavailable: %s", exc)
             return None
 
@@ -392,7 +392,8 @@ class IntelligenceConsumer:
             if isinstance(typed_out, str):
                 try:
                     typed_out = json.loads(typed_out)
-                except Exception:
+                except Exception as exc:  # noqa: BLE001 — alt-agi input fails open; malformed item is skipped
+                    logger.debug("ranking typed_output unparseable: %s", exc)
                     typed_out = {}
             if not isinstance(typed_out, dict):
                 continue
@@ -455,7 +456,8 @@ class IntelligenceConsumer:
         if isinstance(typed, str):
             try:
                 typed = json.loads(typed)
-            except Exception:
+            except Exception as exc:  # noqa: BLE001 — alt-agi input fails open; all symbols stay unranked
+                logger.debug("ranking typed_output unparseable (tiers): %s", exc)
                 return tiers
         rankings = typed.get("rankings", []) if isinstance(typed, dict) else []
         if not rankings:
@@ -498,7 +500,8 @@ class IntelligenceConsumer:
         if isinstance(typed, str):
             try:
                 typed = json.loads(typed)
-            except Exception:
+            except Exception as exc:  # noqa: BLE001 — alt-agi input fails open; no per-symbol details
+                logger.debug("ranking typed_output unparseable (details): %s", exc)
                 return {}
         rankings = typed.get("rankings", []) if isinstance(typed, dict) else []
         details: dict[str, dict[str, Any]] = {}
@@ -568,11 +571,12 @@ class IntelligenceConsumer:
                 if isinstance(typed, str):
                     try:
                         typed = json.loads(typed)
-                    except Exception:
+                    except Exception as exc:  # noqa: BLE001 — alt-agi input fails open; no regime
+                        logger.debug("market_regime typed_output unparseable: %s", exc)
                         return None
                 return typed if isinstance(typed, dict) else None
             return None
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 — alt-agi input fails open; no regime
             logger.debug("market_regime fetch failed: %s", exc)
             return None
 
@@ -608,7 +612,7 @@ class IntelligenceConsumer:
                     "limit": 20,
                 },
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 — alt-agi input fails open; UNAVAILABLE carries the error
             return EligibilityFetch(status="UNAVAILABLE", limitations=[f"fetch failed: {exc!r}"])
         try:
             items = [i for i in (result or {}).get("items", []) if isinstance(i, dict)]
@@ -785,7 +789,7 @@ async def record_attribution(
         )
         return True
     except Exception as exc:
-        logger.warning("Attribution recording failed (non-fatal): %s", exc)
+        logger.warning("Attribution recording failed (non-fatal): %s", exc, exc_info=True)
         return False
 
 

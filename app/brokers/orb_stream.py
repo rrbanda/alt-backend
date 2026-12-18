@@ -135,7 +135,7 @@ class ORBStream:
                 delay = 1.0  # reset on clean disconnect
             except asyncio.CancelledError:
                 break
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 — reconnect-loop guard; disconnects are routine, logged
                 logger.warning("ORBStream disconnected: %s — reconnecting in %.0fs", exc, delay)
                 self._connected = False
                 try:
@@ -149,8 +149,8 @@ class ORBStream:
         if self._ws is not None:
             try:
                 await self._ws.close()
-            except Exception:
-                pass
+            except Exception as exc:  # noqa: BLE001 — best-effort close on shutdown
+                logger.debug("ORBStream close on stop failed: %s", exc)
 
     async def _connect_and_stream(self) -> None:
         try:
@@ -225,7 +225,9 @@ class ORBStream:
                     logger.warning("ORBStream server error: %s", msg)
                 # bars ("b") not subscribed — trades only for real-time OR
             except Exception as exc:
-                logger.debug("ORBStream: message handling error: %s — %s", exc, msg)
+                logger.debug(
+                    "ORBStream: message handling error: %s — %s", exc, msg, exc_info=True
+                )
 
     def _handle_status_subscription_reply(self, msg: dict[str, Any]) -> None:
         self._status_sub_pending = False
@@ -248,7 +250,9 @@ class ORBStream:
         try:
             await self._on_status(symbol, code)
         except Exception as exc:
-            logger.error("ORBStream: on_status callback error for %s: %s", symbol, exc)
+            logger.error(
+                "ORBStream: on_status callback error for %s: %s", symbol, exc, exc_info=True
+            )
 
     async def _handle_trade(self, t: dict[str, Any]) -> None:
         symbol = t.get("S", "")
@@ -304,7 +308,7 @@ class ORBStream:
                 try:
                     await self._on_range_update(symbol, snap)
                 except Exception as exc:
-                    logger.debug("ORBStream: range_update callback error: %s", exc)
+                    logger.debug("ORBStream: range_update callback error: %s", exc, exc_info=True)
             return
 
         # --- Post-finalization breakout detection ---
@@ -335,7 +339,9 @@ class ORBStream:
             try:
                 await self._on_breakout(event)
             except Exception as exc:
-                logger.error("ORBStream: on_breakout callback error for %s: %s", symbol, exc)
+                logger.error(
+                    "ORBStream: on_breakout callback error for %s: %s", symbol, exc, exc_info=True
+                )
 
     def _in_or_window(self, ts: datetime) -> bool:
         t_et = ts.astimezone(ET).time()
@@ -409,7 +415,7 @@ class ORBStream:
                 if with_status:
                     msg["statuses"] = added
                 await ws.send(json.dumps(msg))
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 — broken socket is routine; reconnect resubscribes
             # A failed send means the socket is broken; reconnect subscribes self._symbols.
             logger.warning("ORBStream replace_symbols send failed: %s — reconnect resubscribes",
                            exc)
@@ -508,8 +514,11 @@ async def fetch_rest_opening_range(
     except httpx.HTTPStatusError as exc:
         logger.warning("ORBStream REST recovery failed for %s: %s", symbol, exc)
         return None
-    except Exception as exc:
+    except (httpx.HTTPError, ValueError) as exc:
         logger.warning("ORBStream REST recovery error for %s: %s", symbol, exc)
+        return None
+    except Exception as exc:
+        logger.warning("ORBStream REST recovery error for %s: %s", symbol, exc, exc_info=True)
         return None
 
     bars_map = data.get("bars", {})

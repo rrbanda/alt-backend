@@ -117,33 +117,6 @@ python_version = "3.12"
 strict = true
 ignore_missing_imports = true
 
-# Type-check debt: modules with known errors (mostly legacy ORM models and broker
-# adapters). CI type-checks ALL of app/ and backtest/; these are exempt until fixed
-# or removed — remove a module from this list as soon as it is clean. Never add to it.
-[[tool.mypy.overrides]]
-module = [
-    "app.brokers.alpaca_paper",
-    "app.main",
-    "app.models.account",
-    "app.models.backtest",
-    "app.models.book_snapshot",
-    "app.models.chat",
-    "app.models.day_review",
-    "app.models.employer_plan",
-    "app.models.mandate",
-    "app.models.opening",
-    "app.models.protection",
-    "app.models.rebalance",
-    "app.models.replay",
-    "app.models.risk",
-    "app.models.strategy",
-    "app.models.ticket",
-    "app.routers.intelligence_export",
-    "app.routers.market",
-    "app.services.alpaca_market",
-]
-ignore_errors = true
-
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]

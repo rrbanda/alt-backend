@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import UTC, date, datetime
+from typing import Any
 
 from sqlalchemy import (
     JSON,
@@ -103,9 +104,9 @@ class DeskScan(Base):
     mode: Mapped[str] = mapped_column(String(8))
     session: Mapped[date] = mapped_column(Date)
     created: Mapped[datetime] = mapped_column(DateTime(timezone=True))
-    result: Mapped[dict] = mapped_column(JSON)
-    selections: Mapped[list] = mapped_column(JSON)
-    evidence: Mapped[dict] = mapped_column(JSON)
+    result: Mapped[dict[str, Any]] = mapped_column(JSON)
+    selections: Mapped[list[Any]] = mapped_column(JSON)
+    evidence: Mapped[dict[str, Any]] = mapped_column(JSON)
 
 
 class StrategyActivation(Base):
@@ -121,8 +122,8 @@ class StrategyActivation(Base):
     version: Mapped[str] = mapped_column(String(128))
     revision: Mapped[int] = mapped_column()
     active: Mapped[bool] = mapped_column()
-    requested_limits: Mapped[dict | None] = mapped_column(JSON)
-    signed_grant: Mapped[dict | None] = mapped_column(JSON)
+    requested_limits: Mapped[dict[str, Any] | None] = mapped_column(JSON)
+    signed_grant: Mapped[dict[str, Any] | None] = mapped_column(JSON)
     next_check: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
 
 
@@ -138,4 +139,4 @@ class ActivationRun(Base):
     session: Mapped[date] = mapped_column(Date)
     observed: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     scan_id: Mapped[str | None] = mapped_column(ForeignKey("desk_scans.id"))
-    result: Mapped[dict] = mapped_column(JSON)
+    result: Mapped[dict[str, Any]] = mapped_column(JSON)

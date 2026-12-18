@@ -1,9 +1,12 @@
 """AR-002/003: read-only Alpaca transport. Only the two SDK origins are reachable."""
 
+from __future__ import annotations
+
 import re
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from functools import partial
+from typing import TYPE_CHECKING, Any, NoReturn, Protocol, overload
 from uuid import UUID
 
 from fastapi import HTTPException
@@ -11,15 +14,21 @@ from starlette.concurrency import run_in_threadpool
 
 from app.config import settings
 
+if TYPE_CHECKING:
+    from alpaca.common.rest import RESTClient
+    from requests import Response
+
+    from app.models.account import Account
+
 PAPER = "https://paper-api.alpaca.markets"
 DATA = "https://data.alpaca.markets"
 
 
-def fail(code="ALPACA_OBSERVATION_INVALID", status=503):
+def fail(code: str = "ALPACA_OBSERVATION_INVALID", status: int = 503) -> NoReturn:
     raise HTTPException(status, {"error": code})
 
 
-def configured():
+def configured() -> None:
     if (
         settings.ENVIRONMENT != "paper"
         or settings.TRADING_MODE != "PAPER"
@@ -35,14 +44,15 @@ def configured():
         fail("ALPACA_PAPER_NOT_CONFIGURED")
 
 
-def amount(value, *, signed=False):
+def amount(value: object, *, signed: bool = False) -> str:
     try:
         d = Decimal(str(value))
+        exponent = d.as_tuple().exponent
         if (
             not d.is_finite()
             or (not signed and d < 0)
             or d.adjusted() >= 20
-            or d.as_tuple().exponent < -18
+            or (isinstance(exponent, int) and exponent < -18)
         ):
             fail()
         return format(d, "f")
@@ -50,7 +60,7 @@ def amount(value, *, signed=False):
         fail()
 
 
-def stamp(value):
+def stamp(value: Any) -> datetime:
     try:
         d = datetime.fromisoformat(value)
         if d.tzinfo is None:
@@ -60,7 +70,7 @@ def stamp(value):
         fail()
 
 
-def _client(origin, version):
+def _client(origin: str, version: str) -> RESTClient:
     from alpaca.common.rest import RESTClient
 
     client = RESTClient(
@@ -71,21 +81,23 @@ def _client(origin, version):
     )
     client._session.trust_env = False
     client._retry = 0
-    client._session.request = partial(
+    # per-instance wrap of requests.Session.request (stubs type it as a method)
+    client._session.request = partial(  # type: ignore[method-assign]
         client._session.request,
         allow_redirects=False,
         timeout=(settings.ALPACA_CONNECT_TIMEOUT_SECONDS, settings.ALPACA_READ_TIMEOUT_SECONDS),
     )
 
-    def decode_exact(response, **_):
-        response.json = partial(response.json, parse_float=Decimal)
+    def decode_exact(response: Response, **_: Any) -> Response:
+        # per-instance wrap of requests.Response.json (stubs type it as a method)
+        response.json = partial(response.json, parse_float=Decimal)  # type: ignore[method-assign]
         return response
 
     client._session.hooks["response"].append(decode_exact)
     return client
 
 
-def _get(client, path, params):
+def _get(client: RESTClient, path: str, params: dict[str, Any]) -> Any:
     from alpaca.common.exceptions import APIError
     from requests import ConnectionError, RequestException, Timeout
 
@@ -106,7 +118,7 @@ def _get(client, path, params):
         fail("ALPACA_UNAVAILABLE")
 
 
-def _fetch(path, params, origin, version):
+def _fetch(path: str, params: dict[str, Any], origin: str, version: str) -> Any:
     client = _client(origin, version)
     try:
         return _get(client, path, params)
@@ -122,7 +134,7 @@ _ALPACA_STATUS_MAP = {
 }
 
 
-def _mutate(client, path, data, method):
+def _mutate(client: RESTClient, path: str, data: dict[str, Any] | None, method: str) -> Any:
     """POST / PUT / DELETE to Alpaca broker API."""
     from alpaca.common.exceptions import APIError
     from requests import ConnectionError, RequestException, Timeout
@@ -139,7 +151,9 @@ def _mutate(client, path, data, method):
         fail("ALPACA_UNAVAILABLE")
 
 
-def _mutate_fetch(path, data, method, origin, version):
+def _mutate_fetch(
+    path: str, data: dict[str, Any] | None, method: str, origin: str, version: str
+) -> Any:
     client = _client(origin, version)
     try:
         return _mutate(client, path, data, method)
@@ -147,7 +161,14 @@ def _mutate_fetch(path, data, method, origin, version):
         client._session.close()
 
 
-async def mutate(path, data=None, *, method="post", version="v2", shape=dict):
+async def mutate(
+    path: str,
+    data: dict[str, Any] | None = None,
+    *,
+    method: str = "post",
+    version: str = "v2",
+    shape: type[dict[str, Any]] | type[None] = dict,
+) -> dict[str, Any] | None:
     """Write to Alpaca broker API (POST/PUT/DELETE). Returns parsed response or None for 204."""
     configured()
     result = await run_in_threadpool(_mutate_fetch, path, data, method, PAPER, version)
@@ -161,11 +182,27 @@ async def mutate(path, data=None, *, method="post", version="v2", shape=dict):
 class BookReader:
     """One sequential HTTPS session, restricted to the broker book GETs."""
 
-    def __init__(self):
+    def __init__(self) -> None:
         configured()
         self.client = _client(PAPER, "v2")
 
-    async def __call__(self, path, params=None, *, shape=dict):
+    @overload
+    async def __call__(
+        self, path: str, params: dict[str, Any] | None = None, *, shape: type[dict[str, Any]] = ...
+    ) -> dict[str, Any]: ...
+
+    @overload
+    async def __call__(
+        self, path: str, params: dict[str, Any] | None = None, *, shape: type[list[Any]]
+    ) -> list[Any]: ...
+
+    async def __call__(
+        self,
+        path: str,
+        params: dict[str, Any] | None = None,
+        *,
+        shape: type[dict[str, Any]] | type[list[Any]] = dict,
+    ) -> dict[str, Any] | list[Any]:
         if path not in (
             "/account",
             "/account/configurations",
@@ -179,11 +216,40 @@ class BookReader:
             fail()
         return result
 
-    def close(self):
+    def close(self) -> None:
         self.client._session.close()
 
 
-async def read(path, params=None, *, market=False, version="v2", shape=dict):
+@overload
+async def read(
+    path: str,
+    params: dict[str, Any] | None = None,
+    *,
+    market: bool = False,
+    version: str = "v2",
+    shape: type[dict[str, Any]] = ...,
+) -> dict[str, Any]: ...
+
+
+@overload
+async def read(
+    path: str,
+    params: dict[str, Any] | None = None,
+    *,
+    market: bool = False,
+    version: str = "v2",
+    shape: type[list[Any]],
+) -> list[Any]: ...
+
+
+async def read(
+    path: str,
+    params: dict[str, Any] | None = None,
+    *,
+    market: bool = False,
+    version: str = "v2",
+    shape: type[dict[str, Any]] | type[list[Any]] = dict,
+) -> dict[str, Any] | list[Any]:
     configured()
     result = await run_in_threadpool(_fetch, path, params or {}, DATA if market else PAPER, version)
     if not isinstance(result, shape):
@@ -191,12 +257,12 @@ async def read(path, params=None, *, market=False, version="v2", shape=dict):
     return result
 
 
-async def identity(bound=None):
+async def identity(bound: str | None = None) -> str:
     account = await read("/account")
     return check_identity(account, bound)
 
 
-def check_identity(account, bound):
+def check_identity(account: dict[str, Any], bound: str | None) -> str:
     if account.get("account_number") != settings.ALPACA_EXPECTED_ACCOUNT_NUMBER:
         fail("ALPACA_ACCOUNT_MISMATCH")
     try:
@@ -208,12 +274,12 @@ def check_identity(account, bound):
     return ref
 
 
-async def verify_account(account):
+async def verify_account(account: Account) -> None:
     assert_binding(account)
     await identity(account.broker_account_ref)
 
 
-def assert_binding(account):
+def assert_binding(account: Account) -> None:
     if (
         account.method != "BROKER_READ"
         or account.provider != "ALPACA"
@@ -223,7 +289,7 @@ def assert_binding(account):
         fail("ACTIVE_ALPACA_BINDING_REQUIRED")
 
 
-async def positions(account):
+async def positions(account: Account) -> dict[str, Any]:
     await verify_account(account)
     result = await read("/positions", shape=list)
     now = datetime.now(UTC)
@@ -263,7 +329,9 @@ _VALID_PERIODS = {"1D", "1W", "1M", "3M", "6M", "1A"}
 _VALID_HISTORY_TIMEFRAMES = {"1Min", "5Min", "15Min", "1H", "1D"}
 
 
-async def history(account, *, period: str | None = None, timeframe: str | None = None):
+async def history(
+    account: Account, *, period: str | None = None, timeframe: str | None = None
+) -> dict[str, Any]:
     await verify_account(account)
     resolved_period = period or settings.ALPACA_HISTORY_PERIOD
     resolved_timeframe = timeframe or "1D"
@@ -297,11 +365,13 @@ async def history(account, *, period: str | None = None, timeframe: str | None =
 _VALID_ACTIVITY_TYPES = {"FILL", "DIV", "CSD", "CSW", "TRANS", "JNLC", "JNLS", "REORG", "SSO"}
 
 
-async def account_activities(account, activity_type: str = "FILL", cursor: str | None = None):
+async def account_activities(
+    account: Account, activity_type: str = "FILL", cursor: str | None = None
+) -> dict[str, Any]:
     await verify_account(account)
     if activity_type not in _VALID_ACTIVITY_TYPES:
         fail("INVALID_ACTIVITY_TYPE", 400)
-    params: dict = {"page_size": settings.ALPACA_FILL_PAGE_SIZE, "direction": "desc"}
+    params: dict[str, Any] = {"page_size": settings.ALPACA_FILL_PAGE_SIZE, "direction": "desc"}
     if cursor:
         params["page_token"] = cursor
     fills = await read(f"/account/activities/{activity_type}", params, shape=list)
@@ -339,7 +409,7 @@ async def account_activities(account, activity_type: str = "FILL", cursor: str |
     )
 
 
-async def account_config(account):
+async def account_config(account: Account) -> dict[str, Any]:
     await verify_account(account)
     data = await read("/account/configurations")
     if not isinstance(data, dict):
@@ -355,7 +425,7 @@ async def account_config(account):
     )
 
 
-async def instrument(identifier):
+async def instrument(identifier: str | None) -> tuple[str, str]:
     configured()
     if (
         not identifier
@@ -374,13 +444,13 @@ async def instrument(identifier):
     return asset["id"], asset["symbol"]
 
 
-async def recent_orders():
+async def recent_orders() -> dict[str, dict[str, Any]]:
     data = await read(
         "/orders",
         {"status": "all", "nested": "true", "limit": settings.ALPACA_ORDER_LIMIT},
         shape=list,
     )
-    result = {}
+    result: dict[str, dict[str, Any]] = {}
     for parent in data:
         if not isinstance(parent, dict):
             fail()
@@ -391,7 +461,9 @@ async def recent_orders():
     return result
 
 
-async def matched_order(account, leg_id, broker_ref):
+async def matched_order(
+    account: Account, leg_id: str, broker_ref: str | None
+) -> dict[str, Any]:
     """Recover a lost acknowledgment by its precommitted client ID, even off the recent page."""
     await verify_account(account)
     found = await read("/orders:by_client_order_id", {"client_order_id": leg_id})
@@ -412,7 +484,7 @@ async def matched_order(account, leg_id, broker_ref):
     return nested
 
 
-async def observations(account, cursor=None):
+async def observations(account: Account, cursor: str | None = None) -> dict[str, Any]:
     """Provider-native orders and executions may have no desk ticket."""
     assert_binding(account)
     data = await read("/account")
@@ -420,7 +492,7 @@ async def observations(account, cursor=None):
     if data.get("currency") != "USD":
         fail("NON_USD_ACCOUNT")
     orders = await recent_orders()
-    fill_params = {"page_size": settings.ALPACA_FILL_PAGE_SIZE, "direction": "desc"}
+    fill_params: dict[str, Any] = {"page_size": settings.ALPACA_FILL_PAGE_SIZE, "direction": "desc"}
     if cursor:
         fill_params["page_token"] = cursor
     fills = await read("/account/activities/FILL", fill_params, shape=list)
@@ -474,7 +546,7 @@ _WATCHLIST_SYMBOL_RE = re.compile(r"^[A-Z][A-Z0-9./]{0,8}$")
 _WATCHLIST_NAME_RE = re.compile(r"^[\w\s\-]{1,64}$")
 
 
-def _fmt_watchlist(wl: dict) -> dict:
+def _fmt_watchlist(wl: dict[str, Any]) -> dict[str, Any]:
     assets = wl.get("assets") or []
     return dict(
         watchlistId=wl.get("id"),
@@ -485,7 +557,7 @@ def _fmt_watchlist(wl: dict) -> dict:
     )
 
 
-async def watchlists_list() -> dict:
+async def watchlists_list() -> dict[str, Any]:
     configured()
     data = await read("/watchlists", shape=list)
     if not isinstance(data, list):
@@ -493,7 +565,7 @@ async def watchlists_list() -> dict:
     return dict(items=[_fmt_watchlist(wl) for wl in data if isinstance(wl, dict)])
 
 
-async def watchlist_get(wl_id: str) -> dict:
+async def watchlist_get(wl_id: str) -> dict[str, Any]:
     if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", wl_id):
         fail("INVALID_WATCHLIST_ID", 400)
     configured()
@@ -503,7 +575,7 @@ async def watchlist_get(wl_id: str) -> dict:
     return _fmt_watchlist(data)
 
 
-async def watchlist_create(name: str, symbols: list[str]) -> dict:
+async def watchlist_create(name: str, symbols: list[str]) -> dict[str, Any]:
     if not _WATCHLIST_NAME_RE.fullmatch(name):
         fail("INVALID_WATCHLIST_NAME", 400)
     invalid = [s for s in symbols if not _WATCHLIST_SYMBOL_RE.match(s)]
@@ -516,7 +588,7 @@ async def watchlist_create(name: str, symbols: list[str]) -> dict:
     return _fmt_watchlist(result)
 
 
-async def watchlist_update(wl_id: str, name: str, symbols: list[str]) -> dict:
+async def watchlist_update(wl_id: str, name: str, symbols: list[str]) -> dict[str, Any]:
     if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", wl_id):
         fail("INVALID_WATCHLIST_ID", 400)
     if not _WATCHLIST_NAME_RE.fullmatch(name):
@@ -538,7 +610,7 @@ async def watchlist_delete(wl_id: str) -> None:
     await mutate(f"/watchlists/{wl_id}", method="delete", shape=type(None))
 
 
-async def watchlist_sync(name: str, symbols: list[str]) -> dict:
+async def watchlist_sync(name: str, symbols: list[str]) -> dict[str, Any]:
     """Find or create a watchlist by name, then replace its symbols."""
     if not _WATCHLIST_NAME_RE.fullmatch(name):
         fail("INVALID_WATCHLIST_NAME", 400)
@@ -561,7 +633,28 @@ async def watchlist_sync(name: str, symbols: list[str]) -> dict:
     return _fmt_watchlist(result)
 
 
-def order_observation(row, item):
+_ORDER_STATUS: dict[object, str] = {
+    "new": "ACKNOWLEDGED",
+    "accepted": "ACKNOWLEDGED",
+    "pending_new": "PENDING",
+    "filled": "FILLED",
+    "partially_filled": "PARTIAL",
+    "rejected": "REJECTED",
+    "expired": "EXPIRED",
+    "canceled": "CANCELLED",
+}
+
+
+class _OrderLeg(Protocol):
+    """The ticket-leg fields order_observation binds a broker order to."""
+
+    role: str
+    instrumentId: str
+    legId: str
+    requestedUnits: str
+
+
+def order_observation(row: dict[str, Any], item: _OrderLeg) -> dict[str, Any]:
     side = "buy" if item.role == "ENTRY" else "sell"
     if (
         row.get("asset_id") != item.instrumentId
@@ -573,16 +666,7 @@ def order_observation(row, item):
     filled = Decimal(amount(row.get("filled_qty")))
     if requested != Decimal(item.requestedUnits) or filled > requested:
         fail("ALPACA_ORDER_QUANTITY_CONFLICT")
-    status = {
-        "new": "ACKNOWLEDGED",
-        "accepted": "ACKNOWLEDGED",
-        "pending_new": "PENDING",
-        "filled": "FILLED",
-        "partially_filled": "PARTIAL",
-        "rejected": "REJECTED",
-        "expired": "EXPIRED",
-        "canceled": "CANCELLED",
-    }.get(row.get("status"), "UNKNOWN")
+    status = _ORDER_STATUS.get(row.get("status"), "UNKNOWN")
     if (status == "FILLED" and requested != filled) or (
         status == "PARTIAL" and not 0 < filled < requested
     ):
