@@ -85,6 +85,22 @@ MACRO_BLACKOUT_DATES: frozenset[date] = (
 )
 
 
+# Alert when the macro calendar's coverage ends within this many days.
+MACRO_CALENDAR_WARN_DAYS = 60
+
+
+def macro_calendar_coverage_end() -> date:
+    """Last date covered by ALL three macro lists (FOMC, CPI, NFP). Pure.
+
+    Conservative: a list is trusted only up to its last listed release date, and the
+    earliest of the three ends is returned. After it, a release may be missing from a
+    list, and its blackout would silently stop applying.
+    """
+    return min(
+        max(FOMC_ANNOUNCEMENT_DATES), max(CPI_RELEASE_DATES), max(NFP_RELEASE_DATES)
+    )
+
+
 def is_fomc_announcement_day(session_date: date) -> bool:
     """True if session_date is an FOMC rate-decision day — no new ORB entries."""
     return session_date in FOMC_ANNOUNCEMENT_DATES

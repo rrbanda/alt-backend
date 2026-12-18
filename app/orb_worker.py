@@ -196,6 +196,7 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
             await _refresh_market_regime(session=sess)
 
             from app.orb_utilities import is_macro_blackout_day
+            _check_macro_calendar_coverage(session_date)
             sess.session_stats = {
                 "attempted": 0,
                 "filled": 0,
@@ -268,6 +269,43 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
     finally:
         await _session_post_cleanup(session_date, session=sess)
         _session = None  # let heartbeat revert to "idle" so probe passes during overnight sleep
+
+
+_macro_calendar_alerted: set[date] = set()
+
+
+def _check_macro_calendar_coverage(session_date: date) -> None:
+    """Warn when the FOMC/CPI/NFP blackout lists are about to run out.
+
+    Past the covered end the macro blackout silently stops applying. Within
+    MACRO_CALENDAR_WARN_DAYS of it, log an ERROR and fire the alert (non-blocking), at
+    most once per session date. Never raises: the session proceeds either way.
+    """
+    from app.orb_utilities import MACRO_CALENDAR_WARN_DAYS, macro_calendar_coverage_end
+
+    try:
+        end = macro_calendar_coverage_end()
+        days_left = (end - session_date).days
+        if days_left > MACRO_CALENDAR_WARN_DAYS or session_date in _macro_calendar_alerted:
+            return
+        _macro_calendar_alerted.add(session_date)
+        logger.error(
+            "macro_calendar_expiring end=%s days_left=%d — update the FOMC/CPI/NFP lists in "
+            "app/orb_utilities.py",
+            end,
+            days_left,
+        )
+        from app.alerting import fire  # noqa: PLC0415
+
+        fire(
+            "macro_calendar_expiring",
+            f"macro blackout calendar coverage ends {end} ({days_left} days); "
+            "update FOMC/CPI/NFP dates",
+            end=str(end),
+            days_left=days_left,
+        )
+    except Exception as exc:
+        logger.warning("macro_calendar_check_failed err=%s", exc)
 
 
 # ---------------------------------------------------------------------------
