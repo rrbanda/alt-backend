@@ -66,7 +66,7 @@ data:
   ALT_AGI_PIPELINE_MAX_RUNTIME_SECONDS: '90'
   ALT_AGI_PIPELINE_POLL_INTERVAL_SECONDS: '30'
   ALT_AGI_SNAPSHOT_RETENTION_DAYS: '90'
-  ALT_AGI_WORKER_ALERT_PRINCIPALS: orb-worker,db-maintenance
+  ALT_AGI_WORKER_ALERT_PRINCIPALS: orb-worker,db-maintenance,experiment-promoter
 kind: ConfigMap
 metadata:
   name: altoguarda-agi-config

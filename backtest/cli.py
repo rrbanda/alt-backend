@@ -395,6 +395,11 @@ def _build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     # download
+    dr_ = sub.add_parser("download-regime",
+                         help="Download SPY / VIXY daily closes from 2014-06 (regime SMA200 history)")
+    dr_.add_argument("--end", type=_parse_date, default=None, metavar="YYYY-MM-DD")
+    dr_.add_argument("--force", action="store_true")
+
     dl = sub.add_parser("download", help="Download stage-1 market data from Alpaca")
     dl.add_argument(
         "--start",
@@ -961,6 +966,16 @@ def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
 
+    if args.command == "download-regime":
+        from backtest.alpaca_data import market_data_client  # noqa: PLC0415
+        from backtest.cache import Manifest  # noqa: PLC0415
+        from backtest.download import download_regime_daily  # noqa: PLC0415
+        rclient = market_data_client()
+        try:
+            download_regime_daily(rclient, Manifest(), end=args.end, force=args.force)
+        finally:
+            rclient.close()
+        return 0
     if args.command == "download":
         return cmd_download(args)
     if args.command == "data-report":

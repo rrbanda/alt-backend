@@ -201,6 +201,17 @@ def _daily_closes(symbol: str, start: date, end: date) -> list[tuple[date, float
     from backtest.cache import DATA_ROOT  # noqa: PLC0415
 
     out: list[tuple[date, float]] = []
+    # regime cache (backtest/download.download_regime_daily): longer SPY / VIXY history so
+    # the 200-session mean exists from the first backtest day; daily/ wins on overlap
+    regime_file = DATA_ROOT / "daily_regime" / f"{symbol}.parquet"
+    extra: dict[date, float] = {}
+    if regime_file.exists():
+        try:
+            rdf = pd.read_parquet(regime_file, engine="pyarrow")
+            for dd, c in zip(rdf["date"], rdf["close"], strict=True):
+                extra[date.fromisoformat(str(dd)[:10])] = float(c)
+        except Exception as exc:
+            logger.warning("regime daily closes %s unreadable: %s", symbol, exc)
     for yr in range(start.year - 1, end.year + 1):
         p = DATA_ROOT / "daily" / f"{yr}.parquet"
         if not p.exists():
@@ -212,6 +223,8 @@ def _daily_closes(symbol: str, start: date, end: date) -> list[tuple[date, float
             continue
         for dd, c in zip(df["date"], df["close"], strict=True):
             out.append((date.fromisoformat(str(dd)[:10]), float(c)))
+    have = {d for d, _ in out}
+    out += [(d, c) for d, c in extra.items() if d not in have and d <= end]
     out.sort()
     return out
 

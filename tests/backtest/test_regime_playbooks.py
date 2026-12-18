@@ -264,3 +264,81 @@ def test_promoter_opens_playbook_pr(tmp_path: Path) -> None:
     assert "`eod_liquidation_min_before_close`" in body and "`spy_below_sma200`" in body
     assert ("POST", "/v1/experiments/exp-pb9/promotion-pr") in calls
     assert json.loads(json.dumps(item))  # item untouched / serialisable
+
+
+def test_daily_closes_merge_regime_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import pandas as pd
+
+    import backtest.cache as cache
+    import backtest.engine as eng
+    monkeypatch.setattr(cache, "DATA_ROOT", tmp_path)
+    (tmp_path / "daily").mkdir()
+    (tmp_path / "daily_regime").mkdir()
+    pd.DataFrame([{"symbol": "SPY", "date": "2016-01-04", "close": 200.0},
+                  {"symbol": "QQQ", "date": "2016-01-04", "close": 100.0}]).to_parquet(
+        tmp_path / "daily" / "2016.parquet")
+    pd.DataFrame([{"symbol": "SPY", "date": "2015-03-02", "close": 210.0},
+                  {"symbol": "SPY", "date": "2016-01-04", "close": 999.0},      # daily/ wins
+                  {"symbol": "SPY", "date": "2030-01-02", "close": 1.0}]).to_parquet(  # after end
+        tmp_path / "daily_regime" / "SPY.parquet")
+    out = eng._daily_closes("SPY", date(2016, 1, 4), date(2016, 12, 30))
+    assert out == [(date(2015, 3, 2), 210.0), (date(2016, 1, 4), 200.0)]
+    assert eng._daily_closes("QQQ", date(2016, 1, 4), date(2016, 12, 30)) == [(date(2016, 1, 4), 100.0)]
+
+
+def test_download_regime_daily(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import pandas as pd
+
+    import backtest.download as dl
+
+    monkeypatch.setattr(dl, "REGIME_DAILY_DIR", tmp_path / "daily_regime")
+    calls: list[dict] = []
+
+    def fake_bars(client, batch, counter=None, **kw):
+        calls.append({"batch": batch, **kw})
+        if counter is not None:
+            counter[0] += 1
+        return {s: [{"t": "2014-06-02T04:00:00Z", "c": 100.0}, {"t": "2014-06-03T04:00:00Z", "c": 101.0}]
+                for s in batch}
+
+    monkeypatch.setattr(dl, "get_bars_resilient", fake_bars)
+
+    class M:
+        done: list = []
+
+        def is_complete(self, *a):
+            return False
+
+        def mark_complete(self, *a, **k):
+            self.done.append(a)
+
+    m = M()
+    dl.download_regime_daily(object(), m, end=date(2023, 2, 28))
+    assert calls[0]["batch"] == ["SPY", "VIXY"] and calls[0]["timeframe"] == "1Day"
+    assert calls[0]["start"] == "2014-06-01"
+    df = pd.read_parquet(tmp_path / "daily_regime" / "SPY.parquet")
+    assert list(df["close"]) == [100.0, 101.0] and m.done
+
+
+def test_yahoo_daily_closes_parses_split_adjusted_close() -> None:
+    import backtest.download as dl
+
+    def fake_get(url, params):
+        assert "SPY" in url and params["interval"] == "1d"
+        return {"chart": {"result": [{"timestamp": [1420209000, 1420468200],     # 2015-01-02/05 09:30 ET
+                                      "indicators": {"quote": [{"close": [205.43, None]}],
+                                                     "adjclose": [{"adjclose": [180.0, 179.0]}]}}]}}
+    out = dl.yahoo_daily_closes("SPY", date(2015, 1, 1), date(2016, 1, 4), get=fake_get)
+    assert out == [("2015-01-02", 205.43)]
+
+
+def test_promoted_playbook_declares_fidelity_gap(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.research import alt_orb
+    assert all(g["id"] != "promoted_playbooks" for g in cat.fidelity_gaps())
+    monkeypatch.setitem(alt_orb.RULE_MANIFEST, "regime_playbooks",
+                        ({"vix_stress": {"breakeven_at_r": "1.0"}}, "ALT_ADAPTATION"))
+    gaps = {g["id"]: g for g in cat.fidelity_gaps()}
+    assert "promoted_playbooks" in gaps and "breakeven_at_r" in gaps["promoted_playbooks"]["affects"]
+    fid = cat.fidelity()
+    assert not cat.param_fidelity_ok("breakeven_at_r", fid)
+    assert cat.playbook_params(fid) == []          # no further playbook on top of a promoted one

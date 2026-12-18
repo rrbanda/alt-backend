@@ -350,6 +350,88 @@ def download_daily(
 
 
 # ---------------------------------------------------------------------------
+# Step 2b: regime daily closes (SPY / VIXY history for the point-in-time SMA200)
+# ---------------------------------------------------------------------------
+#
+# The daily cache starts at DAILY_START (2015-10-01), so SPY's 200-session mean (the live
+# bear-regime rule, backtest/live_entry.spy_regime) would be undefined for most of 2016.
+# This small, separate cache holds just the regime symbols from REGIME_DAILY_START; the
+# engine merges it with daily/ (backtest/engine._daily_closes).
+
+REGIME_DAILY_START = date(2014, 6, 1)
+REGIME_SYMBOLS: tuple[str, ...] = ("SPY", "VIXY")
+REGIME_DAILY_DIR = DATA_ROOT / "daily_regime"
+
+
+def yahoo_daily_closes(symbol: str, start: date, end: date,
+                       get: Callable[..., Any] | None = None) -> list[tuple[str, float]]:
+    """[(YYYY-MM-DD, close)] from Yahoo's public chart API (split-adjusted ``close``;
+    ``adjclose`` — dividend-adjusted — is deliberately not used)."""
+    import httpx  # noqa: PLC0415
+
+    p1 = int(datetime(start.year, start.month, start.day, tzinfo=ZoneInfo("UTC")).timestamp())
+    p2 = int(datetime(end.year, end.month, end.day, tzinfo=ZoneInfo("UTC")).timestamp())
+    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}"
+    params: dict[str, str | int] = {"period1": p1, "period2": p2, "interval": "1d", "events": "split"}
+    if get is None:
+        resp = httpx.get(url, params=params, timeout=30.0,
+                         headers={"User-Agent": "Mozilla/5.0 (backtest research)"})
+        resp.raise_for_status()
+        data = resp.json()
+    else:
+        data = get(url, params)
+    res = (data.get("chart") or {}).get("result") or []
+    if not res:
+        raise ValueError(f"yahoo chart: no result for {symbol}")
+    ts = res[0].get("timestamp") or []
+    closes = ((res[0].get("indicators") or {}).get("quote") or [{}])[0].get("close") or []
+    ny = ZoneInfo("America/New_York")
+    out = [(datetime.fromtimestamp(t, tz=ny).date().isoformat(), float(c))
+           for t, c in zip(ts, closes, strict=False) if c is not None]
+    if not out:
+        raise ValueError(f"yahoo chart: no closes for {symbol}")
+    return out
+
+
+def download_regime_daily(
+    client: AlpacaClient, manifest: Manifest, start: date = REGIME_DAILY_START,
+    end: date | None = None, feed: str = "sip", force: bool = False,
+) -> None:
+    """SPY / VIXY split-adjusted daily closes → daily_regime/<SYMBOL>.parquet."""
+    if end is None:
+        end = date.today() - timedelta(days=1)
+    if not force and manifest.is_complete("daily_regime", f"{start}..{end}"):
+        logger.info("daily_regime %s..%s: already complete, skipping", start, end)
+        return
+    reqs = [0]
+    bars = get_bars_resilient(client, list(REGIME_SYMBOLS), reqs, start=start.isoformat(),
+                              end=end.isoformat(), timeframe="1Day", feed=feed,
+                              adjustment="split", limit=10000)
+    missing = [s for s in REGIME_SYMBOLS if not bars.get(s)]
+    for sym in REGIME_SYMBOLS:
+        rows = [{"symbol": sym, "date": b["t"][:10], "close": float(b["c"]), "source": "alpaca"}
+                for b in bars.get(sym) or [] if b.get("c") is not None]
+        if sym == "SPY" and rows and rows[0]["date"] > start.isoformat():
+            # Alpaca SIP history starts 2016-01-04: fill SPY's earlier closes (the SMA200
+            # look-back) from Yahoo's public daily chart (split-adjusted close, like ours).
+            try:
+                early = yahoo_daily_closes(sym, start, date.fromisoformat(rows[0]["date"]))
+                rows = [{"symbol": sym, "date": d, "close": c, "source": "yahoo"}
+                        for d, c in early if d < rows[0]["date"]] + rows
+            except Exception as exc:  # noqa: BLE001 — the Alpaca part is still useful
+                logger.warning("daily_regime %s: pre-%s history unavailable: %s", sym,
+                               rows[0]["date"], exc)
+        if rows:
+            write_parquet(pd.DataFrame(rows), REGIME_DAILY_DIR / f"{sym}.parquet")
+            logger.info("daily_regime %s: saved %d closes %s..%s", sym, len(rows),
+                        rows[0]["date"], rows[-1]["date"])
+    if missing:
+        logger.error("daily_regime: no bars for %s — NOT marked complete", missing)
+        return
+    manifest.mark_complete("daily_regime", f"{start}..{end}", requests=reqs[0])
+
+
+# ---------------------------------------------------------------------------
 # Step 3: Prefilter
 # ---------------------------------------------------------------------------
 
@@ -816,6 +898,7 @@ def run_download(
         download_daily(_client, manifest, start=DAILY_START, end=end, feed=feed, force=force)
         download_daily(_client, manifest, start=DAILY_START, end=end, feed=feed, force=force,
                        adjustment="raw")
+        download_regime_daily(_client, manifest, end=end, feed=feed, force=force)
         download_prefilter(manifest, start=start, end=end, force=force or refresh_prefilter)
         download_opening5(_client, manifest, start=start, end=end, feed=feed, force=force)
         download_minute(_client, manifest, start=start, end=end, feed=feed, force=force)

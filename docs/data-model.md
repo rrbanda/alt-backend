@@ -432,3 +432,11 @@ SELECT * FROM orb_retention_summary;
 ```
 
 **Scheduled cleanup:** the `db-maintenance` pod (`kube/maintenance.yaml`, deployed by `ansible/deploy.yml`) runs `orb_archive_old_sessions(90)` every Sunday at 22:30 UTC, right after the nightly backup. For a one-off run with a different window use `scripts/run_retention.sh <days>`.
+
+
+### `orb_signals.lever_effects` (0080)
+
+JSONB array, same shape as `orb_decision_attribution.lever_effects`. It is non-empty only on
+a sizing refusal (`decision` `BELOW_MIN_QUANTITY_*`): the levers evaluated up to the step
+that took the size below the minimum, so the last applied entry is the lever that blocked
+the entry. It is exported in the SIGNALS snapshot (`payload.signals[].lever_effects`).

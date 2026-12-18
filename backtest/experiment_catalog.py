@@ -675,7 +675,30 @@ def fidelity_gaps(features: EngineFeatures | None = None) -> list[dict[str, Any]
     ro = _research_only_gap(active)
     if ro is not None:
         out.append(ro)
+    pb = _promoted_playbook_gap(active)
+    if pb is not None:
+        out.append(pb)
     return out
+
+
+def _promoted_playbook_gap(active: set[str]) -> dict[str, Any] | None:
+    """Live applies promoted regime playbooks (RULE_MANIFEST["regime_playbooks"], first
+    matching condition per session); the backtest preset does not model them. Once one is
+    promoted, every arm's baseline differs from live on those regime sessions for the
+    playbook parameters, so they are no longer fidelity_ok."""
+    try:
+        from app.research.alt_orb import RULE_MANIFEST  # noqa: PLC0415
+        books = RULE_MANIFEST.get("regime_playbooks", ({},))[0]
+    except Exception:  # noqa: BLE001 — no live manifest → nothing promoted
+        return None
+    if not books:
+        return None
+    return {"id": "promoted_playbooks",
+            "description": ("live applies promoted regime playbooks "
+                            f"({', '.join(sorted(books))}; first matching condition per session) "
+                            "that the backtest preset does not model: on those regime sessions "
+                            "the baseline differs from live for the playbook parameters")[:1000],
+            "affects": [p for p in PLAYBOOK_PARAMS if p in active]}
 
 
 def fidelity(features: EngineFeatures | None = None) -> dict[str, Any]:

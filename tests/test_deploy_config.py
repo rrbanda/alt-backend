@@ -1187,7 +1187,7 @@ def test_db_maintenance_alerts_authenticate_as_their_own_principal():
     assert c["image"] == "docker.io/library/postgres:16-alpine"   # busybox wget: --header
 
     cm = yaml.safe_load((ROOT / "kube" / "agi-configmap.yaml").read_text())["data"]
-    assert cm["ALT_AGI_WORKER_ALERT_PRINCIPALS"].split(",") == ["orb-worker", "db-maintenance"]
+    assert cm["ALT_AGI_WORKER_ALERT_PRINCIPALS"].split(",") == ["orb-worker", "db-maintenance", "experiment-promoter"]  # + lever guard
     # not an agent / role principal (alt-agi startup checks reject overlaps)
     assert "db-maintenance" not in cm["ALT_AGI_AGENT_PRINCIPALS"].split(",")
     assert "db-maintenance" not in cm.get("ALT_AGI_MONITORING_PRINCIPALS", "monitoring").split(",")

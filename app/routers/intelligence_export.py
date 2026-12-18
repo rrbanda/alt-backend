@@ -925,12 +925,28 @@ async def signals_snapshot(
     if sess is None:
         raise HTTPException(404, f"Session {session_id!r} not found")
 
+    # 0080 lever_effects on rejected signals: probed via the catalog (a missing column
+    # must not abort the transaction).
+    try:
+        has_sig_levers = bool(
+            (
+                await db.execute(
+                    text(
+                        "SELECT 1 FROM information_schema.columns"
+                        " WHERE table_name = 'orb_signals' AND column_name = 'lever_effects'"
+                    )
+                )
+            ).scalar()
+        )
+    except Exception:
+        has_sig_levers = False
+    sig_lever_col = ", s.lever_effects" if has_sig_levers else ""
     rows = (
         await db.execute(
             text("""
             SELECT s.id, s.symbol, s.signal_type, s.or_high, s.trigger_price,
                    s.trigger_time, s.observed_at, s.bid, s.ask, s.spread,
-                   s.quantity, s.decision, s.rejection_reason, s.created_at
+                   s.quantity, s.decision, s.rejection_reason, s.created_at""" + sig_lever_col + """
             FROM orb_signals s
             WHERE s.session_id = :sid
             ORDER BY s.trigger_time
@@ -957,6 +973,10 @@ async def signals_snapshot(
                 "decision": r.decision,  # "ENTRY_SUBMITTED" or "REJECTED"
                 "rejection_reason": r.rejection_reason,
                 "created_at": r.created_at.isoformat() if r.created_at else None,
+                # 0080: levers that acted on a sizing rejection ([] otherwise / pre-0080)
+                "lever_effects": _lever_effects(getattr(r, "lever_effects", None))
+                if has_sig_levers
+                else [],
             }
         )
 

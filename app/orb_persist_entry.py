@@ -40,8 +40,10 @@ async def _persist_signal_rejection(
     trigger_time: datetime,
     reason: str,
     session: ORBSessionState | None = None,
+    lever_effects: list[dict[str, Any]] | None = None,
 ) -> None:
-    """Persist a rejected signal for observability."""
+    """Persist a rejected signal for observability. ``lever_effects`` (0080): for a
+    sizing rejection, the levers evaluated up to the step that rejected it."""
     sess = session if session is not None else _sess()
     sig_id = alt_orb.signal_id(
         trigger_time.date(),
@@ -56,9 +58,11 @@ async def _persist_signal_rejection(
                 text("""
                     INSERT INTO orb_signals
                         (id, session_id, symbol, signal_type, or_high,
-                         trigger_price, trigger_time, observed_at, decision, config_digest)
+                         trigger_price, trigger_time, observed_at, decision, config_digest,
+                         lever_effects)
                     VALUES (:id, :sid, :symbol, 'BREAKOUT_LONG', :or_high,
-                            :trigger_price, :trigger_time, now(), :decision, :digest)
+                            :trigger_price, :trigger_time, now(), :decision, :digest,
+                            CAST(:lever_effects AS jsonb))
                     ON CONFLICT (id) DO NOTHING
                 """),
                 dict(
@@ -70,6 +74,7 @@ async def _persist_signal_rejection(
                     trigger_time=trigger_time,
                     decision=reason,
                     digest=alt_orb.config()["digest"],
+                    lever_effects=json.dumps(lever_effects or []),
                 ),
             )
     except Exception as exc:

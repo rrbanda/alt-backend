@@ -54,7 +54,7 @@ data:
   ALT_AGI_EXPERIMENT_PROMOTER_PRINCIPALS: "experiment-promoter"
   # Ops alerts: principals allowed to POST /v1/ops/alerts/worker (orb-worker's critical
   # events, db-maintenance's backup/retention failures). Neither is a role principal.
-  ALT_AGI_WORKER_ALERT_PRINCIPALS: "orb-worker,db-maintenance"
+  ALT_AGI_WORKER_ALERT_PRINCIPALS: "orb-worker,db-maintenance,experiment-promoter"
   # No interactive OpenAPI docs in production (nothing uses alt-agi's /docs).
   ALT_AGI_DOCS_ENABLED: "false"
   # ALT_AGI_AGENT_SCHEDULE deliberately unset: alt-agi's default post-close schedule applies.

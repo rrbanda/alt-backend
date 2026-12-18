@@ -1026,6 +1026,7 @@ async def process_breakout_signal(
         if _sizing.rejection_reason is not None:
             await _persist_signal_rejection(
                 session_id, candidate, trigger_price, trigger_time, _sizing.rejection_reason,
+                session=sess, lever_effects=[e.as_dict() for e in _sizing.lever_effects],
             )
             return
         _actual_qty = _sizing.quantity

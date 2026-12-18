@@ -237,6 +237,15 @@ class AltAgiClient:
         self._req("POST", f"/v1/experiments/{_p(experiment_id)}/promotion-status",
                   {"pr_url": pr_url, "state": state})
 
+    def post_alert(self, event: str, text: str, severity: str = "warning",
+                   **fields: str) -> None:
+        """POST /v1/ops/alerts/worker (alt-agi ops alerts; the promoter principal must be in
+        ALT_AGI_WORKER_ALERT_PRINCIPALS). Raises on HTTP errors — callers treat it as
+        best effort."""
+        self._req("POST", "/v1/ops/alerts/worker",
+                  {"text": text[:1000], "event": event, "severity": severity,
+                   "environment": "paper", **{k: str(v)[:200] for k, v in fields.items()}})
+
     def get_levers(self, environment: str = "paper") -> dict[str, Any]:
         """alt-agi's AI lever registry (GET /v1/analytics/levers) — per-lever value verdicts."""
         data = self._req("GET", f"/v1/analytics/levers?environment={_p(environment)}").json()
@@ -1011,8 +1020,10 @@ def compute_arms(claim: Claim, *, runs_dir: Path, deadline: datetime,
         flags = regime_flags(claim.start, claim.end, sessions)
         regime_days = {d.isoformat() for d, f in flags.items() if f.get(when)}
         if not regime_days:
-            raise ValueError(f"no {when} sessions in {claim.start}..{claim.end} — a playbook "
-                             "for this condition cannot be measured on this window")
+            # alt-agi treats this code as "nothing to measure yet" (window checked, no attempt
+            # consumed) — expected for forward windows while the regime never occurred
+            raise ValueError(f"NO_REGIME_SESSIONS: no {when} sessions in {claim.start}..{claim.end} "
+                             "— a playbook for this condition cannot be measured on this window")
 
         def metric_day(d: date) -> bool:
             return deps.is_trading_day(d) and d.isoformat() in regime_days

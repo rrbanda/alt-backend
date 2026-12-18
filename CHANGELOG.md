@@ -11,6 +11,18 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+**Review follow-ups and remaining lever gaps**
+
+- Migration 0080: `orb_signals.lever_effects`. A sizing refusal (`BELOW_MIN_QUANTITY_*`) records the levers evaluated
+  up to the step that rejected it, and the SIGNALS export carries it (alt-agi counts entries each lever blocked).
+- Lever guard: raises an alt-agi ops alert (`lever_guard_switch_off_proposed`, best effort) when it opens a PR;
+  `experiment-promoter` is added to `ALT_AGI_WORKER_ALERT_PRINCIPALS`.
+- Runner: a playbook window with no regime session fails as `NO_REGIME_SESSIONS` (alt-agi skips it, no attempt used).
+- Regime history: `backtest.cli download-regime` writes SPY/VIXY daily closes to `daily_regime/`. SPY before
+  2016-01-04 comes from Yahoo's public chart (split-adjusted close), so the SMA200 bear flag is defined from the
+  first backtest day (early-2016 bear sessions were missed). The engine merges it into `_daily_closes`.
+- Catalog: a `promoted_playbooks` fidelity gap (playbook params) once `RULE_MANIFEST["regime_playbooks"]` is non-empty.
+
 **Regime playbooks, phase 5 (propose levers through the experiment loop)**
 
 - Engine: `RunConfig.playbook_when` / `playbook_set` apply 1–3 parameters only on sessions where

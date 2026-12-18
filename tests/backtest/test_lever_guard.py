@@ -56,6 +56,9 @@ class FakeAgi:
         self.calls.append((req.method, str(req.url)))
         if req.url.path == "/v1/analytics/levers":
             return httpx.Response(200, json=self.report)
+        if req.url.path == "/v1/ops/alerts/worker":
+            self.alerts = [*getattr(self, "alerts", []), json.loads(req.content)]
+            return httpx.Response(200, json={"created": True})
         return httpx.Response(404, json={})
 
     def client(self) -> er.AltAgiClient:
@@ -119,6 +122,19 @@ def test_hurts_active_lever_opens_switch_off_pr() -> None:
     assert "HURTS" in body and "[-25.1, -8.4]" in body and "2030-01-02" in body
     assert "Never merged automatically" in body
     assert any("regime_sizing: opened" in a for a in g.actions)
+    alert = agi.alerts[0]
+    assert alert["event"] == "lever_guard_switch_off_proposed" and alert["severity"] == "warning"
+    assert alert["lever_id"] == "regime_sizing" and alert["pr_url"] == PR_URL
+
+
+def test_alert_failure_never_fails_the_guard() -> None:
+    sh = FakeShell()
+    g, agi = _guard(_report(_lever("regime_sizing")), sh)
+
+    def _fail(*a, **k):
+        raise RuntimeError("alerts down")
+    g.promoter.client.post_alert = _fail  # type: ignore[method-assign]
+    assert g.run() == 0 and any("opened" in a for a in g.actions)
 
 
 @pytest.mark.parametrize("lever", [
