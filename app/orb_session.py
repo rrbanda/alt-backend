@@ -394,6 +394,9 @@ _ELIGIBILITY_PERSIST_TIMEOUT_SECONDS = 3.0
 # After the 09:35:30 candidate freeze, re-read eligibility in the background while entries
 # are open: a newer record can block entries (new exclusion) or lift a HALTED one.
 _ELIGIBILITY_POST_FREEZE_INTERVAL_SECONDS = 300.0
+# Post-freeze fast poll for alt-agi's CandidateRanking (see _fast_tier_poll).
+_INTEL_FAST_POLL_SECONDS = 5.0
+_INTEL_FAST_POLL_WINDOW_SECONDS = 90
 # Only a halt can clear intraday; split / liquidity exclusions are data-quality reasons
 # that do not change within a session and stay sticky.
 _ELIGIBILITY_LIFTABLE_REASON = "HALTED"
@@ -1067,6 +1070,21 @@ async def _session_or_collection_branch(
         sess.candidates, sess.cand_snap_id or "", session=sess
     )
 
+    # Fast poll: alt-agi publishes the ranking seconds after it imports the CANDIDATES
+    # snapshot (2026-12-17: freeze 09:35:30, ranking 09:35:47), but the first entries
+    # fire at ~09:36 — before the 4-minute refresh below. Without this, the morning's
+    # first trades (usually most of the day's) carried tier "unranked", which hides
+    # the gate's attribution (and model haircut) exactly where it matters. Poll every
+    # _INTEL_FAST_POLL_SECONDS for up to _INTEL_FAST_POLL_WINDOW_SECONDS, bypassing the
+    # cached miss, and stop as soon as any candidate has a tier. Fail-open throughout.
+    if sess.cand_snap_id and not any(t != "unranked" for t in (_tiers or {}).values()):
+        _fast = asyncio.create_task(
+            _poll_intel_tiers_after_freeze(list(sess.candidates), sess.cand_snap_id or "", session=sess),
+            name="intel-tier-fast-poll",
+        )
+        sess.background_tasks.add(_fast)
+        _fast.add_done_callback(sess.background_tasks.discard)
+
     # Delayed re-fetch: schedule a second tier refresh 4 minutes after freeze.
     # By then alt-agi will have imported the CANDIDATES snapshot and completed
     # the opportunity-ranking pipeline (~2-3 min total). The re-fetch updates
@@ -1088,3 +1106,29 @@ async def _session_or_collection_branch(
         )
 
     return finalized_at or datetime.now(UTC), stream_task
+
+
+async def _poll_intel_tiers_after_freeze(
+    candidates: list[dict[str, Any]], snap_id: str, session: ORBSessionState | None = None,
+) -> None:
+    """Fast post-freeze poll for alt-agi's CandidateRanking (updates sess.intel_tier).
+
+    alt-agi publishes the ranking seconds after it imports the CANDIDATES snapshot
+    (2026-12-17: freeze 09:35:30, ranking 09:35:47), but the first entries fire at
+    ~09:36, before the 4-minute refresh. Polls every _INTEL_FAST_POLL_SECONDS for up
+    to _INTEL_FAST_POLL_WINDOW_SECONDS, bypassing the consumer's cached miss, and stops
+    as soon as any candidate has a tier. Fail-open (the fetch never raises).
+    """
+    sess = session if session is not None else _sess()
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    deadline = started + _INTEL_FAST_POLL_WINDOW_SECONDS
+    while loop.time() < deadline and sess.new_entries_open:
+        await asyncio.sleep(_INTEL_FAST_POLL_SECONDS)
+        tiers = await _fetch_intel_tiers_at_freeze(candidates, snap_id, session=sess, fresh=True)
+        if any(t != "unranked" for t in (tiers or {}).values()):
+            logger.info("intel_tier_fast_poll: ranking applied %.0fs after freeze",
+                        loop.time() - started)
+            return
+    logger.info("intel_tier_fast_poll: no ranking within %ds — the 4-min refresh will retry",
+                _INTEL_FAST_POLL_WINDOW_SECONDS)
