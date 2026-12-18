@@ -317,7 +317,89 @@ OnFill = Callable[[EntryFillEvent], None]
 OnReject = Callable[[str, datetime, str], None]
 
 
-def simulate_entries(  # noqa: C901 — refactor debt (split this function)
+def _expire_orders(
+    states: list[_SymState], t: datetime, counters: DayCounters,
+    on_cancel: OnCancel, on_reject: OnReject,
+) -> None:
+    """(1) TTL expiry at t: cancel, reject, and re-arm the symbol while attempts remain."""
+    for s in states:
+        if s.state == "WORKING" and t >= s.order["ttl_end"]:
+            counters.ttl_expired += 1
+            on_cancel(s.cand, s.order["ttl_end"])
+            on_reject(s.cand.symbol, s.order["ttl_end"], "TTL_EXPIRED")
+            s.attempts += 1
+            if s.attempts < MAX_ENTRY_ATTEMPTS:
+                counters.rearms += 1
+                s.state = "WAIT"
+            else:
+                s.state = "DONE"
+            s.order = {}
+
+
+def _try_fill(
+    s: _SymState, t: datetime, bar: dict, o: Decimal, lo: Decimal,  # type: ignore[type-arg]
+    ctx: DayContext, counters: DayCounters, on_fill: OnFill,
+) -> None:
+    """A working order fills in bar t (market at the open + slippage, limit per fill_mode)."""
+    if not (s.state == "WORKING" and t >= s.order["placed_at"] and t < s.order["ttl_end"]):
+        return
+    fill: Decimal | None = None
+    if s.order["order_type"] == "market":
+        fill = o + ctx.market_slippage(o)
+    elif buy_limit_fills(lo, s.order["limit"], ctx.fill_mode):
+        fill = min(s.order["limit"], o)
+    if fill is None:
+        return
+    counters.fills += 1
+    s.state = "DONE"
+    on_fill(EntryFillEvent(
+        cand=s.cand, fill_bar=bar, fill_price=fill,
+        quantity=s.order["qty"], planned_risk=s.order["planned_risk"],
+        worst_entry=s.order["worst"], order_type=s.order["order_type"],
+        entry_type=s.order["entry_type"], signal_ts=s.order["signal_ts"],
+        decision_ts=s.order["placed_at"],
+        confirm_ambiguous=s.order["confirm_ambiguous"],
+        sizing_info=s.order["sizing_info"],
+    ))
+    s.order = {}
+
+
+def _detect_crossing(
+    s: _SymState, t: datetime, o: Decimal, h: Decimal, lo: Decimal, c: Decimal,
+    ctx: DayContext, counters: DayCounters,
+) -> None:
+    """Crossing detector for bar t; a crossing while WAIT (before the cutoff) starts the
+    60 s confirmation."""
+    # OR finalization (live: 09:35:30). The 09:35 bar mixes trades before and after
+    # the arming instant, so whether a crossing in it counts is an intra-bar
+    # ambiguity like any other: conservative = no crossing in the 09:35 bar can be
+    # attributed to 09:35:30-09:36:00, the detector starts at 09:36 armed iff the
+    # 09:35 close <= OR_high (the last trade before 09:36, exactly live's state
+    # then unless it already fired); optimistic = armed from the 09:35 open and
+    # every crossing in the bar counts (also those before 09:35:30).
+    if t == ctx.first_bar and s.armed is None \
+            and ctx.ambiguity_mode == "conservative":
+        s.armed = c <= s.cand.or_high
+        return
+    # crossing detector runs on every trade after finalization (orb_stream.py:322)
+    armed = (o <= s.cand.or_high) if s.armed is None else s.armed
+    crossed, ambiguous = bar_crossing(armed, h, lo, c, s.cand.or_high,
+                                      ctx.ambiguity_mode)
+    if ambiguous:
+        counters.cross_ambiguous += 1
+        counters.cross_ambiguous_resolved_true += int(crossed)
+    s.armed = c <= s.cand.or_high
+    # on_breakout_handler: only while entries are open, no pending confirmation and
+    # no live entry for the symbol (sess.session_entries)
+    if crossed and s.state == "WAIT" and t < ctx.entry_cutoff:
+        counters.crossings += 1
+        s.state = "CONFIRMING"
+        s.signal_ts = t
+        s.confirm_bar_ts = t + ONE_MIN
+        s.fallback_close = c
+
+
+def simulate_entries(
     cands: Sequence[EntryCandidate],
     bars_by_symbol: dict[str, list[dict]],  # type: ignore[type-arg]
     spy_bars: dict[datetime, dict],  # type: ignore[type-arg]
@@ -348,19 +430,7 @@ def simulate_entries(  # noqa: C901 — refactor debt (split this function)
     t = ctx.first_bar
     end = ctx.session_close
     while t < end:
-        # (1) TTL expiry
-        for s in states:
-            if s.state == "WORKING" and t >= s.order["ttl_end"]:
-                counters.ttl_expired += 1
-                on_cancel(s.cand, s.order["ttl_end"])
-                on_reject(s.cand.symbol, s.order["ttl_end"], "TTL_EXPIRED")
-                s.attempts += 1
-                if s.attempts < MAX_ENTRY_ATTEMPTS:
-                    counters.rearms += 1
-                    s.state = "WAIT"
-                else:
-                    s.state = "DONE"
-                s.order = {}
+        _expire_orders(states, t, counters, on_cancel, on_reject)
         # (2) confirmations due at t
         for s in states:
             if s.state == "CONFIRMING" and s.confirm_bar_ts is not None \
@@ -373,52 +443,8 @@ def simulate_entries(  # noqa: C901 — refactor debt (split this function)
                 continue
             o, h = Decimal(str(bar["open"])), Decimal(str(bar["high"]))
             lo, c = Decimal(str(bar["low"])), Decimal(str(bar["close"]))
-            if s.state == "WORKING" and t >= s.order["placed_at"] and t < s.order["ttl_end"]:
-                fill: Decimal | None = None
-                if s.order["order_type"] == "market":
-                    fill = o + ctx.market_slippage(o)
-                elif buy_limit_fills(lo, s.order["limit"], ctx.fill_mode):
-                    fill = min(s.order["limit"], o)
-                if fill is not None:
-                    counters.fills += 1
-                    s.state = "DONE"
-                    on_fill(EntryFillEvent(
-                        cand=s.cand, fill_bar=bar, fill_price=fill,
-                        quantity=s.order["qty"], planned_risk=s.order["planned_risk"],
-                        worst_entry=s.order["worst"], order_type=s.order["order_type"],
-                        entry_type=s.order["entry_type"], signal_ts=s.order["signal_ts"],
-                        decision_ts=s.order["placed_at"],
-                        confirm_ambiguous=s.order["confirm_ambiguous"],
-                        sizing_info=s.order["sizing_info"],
-                    ))
-                    s.order = {}
-            # OR finalization (live: 09:35:30). The 09:35 bar mixes trades before and after
-            # the arming instant, so whether a crossing in it counts is an intra-bar
-            # ambiguity like any other: conservative = no crossing in the 09:35 bar can be
-            # attributed to 09:35:30-09:36:00, the detector starts at 09:36 armed iff the
-            # 09:35 close <= OR_high (the last trade before 09:36, exactly live's state
-            # then unless it already fired); optimistic = armed from the 09:35 open and
-            # every crossing in the bar counts (also those before 09:35:30).
-            if t == ctx.first_bar and s.armed is None \
-                    and ctx.ambiguity_mode == "conservative":
-                s.armed = c <= s.cand.or_high
-                continue
-            # crossing detector runs on every trade after finalization (orb_stream.py:322)
-            armed = (o <= s.cand.or_high) if s.armed is None else s.armed
-            crossed, ambiguous = bar_crossing(armed, h, lo, c, s.cand.or_high,
-                                              ctx.ambiguity_mode)
-            if ambiguous:
-                counters.cross_ambiguous += 1
-                counters.cross_ambiguous_resolved_true += int(crossed)
-            s.armed = c <= s.cand.or_high
-            # on_breakout_handler: only while entries are open, no pending confirmation and
-            # no live entry for the symbol (sess.session_entries)
-            if crossed and s.state == "WAIT" and t < ctx.entry_cutoff:
-                counters.crossings += 1
-                s.state = "CONFIRMING"
-                s.signal_ts = t
-                s.confirm_bar_ts = t + ONE_MIN
-                s.fallback_close = c
+            _try_fill(s, t, bar, o, lo, ctx, counters, on_fill)
+            _detect_crossing(s, t, o, h, lo, c, ctx, counters)
         t += ONE_MIN
     # a confirmation whose instant is past the close never resolves; nothing to do
     return counters

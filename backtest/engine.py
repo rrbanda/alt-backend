@@ -229,76 +229,29 @@ def _daily_closes(symbol: str, start: date, end: date) -> list[tuple[date, float
     return out
 
 
-def _run_day_production(  # noqa: C901 — refactor debt (split this function)
-    *,
-    config: RunConfig,  # type: ignore[name-defined]  # noqa: F821
-    d: date,
+def _agi_max_haircut(agi_sizing: str) -> bool:
+    if agi_sizing not in ("off", "max_haircut"):
+        raise ValueError(f"agi_sizing must be 'off' or 'max_haircut', got {agi_sizing!r}")
+    return bool(agi_sizing == "max_haircut")
+
+
+def _production_entry_candidates(
     candidates: list[Any],
-    all_bars: list[dict],  # type: ignore[type-arg]
-    equity_start: Decimal,
-    bear_regime: bool,
-    vix_stress_flag: bool,
-    spy_prior_close: Decimal | None,
+    by_sym: dict[str, list[dict]],  # type: ignore[type-arg]
+    params: Any,
+    fin_iso: str,
     reject: Callable[[str, str, str], None],
-) -> tuple[list[TradeRecord], Any, int]:
-    """One session of the live entry path (backtest/live_entry.py) with live sizing.
-
-    Positions are concurrent: every sizing decision sees the open risk, gross/symbol
-    notional, reserved cash and mark-to-market equity of the orders and positions live at
-    that instant, exactly the inputs ``_compute_entry_allocation`` reads. Returns
-    (trades in entry order, counters, candidates without minute bars).
-    """
-    from zoneinfo import ZoneInfo  # noqa: PLC0415
-
-    from app.orb_entry import compute_entry_size  # noqa: PLC0415
+) -> tuple[list[Any], int]:
+    """(EntryCandidates with live entry limit / stop, candidates without minute bars)."""
     from app.research.alt_orb import (  # noqa: PLC0415
         entry_limit_price,
         stop_at_or_low,
         stop_reference_price,
     )
-    from backtest.calendar import session_times  # noqa: PLC0415
-    from backtest.costs import (  # noqa: PLC0415
-        entry_commission,
-        exit_costs_total,
-        sec_fee,
-        slippage_dollars,
-        taf,
-    )
-    from backtest.fills import ExitFill, try_exit  # noqa: PLC0415
-    from backtest.live_entry import (  # noqa: PLC0415
-        DayContext,
-        EntryCandidate,
-        EntryFillEvent,
-        SizingDecision,
-        parse_ts,
-        simulate_entries,
-    )
-    from backtest.sizing import allocate_params  # noqa: PLC0415
-
-    params = config.params
-    costs = config.costs
-    fill_mode = getattr(params, "fill_mode", "touch")
-    exit_order = getattr(params, "exit_order", "stop_first")
-    agi_sizing = getattr(params, "agi_sizing", "off")
-    if agi_sizing not in ("off", "max_haircut"):
-        raise ValueError(f"agi_sizing must be 'off' or 'max_haircut', got {agi_sizing!r}")
-    agi_max = agi_sizing == "max_haircut"
-    et = ZoneInfo("America/New_York")
-    _, close_dt = session_times(d)
-    first_bar = datetime(d.year, d.month, d.day, 9, 35, tzinfo=et)
-    finalized_at = datetime(d.year, d.month, d.day, 9, 35, 30, tzinfo=et)
-    cutoff = close_dt - timedelta(minutes=params.entry_cutoff_min_before_close)
-    eod_bar_ts, eod_at_close = _eod_ts(d, params.eod_exit_min_before_close)
-    sps = getattr(costs, "slippage_per_share", Decimal("0")) or Decimal("0")
-
-    by_sym: dict[str, list[dict]] = {}  # type: ignore[type-arg]
-    for b in all_bars:
-        by_sym.setdefault(b["symbol"], []).append(b)
-    spy_bars = {parse_ts(b["ts"]): b for b in by_sym.get("SPY", [])}
+    from backtest.live_entry import EntryCandidate  # noqa: PLC0415
 
     ecands: list[EntryCandidate] = []
     n_missing = 0
-    fin_iso = finalized_at.astimezone(ZoneInfo("UTC")).isoformat()
     for c in candidates:
         if not by_sym.get(c.symbol):
             reject(c.symbol, fin_iso, "MISSING_BARS")
@@ -322,22 +275,79 @@ def _run_day_production(  # noqa: C901 — refactor debt (split this function)
             is_etf_floor=bool(getattr(c, "is_etf_floor", False)),
             prior_close=c.prior_close, entry_limit=lim, stop_reference=stop, payload=c,
         ))
+    return ecands, n_missing
 
-    mark_index = {sym: build_mark_index(bars) for sym, bars in by_sym.items()}
 
-    def _mark(sym: str, t: datetime, fallback: Decimal) -> Decimal:
-        return mark_at(mark_index.get(sym), t, fallback)
+_ONE_MIN = timedelta(minutes=1)
 
-    # live book: orders (unfilled) and positions (filled), all non-terminal until exit
-    orders: dict[str, dict[str, Any]] = {}
-    positions: list[dict[str, Any]] = []
 
-    def _book(t: datetime) -> dict[str, Any]:
+class _ProductionDay:
+    """The live book of one production session: the sizer and the order/fill callbacks
+    ``simulate_entries`` drives, plus the daily-loss-limit flatten.
+
+    Positions are concurrent: every sizing decision sees the open risk, gross/symbol
+    notional, reserved cash and mark-to-market equity of the orders and positions live at
+    that instant, exactly the inputs ``_compute_entry_allocation`` reads.
+    """
+
+    def __init__(
+        self, *, config: Any, d: date, equity_start: Decimal, bear_regime: bool,
+        vix_stress_flag: bool, agi_max: bool, fill_mode: str, exit_order: str,
+        loss_limit: Decimal | None, reject: Callable[[str, str, str], None],
+        by_sym: dict[str, list[dict]],  # type: ignore[type-arg]
+        first_bar: datetime, close_dt: datetime,
+    ) -> None:
+        from backtest.live_entry import parse_ts  # noqa: PLC0415
+
+        self.params = config.params
+        self.costs = config.costs
+        self.d = d
+        self.equity_start = equity_start
+        self.bear_regime = bear_regime
+        self.vix_stress_flag = vix_stress_flag
+        self.agi_max = agi_max
+        self.reject = reject
+        self.by_sym = by_sym
+        self.close_dt = close_dt
+        self.fill_mode = fill_mode
+        self.exit_order = exit_order
+        self.eod_bar_ts, self.eod_at_close = _eod_ts(d, self.params.eod_exit_min_before_close)
+        self.sps: Decimal = getattr(self.costs, "slippage_per_share", Decimal("0")) or Decimal("0")
+        self.mark_index = {sym: build_mark_index(bars) for sym, bars in by_sym.items()}
+        # live book: orders (unfilled) and positions (filled), all non-terminal until exit
+        self.orders: dict[str, dict[str, Any]] = {}
+        self.positions: list[dict[str, Any]] = []
+        # ── live daily loss limit (app/orb_risk.risk_tick every RISK_TICK_SECONDS=15 and
+        # the entry gate orb_entry -> orb_signal._check_daily_loss_limit) ─────────────────
+        # session P&L = realized gross P&L of closed positions ((avg_exit - avg_entry) *
+        # qty, orb_monitor) + broker unrealized P&L of open ones; <= -limit blocks every
+        # later entry and flattens: outstanding entry orders are cancelled and every
+        # position is sold at market (orb_risk.flatten_session -> orb_eod.eod_liquidation).
+        # Evaluated at every bar boundary tau; a breach decided at tau sells at the open of
+        # each symbol's bar tau (exit slippage like every market exit), cancels orders
+        # still resting at tau and rejects decisions at t >= tau. The live tick samples the
+        # broker mark 4x a minute, which 1-minute bars cannot reproduce, so the mark inside
+        # the bar that ended at tau is the exit_order bracket: stop_first -> the bar's
+        # adverse extreme (low; earliest possible breach), target_first -> its favourable
+        # extreme (high; latest).
+        self.loss_limit = loss_limit
+        self.bar_at = {sym: {parse_ts(b["ts"]): b for b in bars}
+                       for sym, bars in by_sym.items()}
+        self.breach_at: datetime | None = None
+        self.breach_checked: datetime = first_bar
+
+    # ── marks and book ──────────────────────────────────────────────────────────────
+    def _mark(self, sym: str, t: datetime, fallback: Decimal) -> Decimal:
+        return mark_at(self.mark_index.get(sym), t, fallback)
+
+    def _book(self, t: datetime) -> dict[str, Any]:
+        positions, orders = self.positions, self.orders
         live_pos = [p for p in positions if t <= p["exit_dt"]]
         realized = sum((p["net_pnl"] for p in positions if t > p["exit_dt"]), Decimal("0"))
         held = sum((p["fill"] * p["qty"] for p in live_pos), Decimal("0"))
-        mtm = sum((_mark(p["sym"], t, p["fill"]) * p["qty"] for p in live_pos), Decimal("0"))
-        cash = equity_start + realized - held
+        mtm = sum((self._mark(p["sym"], t, p["fill"]) * p["qty"] for p in live_pos),
+                  Decimal("0"))
+        cash = self.equity_start + realized - held
         reserved = sum((o["worst"] * o["qty"] for o in orders.values()), Decimal("0"))
         planned = [(p["sym"], p["worst"], p["qty"], p["risk"]) for p in live_pos] + [
             (s, o["worst"], o["qty"], o["risk"]) for s, o in orders.items()
@@ -347,61 +357,47 @@ def _run_day_production(  # noqa: C901 — refactor debt (split this function)
             "planned": planned,
         }
 
-    # ── live daily loss limit (app/orb_risk.risk_tick every RISK_TICK_SECONDS=15 and the
-    # entry gate orb_entry -> orb_signal._check_daily_loss_limit) ─────────────────────
-    # session P&L = realized gross P&L of closed positions ((avg_exit - avg_entry) * qty,
-    # orb_monitor) + broker unrealized P&L of open ones; <= -limit blocks every later entry
-    # and flattens: outstanding entry orders are cancelled and every position is sold at
-    # market (orb_risk.flatten_session -> orb_eod.eod_liquidation). Evaluated at every bar
-    # boundary tau; a breach decided at tau sells at the open of each symbol's bar tau
-    # (exit slippage like every market exit), cancels orders still resting at tau and
-    # rejects decisions at t >= tau. The live tick samples the broker mark 4x a minute,
-    # which 1-minute bars cannot reproduce, so the mark inside the bar that ended at tau is
-    # the exit_order bracket: stop_first -> the bar's adverse extreme (low; earliest
-    # possible breach), target_first -> its favourable extreme (high; latest).
-    loss_limit = (None if params.daily_loss_limit_usd is None
-                  else -abs(params.daily_loss_limit_usd))
-    bar_at = {sym: {parse_ts(b["ts"]): b for b in bars} for sym, bars in by_sym.items()}
-    one_min = timedelta(minutes=1)
-    breach: dict[str, datetime | None] = {"at": None, "checked": first_bar}
-
-    def _mark_for_limit(p: dict[str, Any], tau: datetime) -> Decimal:
-        b = bar_at.get(p["sym"], {}).get(tau - one_min)
+    # ── daily loss limit ────────────────────────────────────────────────────────────
+    def _mark_for_limit(self, p: dict[str, Any], tau: datetime) -> Decimal:
+        b = self.bar_at.get(p["sym"], {}).get(tau - _ONE_MIN)
         if b is None:
-            return _mark(p["sym"], tau, p["fill"])
-        return Decimal(str(b["high"] if exit_order == "target_first" else b["low"]))
+            return self._mark(p["sym"], tau, p["fill"])
+        return Decimal(str(b["high"] if self.exit_order == "target_first" else b["low"]))
 
-    def _session_pnl_at(tau: datetime) -> Decimal:
+    def _session_pnl_at(self, tau: datetime) -> Decimal:
         pnl = Decimal("0")
-        for p in positions:
-            if p["fill_dt"] + one_min > tau:
+        for p in self.positions:
+            if p["fill_dt"] + _ONE_MIN > tau:
                 continue
-            if p["exit_dt"] + one_min <= tau:
+            if p["exit_dt"] + _ONE_MIN <= tau:
                 pnl += (p["exit_px"] - p["fill"]) * p["qty"]
             else:
-                pnl += (_mark_for_limit(p, tau) - p["fill"]) * p["qty"]
+                pnl += (self._mark_for_limit(p, tau) - p["fill"]) * p["qty"]
         return pnl
 
-    def _breach_by(upto: datetime) -> datetime | None:
+    def breach_by(self, upto: datetime) -> datetime | None:
         """First bar boundary <= upto at which the session P&L breached the limit."""
-        if loss_limit is None or breach["at"] is not None:
-            return breach["at"]
-        checked = breach["checked"]
-        assert checked is not None
-        tau = checked + one_min
-        while tau <= min(upto, close_dt):
-            breach["checked"] = tau
-            if positions and _session_pnl_at(tau) <= loss_limit:
-                breach["at"] = tau
+        if self.loss_limit is None or self.breach_at is not None:
+            return self.breach_at
+        tau = self.breach_checked + _ONE_MIN
+        while tau <= min(upto, self.close_dt):
+            self.breach_checked = tau
+            if self.positions and self._session_pnl_at(tau) <= self.loss_limit:
+                self.breach_at = tau
                 break
-            tau += one_min
-        return breach["at"]
+            tau += _ONE_MIN
+        return self.breach_at
 
-    def sizer(c: EntryCandidate, t: datetime, worst: Decimal, stop: Decimal) -> SizingDecision:
-        hit = _breach_by(t)
+    # ── simulate_entries callbacks ──────────────────────────────────────────────────
+    def sizer(self, c: Any, t: datetime, worst: Decimal, stop: Decimal) -> Any:
+        from backtest.live_entry import SizingDecision  # noqa: PLC0415
+        from backtest.sizing import allocate_params  # noqa: PLC0415
+
+        params = self.params
+        hit = self.breach_by(t)
         if hit is not None and hit <= t:
             return SizingDecision(0, Decimal("0"), "DAILY_LOSS_LIMIT_REACHED")
-        book = _book(t)
+        book = self._book(t)
         n_open = len(book["planned"])
         if params.max_open_positions is not None and n_open >= params.max_open_positions:
             return SizingDecision(0, Decimal("0"), "MAX_OPEN_POSITIONS")
@@ -417,10 +413,21 @@ def _run_day_production(  # noqa: C901 — refactor debt (split this function)
             return SizingDecision(0, Decimal("0"), f"ZERO_QTY:{sz.binding}", sz)
         if sz.quantity < params.min_quantity:
             return SizingDecision(0, Decimal("0"), f"BELOW_MIN_QTY:{sz.quantity}", sz)
+        return self._live_entry_size(worst, stop, sz, book["equity"], n_open)
+
+    def _live_entry_size(
+        self, worst: Decimal, stop: Decimal, sz: Any, equity: Decimal, n_open: int
+    ) -> Any:
+        """``compute_entry_size`` on the allocation (regime / alt-agi haircuts)."""
+        from app.orb_entry import compute_entry_size  # noqa: PLC0415
+        from backtest.live_entry import SizingDecision  # noqa: PLC0415
+
+        params = self.params
+        agi_max = self.agi_max
         base_risk = (worst - stop) * sz.quantity  # orb_entry._compute_entry_allocation
         es = compute_entry_size(
             base_qty=sz.quantity, base_planned_risk=base_risk,
-            risk_budget=params.risk_per_trade * book["equity"],
+            risk_budget=params.risk_per_trade * equity,
             # agi_sizing bracket (live ALT_AGI_CONSUMER_MODE=active_paper, no historical
             # alt-agi records): "off" = gate inactive (factor 1); "max_haircut" = the
             # smallest size live can produce — direction/tail factors at the 0.5 regime
@@ -429,7 +436,7 @@ def _run_day_production(  # noqa: C901 — refactor debt (split this function)
             # quantity like live) — the smallest live size; there are no historical tiers,
             # so "off" stays "unranked".
             gate_active=agi_max, intel_tier="doubtful" if agi_max else "unranked",
-            spy_below_sma200=bear_regime, vix_stress=vix_stress_flag,
+            spy_below_sma200=self.bear_regime, vix_stress=self.vix_stress_flag,
             agi_direction_multiplier=0.5 if agi_max else 1.0,
             agi_tail_multiplier=0.5 if agi_max else 1.0,
             predicted_return_pct=None, intel_model_tier="deterministic" if agi_max else "",
@@ -440,17 +447,29 @@ def _run_day_production(  # noqa: C901 — refactor debt (split this function)
             return SizingDecision(0, Decimal("0"), es.rejection_reason, sz)
         return SizingDecision(es.quantity, es.planned_risk, None, sz)
 
-    def on_order(c: EntryCandidate, t: datetime, worst: Decimal, qty: int,
+    def on_order(self, c: Any, t: datetime, worst: Decimal, qty: int,
                  risk: Decimal) -> None:
-        orders[c.symbol] = {"worst": worst, "qty": qty, "risk": risk}
+        self.orders[c.symbol] = {"worst": worst, "qty": qty, "risk": risk}
 
-    def on_cancel(c: EntryCandidate, t: datetime) -> None:
-        orders.pop(c.symbol, None)
+    def on_cancel(self, c: Any, t: datetime) -> None:
+        self.orders.pop(c.symbol, None)
 
-    def on_reject(sym: str, t: datetime, reason: str) -> None:
-        reject(sym, t.astimezone(ZoneInfo("UTC")).isoformat(), reason)
+    def on_reject(self, sym: str, t: datetime, reason: str) -> None:
+        from zoneinfo import ZoneInfo  # noqa: PLC0415
+        self.reject(sym, t.astimezone(ZoneInfo("UTC")).isoformat(), reason)
 
-    def _record(p: dict[str, Any], xf: Any) -> tuple[TradeRecord, Decimal]:
+    def _record(self, p: dict[str, Any], xf: Any) -> tuple[TradeRecord, Decimal]:
+        from zoneinfo import ZoneInfo  # noqa: PLC0415
+
+        from backtest.costs import (  # noqa: PLC0415
+            entry_commission,
+            exit_costs_total,
+            sec_fee,
+            slippage_dollars,
+            taf,
+        )
+
+        costs, sps = self.costs, self.sps
         ev = p["ev"]
         cand = ev.cand.payload
         qty, entry_price, stop, target = p["qty"], p["fill"], p["stop"], p["target"]
@@ -467,7 +486,7 @@ def _run_day_production(  # noqa: C901 — refactor debt (split this function)
         rshare = ev.sizing_info.rshare if ev.sizing_info is not None else Decimal("0")
         r_mult = float(net_pnl) / (float(rshare) * qty) if rshare > 0 and qty > 0 else 0.0
         rec = TradeRecord(
-            date=d.isoformat(), symbol=cand.symbol, side="long", rvol=str(cand.rvol),
+            date=self.d.isoformat(), symbol=cand.symbol, side="long", rvol=str(cand.rvol),
             rvol_rank=cand.rvol_rank, atr14=str(cand.atr14), or_open=str(cand.or_open),
             or_high=str(cand.or_high), or_low=str(cand.or_low), or_volume=cand.or_volume,
             signal_time=ev.signal_ts.astimezone(ZoneInfo("UTC")).isoformat(),
@@ -477,21 +496,25 @@ def _run_day_production(  # noqa: C901 — refactor debt (split this function)
             gross_pnl=str(gross_pnl), commission=str(total_comm), fees=str(fees_total),
             slippage_cost=str(slip), net_pnl=str(net_pnl), r_multiple=str(round(r_mult, 4)),
             binding_constraint=ev.sizing_info.binding if ev.sizing_info is not None else "",
-            same_bar_ambiguity=xf.same_bar_ambiguity, equity_before=str(equity_start),
+            same_bar_ambiguity=xf.same_bar_ambiguity, equity_before=str(self.equity_start),
             entry_type=ev.entry_type, entry_ambiguity=ev.confirm_ambiguous,
         )
         return rec, net_pnl
 
-    def on_fill(ev: EntryFillEvent) -> None:
+    def on_fill(self, ev: Any) -> None:
+        from backtest.fills import try_exit  # noqa: PLC0415
+        from backtest.live_entry import parse_ts  # noqa: PLC0415
+
+        params, costs, sps = self.params, self.costs, self.sps
         c = ev.cand
-        orders.pop(c.symbol, None)
+        self.orders.pop(c.symbol, None)
         entry_bar = ev.fill_bar
         entry_ts = str(entry_bar["ts"])
         fill_dt = parse_ts(entry_ts)
-        hit = _breach_by(fill_dt)
+        hit = self.breach_by(fill_dt)
         if hit is not None and hit <= fill_dt:
             # the flatten at `hit` cancelled this order before it filled
-            reject(c.symbol, entry_ts, "DAILY_LOSS_FLATTEN_CANCELLED")
+            self.reject(c.symbol, entry_ts, "DAILY_LOSS_FLATTEN_CANCELLED")
             return
         qty = ev.quantity
         entry_price = ev.fill_price + sps
@@ -500,13 +523,14 @@ def _run_day_production(  # noqa: C901 — refactor debt (split this function)
         target: Decimal | None = None
         if params.profit_target_r is not None:
             target = entry_price + params.profit_target_r * (entry_price - stop)
-        exit_bars = [b for b in by_sym[c.symbol] if parse_ts(b["ts"]) > fill_dt]
+        exit_bars = [b for b in self.by_sym[c.symbol] if parse_ts(b["ts"]) > fill_dt]
         xf = try_exit(
             bars=exit_bars, side="long", entry_bar_ts=entry_ts, entry_bar=entry_bar,
             entry_price=entry_price, stop=stop, target=target,
-            breakeven_at_r=params.breakeven_at_r, eod_ts=eod_bar_ts,
-            eod_exit_at_close=eod_at_close, slippage_ticks_exit=costs.slippage_ticks_exit,
-            slippage_bps=costs.slippage_bps_extra, fill_mode=fill_mode, exit_order=exit_order,
+            breakeven_at_r=params.breakeven_at_r, eod_ts=self.eod_bar_ts,
+            eod_exit_at_close=self.eod_at_close, slippage_ticks_exit=costs.slippage_ticks_exit,
+            slippage_bps=costs.slippage_bps_extra, fill_mode=self.fill_mode,
+            exit_order=self.exit_order,
         )
         p: dict[str, Any] = {
             "sym": c.symbol, "worst": ev.worst_entry, "qty": qty, "risk": ev.planned_risk,
@@ -514,55 +538,591 @@ def _run_day_production(  # noqa: C901 — refactor debt (split this function)
             "exit_px": xf.exit_price - sps, "ev": ev, "entry_ts": entry_ts, "stop": stop,
             "target": target,
         }
-        p["record"], p["net_pnl"] = _record(p, xf)
-        positions.append(p)
+        p["record"], p["net_pnl"] = self._record(p, xf)
+        self.positions.append(p)
 
-    def _flatten(tau: datetime) -> None:
-        """Apply a daily-loss flatten decided at bar boundary tau (see _breach_by)."""
-        for p in positions:
-            if p["fill_dt"] + one_min > tau or p["exit_dt"] < tau:
+    def flatten(self, tau: datetime) -> None:
+        """Apply a daily-loss flatten decided at bar boundary tau (see breach_by)."""
+        from zoneinfo import ZoneInfo  # noqa: PLC0415
+
+        from backtest.fills import ExitFill  # noqa: PLC0415
+        from backtest.live_entry import parse_ts  # noqa: PLC0415
+
+        costs = self.costs
+        for p in self.positions:
+            if p["fill_dt"] + _ONE_MIN > tau or p["exit_dt"] < tau:
                 continue  # not held at tau (fills after tau were cancelled) / already out
-            bars = by_sym[p["sym"]]
+            bars = self.by_sym[p["sym"]]
             nxt = next((b for b in bars if parse_ts(b["ts"]) >= tau), None)
             if nxt is not None:
                 px, ts = Decimal(str(nxt["open"])), str(nxt["ts"])
             else:  # no later trade: the last known price
-                px = _mark(p["sym"], tau, p["fill"])
+                px = self._mark(p["sym"], tau, p["fill"])
                 ts = tau.astimezone(ZoneInfo("UTC")).isoformat()
             tick = Decimal("0.01") if px >= Decimal("1") else Decimal("0.0001")
             adj = tick * costs.slippage_ticks_exit
             if costs.slippage_bps_extra > 0:
                 adj += costs.slippage_bps_extra * Decimal("0.0001") * px
             xf = ExitFill(px - adj, ts, "DAILY_LOSS_FLATTEN", False)
-            p["exit_dt"], p["exit_px"] = parse_ts(ts), xf.exit_price - sps
-            p["record"], p["net_pnl"] = _record(p, xf)
+            p["exit_dt"], p["exit_px"] = parse_ts(ts), xf.exit_price - self.sps
+            p["record"], p["net_pnl"] = self._record(p, xf)
 
-    def _mkt_slip(price: Decimal) -> Decimal:
+    def market_slippage(self, price: Decimal) -> Decimal:
+        costs = self.costs
         tick = Decimal("0.01") if price >= Decimal("1") else Decimal("0.0001")
         adj: Decimal = tick * costs.slippage_ticks_entry
         if costs.slippage_bps_extra > 0:
             adj += costs.slippage_bps_extra * Decimal("0.0001") * price
         return adj
 
+
+def _run_day_production(
+    *,
+    config: RunConfig,  # type: ignore[name-defined]  # noqa: F821
+    d: date,
+    candidates: list[Any],
+    all_bars: list[dict],  # type: ignore[type-arg]
+    equity_start: Decimal,
+    bear_regime: bool,
+    vix_stress_flag: bool,
+    spy_prior_close: Decimal | None,
+    reject: Callable[[str, str, str], None],
+) -> tuple[list[TradeRecord], Any, int]:
+    """One session of the live entry path (backtest/live_entry.py) with live sizing.
+
+    Positions are concurrent: every sizing decision sees the open risk, gross/symbol
+    notional, reserved cash and mark-to-market equity of the orders and positions live at
+    that instant, exactly the inputs ``_compute_entry_allocation`` reads. Returns
+    (trades in entry order, counters, candidates without minute bars).
+    """
+    from zoneinfo import ZoneInfo  # noqa: PLC0415
+
+    from backtest.calendar import session_times  # noqa: PLC0415
+    from backtest.live_entry import (  # noqa: PLC0415
+        DayContext,
+        parse_ts,
+        simulate_entries,
+    )
+
+    params = config.params
+    fill_mode = getattr(params, "fill_mode", "touch")
+    exit_order = getattr(params, "exit_order", "stop_first")
+    agi_sizing = getattr(params, "agi_sizing", "off")
+    agi_max = _agi_max_haircut(agi_sizing)
+    # daily loss limit: see _ProductionDay (breach_by / flatten)
+    loss_limit = (None if params.daily_loss_limit_usd is None
+                  else -abs(params.daily_loss_limit_usd))
+    et = ZoneInfo("America/New_York")
+    _, close_dt = session_times(d)
+    first_bar = datetime(d.year, d.month, d.day, 9, 35, tzinfo=et)
+    finalized_at = datetime(d.year, d.month, d.day, 9, 35, 30, tzinfo=et)
+    cutoff = close_dt - timedelta(minutes=params.entry_cutoff_min_before_close)
+
+    by_sym: dict[str, list[dict]] = {}  # type: ignore[type-arg]
+    for b in all_bars:
+        by_sym.setdefault(b["symbol"], []).append(b)
+    spy_bars = {parse_ts(b["ts"]): b for b in by_sym.get("SPY", [])}
+
+    fin_iso = finalized_at.astimezone(ZoneInfo("UTC")).isoformat()
+    ecands, n_missing = _production_entry_candidates(candidates, by_sym, params, fin_iso,
+                                                     reject)
+
+    day = _ProductionDay(
+        config=config, d=d, equity_start=equity_start, bear_regime=bear_regime,
+        vix_stress_flag=vix_stress_flag, agi_max=agi_max, fill_mode=fill_mode,
+        exit_order=exit_order, loss_limit=loss_limit, reject=reject, by_sym=by_sym,
+        first_bar=first_bar, close_dt=close_dt,
+    )
     ctx = DayContext(
         session_close=close_dt, finalized_at=finalized_at, entry_cutoff=cutoff,
         first_bar=first_bar, spy_prior_close=spy_prior_close, rs_filter=params.rs_filter,
         rs_tolerance=params.rs_tolerance, entry_ttl_seconds=params.entry_ttl_seconds,
         retest_ttl_seconds=params.retest_ttl_seconds, confirm_seconds=params.confirm_seconds,
         ambiguity_mode=getattr(params, "ambiguity_mode", "conservative"),
-        market_slippage=_mkt_slip, fill_mode=fill_mode,
+        market_slippage=day.market_slippage, fill_mode=fill_mode,
     )
-    counters = simulate_entries(ecands, by_sym, spy_bars, ctx, sizer, on_order, on_cancel,
-                                on_fill, on_reject)
-    hit = _breach_by(close_dt)
+    counters = simulate_entries(ecands, by_sym, spy_bars, ctx, day.sizer, day.on_order,
+                                day.on_cancel, day.on_fill, day.on_reject)
+    hit = day.breach_by(close_dt)
     if hit is not None:
-        _flatten(hit)
-    trades = [p["record"] for p in positions]
+        day.flatten(hit)
+    trades = [p["record"] for p in day.positions]
     trades.sort(key=lambda tr: (parse_ts(tr.entry_time), tr.rvol_rank))
     return trades, counters, n_missing
 
 
-def run_backtest(  # noqa: C901 — refactor debt (split this function)
+def _playbook_flags(config: Any, days: list[date]) -> dict[date, dict[str, bool]]:
+    """Regime playbook: the same point-in-time flags the experiment runner measures on."""
+    from backtest.regime import CONDITIONS, regime_flags  # noqa: PLC0415
+    if config.playbook_when not in CONDITIONS:
+        raise ValueError(f"unknown playbook condition {config.playbook_when!r}")
+    if not config.playbook_set:
+        raise ValueError("a playbook needs at least one parameter")
+    return regime_flags(config.start, config.end, days)
+
+
+def _session_config(
+    base_config: Any, playbook_flags: dict[date, dict[str, bool]], d: date
+) -> Any:
+    """Per-session config: the playbook's values on its regime sessions."""
+    if playbook_flags.get(d, {}).get(str(base_config.playbook_when)):
+        params = dataclasses.replace(base_config.params, **dict(base_config.playbook_set))
+        return dataclasses.replace(base_config, params=params)
+    return base_config
+
+
+@dataclass
+class _PaperBook:
+    """Paper-mode portfolio state for one session."""
+
+    # cash_free: for paper mode (max_leverage > 1) we don't track cash tightly
+    cash_free: Decimal
+    open_risk_usd: Decimal = Decimal("0")
+    gross_used_usd: Decimal = Decimal("0")
+    sym_used_usd: dict[str, Decimal] = field(default_factory=dict)
+    day_pnl: Decimal = Decimal("0")
+
+
+@dataclass(frozen=True)
+class _PaperDay:
+    """Per-session constants of the paper-mode (resting stop) entry path."""
+
+    config: Any
+    d: date
+    or_fin_ts: str
+    eod_bar_ts: str
+    eod_at_close: bool
+    cutoff_ts: str | None
+    size_eq: Decimal
+    bear_regime: bool
+    equity_before: Decimal
+    reject: Callable[[str, str, str], None]
+
+
+def _paper_stop_price(params: Any, cand: Any, worst_entry: Decimal) -> Decimal:
+    from app.research.alt_orb import stop_at_or_low, stop_reference_price  # noqa: PLC0415
+
+    if params.stop_mode == "or_low":
+        # stop at the OR boundary — natural ORB invalidation level
+        return (
+            stop_at_or_low(cand.or_low)
+            if cand.side == "long"
+            else stop_at_or_low(cand.or_high)
+        )
+    return stop_reference_price(worst_entry, cand.atr14)
+
+
+def _paper_size(
+    pd: _PaperDay, cand: Any, book: _PaperBook
+) -> tuple[Any, int, Decimal] | None:
+    """(sizing, qty, stop_price) for a candidate, or None after recording the rejection."""
+    from backtest.sizing import allocate_params  # noqa: PLC0415
+
+    params = pd.config.params
+    sym = cand.symbol
+    # Sizing (worst entry = or_high for long, or_low for short)
+    worst_entry = cand.or_high if cand.side == "long" else cand.or_low
+    try:
+        stop_price = _paper_stop_price(params, cand, worst_entry)
+    except (ValueError, TypeError, ArithmeticError):
+        pd.reject(sym, pd.or_fin_ts, "STOP_CALC_ERROR")
+        return None
+
+    sizing = allocate_params(
+        params=params,
+        equity=pd.size_eq,
+        cash_free=book.cash_free,
+        open_risk_usd=book.open_risk_usd,
+        symbol_used_usd=book.sym_used_usd.get(sym, Decimal("0")),
+        gross_used_usd=book.gross_used_usd,
+        worst_entry_price=worst_entry,
+        stop_price=stop_price,
+        or_volume=cand.or_volume,
+    )
+
+    if sizing.quantity < 1:
+        pd.reject(sym, pd.or_fin_ts, f"ZERO_QTY:{sizing.binding}")
+        return None
+
+    qty = sizing.quantity
+
+    # Bear-regime size reduction: SPY < SMA200 → half position size
+    if pd.bear_regime:
+        qty = max(0, qty // 2)
+
+    # Minimum quantity gate
+    if qty < params.min_quantity:
+        pd.reject(sym, pd.or_fin_ts, f"BELOW_MIN_QTY:{qty}")
+        return None
+    return sizing, qty, stop_price
+
+
+def _paper_trade_record(
+    pd: _PaperDay, cand: Any, *, entry_ts: str, entry_price: Decimal, qty: int,
+    actual_stop: Decimal, target: Decimal | None, xf: Any, sizing: Any, sps: Decimal,
+) -> tuple[TradeRecord, Decimal, Decimal]:
+    """(trade, net_pnl, gross_pnl) for a closed paper-mode position."""
+    from backtest.costs import (  # noqa: PLC0415
+        entry_commission,
+        exit_costs_total,
+        sec_fee,
+        slippage_dollars,
+        taf,
+    )
+
+    costs = pd.config.costs
+    exit_price = xf.exit_price
+    if sps:
+        exit_price = exit_price - sps if cand.side == "long" else exit_price + sps
+
+    # Costs
+    entry_comm = entry_commission(costs, qty)
+    ex_comm = exit_costs_total(costs, qty, exit_price)
+    total_comm = entry_comm + ex_comm
+
+    # Fees (SEC + TAF only on sells; for longs that's exit, for shorts entry)
+    if cand.side == "long":
+        fees_total = sec_fee(costs, exit_price * Decimal(qty)) + taf(costs, qty)
+    else:
+        fees_total = sec_fee(costs, entry_price * Decimal(qty)) + taf(costs, qty)
+
+    # Slippage cost in dollars (entry + exit)
+    slip = slippage_dollars(costs, qty, entry_price, costs.slippage_ticks_entry)
+    slip += slippage_dollars(costs, qty, exit_price, costs.slippage_ticks_exit)
+    slip += 2 * sps * Decimal(qty)
+
+    # P&L
+    if cand.side == "long":
+        gross_pnl = (exit_price - entry_price) * Decimal(qty)
+    else:
+        gross_pnl = (entry_price - exit_price) * Decimal(qty)
+
+    net_pnl = gross_pnl - total_comm - fees_total
+
+    # R-multiple (net pnl / (qty * rshare))
+    rshare = sizing.rshare
+    r_mult = float(net_pnl) / (float(rshare) * qty) if rshare > 0 and qty > 0 else 0.0
+
+    trade = TradeRecord(
+        date=pd.d.isoformat(),
+        symbol=cand.symbol,
+        side=cand.side,
+        rvol=str(cand.rvol),
+        rvol_rank=cand.rvol_rank,
+        atr14=str(cand.atr14),
+        or_open=str(cand.or_open),
+        or_high=str(cand.or_high),
+        or_low=str(cand.or_low),
+        or_volume=cand.or_volume,
+        signal_time=pd.or_fin_ts,
+        entry_time=entry_ts,
+        entry_price=str(entry_price),
+        qty=qty,
+        stop_initial=str(actual_stop),
+        target=str(target) if target else "",
+        exit_time=xf.exit_ts,
+        exit_price=str(exit_price),
+        exit_reason=xf.exit_reason,
+        gross_pnl=str(gross_pnl),
+        commission=str(total_comm),
+        fees=str(fees_total),
+        slippage_cost=str(slip),
+        net_pnl=str(net_pnl),
+        r_multiple=str(round(r_mult, 4)),
+        binding_constraint=sizing.binding,
+        same_bar_ambiguity=xf.same_bar_ambiguity,
+        equity_before=str(pd.equity_before),
+    )
+    return trade, net_pnl, gross_pnl
+
+
+def _paper_trade(
+    pd: _PaperDay, cand: Any, all_bars: list[dict], book: _PaperBook,  # type: ignore[type-arg]
+) -> tuple[TradeRecord, Decimal] | None:
+    """Enter (resting stop at the OR boundary), exit and cost one paper-mode candidate.
+
+    Returns (trade, net_pnl), or None after recording the rejection.
+    """
+    from app.research.alt_orb import stop_reference_price  # noqa: PLC0415
+    from backtest.fills import try_exit, try_stop_entry  # noqa: PLC0415
+
+    params, costs = pd.config.params, pd.config.costs
+    sym = cand.symbol
+    sym_bars = _bars_for_symbol(all_bars, sym)
+    # Only bars after OR finalization are used for entries
+    entry_bars = [b for b in sym_bars if b["ts"] >= pd.or_fin_ts]
+
+    sized = _paper_size(pd, cand, book)
+    if sized is None:
+        return None
+    sizing, qty, stop_price = sized
+
+    # Paper mode: resting stop at the OR boundary (production_confirm_limit is
+    # handled by _run_day_production)
+    ef = try_stop_entry(
+        bars=entry_bars,
+        side=cand.side,
+        or_high=cand.or_high,
+        or_low=cand.or_low,
+        slippage_ticks=costs.slippage_ticks_entry,
+        slippage_bps=costs.slippage_bps_extra,
+        entry_cutoff_ts=pd.cutoff_ts,
+        dead_zone=params.dead_zone,
+    )
+
+    if not ef.filled:
+        pd.reject(sym, pd.or_fin_ts, ef.rejection_reason or "NO_TRIGGER")
+        return None
+
+    entry_price = ef.price
+    assert entry_price is not None
+    sps = getattr(costs, "slippage_per_share", Decimal("0")) or Decimal("0")
+    if sps:
+        entry_price = entry_price + sps if cand.side == "long" else entry_price - sps
+    entry_ts = ef.bar_ts
+    assert entry_ts is not None
+
+    # Recompute stop from actual fill (or_low mode: stop is fixed, not fill-relative)
+    try:
+        if params.stop_mode == "or_low":
+            actual_stop = stop_price  # already OR-low; fill doesn't change it
+        else:
+            actual_stop = stop_reference_price(entry_price, cand.atr14)
+    except (ValueError, TypeError, ArithmeticError):
+        actual_stop = stop_price
+
+    # Target
+    target: Decimal | None = None
+    if params.profit_target_r is not None:
+        # paper mode: entry_fill + R * (entry_fill - stop)
+        target = entry_price + params.profit_target_r * (entry_price - actual_stop)
+
+    # Update portfolio state
+    notional = entry_price * Decimal(qty)
+    book.open_risk_usd += sizing.rshare * Decimal(qty)
+    book.gross_used_usd += notional
+    book.sym_used_usd[sym] = book.sym_used_usd.get(sym, Decimal("0")) + notional
+    book.cash_free -= notional
+
+    # Find entry bar object for same-bar stop check
+    _fallback_bar = {
+        "ts": entry_ts, "open": entry_price,
+        "high": entry_price, "low": entry_price, "close": entry_price,
+    }
+    entry_bar_obj = next(
+        (b for b in entry_bars if b["ts"] == entry_ts),
+        entry_bars[-1] if entry_bars else _fallback_bar,
+    )
+
+    # Exit simulation: bars strictly after entry bar
+    exit_bars = _bars_after_ts(sym_bars, entry_ts)
+
+    xf = try_exit(
+        bars=exit_bars,
+        side=cand.side,
+        entry_bar_ts=entry_ts,
+        entry_bar=entry_bar_obj,
+        entry_price=entry_price,
+        stop=actual_stop,
+        target=target,
+        breakeven_at_r=params.breakeven_at_r,
+        eod_ts=pd.eod_bar_ts,
+        eod_exit_at_close=pd.eod_at_close,
+        slippage_ticks_exit=costs.slippage_ticks_exit,
+        slippage_bps=costs.slippage_bps_extra,
+    )
+
+    trade, net_pnl, gross_pnl = _paper_trade_record(
+        pd, cand, entry_ts=entry_ts, entry_price=entry_price, qty=qty,
+        actual_stop=actual_stop, target=target, xf=xf, sizing=sizing, sps=sps,
+    )
+
+    # Update portfolio state post-exit
+    book.open_risk_usd -= sizing.rshare * Decimal(qty)
+    book.gross_used_usd -= notional
+    book.sym_used_usd[sym] -= notional
+    book.cash_free += notional + gross_pnl
+    return trade, net_pnl
+
+
+def _run_day_paper(
+    *, config: Any, d: date, candidates: list[Any],
+    all_bars: list[dict],  # type: ignore[type-arg]
+    size_eq: Decimal, equity: Decimal, bear_regime: bool, day_result: DayResult,
+    reject: Callable[[str, str, str], None], write_trade: Callable[[TradeRecord], None],
+) -> Decimal:
+    """One paper-mode session (resting stop entries, sequential positions).
+
+    Appends trades to ``day_result`` and returns the running equity after the session.
+    """
+    params = config.params
+    eod_bar_ts, eod_at_close = _eod_ts(d, params.eod_exit_min_before_close)
+    pd = _PaperDay(
+        config=config, d=d, or_fin_ts=_or_finalization_ts(d), eod_bar_ts=eod_bar_ts,
+        eod_at_close=eod_at_close,
+        cutoff_ts=_entry_cutoff_ts(d, params.entry_cutoff_min_before_close),
+        size_eq=size_eq, bear_regime=bear_regime, equity_before=day_result.equity_start,
+        reject=reject,
+    )
+    # simplification: full equity available as cash
+    book = _PaperBook(cash_free=size_eq)
+
+    for cand in candidates:
+        # Daily loss limit gate
+        if (
+            params.daily_loss_limit_usd is not None
+            and book.day_pnl <= -params.daily_loss_limit_usd
+        ):
+            reject(cand.symbol, pd.or_fin_ts, "DAILY_LOSS_LIMIT")
+            continue
+
+        result = _paper_trade(pd, cand, all_bars, book)
+        if result is None:
+            continue
+        trade, net_pnl = result
+        equity += net_pnl
+        book.day_pnl += net_pnl
+        day_result.equity_end = equity
+        day_result.trades.append(trade)
+        write_trade(trade)
+
+    day_result.equity_end = equity
+    return equity
+
+
+@dataclass
+class _RunState:
+    """Running state of ``run_backtest`` across sessions."""
+
+    equity: Decimal
+    spy_daily: list[tuple[date, float]]
+    vixy_daily: list[tuple[date, float]]
+    diagnostics: Any = None
+    missing_bar_candidates: int = 0
+
+
+def _make_reject(
+    rw: csv.DictWriter, d: date, day_result: DayResult,  # type: ignore[type-arg]
+) -> Callable[[str, str, str], None]:
+    """Rejection sink for session d: the day's list and rejections.csv."""
+
+    def _reject(sym: str, ts: str, reason: str) -> None:
+        rec = RejectionRecord(d.isoformat(), sym, ts, reason)
+        day_result.rejections.append(rec)
+        rw.writerow({
+            "date": rec.date, "symbol": rec.symbol,
+            "time": rec.time, "reason": rec.reason,
+        })
+
+    return _reject
+
+
+def _run_day_production_logged(
+    *, config: Any, d: date, candidates: list[Any],
+    all_bars: list[dict],  # type: ignore[type-arg]
+    size_eq: Decimal, bear_regime: bool, state: _RunState, day_result: DayResult,
+    reject: Callable[[str, str, str], None], tw: csv.DictWriter,  # type: ignore[type-arg]
+) -> None:
+    """Production-mode session: run it, write its trades and fold them into the run."""
+    from backtest.live_entry import spy_regime, vix_stress  # noqa: PLC0415
+
+    params = config.params
+    assert state.diagnostics is not None
+    spy_prior, _ = spy_regime(state.spy_daily, d)
+    trades, counters, n_missing = _run_day_production(
+        config=config, d=d, candidates=candidates, all_bars=all_bars,
+        equity_start=size_eq, bear_regime=bear_regime,
+        vix_stress_flag=(
+            params.vix_stress_reduction and vix_stress(state.vixy_daily, d)
+        ),
+        spy_prior_close=(
+            Decimal(str(spy_prior)) if spy_prior is not None else None
+        ),
+        reject=reject,
+    )
+    state.diagnostics.add(counters)
+    state.missing_bar_candidates += n_missing
+    for trade in trades:
+        tw.writerow({f: getattr(trade, f) for f in _TRADE_FIELDS})
+        state.equity += Decimal(trade.net_pnl)
+    day_result.trades.extend(trades)
+    day_result.equity_end = state.equity
+
+
+def _backtest_day(
+    *, config: Any, d: date, state: _RunState,
+    candidate_fn: Callable[[date, Any], list[Any]],
+    tw: csv.DictWriter, rw: csv.DictWriter,  # type: ignore[type-arg]
+) -> DayResult:
+    """Simulate one session under its (possibly playbook) config; returns its DayResult."""
+    params = config.params
+    equity = state.equity
+    day_result = DayResult(date=d.isoformat(), equity_start=equity, equity_end=equity)
+    # sizing equity: the running equity (compounding) or, with compounding off, the
+    # fixed initial equity every session (experiments pin it to the live account
+    # equity — live sizes today's trades from today's account, not from a
+    # simulated 2016-2023 equity path). Intraday P&L still feeds the live book.
+    size_eq = equity if config.compounding else config.initial_equity
+
+    # Macro blackout: skip FOMC/CPI/NFP release days entirely
+    if params.macro_blackout:
+        # live rule (app.orb_utilities.is_macro_blackout_day) + cited 2016-23 dates
+        from backtest.macro_calendar import macro_blackout_event  # noqa: PLC0415
+        _event = macro_blackout_event(d)
+        if _event:
+            logger.debug("backtest skip %s: %s", d, _event)
+            return day_result
+
+    bear_regime = False
+    if params.bear_regime_reduction:
+        from backtest.live_entry import spy_regime  # noqa: PLC0415
+        bear_regime = spy_regime(state.spy_daily, d)[1]
+
+    candidates = candidate_fn(d, params)
+    if not candidates:
+        return day_result
+
+    all_bars = _load_minute_bars(d)
+    reject = _make_reject(rw, d, day_result)
+
+    if not all_bars:
+        fin_ts = _or_finalization_ts(d)
+        for c in candidates:
+            reject(c.symbol, fin_ts, "MISSING_BARS")
+        state.missing_bar_candidates += len(candidates)
+        return day_result
+
+    if params.entry_mode == "production_confirm_limit":
+        _run_day_production_logged(
+            config=config, d=d, candidates=candidates, all_bars=all_bars, size_eq=size_eq,
+            bear_regime=bear_regime, state=state, day_result=day_result, reject=reject,
+            tw=tw,
+        )
+        return day_result
+
+    state.equity = _run_day_paper(
+        config=config, d=d, candidates=candidates, all_bars=all_bars, size_eq=size_eq,
+        equity=equity, bear_regime=bear_regime, day_result=day_result, reject=reject,
+        write_trade=lambda trade: tw.writerow({f: getattr(trade, f) for f in _TRADE_FIELDS}),
+    )
+    return day_result
+
+
+def _write_entry_diagnostics(
+    output_dir: Path, state: _RunState, params: Any
+) -> None:
+    import json  # noqa: PLC0415
+    diag = dict(vars(state.diagnostics))
+    diag["missing_bar_candidates"] = state.missing_bar_candidates
+    diag["ambiguity_mode"] = getattr(params, "ambiguity_mode", "conservative")
+    diag["label"] = LABEL
+    (output_dir / "entry_diagnostics.json").write_text(
+        json.dumps(diag, indent=2, sort_keys=True), encoding="utf-8"
+    )
+    logger.info("entry diagnostics: %s", diag)
+
+
+def run_backtest(
     config: RunConfig,  # type: ignore[name-defined]  # noqa: F821
     output_dir: Path,
     candidate_fn: Callable[[date, Any], list[Any]] | None = None,
@@ -577,34 +1137,18 @@ def run_backtest(  # noqa: C901 — refactor debt (split this function)
     All results are BAR_MODELED.
     """
     from backtest.calendar import trading_days  # noqa: PLC0415
-    from backtest.costs import (  # noqa: PLC0415
-        entry_commission,
-        exit_costs_total,
-        slippage_dollars,
-    )
-    from backtest.fills import try_exit, try_stop_entry  # noqa: PLC0415
-    from backtest.sizing import allocate_params  # noqa: PLC0415
     from backtest.universe import build_candidates  # noqa: PLC0415
 
     output_dir.mkdir(parents=True, exist_ok=True)
-    params = config.params
-    base_params = params
     base_config = config
-    costs = config.costs
+    params = config.params
 
     days = trading_days(config.start, config.end)
     if not days:
         return []
 
-    # Regime playbook: the same point-in-time flags the experiment runner measures on.
-    playbook_flags: dict[date, dict[str, bool]] = {}
-    if config.playbook_when:
-        from backtest.regime import CONDITIONS, regime_flags  # noqa: PLC0415
-        if config.playbook_when not in CONDITIONS:
-            raise ValueError(f"unknown playbook condition {config.playbook_when!r}")
-        if not config.playbook_set:
-            raise ValueError("a playbook needs at least one parameter")
-        playbook_flags = regime_flags(config.start, config.end, days)
+    # Regime playbook: per-session params on the sessions its condition holds
+    playbook_flags = _playbook_flags(config, days) if config.playbook_when else {}
 
     # Initialize CSV writers
     trades_path = output_dir / "trades.csv"
@@ -616,353 +1160,42 @@ def run_backtest(  # noqa: C901 — refactor debt (split this function)
         rw = csv.DictWriter(rf, fieldnames=_REJECTION_FIELDS)
         rw.writeheader()
 
-        equity = config.initial_equity
-        all_results: list[DayResult] = []
-
         # Point-in-time regime inputs from cached daily bars (dates < d), computed the way
         # live computes them before each session (app/orb_session.py:_check_spy_regime).
-        _spy_daily = _daily_closes("SPY", config.start, config.end) if (
-            params.bear_regime_reduction or params.rs_filter
-        ) else []
-        _vixy_daily = (
-            _daily_closes("VIXY", config.start, config.end) if params.vix_stress_reduction else []
+        state = _RunState(
+            equity=config.initial_equity,
+            spy_daily=_daily_closes("SPY", config.start, config.end) if (
+                params.bear_regime_reduction or params.rs_filter
+            ) else [],
+            vixy_daily=(
+                _daily_closes("VIXY", config.start, config.end)
+                if params.vix_stress_reduction else []
+            ),
         )
+        all_results: list[DayResult] = []
 
-        def _is_bear_regime(d: date) -> bool:
-            if not params.bear_regime_reduction:
-                return False
-            from backtest.live_entry import spy_regime  # noqa: PLC0415
-            return spy_regime(_spy_daily, d)[1]
-
-        diagnostics = None
         if params.entry_mode == "production_confirm_limit":
             from backtest.live_entry import DayCounters  # noqa: PLC0415
-            diagnostics = DayCounters()
-        missing_bar_candidates = 0
+            state.diagnostics = DayCounters()
 
         for d in days:
             # per-session parameters: the playbook's values on its regime sessions
-            params, config = base_params, base_config
-            if playbook_flags.get(d, {}).get(str(base_config.playbook_when)):
-                params = dataclasses.replace(base_params, **dict(base_config.playbook_set))
-                config = dataclasses.replace(base_config, params=params)
-            day_result = DayResult(date=d.isoformat(), equity_start=equity, equity_end=equity)
-            # sizing equity: the running equity (compounding) or, with compounding off, the
-            # fixed initial equity every session (experiments pin it to the live account
-            # equity — live sizes today's trades from today's account, not from a
-            # simulated 2016-2023 equity path). Intraday P&L still feeds the live book.
-            size_eq = equity if config.compounding else config.initial_equity
+            config = _session_config(base_config, playbook_flags, d)
+            params = config.params
+            all_results.append(_backtest_day(
+                config=config, d=d, state=state,
+                candidate_fn=candidate_fn or build_candidates, tw=tw, rw=rw,
+            ))
 
-            # Macro blackout: skip FOMC/CPI/NFP release days entirely
-            if params.macro_blackout:
-                # live rule (app.orb_utilities.is_macro_blackout_day) + cited 2016-23 dates
-                from backtest.macro_calendar import macro_blackout_event  # noqa: PLC0415
-                _event = macro_blackout_event(d)
-                if _event:
-                    logger.debug("backtest skip %s: %s", d, _event)
-                    all_results.append(day_result)
-                    continue
-
-            bear_regime = _is_bear_regime(d)
-
-            # Portfolio state for this day
-            open_risk_usd = Decimal("0")
-            gross_used_usd = Decimal("0")
-            sym_used_usd: dict[str, Decimal] = {}
-            # cash_free: for paper mode (max_leverage > 1) we don't track cash tightly
-            cash_free = size_eq  # simplification: full equity available as cash
-
-            candidates = (candidate_fn or build_candidates)(d, params)
-            if not candidates:
-                all_results.append(day_result)
-                continue
-
-            all_bars = _load_minute_bars(d)
-
-            # loop values bound as defaults: the closure must never see a later iteration
-            def _reject(sym: str, ts: str, reason: str, _d: date = d,
-                        _day: DayResult = day_result) -> None:
-                rec = RejectionRecord(_d.isoformat(), sym, ts, reason)
-                _day.rejections.append(rec)
-                rw.writerow({
-                    "date": rec.date, "symbol": rec.symbol,
-                    "time": rec.time, "reason": rec.reason,
-                })
-
-            if not all_bars:
-                fin_ts = _or_finalization_ts(d)
-                for c in candidates:
-                    _reject(c.symbol, fin_ts, "MISSING_BARS")
-                missing_bar_candidates += len(candidates)
-                all_results.append(day_result)
-                continue
-
-            if params.entry_mode == "production_confirm_limit":
-                assert diagnostics is not None
-                from backtest.live_entry import spy_regime, vix_stress  # noqa: PLC0415
-                spy_prior, _ = spy_regime(_spy_daily, d)
-                trades, counters, n_missing = _run_day_production(
-                    config=config, d=d, candidates=candidates, all_bars=all_bars,
-                    equity_start=size_eq, bear_regime=bear_regime,
-                    vix_stress_flag=(
-                        params.vix_stress_reduction and vix_stress(_vixy_daily, d)
-                    ),
-                    spy_prior_close=(
-                        Decimal(str(spy_prior)) if spy_prior is not None else None
-                    ),
-                    reject=_reject,
-                )
-                diagnostics.add(counters)
-                missing_bar_candidates += n_missing
-                for trade in trades:
-                    tw.writerow({f: getattr(trade, f) for f in _TRADE_FIELDS})
-                    equity += Decimal(trade.net_pnl)
-                day_result.trades.extend(trades)
-                day_result.equity_end = equity
-                all_results.append(day_result)
-                continue
-
-            or_fin_ts = _or_finalization_ts(d)
-            eod_bar_ts, eod_at_close = _eod_ts(d, params.eod_exit_min_before_close)
-            cutoff_ts = _entry_cutoff_ts(d, params.entry_cutoff_min_before_close)
-
-            day_pnl = Decimal("0")
-            traded_symbols: set[str] = set()
-
-            for cand in candidates:
-                sym = cand.symbol
-
-                # Daily loss limit gate
-                if (
-                    params.daily_loss_limit_usd is not None
-                    and day_pnl <= -params.daily_loss_limit_usd
-                ):
-                    _reject(sym, or_fin_ts, "DAILY_LOSS_LIMIT")
-                    continue
-
-                sym_bars = _bars_for_symbol(all_bars, sym)
-                # Only bars after OR finalization are used for entries
-                entry_bars = [b for b in sym_bars if b["ts"] >= or_fin_ts]
-
-                # Sizing (worst entry = or_high for long, or_low for short)
-                worst_entry = cand.or_high if cand.side == "long" else cand.or_low
-                try:
-                    from app.research.alt_orb import (  # noqa: PLC0415
-                        stop_at_or_low,
-                        stop_reference_price,
-                    )
-                    if params.stop_mode == "or_low":
-                        # stop at the OR boundary — natural ORB invalidation level
-                        stop_price = (
-                            stop_at_or_low(cand.or_low)
-                            if cand.side == "long"
-                            else stop_at_or_low(cand.or_high)
-                        )
-                    else:
-                        stop_price = stop_reference_price(worst_entry, cand.atr14)
-                except Exception:
-                    _reject(sym, or_fin_ts, "STOP_CALC_ERROR")
-                    continue
-
-                sizing = allocate_params(
-                    params=params,
-                    equity=size_eq,
-                    cash_free=cash_free,
-                    open_risk_usd=open_risk_usd,
-                    symbol_used_usd=sym_used_usd.get(sym, Decimal("0")),
-                    gross_used_usd=gross_used_usd,
-                    worst_entry_price=worst_entry,
-                    stop_price=stop_price,
-                    or_volume=cand.or_volume,
-                )
-
-                if sizing.quantity < 1:
-                    _reject(sym, or_fin_ts, f"ZERO_QTY:{sizing.binding}")
-                    continue
-
-                qty = sizing.quantity
-
-                # Bear-regime size reduction: SPY < SMA200 → half position size
-                if bear_regime:
-                    qty = max(0, qty // 2)
-
-                # Minimum quantity gate
-                if qty < params.min_quantity:
-                    _reject(sym, or_fin_ts, f"BELOW_MIN_QTY:{qty}")
-                    continue
-
-                # Paper mode: resting stop at the OR boundary (production_confirm_limit is
-                # handled by _run_day_production above)
-                ef = try_stop_entry(
-                    bars=entry_bars,
-                    side=cand.side,
-                    or_high=cand.or_high,
-                    or_low=cand.or_low,
-                    slippage_ticks=costs.slippage_ticks_entry,
-                    slippage_bps=costs.slippage_bps_extra,
-                    entry_cutoff_ts=cutoff_ts,
-                    dead_zone=params.dead_zone,
-                )
-
-                if not ef.filled:
-                    _reject(sym, or_fin_ts, ef.rejection_reason or "NO_TRIGGER")
-                    continue
-
-                entry_price = ef.price
-                assert entry_price is not None
-                sps = getattr(costs, "slippage_per_share", Decimal("0")) or Decimal("0")
-                if sps:
-                    entry_price = entry_price + sps if cand.side == "long" else entry_price - sps
-                entry_ts = ef.bar_ts
-                assert entry_ts is not None
-
-                # Recompute stop from actual fill (or_low mode: stop is fixed, not fill-relative)
-                try:
-                    if params.stop_mode == "or_low":
-                        actual_stop = stop_price  # already OR-low; fill doesn't change it
-                    else:
-                        actual_stop = stop_reference_price(entry_price, cand.atr14)
-                except Exception:
-                    actual_stop = stop_price
-
-                # Target
-                target: Decimal | None = None
-                if params.profit_target_r is not None:
-                    # paper mode: entry_fill + R * (entry_fill - stop)
-                    target = entry_price + params.profit_target_r * (entry_price - actual_stop)
-
-                # Update portfolio state
-                notional = entry_price * Decimal(qty)
-                open_risk_usd += sizing.rshare * Decimal(qty)
-                gross_used_usd += notional
-                sym_used_usd[sym] = sym_used_usd.get(sym, Decimal("0")) + notional
-                cash_free -= notional
-                traded_symbols.add(sym)
-
-                # Find entry bar object for same-bar stop check
-                _fallback_bar = {
-                    "ts": entry_ts, "open": entry_price,
-                    "high": entry_price, "low": entry_price, "close": entry_price,
-                }
-                entry_bar_obj = next(
-                    (b for b in entry_bars if b["ts"] == entry_ts),
-                    entry_bars[-1] if entry_bars else _fallback_bar,
-                )
-
-                # Exit simulation: bars strictly after entry bar
-                exit_bars = _bars_after_ts(sym_bars, entry_ts)
-                # Include SPY bars for reference but exits use sym_bars
-
-                xf = try_exit(
-                    bars=exit_bars,
-                    side=cand.side,
-                    entry_bar_ts=entry_ts,
-                    entry_bar=entry_bar_obj,
-                    entry_price=entry_price,
-                    stop=actual_stop,
-                    target=target,
-                    breakeven_at_r=params.breakeven_at_r,
-                    eod_ts=eod_bar_ts,
-                    eod_exit_at_close=eod_at_close,
-                    slippage_ticks_exit=costs.slippage_ticks_exit,
-                    slippage_bps=costs.slippage_bps_extra,
-                )
-
-                exit_price = xf.exit_price
-                if sps:
-                    exit_price = exit_price - sps if cand.side == "long" else exit_price + sps
-
-                # Costs
-                entry_comm = entry_commission(costs, qty)
-                ex_comm = exit_costs_total(costs, qty, exit_price)
-                total_comm = entry_comm + ex_comm
-
-                # Fees (SEC + TAF only on sells; for longs that's exit, for shorts entry)
-                from backtest.costs import sec_fee, taf  # noqa: PLC0415
-                if cand.side == "long":
-                    fees_total = sec_fee(costs, exit_price * Decimal(qty)) + taf(costs, qty)
-                else:
-                    fees_total = sec_fee(costs, entry_price * Decimal(qty)) + taf(costs, qty)
-
-                # Slippage cost in dollars (entry + exit)
-                slip = slippage_dollars(costs, qty, entry_price, costs.slippage_ticks_entry)
-                slip += slippage_dollars(costs, qty, exit_price, costs.slippage_ticks_exit)
-                slip += 2 * sps * Decimal(qty)
-
-                # P&L
-                if cand.side == "long":
-                    gross_pnl = (exit_price - entry_price) * Decimal(qty)
-                else:
-                    gross_pnl = (entry_price - exit_price) * Decimal(qty)
-
-                net_pnl = gross_pnl - total_comm - fees_total
-
-                # R-multiple (net pnl / (qty * rshare))
-                rshare = sizing.rshare
-                r_mult = float(net_pnl) / (float(rshare) * qty) if rshare > 0 and qty > 0 else 0.0
-
-                # Update portfolio state post-exit
-                open_risk_usd -= sizing.rshare * Decimal(qty)
-                gross_used_usd -= notional
-                sym_used_usd[sym] -= notional
-                cash_free += notional + gross_pnl
-
-                equity += net_pnl
-                day_pnl += net_pnl
-                day_result.equity_end = equity
-
-                trade = TradeRecord(
-                    date=d.isoformat(),
-                    symbol=sym,
-                    side=cand.side,
-                    rvol=str(cand.rvol),
-                    rvol_rank=cand.rvol_rank,
-                    atr14=str(cand.atr14),
-                    or_open=str(cand.or_open),
-                    or_high=str(cand.or_high),
-                    or_low=str(cand.or_low),
-                    or_volume=cand.or_volume,
-                    signal_time=or_fin_ts,
-                    entry_time=entry_ts,
-                    entry_price=str(entry_price),
-                    qty=qty,
-                    stop_initial=str(actual_stop),
-                    target=str(target) if target else "",
-                    exit_time=xf.exit_ts,
-                    exit_price=str(exit_price),
-                    exit_reason=xf.exit_reason,
-                    gross_pnl=str(gross_pnl),
-                    commission=str(total_comm),
-                    fees=str(fees_total),
-                    slippage_cost=str(slip),
-                    net_pnl=str(net_pnl),
-                    r_multiple=str(round(r_mult, 4)),
-                    binding_constraint=sizing.binding,
-                    same_bar_ambiguity=xf.same_bar_ambiguity,
-                    equity_before=str(day_result.equity_start),
-                )
-                day_result.trades.append(trade)
-                tw.writerow({f: getattr(trade, f) for f in _TRADE_FIELDS})
-
-            day_result.equity_end = equity
-            all_results.append(day_result)
-
-    if diagnostics is not None:
-        import json  # noqa: PLC0415
-        diag = dict(vars(diagnostics))
-        diag["missing_bar_candidates"] = missing_bar_candidates
-        diag["ambiguity_mode"] = getattr(params, "ambiguity_mode", "conservative")
-        diag["label"] = LABEL
-        (output_dir / "entry_diagnostics.json").write_text(
-            json.dumps(diag, indent=2, sort_keys=True), encoding="utf-8"
-        )
-        logger.info("entry diagnostics: %s", diag)
+    if state.diagnostics is not None:
+        # params: the last session's (as before the split — a playbook session's values)
+        _write_entry_diagnostics(output_dir, state, params)
 
     logger.info(
         "Backtest complete: %d days, %d trades, final equity=%s [%s]",
         len(all_results),
         sum(len(dr.trades) for dr in all_results),
-        equity,
+        state.equity,
         LABEL,
     )
     return all_results
