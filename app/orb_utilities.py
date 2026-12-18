@@ -224,6 +224,48 @@ async def _nullctx(obj: object) -> collections.abc.AsyncGenerator[object, None]:
     yield obj
 
 
+# ── AI lever registry (phase 1a) ────────────────────────────────────────────────
+#
+# alt-agi influences entries only through these levers. Each is reduce-only (or a
+# veto) and is attributed per decision (orb_entry.LeverEffect, orb_risk eligibility
+# rejection reason). Rule-sourced levers (SPY<SMA200, VIX stress, risk-budget cap)
+# are not alt-agi levers and are never switched off here.
+
+LEVER_DOUBTFUL_SIZING = "doubtful_sizing"
+LEVER_REGIME_SIZING = "regime_sizing"
+LEVER_PREDICTED_RETURN_SCALING = "predicted_return_scaling"
+LEVER_MODEL_HAIRCUT = "model_haircut"
+LEVER_ELIGIBILITY_EXCLUSION = "eligibility_exclusion"
+AGI_LEVERS: frozenset[str] = frozenset({
+    LEVER_DOUBTFUL_SIZING,
+    LEVER_REGIME_SIZING,
+    LEVER_PREDICTED_RETURN_SCALING,
+    LEVER_MODEL_HAIRCUT,
+    LEVER_ELIGIBILITY_EXCLUSION,
+})
+
+
+def disabled_agi_levers() -> frozenset[str]:
+    """alt-agi levers switched off by config. Read once at session start.
+
+    ALT_AGI_LEVERS_ENABLED=false (global kill switch) disables every alt-agi lever.
+    ALT_AGI_LEVERS_DISABLED="lever_a,lever_b" disables individual levers; unknown ids
+    are logged and ignored. ALT_AGI_DOUBTFUL_SIZING_ENABLED=false disables
+    doubtful_sizing. A disabled lever is bypassed (mode "off" in lever_effects).
+    """
+    if not bool(getattr(settings, "ALT_AGI_LEVERS_ENABLED", True)):
+        return AGI_LEVERS
+    raw = str(getattr(settings, "ALT_AGI_LEVERS_DISABLED", "") or "")
+    ids = {p.strip() for p in raw.split(",") if p.strip()}
+    unknown = sorted(ids - AGI_LEVERS)
+    if unknown:
+        logger.warning("alt_agi_levers_disabled_unknown ids=%s known=%s",
+                       ",".join(unknown), ",".join(sorted(AGI_LEVERS)))
+    if not bool(getattr(settings, "ALT_AGI_DOUBTFUL_SIZING_ENABLED", True)):
+        ids.add(LEVER_DOUBTFUL_SIZING)  # the pre-registry per-lever flag
+    return frozenset(ids & AGI_LEVERS)
+
+
 def _resolve_feed() -> str:
     """Resolve 'auto' to the actual feed that will be used. Paper → IEX only."""
     configured = settings.ALTOGUARDA_PAPER_MARKET_DATA_FEED

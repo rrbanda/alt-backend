@@ -483,7 +483,7 @@ async def test_entry_gate_refuses_eligibility_excluded_symbol():
     sess.eligibility_excluded = {"HALT": ["HALTED"]}
     with patch("app.orb_risk.read_kill_switch", new_callable=AsyncMock,
                return_value=KillSwitch()):
-        assert await check_entry_allowed("HALT", account, sess) == "ELIGIBILITY_EXCLUDED"
+        assert await check_entry_allowed("HALT", account, sess) == "ELIGIBILITY_EXCLUDED:HALTED"
         assert await check_entry_allowed("NVDA", account, sess) is None
 
 

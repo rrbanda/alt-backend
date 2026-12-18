@@ -2,7 +2,7 @@ openapi: 3.1.0
 
 info:
   title: Altoguarda Session Lifecycle Dashboard API
-  version: 1.0.0
+  version: 1.1.0
   description: |
     Unified API surface for the trading session lifecycle dashboard.
 
@@ -863,6 +863,12 @@ paths:
 
         In `active_paper` mode, doubtful candidates are excluded from the
         entry window even if they produce a valid breakout signal.
+
+        Since 1.1.0 (migration 0079) each decision carries `lever_effects`: an
+        ordered list, one object per post-allocation size lever, with
+        `lever_id`, `source` (`alt-agi` | `rule`), `mode` (`active` | `shadow` |
+        `off`), `applied`, `qty_before`, `qty_after`, `factor`, `detail`. Older
+        decisions export `[]`. See docs/data-model.md.
       tags: [Gate]
       parameters:
         - $ref: "#/components/parameters/ReaderApiKey"
@@ -889,6 +895,15 @@ paths:
                       consumption_result: GATE_UNRANKED
                       baseline_quantity: 48
                       actual_quantity: 48
+                      lever_effects:
+                        - lever_id: market_regime_rule
+                          source: rule
+                          mode: active
+                          applied: false
+                          qty_before: 48
+                          qty_after: 48
+                          factor: null
+                          detail: spy_below_sma200=False,vix_stress=False
 
 # ---------------------------------------------------------------------------
 # Components

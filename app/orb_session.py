@@ -52,7 +52,7 @@ from app.orb_universe import (
     fetch_or_baseline,
     fetch_sector_sma_state,
 )
-from app.orb_utilities import _et, _wait_until
+from app.orb_utilities import LEVER_ELIGIBILITY_EXCLUSION, _et, _wait_until
 from app.research import alt_orb
 from app.services.intelligence_consumer import (
     EligibilityFetch,
@@ -479,8 +479,12 @@ def _append_limitation(stats: dict[str, Any], text: str) -> None:
     lims.append(text)
 
 
-def eligibility_exclusions_enabled() -> bool:
-    return bool(getattr(settings, "ALTOGUARDA_ORB_ELIGIBILITY_EXCLUSIONS", True))
+def eligibility_exclusions_enabled(session: ORBSessionState | None = None) -> bool:
+    """ALTOGUARDA_ORB_ELIGIBILITY_EXCLUSIONS, and the eligibility_exclusion AI lever is not
+    disabled for the session (ALT_AGI_LEVERS_ENABLED / ALT_AGI_LEVERS_DISABLED)."""
+    if not bool(getattr(settings, "ALTOGUARDA_ORB_ELIGIBILITY_EXCLUSIONS", True)):
+        return False
+    return session is None or LEVER_ELIGIBILITY_EXCLUSION not in session.agi_levers_disabled
 
 
 def eligibility_hard_reasons() -> frozenset[str]:
@@ -507,7 +511,7 @@ async def _load_eligibility_exclusions(
     session_stats["eligibility"]. Never raises.
     """
     sess = session if session is not None else _sess()
-    if not eligibility_exclusions_enabled():
+    if not eligibility_exclusions_enabled(sess):
         return {}
     fetch = getattr(sess.intel_consumer, "fetch_eligibility", None)
     res: EligibilityFetch
@@ -695,7 +699,7 @@ def start_eligibility_recheck(
 ) -> asyncio.Task[None] | None:
     """Start the post-freeze re-check loop (fresh session and F9 restore path alike)."""
     sess = session if session is not None else _sess()
-    if not eligibility_exclusions_enabled() or getattr(
+    if not eligibility_exclusions_enabled(sess) or getattr(
         sess.intel_consumer, "fetch_eligibility", None
     ) is None:
         return None
@@ -780,7 +784,7 @@ async def _build_fresh_universe(
 
     # ELIGIBILITY (alt-agi, 09:15-09:28 ET): drop halted / split-distorted / illiquid names.
     # Only removes; fails open (no exclusions) when the record is unavailable.
-    if eligibility_exclusions_enabled():
+    if eligibility_exclusions_enabled(sess):
         await _load_eligibility_exclusions(session_date, "freeze_0925", session=sess)
         universe = _drop_eligibility_excluded(
             universe, sess.eligibility_excluded, "freeze_0925", sess.eligibility_dropped
@@ -960,7 +964,7 @@ async def _session_or_collection_branch(
     # Eligibility re-check after alt-agi's 09:28 publication deadline: a record that missed
     # the 09:25 freeze (or a re-publication) can still remove symbols before candidates are
     # frozen; entries in excluded symbols are refused by orb_risk.check_entry_allowed.
-    if eligibility_exclusions_enabled():
+    if eligibility_exclusions_enabled(sess):
         if await _load_eligibility_exclusions(session_date, "recheck_0930", session=sess):
             universe = _drop_eligibility_excluded(
                 universe, sess.eligibility_excluded, "recheck_0930", sess.eligibility_dropped

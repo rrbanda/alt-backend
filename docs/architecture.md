@@ -392,13 +392,13 @@ read-only FastAPI image that alt-agi polls to import backend ORB session data.
           publishes it ~09:35 ET; the pre-market fetch finds nothing valid).
 
 Entry     process_breakout_signal() → compute_entry_size() (reduce-only):
-          doubtful (gate_active): 50% ONLY if ALT_AGI_DOUBTFUL_SIZING_ENABLED,
-              otherwise baseline traded, 50% qty stored as shadow_quantity
+          doubtful (gate_active): 50%
           one regime haircut = max(0.5, min(SPY<SMA200, VIX stress,
               alt-agi direction, alt-agi tail))   ← never multiplied
-          predicted_return_pct: log-only counterfactual
+          predicted_return_pct (approved): scale clamped to [0.8, 1.0]
           model_id haircut (active_paper, deterministic-only → 85%)
           invariant: final_qty ≤ alloc.quantity, planned_risk ≤ risk budget
+          (each step recorded in lever_effects — see "AI levers" below)
 ```
 
 ### Fail-open design
@@ -413,7 +413,39 @@ Gate modes (`ALT_AGI_CONSUMER_MODE`):
 |------|----------|
 | `disabled` | No intelligence — all signals at full size |
 | `shadow` | Tiers fetched and recorded but sizing unaffected |
-| `active_paper` | Tiers + alt-agi regime applied to sizing; `"doubtful"` 50% only with `ALT_AGI_DOUBTFUL_SIZING_ENABLED=true` |
+| `active_paper` | AI levers active (see "AI levers") |
+
+### AI levers
+
+alt-agi influences entries only through these levers. **The rule:** an alt-agi lever can
+only reduce risk (size down, or veto an entry) or select within the strategy's rules. It
+can never upsize, loosen a limit or add a trade: every factor is clamped to ≤ 1 and the
+final invariant (`quantity ≤ alloc.quantity`, `planned_risk ≤ risk budget`) is
+re-checked after all levers.
+
+| lever_id | source | kind | mode | effect |
+|---|---|---|---|---|
+| `doubtful_sizing` | alt-agi | veto (size down) | active | doubtful tier × 0.5 |
+| `market_regime_rule` | rule | size down | always active | SPY<SMA200 0.5, VIX stress 0.5 (min, floored at 0.5) |
+| `regime_sizing` | alt-agi | veto (size down) | active | extra haircut from alt-agi direction / tail factors over the rule (same min and 0.5 floor) |
+| `predicted_return_scaling` | alt-agi | select (size) | active, reduce-only | approved tier: `predicted_return_pct / 1.5` clamped to [0.8, 1.0]. Never upsizes: the value is a volatility measure, not a validated forecast |
+| `model_haircut` | alt-agi | veto (size down) | active | × 0.85 when alt-agi fell back to its deterministic model and ≥ 60% of max positions are open |
+| `risk_budget_cap` | rule | invariant | always active | clamp to the risk budget (should never fire) |
+| `eligibility_exclusion` | alt-agi | veto (skip) | active | halted / split / illiquid symbols removed from the universe and refused at the entry gate |
+
+alt-agi levers act only in `active_paper`. Each entry records every lever's effect in
+`orb_decision_attribution.lever_effects` (see `docs/data-model.md`), exported in the
+DECISION snapshot, so alt-agi can measure whether each lever helps. An
+`eligibility_exclusion` veto is recorded as the signal rejection
+`ELIGIBILITY_EXCLUDED:<reasons>`; its counterfactual is not measurable yet (no trade).
+
+**Kill switch and per-lever disable** (read once at session start, `orb_utilities.disabled_agi_levers()`):
+
+- `ALT_AGI_LEVERS_ENABLED=false` bypasses every alt-agi lever (`mode: "off"`). Rule levers are unaffected.
+- `ALT_AGI_LEVERS_DISABLED="lever_a,lever_b"` bypasses individual alt-agi levers. Unknown ids are logged and ignored; rule levers cannot be disabled.
+- `ALT_AGI_DOUBTFUL_SIZING_ENABLED=false` (default `true`) is equivalent to disabling `doubtful_sizing`.
+
+Phase 2 will disable a lever whose verdict is HURTS by writing `ALT_AGI_LEVERS_DISABLED`.
 
 ### Attribution
 
@@ -517,7 +549,9 @@ remaining 28, so every frozen candidate is streamed.
 ALT_AGI_API_URL=http://alt-agi:8090
 ALT_AGI_CONSUMER_MODE=active_paper   # disabled | shadow | active_paper
 ALT_AGI_GATE_THRESHOLD=0.50           # approved iff rank/n <= t; <=0 or >=1 → all approved
-ALT_AGI_DOUBTFUL_SIZING_ENABLED=false # doubtful 50% reduction log-only until enabled
+ALT_AGI_DOUBTFUL_SIZING_ENABLED=true  # doubtful 50% (false = bypass doubtful_sizing)
+ALT_AGI_LEVERS_ENABLED=true           # AI lever kill switch (false = all alt-agi levers off)
+ALT_AGI_LEVERS_DISABLED=              # e.g. model_haircut,regime_sizing
 ALT_AGI_PREMARKET_SCAN_ENABLED=true
 ```
 

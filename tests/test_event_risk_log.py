@@ -343,7 +343,7 @@ async def test_freeze_recording_does_not_change_enforcement(monkeypatch, warning
                return_value=KillSwitch()), \
          patch("app.orb_risk.is_macro_blackout_day", return_value=None):
         assert await check_entry_allowed("HALT", account, sess) == (
-            "ELIGIBILITY_EXCLUDED" if enforce else None)
+            "ELIGIBILITY_EXCLUDED:HALTED" if enforce else None)
         # event-calendar flags (high_importance_in_session=True) never block
         assert await check_entry_allowed("NVDA", account, sess) is None
 

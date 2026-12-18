@@ -156,7 +156,7 @@ async def capabilities(db: AsyncSession = Depends(_db_session)) -> dict:
             {
                 "type": "DECISION",
                 "status": "partial",
-                "note": "Available after attribution migration 0067",
+                "note": "Available after attribution migration 0067; lever_effects after 0079",
             },
             {
                 "type": "TRADE_OUTCOME",
@@ -748,6 +748,16 @@ async def performance_snapshot(
     }
 
 
+def _lever_effects(raw: Any) -> list[dict]:
+    """orb_decision_attribution.lever_effects as a list (asyncpg may return JSON text)."""
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            return []
+    return [e for e in raw if isinstance(e, dict)] if isinstance(raw, list) else []
+
+
 @router.get("/decisions", dependencies=[Depends(_require_reader)])
 async def decision_attribution_snapshot(
     session_id: str = Query(..., description="ORB session ID"),
@@ -779,6 +789,24 @@ async def decision_attribution_snapshot(
     if sess is None:
         raise HTTPException(404, f"Session {session_id!r} not found")
 
+    # 0079 lever_effects: probed via the catalog (not try/except) so a missing column
+    # never aborts the transaction the queries below run in.
+    try:
+        has_lever_effects = bool(
+            (
+                await db.execute(
+                    text(
+                        "SELECT 1 FROM information_schema.columns"
+                        " WHERE table_name = 'orb_decision_attribution'"
+                        " AND column_name = 'lever_effects'"
+                    )
+                )
+            ).scalar()
+        )
+    except Exception:
+        has_lever_effects = False
+    lever_col = ", d.lever_effects" if has_lever_effects else ""
+
     # Include 0068 columns (intelligence_tier, watchlist_included) with graceful fallback
     # if the migration hasn't been applied yet on this deployment.
     try:
@@ -789,7 +817,7 @@ async def decision_attribution_snapshot(
                        d.decision_timestamp, d.policy_id, d.policy_version,
                        d.baseline_quantity, d.shadow_quantity, d.actual_quantity,
                        d.consumption_result, d.reason_code,
-                       d.intelligence_tier, d.watchlist_included
+                       d.intelligence_tier, d.watchlist_included""" + lever_col + """
                 FROM orb_decision_attribution d
                 WHERE d.session_id = :sid
                 ORDER BY d.decision_timestamp
@@ -805,7 +833,7 @@ async def decision_attribution_snapshot(
                        d.intelligence_ids_considered, d.intelligence_receipt_time,
                        d.decision_timestamp, d.policy_id, d.policy_version,
                        d.baseline_quantity, d.shadow_quantity, d.actual_quantity,
-                       d.consumption_result, d.reason_code
+                       d.consumption_result, d.reason_code""" + lever_col + """
                 FROM orb_decision_attribution d
                 WHERE d.session_id = :sid
                 ORDER BY d.decision_timestamp
@@ -842,6 +870,10 @@ async def decision_attribution_snapshot(
             "watchlist_included": getattr(a, "watchlist_included", None)
             if has_gate_columns
             else None,
+            # 0079 per-lever counterfactual attribution ([] if schema predates it)
+            "lever_effects": _lever_effects(getattr(a, "lever_effects", None))
+            if has_lever_effects
+            else [],
         }
         decisions.append(d)
 
@@ -863,6 +895,8 @@ async def decision_attribution_snapshot(
         "limitations": [
             "shadow_quantity is hypothetical only — actual_quantity was submitted to broker",
             "intelligence_ids_applied is empty in shadow mode",
+            "lever_effects: per-lever qty_before/qty_after in application order; "
+            "eligibility_exclusion vetoes are in SIGNALS (decision ELIGIBILITY_EXCLUDED:*)",
         ],
     }
 

@@ -52,7 +52,15 @@ from app.orb_session import (
     _check_spy_regime,
     _session_or_collection_branch,
 )
-from app.orb_utilities import ET, _authorized, _et, _nullctx, _resolve_feed, _sleep_until
+from app.orb_utilities import (
+    ET,
+    _authorized,
+    _et,
+    _nullctx,
+    _resolve_feed,
+    _sleep_until,
+    disabled_agi_levers,
+)
 from app.research import alt_orb
 from app.services.intelligence_consumer import build_consumer_from_settings
 
@@ -127,8 +135,14 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
         session_date=session_date,
         resolved_feed=_resolve_feed(),
         intel_consumer=build_consumer_from_settings(),
+        agi_levers_disabled=disabled_agi_levers(),
     )
     sess = _session  # explicit local reference — thread through all sub-calls
+    logger.info(
+        "alt_agi_levers enabled=%s disabled=%s",
+        bool(getattr(settings, "ALT_AGI_LEVERS_ENABLED", True)),
+        ",".join(sorted(sess.agi_levers_disabled)) or "-",
+    )
 
     _created_executor = executor is None
     if _created_executor:

@@ -176,6 +176,10 @@ class ORBSessionState:
     # alt-agi EligibilityAssessment hard exclusions (ALTOGUARDA_ORB_ELIGIBILITY_EXCLUSIONS):
     # symbol → alt-agi reason codes. Removed from the universe at freeze; entries refused.
     eligibility_excluded: dict[str, list[str]] = field(default_factory=dict)
+    # alt-agi levers bypassed for this session (orb_utilities.disabled_agi_levers(),
+    # read once at session start from ALT_AGI_LEVERS_ENABLED / ALT_AGI_LEVERS_DISABLED /
+    # ALT_AGI_DOUBTFUL_SIZING_ENABLED). Not restored from DB: re-read from config on F9.
+    agi_levers_disabled: frozenset[str] = field(default_factory=frozenset)
     # Symbols removed from the universe LIST by an exclusion (09:25 freeze / 09:30 re-check).
     # Never re-added, even when a newer record lifts the exclusion (no baseline/stream slot,
     # and the 09:35:30 full-universe ranking also skips them).

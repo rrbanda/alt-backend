@@ -102,8 +102,8 @@ def test_upgrade_issues_only_if_exists_drops():
 
 
 def test_setup_db_expects_the_new_head():
+    # 0078 is no longer the head; setup_db.py must pin whatever the single head is.
     setup_db = (ROOT / "ops" / "portable" / "setup_db.py").read_text()
-    assert setup_db.count('"0078_drop_alt_mom_tables"') == 1
     heads = {
         re.search(r'^revision\b[^=]*=\s*["\']([^"\']+)', p.read_text(), re.M).group(1)
         for p in VERSIONS.glob("0*.py")
@@ -113,7 +113,9 @@ def test_setup_db_expects_the_new_head():
         for p in VERSIONS.glob("0*.py")
         if (m := re.search(r'^down_revision\b[^=]*=\s*["\']([^"\']+)', p.read_text(), re.M))
     }
-    assert heads - downs == {"0078_drop_alt_mom_tables"}
+    assert "0078_drop_alt_mom_tables" in downs  # a later migration builds on 0078
+    (head,) = heads - downs
+    assert setup_db.count(f'"{head}"') == 1
 
 
 def test_orm_metadata_has_no_dropped_table():
