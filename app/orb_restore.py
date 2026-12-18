@@ -137,7 +137,7 @@ async def _reconcile_broker_state(
                     elapsed,
                     remaining_ttl,
                 )
-        except Exception as exc:  # noqa: BLE001 — one position's failure must not skip the rest
+        except Exception as exc:  # one position's failure must not skip the rest
             logger.warning("reconcile_failed symbol=%s err=%s", p["symbol"], exc, exc_info=True)
 
 
@@ -625,7 +625,7 @@ async def _session_restore_branch(
             # Stream task is created AFTER reconcile (see below) to prevent concurrent fill
             # dispatch during the reconcile DB round-trips (H8 fix).
             logger.info("restart_stream_configured symbols=%d", len(restored_symbols))
-        except Exception as exc:  # noqa: BLE001 — reconcile must still run; logged with traceback
+        except Exception as exc:  # reconcile must still run; logged with traceback
             logger.warning("restart_stream_failed err=%s — no live breakout detection", exc,
                            exc_info=True)
             stream = None
