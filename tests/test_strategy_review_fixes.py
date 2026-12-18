@@ -100,8 +100,7 @@ def test_deployed_config_runs_every_ai_lever():
 ])
 def test_live_playbook_bounds_match_catalog(values):
     assert alt_orb.validate_playbook_values(values)
-    assert alt_orb.apply_session_playbook(values) == {}
-    alt_orb.apply_session_playbook(None)
+    assert alt_orb.session_rules(values) == (alt_orb.BASE_RULES, {})
 
 
 # ── predicted-return guard ───────────────────────────────────────────────────
@@ -132,7 +131,7 @@ async def test_catalyst_poll_starts_on_restore_path():
     assert "start_catalyst_veto_poll(session=sess)" in src
 
 
-async def _restore_with(stats_map):
+async def _restore_with(stats_map, rules=None):
     from app.orb_restore import _restore_session_state_from_db
     rows = MagicMock(mappings=MagicMock(return_value=MagicMock(all=MagicMock(return_value=[]))))
     db = AsyncMock()
@@ -148,6 +147,8 @@ async def _restore_with(stats_map):
     ctx.__aenter__ = AsyncMock(return_value=db)
     ctx.__aexit__ = AsyncMock(return_value=False)
     sess = ORBSessionState(session_id="sid", session_date=D)
+    if rules is not None:
+        sess.rules = rules
     with patch("app.orb_restore._sessions", return_value=ctx):
         await _restore_session_state_from_db("sid", session=sess)
     return sess
@@ -155,17 +156,17 @@ async def _restore_with(stats_map):
 
 async def test_restore_keeps_the_sessions_playbook():
     close = datetime(2030, 1, 3, 21, 0, tzinfo=UTC)
-    alt_orb.apply_session_playbook(None)
     sess = await _restore_with({"regime_playbook": {"condition": "vix_stress",
                                                      "values": {"eod_liquidation_min_before_close": 25}}})
-    assert alt_orb.eod_liquidation_time(close) == close - timedelta(minutes=25)
+    assert alt_orb.eod_liquidation_time(close, sess.rules) == close - timedelta(minutes=25)
     assert sess.session_stats["regime_playbook"]["condition"] == "vix_stress"
-    # a session that ran WITHOUT a playbook stays on base rules after restart
-    alt_orb.apply_session_playbook({"eod_liquidation_min_before_close": 25})
-    await _restore_with({"regime_playbook": "null"})
-    assert alt_orb.eod_liquidation_time(close) == close - timedelta(
+    # a session that ran WITHOUT a playbook stays on base rules after restart, even when
+    # today's regime check picked one at startup
+    today = alt_orb.session_rules({"eod_liquidation_min_before_close": 25})[0]
+    sess = await _restore_with({"regime_playbook": "null"}, rules=today)
+    assert sess.rules is alt_orb.BASE_RULES
+    assert alt_orb.eod_liquidation_time(close, sess.rules) == close - timedelta(
         minutes=alt_orb.RULE_MANIFEST["eod_liquidation_min_before_close"][0])
-    alt_orb.apply_session_playbook(None)
 
 
 # ── consumer reasons cap ─────────────────────────────────────────────────────

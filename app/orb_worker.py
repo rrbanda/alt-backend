@@ -230,7 +230,7 @@ async def run_session(  # noqa: C901 (complexity OK for orchestrator)
             # Regime playbook: applied once per session, before any entry or EOD timing is
             # computed; always reset (a previous session's playbook never carries over).
             _pb_cond, _pb_values = alt_orb.active_playbook(sess.spy_below_sma200, sess.vix_stress)
-            _pb_applied = alt_orb.apply_session_playbook(_pb_values)
+            sess.rules, _pb_applied = alt_orb.session_rules(_pb_values)
             sess.session_stats["regime_playbook"] = (
                 {"condition": _pb_cond, "values": _pb_applied} if _pb_applied else None
             )

@@ -12,10 +12,11 @@ from __future__ import annotations
 import contextlib
 import json
 from collections.abc import Iterator
-from datetime import UTC, date, datetime
+from dataclasses import replace
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 
@@ -23,6 +24,7 @@ from app.config import settings
 from app.execution.intents import ORBPosition, ORBPositionState, ORBSessionState
 from app.orb_restore import _restore_session_state_from_db
 from app.orb_utilities import LEVER_CATALYST_VETO, LEVER_ELIGIBILITY_EXCLUSION
+from app.research.alt_orb import BASE_RULES, SessionRules
 from tests.characterization._fakes import FakeDB, FakeSessions, patch_sessions
 
 SID = "char-sess-2030-01-02"
@@ -48,22 +50,27 @@ def _db(
     )
 
 
+# The rules the session started with (the worker's own regime check); a restore that
+# leaves the playbook alone keeps exactly this object.
+START_RULES = SessionRules(entry_cutoff=timedelta(minutes=77),
+                           eod_liquidation=timedelta(minutes=7), breakeven_at_r=None)
+
+
 @contextlib.contextmanager
-def _env(db: FakeDB, exclusions: bool = True) -> Iterator[MagicMock]:
-    playbook = MagicMock(side_effect=lambda values: dict(values or {}))
+def _env(db: FakeDB, exclusions: bool = True) -> Iterator[None]:
     with patch_sessions(FakeSessions(db)), \
-         patch.object(settings, "ALTOGUARDA_ORB_ELIGIBILITY_EXCLUSIONS", exclusions), \
-         patch("app.research.alt_orb.apply_session_playbook", playbook):
-        yield playbook
+         patch.object(settings, "ALTOGUARDA_ORB_ELIGIBILITY_EXCLUSIONS", exclusions):
+        yield
 
 
 async def _restore(db: FakeDB, sess: ORBSessionState | None = None, **kw: Any
-                   ) -> tuple[ORBSessionState, MagicMock]:
-    sess = sess or _sess()
-    with _env(db, **kw) as playbook:
+                   ) -> tuple[ORBSessionState, SessionRules]:
+    sess = sess or _sess(rules=START_RULES)
+    start = sess.rules
+    with _env(db, **kw):
         result = await _restore_session_state_from_db(SID, session=sess)  # type: ignore[func-returns-value]
         assert result is None
-    return sess, playbook
+    return sess, start
 
 
 # ── Empty / missing session ───────────────────────────────────────────────────
@@ -71,7 +78,7 @@ async def _restore(db: FakeDB, sess: ORBSessionState | None = None, **kw: Any
 
 async def test_empty_session_restores_zero_state_and_reads_in_fixed_order() -> None:
     db = _db()
-    sess, playbook = await _restore(db)
+    sess, start = await _restore(db)
     assert [(c.kind, c.sql.split(" FROM")[0][:40]) for c in db.calls] == [
         ("execute", "SELECT o.symbol, o.asset_id, o.or_open, "),
         ("execute", "SELECT symbol, broker_order_id, state, a"),
@@ -95,7 +102,7 @@ async def test_empty_session_restores_zero_state_and_reads_in_fixed_order() -> N
     assert sess.realized_pnl == Decimal("0")
     assert sess.universe_source == "premarket"
     assert sess.eligibility_excluded == {} and sess.catalyst_vetoed == {}
-    playbook.assert_not_called()
+    assert sess.rules is start
 
 
 # ── Candidates ────────────────────────────────────────────────────────────────
@@ -377,35 +384,33 @@ async def test_catalyst_veto_restore(
 # ── regime playbook ───────────────────────────────────────────────────────────
 
 PB = {"condition": "vix_stress", "values": {"eod_liquidation_min_before_close": 25}}
+PB_RULES = replace(BASE_RULES, eod_liquidation=timedelta(minutes=25))
 
 
 async def test_playbook_dict_is_reapplied() -> None:
-    sess, playbook = await _restore(_db(regime_playbook=PB))
-    playbook.assert_called_once_with({"eod_liquidation_min_before_close": 25})
+    sess, start = await _restore(_db(regime_playbook=PB))
+    assert sess.rules == PB_RULES
     assert sess.session_stats["regime_playbook"] == {
         "condition": "vix_stress", "values": {"eod_liquidation_min_before_close": 25}}
 
 
 async def test_playbook_json_string_is_reapplied() -> None:
-    sess, playbook = await _restore(_db(regime_playbook=json.dumps(PB)))
-    playbook.assert_called_once_with({"eod_liquidation_min_before_close": 25})
+    sess, start = await _restore(_db(regime_playbook=json.dumps(PB)))
+    assert sess.rules == PB_RULES
     assert sess.session_stats["regime_playbook"]["condition"] == "vix_stress"
 
 
 async def test_playbook_whose_values_are_refused_is_stored_as_none() -> None:
     db = _db(regime_playbook={"condition": "vix_stress", "values": {"bogus": 1}})
-    sess = _sess()
-    with _env(db) as playbook:
-        playbook.side_effect = lambda values: {}
-        await _restore_session_state_from_db(SID, session=sess)
-    playbook.assert_called_once_with({"bogus": 1})
+    sess, _ = await _restore(db)
+    assert sess.rules is BASE_RULES  # refused by validation: base rules, not the start rules
     assert "regime_playbook" in sess.session_stats
     assert sess.session_stats["regime_playbook"] is None
 
 
 async def test_playbook_explicit_null_resets_to_base_rules() -> None:
-    sess, playbook = await _restore(_db(regime_playbook="null"))
-    playbook.assert_called_once_with(None)
+    sess, start = await _restore(_db(regime_playbook="null"))
+    assert sess.rules is BASE_RULES
     assert "regime_playbook" in sess.session_stats
     assert sess.session_stats["regime_playbook"] is None
 
@@ -416,16 +421,16 @@ async def test_playbook_explicit_null_resets_to_base_rules() -> None:
      RuntimeError("db")],
 )
 async def test_playbook_absent_or_malformed_is_left_alone(raw: Any) -> None:
-    sess, playbook = await _restore(_db(regime_playbook=raw))
-    playbook.assert_not_called()
+    sess, start = await _restore(_db(regime_playbook=raw))
+    assert sess.rules is start
     assert "regime_playbook" not in sess.session_stats
 
 
 async def test_playbook_unparseable_string_is_treated_like_explicit_null() -> None:
     """json.loads fails -> _pb=None while _pb_raw is set: same branch as an explicit null
     (base rules re-applied, stored as None)."""
-    sess, playbook = await _restore(_db(regime_playbook="{oops"))
-    playbook.assert_called_once_with(None)
+    sess, start = await _restore(_db(regime_playbook="{oops"))
+    assert sess.rules is BASE_RULES
     assert "regime_playbook" in sess.session_stats
     assert sess.session_stats["regime_playbook"] is None
 
@@ -450,7 +455,7 @@ async def test_full_session_restore() -> None:
         catalyst_veto={"vetoed": {"DDDD": ["OFFERING_PRICED"]}},
         regime_playbook=PB,
     )
-    sess, playbook = await _restore(db)
+    sess, start = await _restore(db)
     assert [c["symbol"] for c in sess.candidates] == ["AAAA", "BBBB"]
     assert list(sess.active_positions) == ["p-a"]
     assert sess.session_entries == {"AAAA", "BBBB"}
@@ -467,7 +472,7 @@ async def test_full_session_restore() -> None:
     assert sess.universe_source == "full_universe_rvol"
     assert sess.eligibility_excluded == {"CCCC": ["EX_DIVIDEND_TODAY"]}
     assert sess.catalyst_vetoed == {"DDDD": ["OFFERING_PRICED"]}
-    playbook.assert_called_once()
+    assert sess.rules == PB_RULES
     # fields the restore never touches keep their defaults (re-derived elsewhere)
     assert sess.new_entries_open is True and sess.sector_sma_state == {}
     assert sess.intel_tier == {} and sess.cand_snap_id is None

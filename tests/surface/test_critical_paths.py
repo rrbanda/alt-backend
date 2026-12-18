@@ -18,6 +18,7 @@ from app.execution.intents import (
     ORBPositionState,
 )
 from app.orb_entry import _calculate_entry_limit
+from app.research.alt_orb import BASE_RULES
 
 
 @pytest.fixture(autouse=True)
@@ -287,7 +288,7 @@ def test_check_preconditions_allows_eligible_signal():
     observed_at = datetime.now(UTC)
 
     cand = _make_candidate()
-    result = _check_entry_preconditions(cand, Decimal("100.00"), observed_at, session_close, finalized_at)
+    result = _check_entry_preconditions(cand, Decimal("100.00"), observed_at, session_close, finalized_at, BASE_RULES)
     # Should pass (or return None) — may return "ENTRY_WINDOW_CLOSED" if time
     # is past cutoff, so we just verify it's not a pricing rejection
     assert result not in ("NO_ENTRY_LIMIT", "PRICE_EXCEEDS_LIMIT")
@@ -304,7 +305,7 @@ def test_check_preconditions_rejects_missing_entry_limit():
     observed_at = datetime.now(UTC)
 
     cand = _make_candidate(entry_limit=None)
-    result = _check_entry_preconditions(cand, Decimal("100.00"), observed_at, session_close, finalized_at)
+    result = _check_entry_preconditions(cand, Decimal("100.00"), observed_at, session_close, finalized_at, BASE_RULES)
     assert result == "NO_ENTRY_LIMIT"
 
 
@@ -319,7 +320,7 @@ def test_check_preconditions_rejects_missing_stop_reference():
     observed_at = datetime.now(UTC)
 
     cand = _make_candidate(stop_reference=None)
-    result = _check_entry_preconditions(cand, Decimal("100.00"), observed_at, session_close, finalized_at)
+    result = _check_entry_preconditions(cand, Decimal("100.00"), observed_at, session_close, finalized_at, BASE_RULES)
     assert result == "NO_STOP_REFERENCE"
 
 
@@ -335,7 +336,7 @@ def test_check_preconditions_rejects_price_exceeds_limit():
 
     cand = _make_candidate(entry_limit="100.00")
     # trigger_price > entry_limit
-    result = _check_entry_preconditions(cand, Decimal("101.00"), observed_at, session_close, finalized_at)
+    result = _check_entry_preconditions(cand, Decimal("101.00"), observed_at, session_close, finalized_at, BASE_RULES)
     assert result == "PRICE_EXCEEDS_LIMIT"
 
 

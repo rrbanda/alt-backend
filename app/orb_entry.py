@@ -898,7 +898,7 @@ async def process_breakout_signal(  # noqa: C901 — refactor debt (split this f
 
     # ── Eligibility and pricing preconditions (pure, no I/O) ─────────────────
     precondition_rejection = _check_entry_preconditions(
-        candidate, trigger_price, observed_at, session_close, finalized_at
+        candidate, trigger_price, observed_at, session_close, finalized_at, sess.rules
     )
     if precondition_rejection:
         if precondition_rejection == "NO_ENTRY_LIMIT":
@@ -1013,7 +1013,7 @@ async def process_breakout_signal(  # noqa: C901 — refactor debt (split this f
 
         # Checked as late as possible (after the quote fetch and the lock wait): an entry
         # whose unfilled-cancel cannot fire before the entry cutoff is not submitted.
-        if entry_cutoff_too_close(datetime.now(UTC), session_close):
+        if entry_cutoff_too_close(datetime.now(UTC), session_close, sess.rules):
             logger.info("signal_rejected symbol=%s reason=ENTRY_CUTOFF_TOO_CLOSE", sym)
             await _persist_signal_rejection(
                 session_id, candidate, trigger_price, trigger_time, "ENTRY_CUTOFF_TOO_CLOSE",
@@ -1361,7 +1361,7 @@ async def _cancel_if_unfilled(
     sess = session if session is not None else _sess()
     if ttl is None:
         ttl = int(alt_orb.RULE_MANIFEST["entry_ttl_seconds"][0])
-    capped = effective_entry_ttl(ttl, datetime.now(UTC), sess.session_close)
+    capped = effective_entry_ttl(ttl, datetime.now(UTC), sess.session_close, sess.rules)
     if capped < ttl:
         logger.info(
             "entry_ttl_capped_at_cutoff symbol=%s ttl=%ds capped=%ds", sym, ttl, capped

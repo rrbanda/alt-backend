@@ -61,6 +61,7 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
+from app.research.alt_orb import BASE_RULES, SessionRules
 from backtest.fills import buy_limit_fills, check_fill_mode
 
 ONE_MIN = timedelta(minutes=1)
@@ -167,15 +168,16 @@ def worst_entry_and_limit(
 def entry_precondition(
     is_bullish: bool, entry_limit: Decimal | None, stop_reference: Decimal | None,
     trigger_price: Decimal, observed_at: datetime, session_close: datetime,
-    finalized_at: datetime,
+    finalized_at: datetime, rules: SessionRules = BASE_RULES,
 ) -> str | None:
-    """``app.orb_signal._check_entry_preconditions`` called directly."""
+    """``app.orb_signal._check_entry_preconditions`` called directly (base rules unless a
+    session's playbook rules are passed; the engine applies its playbook cutoff itself)."""
     from app.orb_signal import _check_entry_preconditions  # noqa: PLC0415
 
     cand = {"is_bullish": is_bullish, "entry_limit": entry_limit,
             "stop_reference": stop_reference}
     return _check_entry_preconditions(cand, trigger_price, observed_at, session_close,
-                                      finalized_at)
+                                      finalized_at, rules)
 
 
 # ---------------------------------------------------------------------------

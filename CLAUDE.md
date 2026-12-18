@@ -136,8 +136,8 @@ as named **levers**, each reduce-only or skip-only, recorded per entry, and swit
 - Value: alt-agi `GET /v1/analytics/levers`; the nightly lever guard (`backtest/lever_guard.py`)
   opens a switch-off PR for a lever measured HURTS — never merges.
 - **Regime playbooks** (`RULE_MANIFEST["regime_playbooks"]`, empty by default) are *propose*
-  levers: only a merged, backtest-validated experiment PR writes one. `alt_orb.apply_session_playbook`
-  sets the session's entry cutoff / EOD start / breakeven (module-level, reset every session).
+  levers: only a merged, backtest-validated experiment PR writes one. `alt_orb.session_rules`
+  builds the session's entry cutoff / EOD start / breakeven into `ORBSessionState.rules` (never module state).
 
 ---
 

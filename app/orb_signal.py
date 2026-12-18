@@ -118,27 +118,33 @@ def _worst_entry_price(
 ENTRY_CUTOFF_MIN_TTL_SECONDS = 10
 
 
-def seconds_until_entry_cutoff(now: datetime, session_close: datetime) -> float:
-    """Seconds from `now` until the entry cutoff (early-close aware: `session_close` is
-    the exchange calendar close). Negative once the cutoff has passed. Pure."""
-    return (alt_orb.entry_cutoff_time(session_close) - now).total_seconds()
+def seconds_until_entry_cutoff(
+    now: datetime, session_close: datetime, rules: alt_orb.SessionRules
+) -> float:
+    """Seconds from `now` until the session's entry cutoff (early-close aware:
+    `session_close` is the exchange calendar close). Negative once it has passed. Pure."""
+    return (alt_orb.entry_cutoff_time(session_close, rules) - now).total_seconds()
 
 
-def effective_entry_ttl(ttl: int, now: datetime, session_close: datetime | None) -> int:
+def effective_entry_ttl(
+    ttl: int, now: datetime, session_close: datetime | None, rules: alt_orb.SessionRules
+) -> int:
     """Cap an entry order's unfilled-cancel TTL so the cancel fires no later than the entry
     cutoff. A resting entry (e.g. the 600 s retest TTL) must not stay live and fill after
     the cutoff. Rounds down; never negative. `session_close=None` (no schedule known)
     leaves the TTL unchanged. Pure."""
     if session_close is None:
         return max(0, ttl)
-    remaining = int(seconds_until_entry_cutoff(now, session_close))
+    remaining = int(seconds_until_entry_cutoff(now, session_close, rules))
     return max(0, min(ttl, remaining))
 
 
-def entry_cutoff_too_close(now: datetime, session_close: datetime) -> bool:
+def entry_cutoff_too_close(
+    now: datetime, session_close: datetime, rules: alt_orb.SessionRules
+) -> bool:
     """True when less than ENTRY_CUTOFF_MIN_TTL_SECONDS remain before the entry cutoff,
     so a new entry order must not be submitted. Pure."""
-    return seconds_until_entry_cutoff(now, session_close) < ENTRY_CUTOFF_MIN_TTL_SECONDS
+    return seconds_until_entry_cutoff(now, session_close, rules) < ENTRY_CUTOFF_MIN_TTL_SECONDS
 
 
 def _check_entry_preconditions(
@@ -147,6 +153,7 @@ def _check_entry_preconditions(
     observed_at: datetime,
     session_close: datetime,
     finalized_at: datetime,
+    rules: alt_orb.SessionRules,
 ) -> str | None:
     """Check entry eligibility and pricing preconditions. Pure — no I/O, no globals.
 
@@ -164,6 +171,7 @@ def _check_entry_preconditions(
         observed_at,
         session_close,
         finalized_at,
+        rules,
     )
     if not eligible:
         return reason

@@ -439,7 +439,7 @@ async def _restore_session_state_from_db(  # noqa: C901 — refactor debt (split
             _pb = None
         if isinstance(_pb, dict) and isinstance(_pb.get("values"), dict):
             from app.research import alt_orb  # noqa: PLC0415
-            _applied = alt_orb.apply_session_playbook(_pb["values"])
+            sess.rules, _applied = alt_orb.session_rules(_pb["values"])
             sess.session_stats["regime_playbook"] = (
                 {"condition": _pb.get("condition"), "values": _applied} if _applied else None)
             logger.info("regime_playbook_restored condition=%s values=%s",
@@ -448,7 +448,7 @@ async def _restore_session_state_from_db(  # noqa: C901 — refactor debt (split
             # the session ran with NO playbook (explicit null): keep the base rules even
             # if today's regime check now says a condition holds
             from app.research import alt_orb  # noqa: PLC0415
-            alt_orb.apply_session_playbook(None)
+            sess.rules = alt_orb.BASE_RULES
             sess.session_stats["regime_playbook"] = None
             logger.info("regime_playbook_restored condition=- (session started without one)")
 

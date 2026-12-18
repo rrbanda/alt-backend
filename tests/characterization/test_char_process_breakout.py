@@ -461,8 +461,9 @@ async def test_entry_cutoff_too_close_rejected_with_session() -> None:
         SID, ANY, TRIGGER, TRIG_TIME, "ENTRY_CUTOFF_TOO_CLOSE", session=out.sess
     )
     assert heads(out.db) == LOCKED_PREFIX[:3]
-    (now_arg, close_arg), _ = out.cutoff.call_args
+    (now_arg, close_arg, rules_arg), _ = out.cutoff.call_args
     assert close_arg == CLOSE and now_arg.tzinfo is not None
+    assert rules_arg is out.sess.rules  # the session's own rules (playbook-aware)
     out.ex.submit_entry.assert_not_awaited()
     assert out.sess.session_entries == set() and out.sess.session_stats == {}
 

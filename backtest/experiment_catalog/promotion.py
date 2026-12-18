@@ -57,7 +57,7 @@ PROMOTION_MAP: dict[str, Promotion] = {
                  r"top20 = candidates_raw\[:(?P<value>\d+)\]"),
     )),
     "min_open_price": Promotion((_rm("universe_price_min", True),)),
-    # live orb_eod reads these via alt_orb._ENTRY_CUTOFF_DELTA / EOD_LIQUIDATION_DELTA
+    # live orb_eod reads these via alt_orb.BASE_RULES (sess.rules unless a playbook applies)
     "entry_cutoff_min_before_close": Promotion((_rm("entry_cutoff_min_before_close", False),)),
     "eod_exit_min_before_close": Promotion((_rm("eod_liquidation_min_before_close", False),)),
     # live orb_stops._check_and_move_breakeven reads RULE_MANIFEST["breakeven_at_r"]

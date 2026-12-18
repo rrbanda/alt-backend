@@ -12,6 +12,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from app.research.alt_orb import BASE_RULES
+
 # ---------------------------------------------------------------------------
 # _check_entry_preconditions — pure, no I/O
 # ---------------------------------------------------------------------------
@@ -51,7 +53,7 @@ def test_preconditions_pass_on_valid_signal(good_signal_times):
     observed, session_close, finalized = good_signal_times
     cand = _make_candidate()
     # trigger_price at or slightly above entry_limit is the happy path
-    result = _check_entry_preconditions(cand, Decimal("100.00"), observed, session_close, finalized)
+    result = _check_entry_preconditions(cand, Decimal("100.00"), observed, session_close, finalized, BASE_RULES)
     assert result is None
 
 
@@ -61,7 +63,7 @@ def test_preconditions_entry_cutoff_exceeded():
     session_close = _now_et_offset(0.1)   # only 6 minutes away — past the 30-min cutoff
     finalized = _now_et_offset(-1)
     cand = _make_candidate()
-    result = _check_entry_preconditions(cand, Decimal("100.00"), observed, session_close, finalized)
+    result = _check_entry_preconditions(cand, Decimal("100.00"), observed, session_close, finalized, BASE_RULES)
     assert result is not None
     assert "WINDOW" in result or "CUTOFF" in result or "cutoff" in result.lower()
 
@@ -73,7 +75,7 @@ def test_preconditions_no_entry_limit():
     finalized = _now_et_offset(-0.5)
     cand = _make_candidate()
     del cand["entry_limit"]
-    result = _check_entry_preconditions(cand, Decimal("100.10"), observed, session_close, finalized)
+    result = _check_entry_preconditions(cand, Decimal("100.10"), observed, session_close, finalized, BASE_RULES)
     assert result == "NO_ENTRY_LIMIT"
 
 
@@ -84,7 +86,7 @@ def test_preconditions_price_exceeds_limit():
     finalized = _now_et_offset(-0.5)
     cand = _make_candidate(entry_limit="100.00")
     # trigger well above limit
-    result = _check_entry_preconditions(cand, Decimal("115.00"), observed, session_close, finalized)
+    result = _check_entry_preconditions(cand, Decimal("115.00"), observed, session_close, finalized, BASE_RULES)
     assert result == "PRICE_EXCEEDS_LIMIT"
 
 

@@ -9,6 +9,19 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+**Order-path refactor, phase 3 (2026-12-18)**
+
+- Regime-playbook timing lives on the session: `alt_orb.SessionRules` (entry cutoff, EOD
+  liquidation start, breakeven) is held in `ORBSessionState.rules`, built by
+  `alt_orb.session_rules(values)`. `apply_session_playbook` / `session_breakeven_at_r` and
+  their module globals are gone; `entry_cutoff_time`, `eod_liquidation_time` and
+  `is_entry_eligible` take the rules (base RULE_MANIFEST values by default).
+- A lost-ack entry now moves to RECOVERING in memory as well as in the DB, so the
+  RECOVERING watchdog releases an entry that never reached the broker instead of it
+  holding a slot and reservation all session.
+
 ### Removed
 
 **Dead-code removal: unused desk API (2026-12-18)**

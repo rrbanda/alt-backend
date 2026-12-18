@@ -20,6 +20,7 @@ from app.research import alt_orb
 
 RETEST_TTL = int(alt_orb.RULE_MANIFEST["entry_retest_ttl_seconds"][0])
 ENTRY_TTL = int(alt_orb.RULE_MANIFEST["entry_ttl_seconds"][0])
+B = alt_orb.BASE_RULES
 CUTOFF_MIN = int(alt_orb.RULE_MANIFEST["entry_cutoff_min_before_close"][0])
 
 # A regular close (16:00 ET = 21:00 UTC in winter) and an early close (13:00 ET).
@@ -36,28 +37,28 @@ def _cutoff(close: datetime) -> datetime:
 
 def test_retest_ttl_capped_at_cutoff():
     now = _cutoff(REGULAR_CLOSE) - timedelta(seconds=120)
-    assert orb_signal.effective_entry_ttl(RETEST_TTL, now, REGULAR_CLOSE) == 120
+    assert orb_signal.effective_entry_ttl(RETEST_TTL, now, REGULAR_CLOSE, B) == 120
 
 
 def test_ttl_unchanged_when_cutoff_far():
     now = _cutoff(REGULAR_CLOSE) - timedelta(hours=2)
-    assert orb_signal.effective_entry_ttl(RETEST_TTL, now, REGULAR_CLOSE) == RETEST_TTL
-    assert orb_signal.effective_entry_ttl(ENTRY_TTL, now, REGULAR_CLOSE) == ENTRY_TTL
-    assert not orb_signal.entry_cutoff_too_close(now, REGULAR_CLOSE)
+    assert orb_signal.effective_entry_ttl(RETEST_TTL, now, REGULAR_CLOSE, B) == RETEST_TTL
+    assert orb_signal.effective_entry_ttl(ENTRY_TTL, now, REGULAR_CLOSE, B) == ENTRY_TTL
+    assert not orb_signal.entry_cutoff_too_close(now, REGULAR_CLOSE, B)
 
 
 def test_ttl_unchanged_without_schedule():
-    assert orb_signal.effective_entry_ttl(RETEST_TTL, datetime.now(UTC), None) == RETEST_TTL
+    assert orb_signal.effective_entry_ttl(RETEST_TTL, datetime.now(UTC), None, B) == RETEST_TTL
 
 
 def test_ttl_never_negative_past_cutoff():
     now = _cutoff(REGULAR_CLOSE) + timedelta(seconds=30)
-    assert orb_signal.effective_entry_ttl(RETEST_TTL, now, REGULAR_CLOSE) == 0
+    assert orb_signal.effective_entry_ttl(RETEST_TTL, now, REGULAR_CLOSE, B) == 0
 
 
 def test_ttl_rounds_down_so_cancel_is_never_after_cutoff():
     now = _cutoff(REGULAR_CLOSE) - timedelta(seconds=90, milliseconds=900)
-    ttl = orb_signal.effective_entry_ttl(RETEST_TTL, now, REGULAR_CLOSE)
+    ttl = orb_signal.effective_entry_ttl(RETEST_TTL, now, REGULAR_CLOSE, B)
     assert ttl == 90
     assert now + timedelta(seconds=ttl) <= _cutoff(REGULAR_CLOSE)
 
@@ -65,18 +66,18 @@ def test_ttl_rounds_down_so_cancel_is_never_after_cutoff():
 def test_early_close_day_caps_against_early_cutoff():
     # 12:25 ET on an early-close day: 5 min before the 12:30 cutoff, hours before 15:30.
     now = _cutoff(EARLY_CLOSE) - timedelta(minutes=5)
-    assert orb_signal.effective_entry_ttl(RETEST_TTL, now, EARLY_CLOSE) == 300
+    assert orb_signal.effective_entry_ttl(RETEST_TTL, now, EARLY_CLOSE, B) == 300
     # The same wall-clock time on a regular day is far from the cutoff.
     regular_same_time = now.replace(day=REGULAR_CLOSE.day, month=REGULAR_CLOSE.month)
-    assert orb_signal.effective_entry_ttl(RETEST_TTL, regular_same_time, REGULAR_CLOSE) == RETEST_TTL
+    assert orb_signal.effective_entry_ttl(RETEST_TTL, regular_same_time, REGULAR_CLOSE, B) == RETEST_TTL
 
 
 def test_too_close_inside_epsilon():
     eps = orb_signal.ENTRY_CUTOFF_MIN_TTL_SECONDS
     cutoff = _cutoff(REGULAR_CLOSE)
-    assert orb_signal.entry_cutoff_too_close(cutoff - timedelta(seconds=eps - 1), REGULAR_CLOSE)
-    assert not orb_signal.entry_cutoff_too_close(cutoff - timedelta(seconds=eps), REGULAR_CLOSE)
-    assert orb_signal.entry_cutoff_too_close(cutoff, REGULAR_CLOSE)
+    assert orb_signal.entry_cutoff_too_close(cutoff - timedelta(seconds=eps - 1), REGULAR_CLOSE, B)
+    assert not orb_signal.entry_cutoff_too_close(cutoff - timedelta(seconds=eps), REGULAR_CLOSE, B)
+    assert orb_signal.entry_cutoff_too_close(cutoff, REGULAR_CLOSE, B)
 
 
 # ── _cancel_if_unfilled applies the cap on every scheduling path ────────────

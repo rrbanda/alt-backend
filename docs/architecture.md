@@ -451,8 +451,8 @@ counts the entries each lever blocked outright.
 default) holds `{condition: {rule: value}}`, written only by a merged, backtest-validated
 experiment PR. At session start (after `_check_spy_regime`) the worker applies the first
 holding condition (`spy_below_sma200`, then `vix_stress`) to that session's entry cutoff,
-EOD liquidation start and breakeven (`alt_orb.apply_session_playbook`; module-level values,
-reset every session; logged as `regime_playbook` and in `session_stats`).
+EOD liquidation start and breakeven (`alt_orb.session_rules` → `ORBSessionState.rules`, a
+frozen `SessionRules`; restored after an F9 restart; logged as `regime_playbook` and in `session_stats`).
 
 **Minimum-quantity floor:** an alt-agi cut may shrink an entry down to the minimum
 tradable size, never out of the trade (`orb_entry._agi_floor`). The doubtful cut runs before

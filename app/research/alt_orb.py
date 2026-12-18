@@ -14,6 +14,7 @@ Do NOT import broker, DB, HTTP, or I/O modules here.
 import hashlib
 import json
 from collections.abc import Sequence
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import ROUND_DOWN, Decimal, localcontext
 from typing import Any, cast
@@ -225,6 +226,26 @@ _OR_END = time(9, 35, 0)
 _ENTRY_CUTOFF_DELTA = timedelta(minutes=int(RULE_MANIFEST["entry_cutoff_min_before_close"][0]))
 EOD_LIQUIDATION_DELTA = timedelta(
     minutes=int(RULE_MANIFEST["eod_liquidation_min_before_close"][0])
+)
+_BASE_ENTRY_CUTOFF_DELTA = _ENTRY_CUTOFF_DELTA
+_BASE_EOD_LIQUIDATION_DELTA = EOD_LIQUIDATION_DELTA
+
+
+@dataclass(frozen=True)
+class SessionRules:
+    """The timing / breakeven rules in force for one session: RULE_MANIFEST, or a regime
+    playbook. Held on ORBSessionState.rules (never module state), so one session's
+    playbook cannot leak into another or into a concurrent test."""
+
+    entry_cutoff: timedelta
+    eod_liquidation: timedelta
+    breakeven_at_r: Decimal | None
+
+
+BASE_RULES = SessionRules(
+    entry_cutoff=_BASE_ENTRY_CUTOFF_DELTA,
+    eod_liquidation=_BASE_EOD_LIQUIDATION_DELTA,
+    breakeven_at_r=RULE_MANIFEST["breakeven_at_r"][0],
 )
 
 
@@ -480,6 +501,7 @@ def is_entry_eligible(
     now: datetime,
     session_close: datetime,
     finalized_at: datetime,
+    rules: SessionRules = BASE_RULES,
 ) -> tuple[bool, str]:
     """Check whether a symbol is currently eligible for a new entry.
 
@@ -497,8 +519,7 @@ def is_entry_eligible(
     if now <= finalized_at:
         return False, "BEFORE_FINALIZATION"
 
-    cutoff = session_close - _ENTRY_CUTOFF_DELTA
-    if now >= cutoff:
+    if now >= entry_cutoff_time(session_close, rules):
         return False, "ENTRY_WINDOW_CLOSED"
 
     return True, "ELIGIBLE"
@@ -566,11 +587,6 @@ PLAYBOOK_RULES: tuple[str, ...] = (
 # second '"<rule>": (' occurrence would make its pattern ambiguous)
 PLAYBOOK_MINUTE_BOUNDS: dict[str, tuple[int, int]] = dict(
     zip(PLAYBOOK_RULES[:2], ((30, 180), (5, 30)), strict=True))
-_BASE_ENTRY_CUTOFF_DELTA = _ENTRY_CUTOFF_DELTA
-_BASE_EOD_LIQUIDATION_DELTA = EOD_LIQUIDATION_DELTA
-_session_breakeven_at_r: Decimal | None = RULE_MANIFEST["breakeven_at_r"][0]
-
-
 def active_playbook(
     spy_below_sma200: bool, vix_stress: bool,
     playbooks: dict[str, dict[str, Any]] | None = None,
@@ -615,42 +631,36 @@ def validate_playbook_values(values: dict[str, Any]) -> list[str]:
     return errors
 
 
-def apply_session_playbook(values: dict[str, Any] | None) -> dict[str, Any]:
-    """Set this session's effective entry cutoff / EOD liquidation / breakeven from a
-    playbook (``active_playbook``), resetting first to the RULE_MANIFEST values. Invalid
-    values are refused (the base rules stay in force). Returns the values applied."""
-    global _ENTRY_CUTOFF_DELTA, EOD_LIQUIDATION_DELTA, _session_breakeven_at_r
-    _ENTRY_CUTOFF_DELTA = _BASE_ENTRY_CUTOFF_DELTA
-    EOD_LIQUIDATION_DELTA = _BASE_EOD_LIQUIDATION_DELTA
-    _session_breakeven_at_r = RULE_MANIFEST["breakeven_at_r"][0]
+def session_rules(values: dict[str, Any] | None) -> tuple[SessionRules, dict[str, Any]]:
+    """(rules, values applied) for a session given a playbook's values
+    (``active_playbook``). Starts from BASE_RULES; invalid values are refused (the base
+    rules stay in force, applied = {}). Pure."""
     values = dict(values or {})
     if not values or validate_playbook_values(values):
-        return {}
+        return BASE_RULES, {}
+    rules = BASE_RULES
     if "entry_cutoff_min_before_close" in values:
-        _ENTRY_CUTOFF_DELTA = timedelta(minutes=int(values["entry_cutoff_min_before_close"]))
+        rules = replace(rules, entry_cutoff=timedelta(
+            minutes=int(values["entry_cutoff_min_before_close"])))
     if "eod_liquidation_min_before_close" in values:
-        EOD_LIQUIDATION_DELTA = timedelta(minutes=int(values["eod_liquidation_min_before_close"]))
+        rules = replace(rules, eod_liquidation=timedelta(
+            minutes=int(values["eod_liquidation_min_before_close"])))
     if "breakeven_at_r" in values:
         v = values["breakeven_at_r"]
-        _session_breakeven_at_r = None if v is None else Decimal(str(v))
-    return values
+        rules = replace(rules, breakeven_at_r=None if v is None else Decimal(str(v)))
+    return rules, values
 
 
-def session_breakeven_at_r() -> Decimal | None:
-    """The breakeven trigger in force this session (RULE_MANIFEST or a regime playbook)."""
-    return _session_breakeven_at_r
+def eod_liquidation_time(session_close: datetime, rules: SessionRules = BASE_RULES) -> datetime:
+    """Return the time to begin EOD liquidation (the session rules' EOD lead, by default
+    RULE_MANIFEST["eod_liquidation_min_before_close"], before the scheduled close)."""
+    return session_close - rules.eod_liquidation
 
 
-def eod_liquidation_time(session_close: datetime) -> datetime:
-    """Return the time to begin EOD liquidation
-    (RULE_MANIFEST["eod_liquidation_min_before_close"] before the scheduled close)."""
-    return session_close - EOD_LIQUIDATION_DELTA
-
-
-def entry_cutoff_time(session_close: datetime) -> datetime:
-    """Return the last time a new entry may be submitted
-    (RULE_MANIFEST["entry_cutoff_min_before_close"] before the scheduled close)."""
-    return session_close - _ENTRY_CUTOFF_DELTA
+def entry_cutoff_time(session_close: datetime, rules: SessionRules = BASE_RULES) -> datetime:
+    """Return the last time a new entry may be submitted (the session rules' cutoff, by
+    default RULE_MANIFEST["entry_cutoff_min_before_close"], before the scheduled close)."""
+    return session_close - rules.entry_cutoff
 
 
 def stop_at_or_low(or_low: Decimal) -> Decimal:

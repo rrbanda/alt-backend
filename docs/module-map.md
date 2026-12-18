@@ -212,7 +212,7 @@ I need to change prior session cleanup         → orb_cleanup.py
 I need to change shared timing helpers         → orb_utilities.py
 I need to change an AI lever (sizing)          → orb_entry.py compute_entry_size (+ orb_utilities AGI_LEVERS)
 I need to change the catalyst-veto poll        → orb_session.py refresh_catalyst_vetoes / orb_risk.py
-I need to change regime-playbook application   → research/alt_orb.py apply_session_playbook (+ orb_worker.py)
+I need to change regime-playbook application   → research/alt_orb.py session_rules / SessionRules (+ orb_worker.py, orb_restore.py)
 I need to change full-universe RVOL selection  → orb_full_universe.py
 ```
 

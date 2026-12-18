@@ -13,6 +13,8 @@ from decimal import Decimal
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
+from app.research.alt_orb import BASE_RULES, SessionRules
+
 if TYPE_CHECKING:
     pass
 
@@ -203,6 +205,8 @@ class ORBSessionState:
     reserved_retry_tasks: set[asyncio.Task[None]] = field(default_factory=set)
     # Exchange-calendar close (early-close aware); caps entry TTLs at the entry cutoff.
     session_close: datetime | None = None
+    # Entry cutoff / EOD start / breakeven in force (RULE_MANIFEST or a regime playbook).
+    rules: SessionRules = BASE_RULES
 
     def reset(self) -> None:
         """Clear all mutable state for a new session. Call at session start."""

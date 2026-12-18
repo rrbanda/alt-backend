@@ -24,7 +24,7 @@ from backtest.experiment_catalog.specs import SPECS_BY_NAME, _check_value, _equa
 # A playbook changes 1-3 parameters only on sessions where a regime condition holds. The
 # runner measures both arms on those sessions only. Only parameters that are fidelity_ok
 # AND that the live worker can switch per session (app/research/alt_orb.py
-# PLAYBOOK_RULES via apply_session_playbook) are allowed, so a passing playbook can
+# PLAYBOOK_RULES via session_rules -> ORBSessionState.rules) are allowed, so a passing playbook can
 # become an automatic PR.
 
 PLAYBOOK_PARAMS: tuple[str, ...] = (

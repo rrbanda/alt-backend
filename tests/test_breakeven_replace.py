@@ -16,6 +16,7 @@ import pytest
 from app.execution.intents import StopIntent
 from app.execution.simulated import SimulatedExecutor
 from app.orb_stops import _replace_stop_at_breakeven
+from app.research import alt_orb
 
 
 class _FakeDB:
@@ -187,7 +188,9 @@ async def test_breakeven_skipped_once_eod_owns_position():
     ex.get_symbol_holding = AsyncMock(return_value=100)  # type: ignore[method-assign]
     ex.replace_stop = AsyncMock()  # type: ignore[method-assign]
     pos = SimpleNamespace(stop_order_id=stop_oid, eod_exit_attempted=True)
-    sess = SimpleNamespace(active_positions={"p1": pos})
+    # breakeven enabled for the session, so the EOD-ownership guard is what stops it
+    rules = alt_orb.session_rules({"breakeven_at_r": "1.0"})[0]
+    sess = SimpleNamespace(active_positions={"p1": pos}, rules=rules)
     with patch("app.orb_stops._sessions", _sessions_factory(_FakeDB())):
         await _replace_stop_at_breakeven("p1", "NVDA", Decimal("100.25"), 100, stop_oid, ex, sess)
         await _check_and_move_breakeven("p1", ex, session=sess)  # type: ignore[arg-type]

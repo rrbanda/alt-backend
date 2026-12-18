@@ -258,9 +258,9 @@ async def _session_eod_phase(
 ) -> None:
     """Intraday rescan, entry window, EOD liquidation, task teardown."""
     sess = session if session is not None else _sess()
-    # Single source of truth: RULE_MANIFEST (also read by the backtest preset).
-    entry_cutoff = session_close - alt_orb._ENTRY_CUTOFF_DELTA
-    eod_liq_start = session_close - alt_orb.EOD_LIQUIDATION_DELTA
+    # RULE_MANIFEST (also read by the backtest preset), or this session's regime playbook.
+    entry_cutoff = alt_orb.entry_cutoff_time(session_close, sess.rules)
+    eod_liq_start = alt_orb.eod_liquidation_time(session_close, sess.rules)
 
     # Intraday rescan at 10:30 AM ET — refresh intelligence tiers for late breakouts.
     # Zarattini (2024) finds ORB candidates emerge throughout the first 90 minutes.

@@ -21,13 +21,19 @@ def test_deltas_equal_manifest_values():
 
 
 @pytest.mark.parametrize("cutoff_min,eod_min", [(30, 15), (45, 10)])
-def test_time_helpers_follow_the_deltas(monkeypatch, cutoff_min, eod_min):
-    monkeypatch.setattr(alt_orb, "_ENTRY_CUTOFF_DELTA", timedelta(minutes=cutoff_min))
-    monkeypatch.setattr(alt_orb, "EOD_LIQUIDATION_DELTA", timedelta(minutes=eod_min))
-    assert alt_orb.entry_cutoff_time(CLOSE) == CLOSE - timedelta(minutes=cutoff_min)
-    assert alt_orb.eod_liquidation_time(CLOSE) == CLOSE - timedelta(minutes=eod_min)
+def test_time_helpers_follow_the_session_rules(cutoff_min, eod_min):
+    rules = alt_orb.SessionRules(entry_cutoff=timedelta(minutes=cutoff_min),
+                                 eod_liquidation=timedelta(minutes=eod_min), breakeven_at_r=None)
+    assert alt_orb.entry_cutoff_time(CLOSE, rules) == CLOSE - timedelta(minutes=cutoff_min)
+    assert alt_orb.eod_liquidation_time(CLOSE, rules) == CLOSE - timedelta(minutes=eod_min)
     ok, reason = alt_orb.is_entry_eligible(
         {"is_bullish": True}, CLOSE - timedelta(minutes=cutoff_min), CLOSE,
-        CLOSE - timedelta(hours=6))
+        CLOSE - timedelta(hours=6), rules)
     assert (ok, reason) == (False, "ENTRY_WINDOW_CLOSED")
 
+
+def test_base_rules_are_the_manifest_values():
+    b = alt_orb.BASE_RULES
+    assert alt_orb.entry_cutoff_time(CLOSE) == CLOSE - b.entry_cutoff
+    assert b.entry_cutoff == alt_orb._ENTRY_CUTOFF_DELTA
+    assert b.eod_liquidation == alt_orb.EOD_LIQUIDATION_DELTA
