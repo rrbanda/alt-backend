@@ -217,7 +217,6 @@ _ENTRY_CUTOFF_DELTA = timedelta(minutes=int(RULE_MANIFEST["entry_cutoff_min_befo
 EOD_LIQUIDATION_DELTA = timedelta(
     minutes=int(RULE_MANIFEST["eod_liquidation_min_before_close"][0])
 )
-_EOD_LIQUIDATION_DELTA = timedelta(minutes=15)
 
 
 def config() -> dict[str, Any]:
@@ -478,7 +477,8 @@ def is_entry_eligible(
     Rules:
     1. Opening range must be bullish (OR close > OR open).
     2. now must be strictly after finalized_at (opening range finalized).
-    3. now must be strictly before session_close - 30 minutes (entry cutoff).
+    3. now must be strictly before the entry cutoff (session_close minus
+       RULE_MANIFEST["entry_cutoff_min_before_close"]).
 
     Returns (True, "ELIGIBLE") or (False, rejection_code).
     """
@@ -547,12 +547,14 @@ def signal_id(
 
 
 def eod_liquidation_time(session_close: datetime) -> datetime:
-    """Return the time to begin EOD liquidation (15 min before scheduled close)."""
-    return session_close - _EOD_LIQUIDATION_DELTA
+    """Return the time to begin EOD liquidation
+    (RULE_MANIFEST["eod_liquidation_min_before_close"] before the scheduled close)."""
+    return session_close - EOD_LIQUIDATION_DELTA
 
 
 def entry_cutoff_time(session_close: datetime) -> datetime:
-    """Return the last time a new entry may be submitted (30 min before close)."""
+    """Return the last time a new entry may be submitted
+    (RULE_MANIFEST["entry_cutoff_min_before_close"] before the scheduled close)."""
     return session_close - _ENTRY_CUTOFF_DELTA
 
 

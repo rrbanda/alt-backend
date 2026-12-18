@@ -258,7 +258,7 @@ def simulate_session_entries(
 
     Returns (new_positions, rejection_reasons, binding_constraints).
     """
-    entry_cutoff = session_close - timedelta(minutes=30)
+    entry_cutoff = alt_orb.entry_cutoff_time(session_close)  # RULE_MANIFEST, as live
     finalize_time_et = session_close.replace(hour=9, minute=35, second=30, microsecond=0)
 
     # Shared state updated as positions are added
@@ -405,11 +405,12 @@ def simulate_exits(
     """Apply stop and EOD exit logic to open positions.
 
     Stop: if bar.low <= stop_price → exit at stop_price (conservative; no gap modelling).
-    EOD: at session_close - 15min → exit at next bar open (conservative).
+    EOD: at alt_orb.eod_liquidation_time(session_close) (RULE_MANIFEST
+    eod_liquidation_min_before_close, as live) → exit at next bar open (conservative).
 
     Modifies positions in place and returns them.
     """
-    eod_time = session_close - timedelta(minutes=15)
+    eod_time = alt_orb.eod_liquidation_time(session_close)
 
     for pos in positions:
         if pos.exit_price is not None:
