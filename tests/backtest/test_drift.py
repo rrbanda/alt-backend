@@ -89,11 +89,11 @@ def test_parse_live_session_exit_reasons_and_inputs() -> None:
         [_sig("AAA", "ELIGIBLE")],
         [_pos("AAA", 100, "-50.00", ["STOP"], closed="14:11"),
          _pos("SPY", 6, "60.99", ["STOP", "EXIT"]),
-         _pos("KMX", 0, "0", ["STOP"])],
+         _pos("CCCC", 0, "0", ["STOP"])],
         universe=[{"symbol": "AAA", "prior_close": "9.00", "source": "scan"},
                   {"symbol": "SPY", "prior_close": "696.15", "source": "etf_floor"}])
     reasons = {p.symbol: p.exit_reason for p in live.positions}
-    assert reasons == {"AAA": "stopped", "SPY": "eod", "KMX": "no_fill"}  # classify_exit
+    assert reasons == {"AAA": "stopped", "SPY": "eod", "CCCC": "no_fill"}  # classify_exit
     assert live.spy_prior_close == Decimal("696.15")
     assert live.spy_below_sma200 is True and live.vix_stress is False
     assert [c.is_etf_floor for c in live.candidates] == [False, True]
@@ -156,9 +156,9 @@ def test_aggregate_both_live_only_sim_only_and_exit_mismatch() -> None:
 
 
 def test_unfilled_order_counts_as_entered_on_both_sides() -> None:
-    live = _live([_cand("KMX", 1)], [_sig("KMX", "ELIGIBLE")],
-                 [_pos("KMX", 0, "0", ["STOP"])])
-    sim = dr.sim_from_engine_output([], [("KMX", "t", "TTL_EXPIRED")])
+    live = _live([_cand("CCCC", 1)], [_sig("CCCC", "ELIGIBLE")],
+                 [_pos("CCCC", 0, "0", ["STOP"])])
+    sim = dr.sim_from_engine_output([], [("CCCC", "t", "TTL_EXPIRED")])
     m = dr.aggregate(dr.live_by_symbol(live), sim)
     assert m["decision_parity"] == 1.0
     assert m["entry_match_rate"] is None and m["exit_reason_match_rate"] is None
@@ -193,8 +193,8 @@ def test_all_rejected_day() -> None:
 def test_resolve_equity() -> None:
     assert dr.resolve_equity(Decimal("5000"), None, Decimal(0))[:2] == (Decimal("5000"),
                                                                          "explicit")
-    eq = dr.resolve_equity(None, lambda: (Decimal("97745.40"), "now"), Decimal("56.32"))
-    assert eq[:2] == (Decimal("97689.08"), "derived")
+    eq = dr.resolve_equity(None, lambda: (Decimal("100000.00"), "now"), Decimal("50.00"))
+    assert eq[:2] == (Decimal("99950.00"), "derived")
 
     def boom() -> tuple[Decimal, str]:
         raise RuntimeError("api down")

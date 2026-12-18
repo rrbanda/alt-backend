@@ -1,8 +1,8 @@
 """Post-freeze fast poll for alt-agi's CandidateRanking.
 
-Regression (2026-12-17): freeze 09:35:30, ranking published 09:35:47, first entries at
-09:36-09:38. Tiers were fetched once at freeze (always a miss) and then only after 4
-minutes, so 7 of 8 entries were attributed "unranked"; only FLNC (10:28) got its tier.
+Regression: the ranking is published seconds after the 09:35:30 freeze, but tiers were
+fetched once at freeze (always a miss) and then only after 4 minutes, so the morning's
+first entries were attributed "unranked"; only later entries got their tier.
 """
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ from app.services import intelligence_consumer as ic
 
 
 def _sess() -> ORBSessionState:
-    s = ORBSessionState(session_id="sid", session_date=date(2026, 12, 17))
+    s = ORBSessionState(session_id="sid", session_date=date(2030, 1, 2))
     s.new_entries_open = True
     return s
 
@@ -31,7 +31,7 @@ def _fast(monkeypatch):
 async def test_poll_applies_tiers_as_soon_as_the_ranking_appears():
     sess = _sess()
     fetch = AsyncMock(side_effect=[{"NVDA": "unranked"}, {"NVDA": "unranked"},
-                                   {"NVDA": "approved", "FLNC": "doubtful"}])
+                                   {"NVDA": "approved", "BBBB": "doubtful"}])
     with patch.object(orb_session, "_fetch_intel_tiers_at_freeze", fetch):
         await orb_session._poll_intel_tiers_after_freeze([{"symbol": "NVDA"}], "snap", session=sess)
     assert fetch.await_count == 3                       # stopped once a tier arrived

@@ -1,7 +1,7 @@
 """Session exit counters come from the sell order that filled, not the P&L sign.
 
-Regression (2026-12-16 session): PLAY closed +$130.56 by the 15:45 EOD market EXIT, but
-session_stats recorded target_hit=1, eod=0 — every winner was labelled a target hit (there
+Regression: a winner closed by the 15:45 EOD market EXIT was recorded as target_hit=1,
+eod=0 — every winner was labelled a target hit (there
 is no profit target, ADR-008) and every loser "stopped", even when liquidated at EOD.
 Also: the live API divided the persisted gross_pnl (already USD) by 100 again.
 """
@@ -26,7 +26,7 @@ from app.routers.live import _exit_reason, _stats_gross_pnl_usd
 @pytest.mark.parametrize(
     ("fills", "expected"),
     [
-        ({"EXIT": 384}, "eod"),
+        ({"EXIT": 100}, "eod"),
         ({"STOP": 100}, "stopped"),
         ({"EMERGENCY_EXIT": 50}, "emergency"),
         ({"TARGET": 10}, "target_hit"),
@@ -43,7 +43,7 @@ def test_classify_exit(fills: dict[str, int], expected: str) -> None:
 
 
 def test_trades_api_exit_reason_uses_sell_types_not_pnl() -> None:
-    # 12-16 PLAY: bracket STOP + legacy TARGET rows exist, EOD EXIT submitted → eod
+    # bracket STOP + legacy TARGET rows exist, EOD EXIT submitted → eod
     assert _exit_reason(["EXIT", "STOP", "TARGET"]) == "eod"
     assert _exit_reason(["STOP", "TARGET"]) == "stopped"
     assert _exit_reason(["EMERGENCY_EXIT", "STOP"]) == "emergency"
@@ -51,8 +51,8 @@ def test_trades_api_exit_reason_uses_sell_types_not_pnl() -> None:
 
 
 def test_persisted_gross_pnl_is_already_usd() -> None:
-    # orb_sessions.session_stats for 2026-12-16 holds 130.56 (USD), not 13056 cents
-    assert _stats_gross_pnl_usd({"gross_pnl": 130.56}) == 130.56
+    # orb_sessions.session_stats holds USD (e.g. 123.45), not cents
+    assert _stats_gross_pnl_usd({"gross_pnl": 123.45}) == 123.45
     assert _stats_gross_pnl_usd({"gross_pnl": -85.19}) == -85.19
     assert _stats_gross_pnl_usd({}) == 0.0
     assert _stats_gross_pnl_usd({"gross_pnl": None}) == 0.0
@@ -69,10 +69,10 @@ def _os(status: str, filled: int, oid: str, price: str = "6.46") -> SimpleNamesp
 @pytest.mark.asyncio
 async def test_accumulator_reports_sell_fills_by_type() -> None:
     orders = {
-        "entry-cid": _os("filled", 384, "b-entry", "6.12"),
+        "entry-cid": _os("filled", 100, "b-entry", "10.00"),
         "stop-cid": _os("canceled", 0, "b-stop"),       # EOD cancels the stop first
         "target-cid": _os("canceled", 0, "b-target"),
-        "exit-cid": _os("filled", 384, "b-exit"),
+        "exit-cid": _os("filled", 100, "b-exit"),
     }
     ex = AsyncMock()
     ex.get_order_state.side_effect = lambda cid: orders[cid]
@@ -87,8 +87,8 @@ async def test_accumulator_reports_sell_fills_by_type() -> None:
         rows, {"broker_order_id": "b-entry", "stop_order_id": "b-stop"}, ex,
         sell_fills_by_type=by_type,
     )
-    assert (buy, sold) == (384, 384)
-    assert by_type == {"EXIT": 384}
+    assert (buy, sold) == (100, 100)
+    assert by_type == {"EXIT": 100}
     assert classify_exit(by_type) == "eod"
 
 
@@ -122,9 +122,9 @@ async def test_accumulator_without_dict_is_unchanged() -> None:
 
 
 def _session() -> ORBSessionState:
-    s = ORBSessionState(session_id="sid-1", session_date=date(2026, 12, 16))
+    s = ORBSessionState(session_id="sid-1", session_date=date(2030, 1, 2))
     s.active_positions["p1"] = ORBPosition(
-        position_id="p1", symbol="PLAY", state=ORBPositionState.EXITING, session_id="sid-1")
+        position_id="p1", symbol="AAAA", state=ORBPositionState.EXITING, session_id="sid-1")
     s.session_stats = {"stopped": 0, "target_hit": 0, "eod": 0, "emergency": 0, "losses": 0,
                        "gross_pnl": 0}
     return s
@@ -133,11 +133,11 @@ def _session() -> ORBSessionState:
 async def _close(sess: ORBSessionState, sell_type: str, exit_price: str) -> None:
     async def acc(rows, pos_row, executor, sell_fills_by_type=None):
         assert sell_fills_by_type is not None, "reconcile must ask for sell fills by type"
-        sell_fills_by_type[sell_type] = 384
-        return (384, Decimal("6.12") * 384, 384, Decimal(exit_price) * 384, True, False, None)
+        sell_fills_by_type[sell_type] = 100
+        return (100, Decimal("10.00") * 100, 100, Decimal(exit_price) * 100, True, False, None)
 
-    pos_row = {"symbol": "PLAY", "broker_order_id": "b-entry", "state": "EXITING",
-               "stop_order_id": "b-stop", "planned_stop_price": "5.70"}
+    pos_row = {"symbol": "AAAA", "broker_order_id": "b-entry", "state": "EXITING",
+               "stop_order_id": "b-stop", "planned_stop_price": "9.50"}
     with patch.object(orb_monitor, "_load_position_records",
                       AsyncMock(return_value=([], pos_row))), \
          patch.object(orb_monitor, "_adopt_bracket_legs", AsyncMock(return_value=False)), \
@@ -149,16 +149,16 @@ async def _close(sess: ORBSessionState, sell_type: str, exit_price: str) -> None
 @pytest.mark.asyncio
 async def test_eod_winner_counts_eod_not_target_hit() -> None:
     sess = _session()
-    await _close(sess, "EXIT", "6.46")                    # +$130.56, like PLAY on 12-16
+    await _close(sess, "EXIT", "11.00")                   # +$100.00 EOD winner
     st = sess.session_stats
     assert (st["eod"], st["target_hit"], st["stopped"], st["losses"]) == (1, 0, 0, 0)
-    assert sess.realized_pnl == Decimal("130.56")
+    assert sess.realized_pnl == Decimal("100.00")
 
 
 @pytest.mark.asyncio
 async def test_eod_loser_counts_eod_and_a_loss() -> None:
     sess = _session()
-    await _close(sess, "EXIT", "5.90")
+    await _close(sess, "EXIT", "9.80")
     st = sess.session_stats
     assert (st["eod"], st["stopped"], st["losses"]) == (1, 0, 1)
 
@@ -166,7 +166,7 @@ async def test_eod_loser_counts_eod_and_a_loss() -> None:
 @pytest.mark.asyncio
 async def test_stop_loser_counts_stopped_and_a_loss() -> None:
     sess = _session()
-    await _close(sess, "STOP", "5.70")
+    await _close(sess, "STOP", "9.50")
     st = sess.session_stats
     assert (st["stopped"], st["eod"], st["losses"]) == (1, 0, 1)
 
@@ -174,7 +174,7 @@ async def test_stop_loser_counts_stopped_and_a_loss() -> None:
 @pytest.mark.asyncio
 async def test_breakeven_stop_winner_counts_stopped_without_a_loss() -> None:
     sess = _session()
-    await _close(sess, "STOP", "6.20")
+    await _close(sess, "STOP", "10.05")
     st = sess.session_stats
     assert (st["stopped"], st["target_hit"], st["losses"]) == (1, 0, 0)
 
@@ -191,15 +191,15 @@ def test_circuit_breaker_reads_losses_counter() -> None:
 
 @pytest.mark.asyncio
 async def test_unfilled_entry_close_counts_no_exit() -> None:
-    """2026-12-17 KMX: a limit entry that never filled (TTL cancel) closes with 0 shares.
+    """A limit entry that never filled (TTL cancel) closes with 0 shares.
     It must not count as stopped / unknown / a loss."""
     sess = _session()
 
     async def acc(rows, pos_row, executor, sell_fills_by_type=None):
         return (0, Decimal("0"), 0, Decimal("0"), True, False, None)
 
-    pos_row = {"symbol": "KMX", "broker_order_id": "b-entry", "state": "SUBMITTED",
-               "stop_order_id": None, "planned_stop_price": "52.20"}
+    pos_row = {"symbol": "BBBB", "broker_order_id": "b-entry", "state": "SUBMITTED",
+               "stop_order_id": None, "planned_stop_price": "20.00"}
     with patch.object(orb_monitor, "_load_position_records",
                       AsyncMock(return_value=([], pos_row))), \
          patch.object(orb_monitor, "_adopt_bracket_legs", AsyncMock(return_value=False)), \
