@@ -139,7 +139,7 @@ def plan_edits(
     return texts
 
 
-def plan_revert_edits(
+def plan_revert_edits(  # noqa: C901 — refactor debt (split this function)
     revert_to: dict[str, Any], promoted: dict[str, Any], read_file: Any,
 ) -> dict[str, str]:
     """Contract v1.7 revert: {path: new text} restoring ``revert_to`` (the old values)
