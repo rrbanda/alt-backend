@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from datetime import UTC, date, datetime, time, timedelta
+from typing import Any
 
 from sqlalchemy import text
 
@@ -35,7 +36,102 @@ async def _eod_cancel_entry_order(sym: str, broker_id: str, executor: Executor) 
         else:
             logger.debug("eod_cancel_entry_already_terminal symbol=%s", sym)
     except Exception as exc:
-        logger.warning("eod_cancel_failed symbol=%s err=%s", sym, exc)
+        logger.warning("eod_cancel_failed symbol=%s err=%s", sym, exc, exc_info=True)
+
+
+async def _eod_reserved_position(p: Any, executor: Executor, sess: ORBSessionState) -> None:
+    """RESERVED row: adopt a live order left by a crash mid-POST, else release the slot."""
+    sym = p["symbol"]
+    position_id = p["id"]
+    # Usually the entry never reached the broker — but a crash mid-POST can
+    # leave a live order behind a RESERVED row. Ask the broker (the
+    # client_order_id is the position id) before releasing anything.
+    try:
+        _os = await executor.get_order_state(position_id)
+    except Exception as _exc:
+        logger.error("eod_reserved_lookup_failed symbol=%s err=%s — left for the "
+                     "next liquidation pass", sym, _exc, exc_info=True)
+        return
+    if _os is not None:
+        logger.error("eod_reserved_live_at_broker symbol=%s status=%s filled=%d — "
+                     "adopting", sym, _os.status, _os.filled_qty)
+        if _os.status not in ORDER_TERMINAL_STATUSES:
+            await _eod_cancel_entry_order(sym, _os.broker_order_id, executor)
+        async with _sessions.begin() as db:
+            await db.execute(
+                text("""UPDATE orb_positions SET state='RECOVERING',
+                               broker_order_id=:bid
+                        WHERE id=:pid AND state='RESERVED'"""),
+                {"pid": position_id, "bid": _os.broker_order_id},
+            )
+        from app.orb_monitor import reconcile_position  # noqa: PLC0415
+
+        await reconcile_position(position_id, executor, session=sess)
+        return
+    async with _sessions.begin() as db:
+        await db.execute(
+            text("UPDATE orb_positions SET state='CANCELED' WHERE id=:pid AND state='RESERVED'"),
+            {"pid": position_id},
+        )
+        await db.execute(
+            text("UPDATE orb_reservations SET state='RELEASED', released_at=now() WHERE position_id=:pid AND state!='RELEASED'"),
+            {"pid": position_id},
+        )
+    logger.info("eod_cancel_reserved symbol=%s position_id=%s", sym, position_id[:8])
+
+
+async def _eod_submitted_position(p: Any, executor: Executor, sess: ORBSessionState) -> None:
+    """SUBMITTED row: cancel the entry; exit any shares a partial fill already bought."""
+    sym = p["symbol"]
+    bid = p.get("broker_order_id")
+    if bid:
+        await _eod_cancel_entry_order(sym, bid, executor)
+    # Partial fills: cancel only stops new shares; already-filled shares must be exited.
+    actual_qty = int(p.get("actual_quantity") or 0)
+    if actual_qty > 0:
+        logger.warning(
+            "eod_submitted_partial_fill sym=%s qty=%d — submitting emergency exit",
+            sym,
+            actual_qty,
+        )
+        await _eod_exit_one_position(
+            position_id=p["id"],
+            sym=sym,
+            state=p["state"],
+            broker_order_id=p.get("broker_order_id"),
+            stop_order_id=p.get("stop_order_id"),
+            db_actual_qty=actual_qty,
+            executor=executor,
+            session=sess,
+        )
+
+
+async def _eod_held_position(p: Any, executor: Executor, sess: ORBSessionState) -> None:
+    """Filled / protected / recovering / exiting row: cancel a working parent, then exit."""
+    sym = p["symbol"]
+    state = p["state"]
+    # Bracket rows are PROTECTED from submission, before any fill — a still-working
+    # parent could fill after liquidation and leave an overnight position.
+    bid = p.get("broker_order_id")
+    if bid and state in ("PROTECTED", "RECOVERING"):
+        try:
+            entry_os = await executor.get_order_state_by_broker_id(bid)
+            if entry_os and entry_os.status in (
+                "new", "accepted", "pending_new", "partially_filled", "held",
+            ):
+                await _eod_cancel_entry_order(sym, bid, executor)
+        except Exception as exc:
+            logger.warning("eod_entry_state_check_failed sym=%s err=%s", sym, exc, exc_info=True)
+    await _eod_exit_one_position(
+        position_id=p["id"],
+        sym=sym,
+        state=state,
+        broker_order_id=p.get("broker_order_id"),
+        stop_order_id=p.get("stop_order_id"),
+        db_actual_qty=int(p.get("actual_quantity") or 0),
+        executor=executor,
+        session=sess,
+    )
 
 
 async def eod_liquidation(
@@ -72,97 +168,17 @@ async def eod_liquidation(
     for p in rows:
         sym = p["symbol"]
         state = p["state"]
-        position_id = p["id"]
-
         try:
             if state == "RESERVED":
-                # Usually the entry never reached the broker — but a crash mid-POST can
-                # leave a live order behind a RESERVED row. Ask the broker (the
-                # client_order_id is the position id) before releasing anything.
-                try:
-                    _os = await executor.get_order_state(position_id)
-                except Exception as _exc:
-                    logger.error("eod_reserved_lookup_failed symbol=%s err=%s — left for the "
-                                 "next liquidation pass", sym, _exc)
-                    continue
-                if _os is not None:
-                    logger.error("eod_reserved_live_at_broker symbol=%s status=%s filled=%d — "
-                                 "adopting", sym, _os.status, _os.filled_qty)
-                    if _os.status not in ORDER_TERMINAL_STATUSES:
-                        await _eod_cancel_entry_order(sym, _os.broker_order_id, executor)
-                    async with _sessions.begin() as db:
-                        await db.execute(
-                            text("""UPDATE orb_positions SET state='RECOVERING',
-                                           broker_order_id=:bid
-                                    WHERE id=:pid AND state='RESERVED'"""),
-                            {"pid": position_id, "bid": _os.broker_order_id},
-                        )
-                    from app.orb_monitor import reconcile_position  # noqa: PLC0415
-
-                    await reconcile_position(position_id, executor, session=sess)
-                    continue
-                async with _sessions.begin() as db:
-                    await db.execute(
-                        text("UPDATE orb_positions SET state='CANCELED' WHERE id=:pid AND state='RESERVED'"),
-                        {"pid": position_id},
-                    )
-                    await db.execute(
-                        text("UPDATE orb_reservations SET state='RELEASED', released_at=now() WHERE position_id=:pid AND state!='RELEASED'"),
-                        {"pid": position_id},
-                    )
-                logger.info("eod_cancel_reserved symbol=%s position_id=%s", sym, position_id[:8])
-
+                await _eod_reserved_position(p, executor, sess)
             elif state == "SUBMITTED":
-                bid = p.get("broker_order_id")
-                if bid:
-                    await _eod_cancel_entry_order(sym, bid, executor)
-                # Partial fills: cancel only stops new shares; already-filled shares must be exited.
-                actual_qty = int(p.get("actual_quantity") or 0)
-                if actual_qty > 0:
-                    logger.warning(
-                        "eod_submitted_partial_fill sym=%s qty=%d — submitting emergency exit",
-                        sym,
-                        actual_qty,
-                    )
-                    await _eod_exit_one_position(
-                        position_id=position_id,
-                        sym=sym,
-                        state=state,
-                        broker_order_id=p.get("broker_order_id"),
-                        stop_order_id=p.get("stop_order_id"),
-                        db_actual_qty=actual_qty,
-                        executor=executor,
-                        session=sess,
-                    )
-
+                await _eod_submitted_position(p, executor, sess)
             elif state in ("FILLED", "PARTIAL_FILLED", "PROTECTED", "RECOVERING", "EXITING"):
-                # Bracket rows are PROTECTED from submission, before any fill — a still-working
-                # parent could fill after liquidation and leave an overnight position.
-                bid = p.get("broker_order_id")
-                if bid and state in ("PROTECTED", "RECOVERING"):
-                    try:
-                        entry_os = await executor.get_order_state_by_broker_id(bid)
-                        if entry_os and entry_os.status in (
-                            "new", "accepted", "pending_new", "partially_filled", "held",
-                        ):
-                            await _eod_cancel_entry_order(sym, bid, executor)
-                    except Exception as exc:
-                        logger.warning("eod_entry_state_check_failed sym=%s err=%s", sym, exc)
-                await _eod_exit_one_position(
-                    position_id=position_id,
-                    sym=sym,
-                    state=state,
-                    broker_order_id=p.get("broker_order_id"),
-                    stop_order_id=p.get("stop_order_id"),
-                    db_actual_qty=int(p.get("actual_quantity") or 0),
-                    executor=executor,
-                    session=sess,
-                )
-
+                await _eod_held_position(p, executor, sess)
         except Exception as exc:
             logger.error(
                 "eod_liquidation_position_error sym=%s state=%s err=%s — continuing with remaining positions",
-                sym, state, exc,
+                sym, state, exc, exc_info=True,
             )
 
     logger.info("eod_liquidation_complete session_id=%s", session_id[:16])
@@ -198,7 +214,9 @@ async def _still_held_positions(
             try:
                 await reconcile_position(r["id"], executor, session=session)
             except Exception as exc:
-                logger.debug("eod_verify_reconcile_failed pid=%s err=%s", r["id"][:8], exc)
+                logger.debug(
+                    "eod_verify_reconcile_failed pid=%s err=%s", r["id"][:8], exc, exc_info=True
+                )
             continue
         out.append((r["id"], r["symbol"], remaining if remaining is not None else -1))
     return out
@@ -225,7 +243,7 @@ async def ensure_flat_before_close(
         try:
             still = await _still_held_positions(sess.session_id, executor, session=sess)
         except Exception as exc:
-            logger.warning("eod_verify_failed err=%r — retrying", exc)
+            logger.warning("eod_verify_failed err=%r — retrying", exc, exc_info=True)
             still = still or [("?", "?", -1)]
         if not still:
             logger.info("eod_verified_flat — no strategy position held")
@@ -236,7 +254,7 @@ async def ensure_flat_before_close(
         try:
             await eod_liquidation(sess.session_id, executor, session=sess)
         except Exception as exc:  # keep verifying; never abort the EOD phase
-            logger.error("eod_liquidation_retry_failed err=%r", exc)
+            logger.error("eod_liquidation_retry_failed err=%r", exc, exc_info=True)
     for pid, sym, qty in still:
         logger.critical(
             "EOD_NOT_FLAT symbol=%s pid=%s strategy_qty=%s — position will be held overnight "
@@ -246,25 +264,12 @@ async def ensure_flat_before_close(
                  + ", ".join(f"{s}({q})" for _, s, q in still))
 
 
-async def _session_eod_phase(
-    executor: Executor,
-    session_date: date,
-    session_close: datetime,
-    trade_task: asyncio.Task[None],
-    recon_task: asyncio.Task[None],
-    poll_task: asyncio.Task[None],
-    stream_task: asyncio.Task[None] | None,
-    session: ORBSessionState | None = None,
-) -> None:
-    """Intraday rescan, entry window, EOD liquidation, task teardown."""
-    sess = session if session is not None else _sess()
-    # RULE_MANIFEST (also read by the backtest preset), or this session's regime playbook.
-    entry_cutoff = alt_orb.entry_cutoff_time(session_close, sess.rules)
-    eod_liq_start = alt_orb.eod_liquidation_time(session_close, sess.rules)
+async def _intraday_rescan(session_date: date, sess: ORBSessionState) -> None:
+    """Intraday rescan at 10:30 AM ET — refresh intelligence tiers for late breakouts.
 
-    # Intraday rescan at 10:30 AM ET — refresh intelligence tiers for late breakouts.
-    # Zarattini (2024) finds ORB candidates emerge throughout the first 90 minutes.
-    # Candidates with updated catalyst scores are re-ranked at 10:30 AM.
+    Zarattini (2024) finds ORB candidates emerge throughout the first 90 minutes.
+    Candidates with updated catalyst scores are re-ranked at 10:30 AM.
+    """
     intraday_rescan_time = _et(session_date, time(10, 30))
     if datetime.now(UTC) < intraday_rescan_time:
         await _wait_until(intraday_rescan_time)
@@ -281,30 +286,17 @@ async def _session_eod_phase(
                     _approved,
                     sum(1 for t in sess.intel_tier.values() if t == "doubtful"),
                 )
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 — alt-agi input fails open (prior tiers)
                 logger.warning("intraday_rescan_failed err=%s — using prior tiers", exc)
 
-    # Monitor until entry cutoff
-    await _wait_until(entry_cutoff)
-    sess.new_entries_open = False
-    logger.info("entry_window_closed — no new entries")
 
-    # EOD liquidation, then verify flat before the close (retrying while orders still
-    # execute today — after the close a market order only queues for the next open).
-    await _wait_until(eod_liq_start)
-    await eod_liquidation(sess.session_id, executor, session=sess)
-    try:
-        await ensure_flat_before_close(session_close, executor, session=sess)
-    except Exception as exc:  # teardown below must still run
-        logger.error("eod_verify_flat_error err=%r", exc)
+async def _exit_residuals_after_close(executor: Executor, sess: ORBSessionState) -> None:
+    """Final reconcile: detect AND close any residual strategy shares.
 
-    # Wait for session close + 5 min reconciliation
-    await _wait_until(session_close + timedelta(minutes=5))
-
-    # Final reconcile: detect AND close any residual strategy shares. Sells only what each
-    # position still owns per its own fills (never other shares of the same symbol), with
-    # the exit id chain (a dead earlier exit gets a fresh id). After the close the order
-    # queues for the next open — the alert matters more than the order.
+    Sells only what each position still owns per its own fills (never other shares of
+    the same symbol), with the exit id chain (a dead earlier exit gets a fresh id). After
+    the close the order queues for the next open — the alert matters more than the order.
+    """
     try:
         from app.alerting import fire  # noqa: PLC0415
         from app.execution.intents import ExitIntent  # noqa: PLC0415
@@ -329,19 +321,32 @@ async def _session_eod_phase(
                 fire("residual_after_close", f"{sym}: {qty} shares held after the close; "
                              "exit queued for the next open", symbol=sym, qty=qty)
             except Exception as close_exc:
-                logger.critical("residual_exit_failed symbol=%s err=%s", sym, close_exc)
+                logger.critical(
+                    "residual_exit_failed symbol=%s err=%s", sym, close_exc, exc_info=True
+                )
                 fire("residual_exit_failed", f"{sym}: could not queue exit: {close_exc!r}",
                              symbol=sym)
     except Exception as exc:
-        logger.warning("post_session_reconcile_error err=%s", exc)
+        logger.warning("post_session_reconcile_error err=%s", exc, exc_info=True)
 
-    # Cancel background tasks
+
+async def _cancel_session_tasks(
+    trade_task: asyncio.Task[None],
+    recon_task: asyncio.Task[None],
+    poll_task: asyncio.Task[None],
+    stream_task: asyncio.Task[None] | None,
+    sess: ORBSessionState,
+) -> None:
+    """Cancel the session's background tasks and wait for each to finish."""
     for t in (trade_task, recon_task, poll_task, *sess.background_tasks):
         t.cancel()
         try:
             await t
-        except (asyncio.CancelledError, Exception):
+        except asyncio.CancelledError:
             pass
+        except Exception as exc:
+            logger.debug("session_task_teardown_error task=%s err=%s", t.get_name(), exc,
+                         exc_info=True)
     if stream_task is not None and not stream_task.done():
         stream_task.cancel()
         try:
@@ -356,6 +361,147 @@ async def _session_eod_phase(
             await _refresh
         except asyncio.CancelledError:
             pass
+
+
+async def _session_eod_phase(
+    executor: Executor,
+    session_date: date,
+    session_close: datetime,
+    trade_task: asyncio.Task[None],
+    recon_task: asyncio.Task[None],
+    poll_task: asyncio.Task[None],
+    stream_task: asyncio.Task[None] | None,
+    session: ORBSessionState | None = None,
+) -> None:
+    """Intraday rescan, entry window, EOD liquidation, task teardown."""
+    sess = session if session is not None else _sess()
+    # RULE_MANIFEST (also read by the backtest preset), or this session's regime playbook.
+    entry_cutoff = alt_orb.entry_cutoff_time(session_close, sess.rules)
+    eod_liq_start = alt_orb.eod_liquidation_time(session_close, sess.rules)
+
+    await _intraday_rescan(session_date, sess)
+
+    # Monitor until entry cutoff
+    await _wait_until(entry_cutoff)
+    sess.new_entries_open = False
+    logger.info("entry_window_closed — no new entries")
+
+    # EOD liquidation, then verify flat before the close (retrying while orders still
+    # execute today — after the close a market order only queues for the next open).
+    await _wait_until(eod_liq_start)
+    await eod_liquidation(sess.session_id, executor, session=sess)
+    try:
+        await ensure_flat_before_close(session_close, executor, session=sess)
+    except Exception as exc:  # teardown below must still run
+        logger.error("eod_verify_flat_error err=%r", exc, exc_info=True)
+
+    # Wait for session close + 5 min reconciliation
+    await _wait_until(session_close + timedelta(minutes=5))
+
+    await _exit_residuals_after_close(executor, sess)
+    await _cancel_session_tasks(trade_task, recon_task, poll_task, stream_task, sess)
+
+
+def _closed_trades_from_rows(rows: Any) -> list[dict[str, Any]]:
+    """TRADE_OUTCOME trade dicts from the publish query's rows."""
+    closed_trades = []
+    for r in rows:
+        closed_trades.append({
+            "symbol": r["symbol"],
+            "gross_pnl": float(r["realized_pnl_usd"] or 0),
+            "quantity": int(r["actual_quantity"] or 0),
+            "avg_entry": float(r["actual_avg_entry"] or 0),
+            "stop_price": float(r["actual_stop_price"] or 0),
+            "close_reason": classify_exit({t: 1 for t in (r.get("sell_types") or [])}),
+            "costs_known": True,
+        })
+    return closed_trades
+
+
+def _trade_outcome_payload(
+    session_date: date, sess: ORBSessionState, closed_trades: list[dict[str, Any]]
+) -> dict[str, Any]:
+    """TRADE_OUTCOME snapshot body with a deterministic snapshot id."""
+    import hashlib
+
+    from app.research import alt_orb
+
+    # Deterministic per (session, closed-trade set): a re-run of EOD for the
+    # same session (worker restart, retry) re-sends the same id and gets 409
+    # from alt-agi (observed_at differs, so the canonical digest differs) —
+    # treated as "already published" below, so the debrief never sees the
+    # same trades twice. A changed trade set gets a new id. Earlier
+    # snapshots used a random uuid suffix, so no published id can collide.
+    trades_digest = hashlib.sha256(
+        json.dumps(closed_trades, sort_keys=True).encode()
+    ).hexdigest()
+    snap_id = f"trade-outcome-{session_date}-{trades_digest[:12]}"
+    now = datetime.now(UTC)
+    return {
+        "snapshot_id": snap_id,
+        "snapshot_type": "TRADE_OUTCOME",
+        "context": {
+            "installation_id": "alt-backend-orb-worker",
+            "environment": str(getattr(settings, "ENVIRONMENT", "paper")),
+            "account_ref": str(
+                getattr(settings, "ALTOGUARDA_PAPER_ACCOUNT_ID", "")
+            ),
+            "strategy_id": alt_orb.ID,
+            "strategy_version": alt_orb.VERSION,
+            "config_digest": alt_orb.config()["digest"],
+            "data_feed": sess.resolved_feed,
+            "source_type": "PAPER_ACTUAL",
+            # alt-agi stores the snapshot's session_id/session_date columns
+            # from context (not payload); session-scoped reads such as
+            # list_snapshots(snapshot_type=TRADE_OUTCOME, session_date=...)
+            # used by the post-close debrief filter on them.
+            "session_id": str(sess.session_id) if sess.session_id else None,
+            "session_date": str(session_date),
+        },
+        "source_ref": f"orb-session-{session_date}",
+        "content_digest": trades_digest[:16],
+        "observed_at": now.isoformat(),
+        "available_at": now.isoformat(),
+        "quality": "COMPLETE",
+        "payload": {
+            "session_date": str(session_date),
+            "session_id": sess.session_id,
+            "closed_trades": closed_trades,
+            "session_stats": dict(sess.session_stats),
+        },
+    }
+
+
+async def _post_trade_outcome(
+    agi_url: str, agi_token: str, session_date: date, payload: dict[str, Any], n_trades: int
+) -> None:
+    import httpx
+
+    snap_id = payload["snapshot_id"]
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        headers = {"Authorization": f"Bearer {agi_token}"} if agi_token else {}
+        headers["Content-Type"] = "application/json"
+        resp = await client.post(
+            f"{agi_url.rstrip('/')}/v1/snapshots",
+            headers=headers,
+            json=payload,
+        )
+    if resp.status_code in (200, 201):
+        logger.info(
+            "trade_outcome_published session=%s trades=%d snap=%s",
+            session_date, n_trades, snap_id[:16],
+        )
+    elif resp.status_code == 409:
+        # Same deterministic id already published for this session's trade set.
+        logger.info("trade_outcome_already_published session=%s snap=%s",
+                    session_date, snap_id)
+    else:
+        # alt-agi refused the snapshot (e.g. 422): the debrief will have no trade
+        # results for this session — loud, but never fatal for the worker.
+        logger.error(
+            "trade_outcome_publish_failed status=%d body=%s",
+            resp.status_code, resp.text[:200],
+        )
 
 
 async def _publish_trade_outcome(
@@ -403,93 +549,9 @@ async def _publish_trade_outcome(
             logger.info("trade_outcome_nothing_to_publish session=%s (no filled, closed positions)",
                         session_date)
             return
-
-        closed_trades = []
-        for r in rows:
-            closed_trades.append({
-                "symbol": r["symbol"],
-                "gross_pnl": float(r["realized_pnl_usd"] or 0),
-                "quantity": int(r["actual_quantity"] or 0),
-                "avg_entry": float(r["actual_avg_entry"] or 0),
-                "stop_price": float(r["actual_stop_price"] or 0),
-                "close_reason": classify_exit({t: 1 for t in (r.get("sell_types") or [])}),
-                "costs_known": True,
-            })
-
-        import hashlib
-
-        from app.research import alt_orb
-
-        # Deterministic per (session, closed-trade set): a re-run of EOD for the
-        # same session (worker restart, retry) re-sends the same id and gets 409
-        # from alt-agi (observed_at differs, so the canonical digest differs) —
-        # treated as "already published" below, so the debrief never sees the
-        # same trades twice. A changed trade set gets a new id. Earlier
-        # snapshots used a random uuid suffix, so no published id can collide.
-        trades_digest = hashlib.sha256(
-            json.dumps(closed_trades, sort_keys=True).encode()
-        ).hexdigest()
-        snap_id = f"trade-outcome-{session_date}-{trades_digest[:12]}"
-        now = datetime.now(UTC)
-        payload = {
-            "snapshot_id": snap_id,
-            "snapshot_type": "TRADE_OUTCOME",
-            "context": {
-                "installation_id": "alt-backend-orb-worker",
-                "environment": str(getattr(settings, "ENVIRONMENT", "paper")),
-                "account_ref": str(
-                    getattr(settings, "ALTOGUARDA_PAPER_ACCOUNT_ID", "")
-                ),
-                "strategy_id": alt_orb.ID,
-                "strategy_version": alt_orb.VERSION,
-                "config_digest": alt_orb.config()["digest"],
-                "data_feed": sess.resolved_feed,
-                "source_type": "PAPER_ACTUAL",
-                # alt-agi stores the snapshot's session_id/session_date columns
-                # from context (not payload); session-scoped reads such as
-                # list_snapshots(snapshot_type=TRADE_OUTCOME, session_date=...)
-                # used by the post-close debrief filter on them.
-                "session_id": str(sess.session_id) if sess.session_id else None,
-                "session_date": str(session_date),
-            },
-            "source_ref": f"orb-session-{session_date}",
-            "content_digest": trades_digest[:16],
-            "observed_at": now.isoformat(),
-            "available_at": now.isoformat(),
-            "quality": "COMPLETE",
-            "payload": {
-                "session_date": str(session_date),
-                "session_id": sess.session_id,
-                "closed_trades": closed_trades,
-                "session_stats": dict(sess.session_stats),
-            },
-        }
-
-        import httpx
-        async with httpx.AsyncClient(timeout=15.0) as client:
-            headers = {"Authorization": f"Bearer {agi_token}"} if agi_token else {}
-            headers["Content-Type"] = "application/json"
-            resp = await client.post(
-                f"{agi_url.rstrip('/')}/v1/snapshots",
-                headers=headers,
-                json=payload,
-            )
-        if resp.status_code in (200, 201):
-            logger.info(
-                "trade_outcome_published session=%s trades=%d snap=%s",
-                session_date, len(closed_trades), snap_id[:16],
-            )
-        elif resp.status_code == 409:
-            # Same deterministic id already published for this session's trade set.
-            logger.info("trade_outcome_already_published session=%s snap=%s",
-                        session_date, snap_id)
-        else:
-            # alt-agi refused the snapshot (e.g. 422): the debrief will have no trade
-            # results for this session — loud, but never fatal for the worker.
-            logger.error(
-                "trade_outcome_publish_failed status=%d body=%s",
-                resp.status_code, resp.text[:200],
-            )
+        closed_trades = _closed_trades_from_rows(rows)
+        payload = _trade_outcome_payload(session_date, sess, closed_trades)
+        await _post_trade_outcome(agi_url, agi_token, session_date, payload, len(closed_trades))
     except Exception as exc:
         # Was DEBUG: a broken query (selecting a non-existent column) failed silently on
         # every session and no TRADE_OUTCOME ever reached alt-agi.
@@ -550,7 +612,7 @@ async def _session_post_cleanup(session_date: date, session: ORBSessionState | N
                 sess.session_id[:16],
                 sess.session_stats,
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 — dashboard stats only; trading state is in the DB
             logger.warning("session_stats_persist_failed err=%s", exc)
 
     logger.info("orb_session_complete date=%s", session_date)
