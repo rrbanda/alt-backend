@@ -558,8 +558,24 @@ async def _watch_worker_lock(conn: Any) -> None:
             raise WorkerLockLost(f"advisory lock {key} no longer held")
 
 
+# Strong references to every task created on the worker loop until it finishes. The event
+# loop keeps only weak references, so a fire-and-forget asyncio.create_task(...) (e.g. a
+# lost-ack reconcile or an emergency-close follow-up) could be garbage-collected mid-run.
+_live_tasks: set[asyncio.Task[Any]] = set()
+
+
+def _strong_ref_task_factory(
+    loop: asyncio.AbstractEventLoop, coro: Any, **kwargs: Any
+) -> asyncio.Task[Any]:
+    task: asyncio.Task[Any] = asyncio.Task(coro, loop=loop, **kwargs)
+    _live_tasks.add(task)
+    task.add_done_callback(_live_tasks.discard)
+    return task
+
+
 async def main() -> None:
     """Main loop — runs every trading day, driven by Alpaca exchange calendar."""
+    asyncio.get_running_loop().set_task_factory(_strong_ref_task_factory)
     _configure_worker_logging()
 
     if not _authorized():

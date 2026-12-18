@@ -225,7 +225,7 @@ class ORBStream:
                 elif t == "error":
                     logger.warning("ORBStream server error: %s", msg)
                 # bars ("b") not subscribed — trades only for real-time OR
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 — logged with traceback below (level varies)
                 # a handler bug must be visible, but not once per trade message
                 kind = type(exc).__name__
                 log = logger.debug if kind in self._handler_error_types else logger.warning

@@ -330,6 +330,14 @@ async def _exit_residuals_after_close(executor: Executor, sess: ORBSessionState)
         logger.warning("post_session_reconcile_error err=%s", exc, exc_info=True)
 
 
+def _reraise_if_cancelling() -> None:
+    """After awaiting a task we cancelled, its CancelledError is expected; but if the
+    current (EOD) task is itself being cancelled, propagate instead of swallowing it."""
+    cur = asyncio.current_task()
+    if cur is not None and cur.cancelling():
+        raise asyncio.CancelledError
+
+
 async def _cancel_session_tasks(
     trade_task: asyncio.Task[None],
     recon_task: asyncio.Task[None],
@@ -343,7 +351,7 @@ async def _cancel_session_tasks(
         try:
             await t
         except asyncio.CancelledError:
-            pass
+            _reraise_if_cancelling()
         except Exception as exc:
             logger.debug("session_task_teardown_error task=%s err=%s", t.get_name(), exc,
                          exc_info=True)
@@ -352,7 +360,7 @@ async def _cancel_session_tasks(
         try:
             await stream_task
         except asyncio.CancelledError:
-            pass
+            _reraise_if_cancelling()
     # Cancel intelligence refresh
     _refresh = sess.intel_refresh_task
     if _refresh is not None and not _refresh.done():
@@ -360,7 +368,7 @@ async def _cancel_session_tasks(
         try:
             await _refresh
         except asyncio.CancelledError:
-            pass
+            _reraise_if_cancelling()
 
 
 async def _session_eod_phase(

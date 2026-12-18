@@ -83,7 +83,13 @@ async def _reconcile_broker_state(
     for p in rows:
         bid = p.get("broker_order_id")
         if p.get("state") == "RESERVED":
-            await _resolve_reserved_after_restart(p["id"], p["symbol"], executor, sess)
+            try:
+                await _resolve_reserved_after_restart(p["id"], p["symbol"], executor, sess)
+            except Exception as exc:
+                # one row's failure must not abort the restart or skip later positions;
+                # EOD still cancels a RESERVED row that is left behind
+                logger.error("restore_reserved_resolve_failed symbol=%s err=%s",
+                             p["symbol"], exc, exc_info=True)
             continue
         if not bid:
             continue

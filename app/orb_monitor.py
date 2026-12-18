@@ -771,7 +771,14 @@ async def _reconcile_tick(pid: str, executor: Executor, sess: ORBSessionState) -
         logger.debug("periodic_reconcile_error pid=%s err=%s", pid[:8], exc, exc_info=True)
         orb_reconcile_errors.inc()
     await _breakeven_tick(pid, executor, sess)
-    await _recovering_watchdog(pid, executor, sess)
+    try:
+        await _recovering_watchdog(pid, executor, sess)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        # one position's watchdog failure must not skip the remaining positions this cycle
+        logger.error("recovering_watchdog_error pid=%s err=%s", pid[:8], exc, exc_info=True)
+        orb_reconcile_errors.inc()
 
 
 async def _periodic_reconciliation(

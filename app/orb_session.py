@@ -83,7 +83,8 @@ async def _check_spy_regime(
     This function:
       - Sets sess.spy_prior_close for the relative-strength-vs-SPY check
       - Logs the SMA200 position for analytics and observability
-      - Never blocks entries (always returns None)
+      - Never blocks entries (always returns None); the flag it sets feeds the
+        market-regime sizing rule (orb_sizing), which halves size below SMA200
     """
     sess = session if session is not None else _sess()
     try:
