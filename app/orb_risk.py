@@ -13,9 +13,10 @@ from __future__ import annotations
 
 import asyncio
 import time as _time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 import structlog
@@ -76,7 +77,7 @@ async def read_kill_switch(max_age: float = KILL_SWITCH_MAX_AGE_SECONDS) -> Kill
                 .one_or_none()
             )
     except Exception as exc:
-        logger.error("kill_switch_read_failed err=%s — blocking new entries", exc)
+        logger.error("kill_switch_read_failed err=%s — blocking new entries", exc, exc_info=True)
         return KillSwitch(entries_halted=True, reason="KILL_SWITCH_UNREADABLE")
     ks = (
         KillSwitch(
@@ -147,7 +148,7 @@ async def halt_lifted_by_trading(sess: ORBSessionState, sym: str, executor: Exec
         tr = await executor.get_latest_trade(sym, sess.resolved_feed or "iex")
         ts = _parse_alpaca_ts(str(tr.get("t") or ""))
         price = Decimal(str(tr.get("p", 0) or 0))
-    except Exception:
+    except Exception:  # noqa: BLE001 — fail closed: an unreadable print never clears a halt
         return False
     # Only a print AFTER the halt began proves trading resumed; the last pre-halt print
     # stays "fresh" for a minute and must not clear the halt.
@@ -199,7 +200,7 @@ async def on_trading_status(
 def _pdt_blocked(account: AccountState) -> bool:
     try:
         threshold = Decimal(settings.ALTOGUARDA_PDT_MIN_EQUITY_USD)
-    except Exception:
+    except (InvalidOperation, TypeError, ValueError):
         threshold = Decimal("25000")
     if account.equity >= threshold:
         return False
@@ -393,7 +394,7 @@ async def _flatten_until_flat(executor: Executor, sess: ORBSessionState) -> None
         try:
             still = await _still_held_positions(sess.session_id, executor, session=sess)
         except Exception as exc:
-            logger.warning("flatten_verify_failed err=%r — retrying", exc)
+            logger.warning("flatten_verify_failed err=%r — retrying", exc, exc_info=True)
             continue
         if not still:
             logger.info("flatten_complete — no strategy position held")
@@ -403,7 +404,7 @@ async def _flatten_until_flat(executor: Executor, sess: ORBSessionState) -> None
         try:
             await eod_liquidation(sess.session_id, executor, session=sess)
         except Exception as exc:
-            logger.error("flatten_retry_failed err=%r", exc)
+            logger.error("flatten_retry_failed err=%r", exc, exc_info=True)
 
 
 # ── Monitor loop ──────────────────────────────────────────────────────────────
@@ -457,7 +458,7 @@ async def risk_tick(executor: Executor, sess: ORBSessionState) -> None:
         sess.unrealized_fresh_at = datetime.now(UTC)
         unrealized_ok = True
         _clear_risk_degraded(sess, "RISK_DATA_STALE")
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 — broker outage expected; handled fail-closed below
         positions = []
         unrealized_ok = False
         fresh = sess.unrealized_fresh_at
@@ -492,7 +493,88 @@ async def risk_tick(executor: Executor, sess: ORBSessionState) -> None:
     await flatten_session(executor, sess, reason)
 
 
-async def intraday_sweep(executor: Executor, sess: ORBSessionState) -> None:  # noqa: C901 — refactor debt (split this function)
+async def _cancel_sweep_residual_orders(
+    executor: Executor, touched: set[str], active: set[str]
+) -> None:
+    """Cancel open orders on symbols ORB traded today that no longer have a live position."""
+    try:
+        open_orders = await executor.get_all_orders(status="open", limit=500)
+    except Exception as exc:  # noqa: BLE001 — sweep is best-effort; the next sweep retries
+        logger.warning("sweep_orders_fetch_failed err=%s", exc)
+        open_orders = []
+    for o in open_orders:
+        sym = o.get("symbol")
+        if sym in touched and sym not in active:
+            oid = o.get("id", "")
+            logger.error("sweep_residual_order sym=%s side=%s id=%s — canceling",
+                         sym, o.get("side"), oid[:8])
+            try:
+                await executor.cancel_order(oid)
+            except Exception as exc:
+                # Kept broad: one failed cancel must not abort the rest of the sweep.
+                logger.error("sweep_cancel_failed sym=%s err=%s", sym, exc, exc_info=True)
+
+
+async def _close_untracked_position(
+    executor: Executor, sess: ORBSessionState, sym: str, qty: int
+) -> None:
+    """Close (or alert on) one broker position ORB traded today that the DB does not track."""
+    sess.short_cover_attempted.add(sym)
+    kind = "short" if qty < 0 else "orphan_long"
+    from app.alerting import fire  # noqa: PLC0415
+
+    if qty > 0 and not settings.ALTOGUARDA_ORB_ACCOUNT_DEDICATED:
+        logger.critical("sweep_untracked_long_not_sold sym=%s qty=%d — shared account; "
+                        "review manually", sym, qty)
+        fire("orphan_long", f"{sym}: {qty} untracked shares (shared account — "
+                     "not sold)", symbol=sym, qty=qty)
+        return
+    fire("sweep_close", f"{sym}: closing untracked {kind} position qty={qty}",
+                 symbol=sym, qty=qty)
+    logger.error("sweep_untracked_position sym=%s qty=%d kind=%s — closing", sym, qty, kind)
+    try:
+        ok = await executor.close_position(sym)
+        if not ok:
+            logger.error("sweep_close_rejected sym=%s — MANUAL ACTION", sym)
+    except Exception as exc:
+        # Kept broad: one failed close must not abort the rest of the sweep.
+        logger.error("sweep_close_failed sym=%s err=%s — MANUAL ACTION", sym, exc, exc_info=True)
+
+
+async def _close_untracked_positions(
+    executor: Executor,
+    sess: ORBSessionState,
+    broker_qty: dict[str, int],
+    touched: set[str],
+    active: set[str],
+) -> None:
+    """Close shorts / orphan longs on touched symbols (once per symbol per session)."""
+    for sym, qty in broker_qty.items():
+        if sym not in touched or qty == 0:
+            continue
+        if qty > 0 and sym in active:
+            continue
+        if sym in sess.short_cover_attempted:
+            continue
+        await _close_untracked_position(executor, sess, sym, qty)
+
+
+async def _reconcile_db_ahead_of_broker(
+    rows: Sequence[Any], broker_qty: dict[str, int], executor: Executor, sess: ORBSessionState
+) -> None:
+    """Reconcile live DB positions the broker reports flat."""
+    from app.orb_monitor import reconcile_position
+
+    for r in rows:
+        if r["state"] in _TERMINAL_DB_STATES or int(r["actual_quantity"] or 0) <= 0:
+            continue
+        if broker_qty.get(r["symbol"], 0) <= 0:
+            logger.warning("sweep_db_ahead_of_broker pid=%s sym=%s — reconciling",
+                           r["id"][:8], r["symbol"])
+            await reconcile_position(r["id"], executor, session=sess)
+
+
+async def intraday_sweep(executor: Executor, sess: ORBSessionState) -> None:
     """Compare broker state with the DB for symbols ORB traded today and repair drift.
 
     Only symbols with an orb_positions row in this session are touched — other
@@ -523,58 +605,9 @@ async def intraday_sweep(executor: Executor, sess: ORBSessionState) -> None:  # 
         if sym:
             broker_qty[sym] = int(float(bp.get("qty", 0) or 0))
 
-    try:
-        open_orders = await executor.get_all_orders(status="open", limit=500)
-    except Exception as exc:
-        logger.warning("sweep_orders_fetch_failed err=%s", exc)
-        open_orders = []
-    for o in open_orders:
-        sym = o.get("symbol")
-        if sym in touched and sym not in active:
-            oid = o.get("id", "")
-            logger.error("sweep_residual_order sym=%s side=%s id=%s — canceling",
-                         sym, o.get("side"), oid[:8])
-            try:
-                await executor.cancel_order(oid)
-            except Exception as exc:
-                logger.error("sweep_cancel_failed sym=%s err=%s", sym, exc)
-
-    for sym, qty in broker_qty.items():
-        if sym not in touched or qty == 0:
-            continue
-        if qty > 0 and sym in active:
-            continue
-        if sym in sess.short_cover_attempted:
-            continue
-        sess.short_cover_attempted.add(sym)
-        kind = "short" if qty < 0 else "orphan_long"
-        from app.alerting import fire  # noqa: PLC0415
-
-        if qty > 0 and not settings.ALTOGUARDA_ORB_ACCOUNT_DEDICATED:
-            logger.critical("sweep_untracked_long_not_sold sym=%s qty=%d — shared account; "
-                            "review manually", sym, qty)
-            fire("orphan_long", f"{sym}: {qty} untracked shares (shared account — "
-                         "not sold)", symbol=sym, qty=qty)
-            continue
-        fire("sweep_close", f"{sym}: closing untracked {kind} position qty={qty}",
-                     symbol=sym, qty=qty)
-        logger.error("sweep_untracked_position sym=%s qty=%d kind=%s — closing", sym, qty, kind)
-        try:
-            ok = await executor.close_position(sym)
-            if not ok:
-                logger.error("sweep_close_rejected sym=%s — MANUAL ACTION", sym)
-        except Exception as exc:
-            logger.error("sweep_close_failed sym=%s err=%s — MANUAL ACTION", sym, exc)
-
-    from app.orb_monitor import reconcile_position
-
-    for r in rows:
-        if r["state"] in _TERMINAL_DB_STATES or int(r["actual_quantity"] or 0) <= 0:
-            continue
-        if broker_qty.get(r["symbol"], 0) <= 0:
-            logger.warning("sweep_db_ahead_of_broker pid=%s sym=%s — reconciling",
-                           r["id"][:8], r["symbol"])
-            await reconcile_position(r["id"], executor, session=sess)
+    await _cancel_sweep_residual_orders(executor, touched, active)
+    await _close_untracked_positions(executor, sess, broker_qty, touched, active)
+    await _reconcile_db_ahead_of_broker(rows, broker_qty, executor, sess)
 
 
 async def risk_monitor_loop(executor: Executor, sess: ORBSessionState) -> None:
@@ -593,7 +626,7 @@ async def risk_monitor_loop(executor: Executor, sess: ORBSessionState) -> None:
             except Exception as exc:
                 sess.risk_tick_failures += 1
                 logger.error("risk_tick_failed err=%s consecutive=%d", exc,
-                             sess.risk_tick_failures)
+                             sess.risk_tick_failures, exc_info=True)
                 if sess.risk_tick_failures >= RISK_TICK_FAILURES_BEFORE_BLOCK:
                     await _set_risk_degraded(sess, "RISK_MONITOR_FAILING")
             if tick % SWEEP_EVERY_TICKS == 0:
@@ -602,6 +635,6 @@ async def risk_monitor_loop(executor: Executor, sess: ORBSessionState) -> None:
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
-                    logger.warning("intraday_sweep_failed err=%s", exc)
+                    logger.warning("intraday_sweep_failed err=%s", exc, exc_info=True)
         except asyncio.CancelledError:
             return

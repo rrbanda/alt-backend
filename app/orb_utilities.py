@@ -204,7 +204,7 @@ def classify_broker_rejection(exc: BaseException) -> str:
     try:
         body = response.json()
         message = str(body.get("message", "")) if isinstance(body, dict) else str(body)
-    except Exception:
+    except Exception:  # noqa: BLE001 — called from error handlers; must never raise (text fallback)
         message = getattr(response, "text", "") or ""
     m = message.lower()
     if "insufficient qty" in m or "held_for_orders" in m or "insufficient quantity" in m:

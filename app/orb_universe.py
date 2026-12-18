@@ -77,7 +77,7 @@ async def fetch_daily_bars(
                 )
                 return await fetch_daily_bars(executor, symbols, session_date, lookback_days, "iex")
             logger.warning("daily_bars_fetch_error batch_start=%d err=%s", i, exc)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 — per-batch best-effort; batch omitted, scan continues
             logger.warning("daily_bars_fetch_error batch_start=%d err=%s", i, exc)
     return out
 
@@ -180,7 +180,7 @@ async def fetch_sector_sma_state(
 
     try:
         bars = await executor.get_bars(etf_symbols, start, end)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 — optional filter fails open (filter skipped)
         logger.warning("sector_sma_fetch_failed err=%s — skipping sector filter", exc)
         return {}
 
@@ -282,7 +282,7 @@ async def _fetch_premarket_scan_symbols(session_date: str) -> list[dict[str, Any
                         len(candidates),
                     )
                     return list(candidates)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 — alt-agi input fails open to tier 2
         logger.debug("premarket_scan: tier1 failed err=%s", exc)
 
     # Tier 2: raw gap scanner with RULE_MANIFEST filters
@@ -310,7 +310,7 @@ async def _fetch_premarket_scan_symbols(session_date: str) -> list[dict[str, Any
                     len(candidates),
                 )
                 return list(candidates)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 — optional scanner fails open to ADV fallback
         logger.debug("premarket_scan: tier2 failed err=%s", exc)
 
     logger.debug("premarket_scan: both tiers unavailable — ADV fallback")
@@ -363,7 +363,7 @@ def _filter_assets_by_bars(
                 }
             )
         except Exception as exc:
-            logger.debug("universe_filter_skip symbol=%s err=%s", sym, exc)
+            logger.debug("universe_filter_skip symbol=%s err=%s", sym, exc, exc_info=True)
     return universe
 
 
@@ -451,7 +451,7 @@ async def build_universe(
             session_date,
             sum(1 for u in universe if pm_bars.get(u["symbol"])),
         )
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 — optional refinement; prior-close gap proxy kept
         logger.warning("premarket_bar_fetch_failed err=%s — using prior-close gap proxy", exc)
 
     logger.info(
@@ -530,11 +530,88 @@ async def _write_baseline_cache(
                 rows,
             )
         logger.debug("or_baseline_cached rows=%d", len(rows))
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 — cache write is best-effort; trading continues
         logger.warning("or_baseline_cache_write_error err=%s — trading continues", exc)
 
 
-async def fetch_or_baseline(  # noqa: C901 — refactor debt (split this function)
+def _previous_weekday(day: date) -> date:
+    """The weekday before `day` (holidays are not skipped — they simply return no bars)."""
+    day -= timedelta(days=1)
+    while day.weekday() >= 5:
+        day -= timedelta(days=1)
+    return day
+
+
+def _accumulate_opening_volume(
+    bars: dict[str, Any],
+    day: date,
+    newly_fetched: dict[str, dict[date, int]],
+    new_rows: dict[str, dict[date, int]],
+) -> None:
+    """Sum each symbol's 09:30–09:34 bar volume on `day` into newly_fetched / new_rows."""
+    for sym, sym_bars in bars.items():
+        vol = 0
+        for b in sym_bars:
+            ts = datetime.fromisoformat(str(b["t"]).replace("Z", "+00:00")).astimezone(ET)
+            if ts.date() == day and time(9, 30) <= ts.time() < time(9, 35):
+                vol += int(b["v"])
+        if vol > 0 and sym in newly_fetched:
+            newly_fetched[sym][day] = vol
+            new_rows.setdefault(sym, {})[day] = vol
+
+
+async def _fetch_baseline_day(
+    executor: Any,
+    day: date,
+    need: list[str],
+    feed: str,
+    newly_fetched: dict[str, dict[date, int]],
+    new_rows: dict[str, dict[date, int]],
+) -> int:
+    """Fetch the opening window on `day` for `need` in batches. Returns the request count."""
+    requests = 0
+    for i in range(0, len(need), BARS_SYMBOLS_PER_REQUEST):
+        batch = need[i : i + BARS_SYMBOLS_PER_REQUEST]
+        requests += 1
+        try:
+            bars = await executor.get_bars(
+                batch,
+                _et(day, time(9, 30)).isoformat(),
+                _et(day, time(9, 34)).isoformat(),  # end is inclusive: bars 09:30–09:34
+                timeframe="1Min",
+                feed=feed,
+                limit=DAILY_BARS_PAGE_LIMIT,
+            )
+        except Exception as exc:  # noqa: BLE001 — pre-market baseline is best-effort; day skipped
+            logger.warning("or_baseline_fetch_error day=%s err=%s", day, exc)
+            continue
+        _accumulate_opening_volume(bars, day, newly_fetched, new_rows)
+    return requests
+
+
+def _assemble_baseline(
+    symbols: list[str],
+    symbols_from_cache: list[str],
+    cached: dict[str, dict[date, int]],
+    newly_fetched: dict[str, dict[date, int]],
+    session_date: date,
+) -> dict[str, list[int]]:
+    """Last 14 prior-session volumes per symbol; symbols with fewer sessions are omitted."""
+    result: dict[str, list[int]] = {}
+    for sym in symbols:
+        if sym in symbols_from_cache:
+            by_date = cached[sym]
+        elif sym in newly_fetched:
+            by_date = newly_fetched[sym]
+        else:
+            continue
+        dates = sorted(d for d in by_date if d < session_date)
+        if len(dates) >= BASELINE_SESSIONS:
+            result[sym] = [by_date[d] for d in dates[-BASELINE_SESSIONS:]]
+    return result
+
+
+async def fetch_or_baseline(
     symbols: list[str],
     session_date: date,
     executor: Any,  # AlpacaExecutor at runtime; get_bars not on base Executor
@@ -552,12 +629,10 @@ async def fetch_or_baseline(  # noqa: C901 — refactor debt (split this functio
     of paging through every minute of 35 days. Zero once the cache is warm.
     Falls back gracefully on any error.
     """
-    result: dict[str, list[int]] = {}
-
     # Layer 1: read DB cache
     try:
         cached = await _read_cached_baseline(symbols, session_date, feed)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 — cache is optional; falls back to Alpaca
         logger.warning("or_baseline_cache_read_error err=%s — fetching from Alpaca", exc)
         cached = {}
 
@@ -583,34 +658,9 @@ async def fetch_or_baseline(  # noqa: C901 — refactor debt (split this functio
     for _ in range(BASELINE_MAX_LOOKBACK_WEEKDAYS):
         if not pending:
             break
-        day -= timedelta(days=1)
-        while day.weekday() >= 5:
-            day -= timedelta(days=1)
+        day = _previous_weekday(day)
         need = sorted(s for s in pending if day not in newly_fetched[s])
-        for i in range(0, len(need), BARS_SYMBOLS_PER_REQUEST):
-            batch = need[i : i + BARS_SYMBOLS_PER_REQUEST]
-            requests += 1
-            try:
-                bars = await executor.get_bars(
-                    batch,
-                    _et(day, time(9, 30)).isoformat(),
-                    _et(day, time(9, 34)).isoformat(),  # end is inclusive: bars 09:30–09:34
-                    timeframe="1Min",
-                    feed=feed,
-                    limit=DAILY_BARS_PAGE_LIMIT,
-                )
-            except Exception as exc:
-                logger.warning("or_baseline_fetch_error day=%s err=%s", day, exc)
-                continue
-            for sym, sym_bars in bars.items():
-                vol = 0
-                for b in sym_bars:
-                    ts = datetime.fromisoformat(str(b["t"]).replace("Z", "+00:00")).astimezone(ET)
-                    if ts.date() == day and time(9, 30) <= ts.time() < time(9, 35):
-                        vol += int(b["v"])
-                if vol > 0 and sym in newly_fetched:
-                    newly_fetched[sym][day] = vol
-                    new_rows.setdefault(sym, {})[day] = vol
+        requests += await _fetch_baseline_day(executor, day, need, feed, newly_fetched, new_rows)
         pending = {s for s in pending if len(newly_fetched[s]) < BASELINE_SESSIONS}
 
     # Layer 3: write newly fetched data to cache for future sessions
@@ -618,16 +668,7 @@ async def fetch_or_baseline(  # noqa: C901 — refactor debt (split this functio
         await _write_baseline_cache(new_rows, feed)
 
     # Build final result — need 14+ sessions to qualify
-    for sym in symbols:
-        if sym in symbols_from_cache:
-            by_date = cached[sym]
-        elif sym in newly_fetched:
-            by_date = newly_fetched[sym]
-        else:
-            continue
-        dates = sorted(d for d in by_date if d < session_date)
-        if len(dates) >= BASELINE_SESSIONS:
-            result[sym] = [by_date[d] for d in dates[-BASELINE_SESSIONS:]]
+    result = _assemble_baseline(symbols, symbols_from_cache, cached, newly_fetched, session_date)
 
     logger.info(
         "or_baseline_fetched session=%s symbols_with_baseline=%d cache_hits=%d "

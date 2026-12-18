@@ -163,7 +163,7 @@ async def prepare_full_universe(
         t2 = loop.time()
         try:
             await attach_iex_volume_share(eligible_rows, session_date, executor)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 — optional refinement; raw IEX cap is the fallback
             logger.warning("full_universe_iex_share_failed err=%s — raw IEX liquidity cap", exc)
         timings["iex_share_s"] = loop.time() - t2
 
@@ -180,7 +180,7 @@ async def prepare_full_universe(
     except Exception as exc:
         logger.warning(
             "full_universe_prep_failed err=%r elapsed=%.1fs — premarket universe only",
-            exc, loop.time() - t0,
+            exc, loop.time() - t0, exc_info=True,
         )
         return None
 
@@ -243,7 +243,7 @@ async def fetch_or_bars_batched(
                 bars = await executor.get_bars(
                     chunk, start, end, timeframe="1Min", feed=feed, limit=DAILY_BARS_PAGE_LIMIT
                 )
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 — per-chunk best-effort; coverage gate decides
                 stats["failed_requests"] += 1
                 logger.warning("full_universe_or_chunk_failed first=%s err=%s", chunk[0], exc)
                 return
@@ -278,7 +278,7 @@ def load_sector_map(path: Path = SECTOR_MAP_PATH) -> dict[str, str]:
     try:
         doc = json.loads(path.read_text(encoding="utf-8"))
         sectors = {str(k).upper(): str(v) for k, v in (doc.get("sectors") or {}).items() if v}
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 — optional reference file; fails open to scan sectors
         logger.warning("sector_map_unavailable path=%s err=%r — scan sectors only", path, exc)
         return {}
     as_of = doc.get("as_of")
@@ -345,6 +345,85 @@ def rank_by_rvol(
     return ranked
 
 
+def _selection_sectors(
+    ranked: list[tuple[str, Decimal]],
+    fu: FullUniverse,
+    prior: dict[str, dict[str, Any]],
+    scan_sectors: dict[str, str],
+    ref_sectors: dict[str, str],
+) -> dict[str, str | None]:
+    """Sector per ranked symbol: eligibility row, premarket item, scan, then reference map."""
+    return {
+        sym: _norm_sector(fu.eligible.get(sym, {}).get("sector"))
+        or _norm_sector((prior.get(sym) or {}).get("sector"))
+        or _norm_sector(scan_sectors.get(sym))
+        or _norm_sector(ref_sectors.get(sym.upper()))
+        for sym, _ in ranked
+    }
+
+
+def _take_top_logged(
+    ranked: list[tuple[str, Decimal]],
+    n: int,
+    cap: int,
+    sector_of: dict[str, str | None],
+    unknown_cap: int | None,
+) -> tuple[list[tuple[str, Decimal]], list[str], list[str]]:
+    """take_top_with_sector_cap plus the cap-skip / unknown-sector log lines."""
+    top, cap_skipped, unknown_sector = take_top_with_sector_cap(
+        ranked, n, cap, sector_of, unknown_cap=unknown_cap
+    )
+    if cap_skipped:
+        logger.info(
+            "full_universe_sector_cap_skip cap=%d skipped=%s",
+            cap, [f"{s}:{sector_of.get(s)}" for s in cap_skipped],
+        )
+    if unknown_sector:
+        logger.warning(
+            "full_universe_sector_unknown count=%d/%d symbols=%s bucket_cap=%s — not in "
+            "eligibility data, premarket scan or sector map", len(unknown_sector), len(top),
+            unknown_sector, unknown_cap if unknown_cap is not None else "none (no sector map)",
+        )
+    return top, cap_skipped, unknown_sector
+
+
+def _assemble_selection(
+    top: list[tuple[str, Decimal]],
+    fu: FullUniverse,
+    prior: dict[str, dict[str, Any]],
+    sector_of: dict[str, str | None],
+    etf_items: list[dict[str, Any]],
+    fallback_baseline: dict[str, list[int]],
+    or_snaps: dict[str, dict[str, Any]],
+) -> tuple[list[dict[str, Any]], dict[str, list[int]], dict[str, dict[str, Any]]]:
+    """Universe items, baselines and OR data for the selected symbols plus the ETF floor."""
+    universe: list[dict[str, Any]] = []
+    baseline: dict[str, list[int]] = {}
+    or_data: dict[str, dict[str, Any]] = {}
+    for rank, (sym, rv) in enumerate(top, 1):
+        item = dict(fu.eligible[sym])
+        # Premarket scan stays as a feature/prior: carry its fields (sector, tv_rvol, ...)
+        # on overlap, but the full-universe statistics (ATR, prior close) win.
+        for k, v in (prior.get(sym) or {}).items():
+            item.setdefault(k, v)
+        if not _norm_sector(item.get("sector")) and sector_of.get(sym):
+            item["sector"] = sector_of[sym]
+        item.update(
+            rank=rank, from_full_universe=True, full_universe_rvol=rv,
+            in_premarket_universe=sym in prior,
+        )
+        universe.append(item)
+        baseline[sym] = fu.baseline[sym]
+        or_data[sym] = or_snaps[sym]
+    for etf in etf_items:
+        universe.append(etf)
+        if etf["symbol"] in fallback_baseline:
+            baseline[etf["symbol"]] = fallback_baseline[etf["symbol"]]
+        if etf["symbol"] in or_snaps:
+            or_data[etf["symbol"]] = or_snaps[etf["symbol"]]
+    return universe, baseline, or_data
+
+
 async def select_full_universe(
     fu: FullUniverse,
     fallback_universe: list[dict[str, Any]],
@@ -399,32 +478,12 @@ async def select_full_universe(
     n = int(alt_orb.RULE_MANIFEST["candidate_count"][0])
     cap = int(alt_orb.RULE_MANIFEST["max_names_per_sector"][0])
     prior = {u["symbol"]: u for u in fallback_universe}
-    scan_sectors = sectors or {}
     ref_sectors = load_sector_map()
-    sector_of: dict[str, str | None] = {
-        sym: _norm_sector(fu.eligible.get(sym, {}).get("sector"))
-        or _norm_sector((prior.get(sym) or {}).get("sector"))
-        or _norm_sector(scan_sectors.get(sym))
-        or _norm_sector(ref_sectors.get(sym.upper()))
-        for sym, _ in ranked
-    }
+    sector_of = _selection_sectors(ranked, fu, prior, sectors or {}, ref_sectors)
     # With the reference map loaded, unknowns are rare (new listings) and share one
     # capped bucket so they cannot bypass the cap; without it, stay uncapped.
     unknown_cap = cap if ref_sectors else None
-    top, cap_skipped, unknown_sector = take_top_with_sector_cap(
-        ranked, n, cap, sector_of, unknown_cap=unknown_cap
-    )
-    if cap_skipped:
-        logger.info(
-            "full_universe_sector_cap_skip cap=%d skipped=%s",
-            cap, [f"{s}:{sector_of.get(s)}" for s in cap_skipped],
-        )
-    if unknown_sector:
-        logger.warning(
-            "full_universe_sector_unknown count=%d/%d symbols=%s bucket_cap=%s — not in "
-            "eligibility data, premarket scan or sector map", len(unknown_sector), len(top),
-            unknown_sector, unknown_cap if unknown_cap is not None else "none (no sector map)",
-        )
+    top, cap_skipped, unknown_sector = _take_top_logged(ranked, n, cap, sector_of, unknown_cap)
     if not top:
         logger.warning(
             "full_universe_select_rejected reason=NO_SYMBOL_RVOL_GE_THRESHOLD coverage=%.2f "
@@ -432,30 +491,9 @@ async def select_full_universe(
         )
         return None
 
-    universe: list[dict[str, Any]] = []
-    baseline: dict[str, list[int]] = {}
-    or_data: dict[str, dict[str, Any]] = {}
-    for rank, (sym, rv) in enumerate(top, 1):
-        item = dict(fu.eligible[sym])
-        # Premarket scan stays as a feature/prior: carry its fields (sector, tv_rvol, ...)
-        # on overlap, but the full-universe statistics (ATR, prior close) win.
-        for k, v in (prior.get(sym) or {}).items():
-            item.setdefault(k, v)
-        if not _norm_sector(item.get("sector")) and sector_of.get(sym):
-            item["sector"] = sector_of[sym]
-        item.update(
-            rank=rank, from_full_universe=True, full_universe_rvol=rv,
-            in_premarket_universe=sym in prior,
-        )
-        universe.append(item)
-        baseline[sym] = fu.baseline[sym]
-        or_data[sym] = or_snaps[sym]
-    for etf in etf_items:
-        universe.append(etf)
-        if etf["symbol"] in fallback_baseline:
-            baseline[etf["symbol"]] = fallback_baseline[etf["symbol"]]
-        if etf["symbol"] in or_snaps:
-            or_data[etf["symbol"]] = or_snaps[etf["symbol"]]
+    universe, baseline, or_data = _assemble_selection(
+        top, fu, prior, sector_of, etf_items, fallback_baseline, or_snaps
+    )
 
     total_s = loop.time() - t0
     overlap = sum(1 for s, _ in top if s in prior)
