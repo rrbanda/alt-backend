@@ -102,7 +102,7 @@ async def usable_client_id(base_key: str, executor: Executor, attempts: int = 20
         cid = hashlib.sha256(key.encode()).hexdigest()[:32]
         try:
             existing = await executor.get_order_state(cid)
-        except Exception:
+        except Exception:  # noqa: BLE001 — id probe fails open to the candidate id
             return cid
         if existing is None or existing.status not in _USED_ORDER_STATUSES:
             return cid
@@ -114,33 +114,13 @@ async def _usable_stop_client_id(position_id: str, qty: int, executor: Executor)
     return await usable_client_id(f"stop:{position_id}:{qty}", executor)
 
 
-async def _emergency_close(  # noqa: C901 — refactor debt (split this function)
-    position_id: str,
-    sym: str,
-    qty: int,
-    executor: Executor,
-    session: ORBSessionState | None = None,
-) -> None:
-    """Emergency market close when stop submission fails.
+async def _cancel_emergency_bracket(position_id: str, sym: str, executor: Executor) -> bool:
+    """Cancel the bracket stop/target legs before an emergency sell.
 
-    Cancels any bracket stop/target orders BEFORE closing to prevent the OCA
-    from firing after the emergency close and creating a short position.
-    Persists a deterministic EXIT command BEFORE posting to broker.
-    Uses Alpaca's position-close API (DELETE /v2/positions/{sym}) so Alpaca
-    resolves direction and quantity atomically — if the position is already flat
-    when the request arrives, Alpaca returns a non-200 and no second sell fires.
-    Routes through reconcile_position() after submission to verify closure.
+    If both the emergency sell and the OCA stop fire, the account ends up short.
+    Returns True when any cancel could not be confirmed terminal.
     """
-    sess = session if session is not None else _sess()
-    if position_id in sess.emergency_exhausted:
-        # Already failed its bounded retries this session (alerted). Re-entering from every
-        # reconcile cycle would hammer the broker and starve other positions' stops.
-        logger.error("emergency_close_skipped_exhausted sym=%s pid=%s", sym, position_id[:8])
-        return
-
-    # Cancel bracket stop and target orders before the emergency sell.
-    # If both the emergency sell and the OCA stop fire, the account ends up short.
-    _any_cancel_failed = False
+    any_cancel_failed = False
     try:
         async with _sessions() as _db:
             _stop_oid = await _db.scalar(
@@ -169,7 +149,7 @@ async def _emergency_close(  # noqa: C901 — refactor debt (split this function
             # is not a cancel: a stop still pending_cancel holds the shares, so the close
             # below would be refused. Confirm each one reaches a terminal state.
             if not await _cancel_and_confirm(executor, oid):
-                _any_cancel_failed = True
+                any_cancel_failed = True
                 logger.warning(
                     "emergency_bracket_%s_cancel_unconfirmed sym=%s broker=%s — double-sell "
                     "risk elevated; holdings re-checked before each close attempt",
@@ -178,10 +158,18 @@ async def _emergency_close(  # noqa: C901 — refactor debt (split this function
             else:
                 logger.info("emergency_bracket_%s_cancelled sym=%s broker=%s", kind, sym, oid[:8])
     except Exception as _exc:
-        logger.debug("emergency_bracket_cancel_lookup_failed sym=%s err=%s", sym, _exc)
+        # Kept broad: the emergency close must proceed whatever the lookup failure was;
+        # the traceback exposes an unexpected bug in the cancel path.
+        logger.debug("emergency_bracket_cancel_lookup_failed sym=%s err=%s", sym, _exc, exc_info=True)
+    return any_cancel_failed
 
-    # A halted symbol cannot trade; burning the retries now would leave nothing for when
-    # trading resumes. Wait (bounded) for the halt to lift.
+
+async def _wait_for_halt_lift(sess: ORBSessionState, sym: str, executor: Executor) -> None:
+    """Wait (bounded) for a trading halt on `sym` to lift.
+
+    A halted symbol cannot trade; burning the retries now would leave nothing for when
+    trading resumes.
+    """
     waited = 0
     while is_halted(sess, sym) and waited < _HALT_WAIT_MAX_SECONDS:
         if waited == 0:
@@ -193,79 +181,98 @@ async def _emergency_close(  # noqa: C901 — refactor debt (split this function
         ):
             break
 
-    held_by_others = False
-    for attempt in range(3):
-        # When a bracket cancel failed the unfilled stop/target is still live at the broker.
-        # Wait longer on the first attempt so the holdings re-check below catches it flat
-        # before we submit a second sell that would create a short position.
-        _wait = 5 if (attempt == 0 and _any_cancel_failed) else 2 ** attempt
-        await asyncio.sleep(_wait)
-        # Re-check every attempt: the stop/target may fill while we back off, and a market
-        # sell against a flat position opens a short.
-        try:
-            _held = await executor.get_symbol_holding(sym)
-            if _held is None or _held <= 0:
-                logger.warning(
-                    "emergency_close_skip sym=%s held=%s — position already flat", sym, _held
-                )
-                asyncio.create_task(reconcile_position(position_id, executor, session=sess))
-                return
-            if _held < qty:
-                qty = _held
-            held_by_others = _held > qty
-        except Exception as _exc:
-            logger.debug("emergency_close_holding_check_failed sym=%s err=%s — proceeding", sym, _exc)
-        try:
-            # One id for the DB row and the broker order: reconcile counts this sell's fills
-            # by the row id (a DELETE /positions close has no client id, so its fills were
-            # never counted and the position's remaining shares were overstated).
-            exit_cmd_id = await usable_client_id(f"emergency:{position_id}", executor)
-            async with _sessions.begin() as db:
-                await db.execute(
-                    text("""INSERT INTO orb_commands (id, position_id, command_type, payload, submitted_at)
-                         VALUES (:id, :pid, 'EMERGENCY_EXIT', :payload, now())
-                         ON CONFLICT (id) DO NOTHING"""),
-                    dict(
-                        id=exit_cmd_id,
-                        pid=position_id,
-                        payload=json.dumps(
-                            {
-                                "symbol": sym,
-                                "qty": qty,
-                                "type": "market",
-                                "client_order_id": exit_cmd_id,
-                            }
-                        ),
-                    ),
-                )
-                await db.execute(
-                    text(
-                        "UPDATE orb_positions SET state='RECOVERING' WHERE id=:pid AND state NOT IN ('EXITING','CLOSED')"  # noqa: E501
-                    ),
-                    {"pid": position_id},
-                )
-            # Mirror into memory: the RECOVERING watchdog (orb_monitor) only sees in-memory
-            # state, so without this it never backstopped a failed emergency sell.
-            _mem = sess.active_positions.get(position_id)
-            if _mem is not None and not _mem.is_terminal() and _mem.state != ORBPositionState.EXITING:
-                _mem.transition(ORBPositionState.RECOVERING)
-            # Sell exactly min(held, qty) under the tracked id. The holding was re-checked
-            # just above and the stop/target cancels were confirmed terminal, so this cannot
-            # oversell; it also never sells unrelated shares of the same symbol.
-            if held_by_others:
-                logger.warning("emergency_close_partial_symbol sym=%s qty=%d — account holds "
-                               "more; selling only this position's shares", sym, qty)
-            await executor.submit_exit(
-                ExitIntent(symbol=sym, quantity=qty, client_order_id=exit_cmd_id)
+
+async def _recheck_emergency_holding(
+    position_id: str,
+    sym: str,
+    qty: int,
+    held_by_others: bool,
+    executor: Executor,
+    sess: ORBSessionState,
+) -> tuple[int, bool] | None:
+    """Re-check the broker holding before an emergency sell attempt.
+
+    Returns None when the position is already flat (a reconcile is scheduled), else the
+    (possibly reduced) qty and whether the account holds more shares than this position.
+    On a lookup failure the inputs are returned unchanged and the attempt proceeds.
+    """
+    try:
+        _held = await executor.get_symbol_holding(sym)
+        if _held is None or _held <= 0:
+            logger.warning(
+                "emergency_close_skip sym=%s held=%s — position already flat", sym, _held
             )
-            logger.warning("emergency_close_submitted symbol=%s attempt=%d", sym, attempt)
-            asyncio.create_task(
-                reconcile_position(position_id, executor, session=sess),
-                name=f"emergency-reconcile-{position_id[:8]}",
-            )
-            return
-        except Exception as exc:
-            logger.error("emergency_close_failed symbol=%s attempt=%d err=%s", sym, attempt, exc)
+            asyncio.create_task(reconcile_position(position_id, executor, session=sess))
+            return None
+        if _held < qty:
+            qty = _held
+        held_by_others = _held > qty
+    except Exception as _exc:  # noqa: BLE001 — best-effort pre-check; the sell proceeds
+        logger.debug("emergency_close_holding_check_failed sym=%s err=%s — proceeding", sym, _exc)
+    return qty, held_by_others
+
+
+async def _submit_emergency_exit(
+    position_id: str,
+    sym: str,
+    qty: int,
+    held_by_others: bool,
+    attempt: int,
+    executor: Executor,
+    sess: ORBSessionState,
+) -> None:
+    """Persist the EMERGENCY_EXIT command, mark RECOVERING, and submit the market sell."""
+    # One id for the DB row and the broker order: reconcile counts this sell's fills
+    # by the row id (a DELETE /positions close has no client id, so its fills were
+    # never counted and the position's remaining shares were overstated).
+    exit_cmd_id = await usable_client_id(f"emergency:{position_id}", executor)
+    async with _sessions.begin() as db:
+        await db.execute(
+            text("""INSERT INTO orb_commands (id, position_id, command_type, payload, submitted_at)
+                 VALUES (:id, :pid, 'EMERGENCY_EXIT', :payload, now())
+                 ON CONFLICT (id) DO NOTHING"""),
+            dict(
+                id=exit_cmd_id,
+                pid=position_id,
+                payload=json.dumps(
+                    {
+                        "symbol": sym,
+                        "qty": qty,
+                        "type": "market",
+                        "client_order_id": exit_cmd_id,
+                    }
+                ),
+            ),
+        )
+        await db.execute(
+            text(
+                "UPDATE orb_positions SET state='RECOVERING' WHERE id=:pid AND state NOT IN ('EXITING','CLOSED')"  # noqa: E501
+            ),
+            {"pid": position_id},
+        )
+    # Mirror into memory: the RECOVERING watchdog (orb_monitor) only sees in-memory
+    # state, so without this it never backstopped a failed emergency sell.
+    _mem = sess.active_positions.get(position_id)
+    if _mem is not None and not _mem.is_terminal() and _mem.state != ORBPositionState.EXITING:
+        _mem.transition(ORBPositionState.RECOVERING)
+    # Sell exactly min(held, qty) under the tracked id. The holding was re-checked
+    # just above and the stop/target cancels were confirmed terminal, so this cannot
+    # oversell; it also never sells unrelated shares of the same symbol.
+    if held_by_others:
+        logger.warning("emergency_close_partial_symbol sym=%s qty=%d — account holds "
+                       "more; selling only this position's shares", sym, qty)
+    await executor.submit_exit(
+        ExitIntent(symbol=sym, quantity=qty, client_order_id=exit_cmd_id)
+    )
+    logger.warning("emergency_close_submitted symbol=%s attempt=%d", sym, attempt)
+    asyncio.create_task(
+        reconcile_position(position_id, executor, session=sess),
+        name=f"emergency-reconcile-{position_id[:8]}",
+    )
+
+
+def _mark_emergency_exhausted(position_id: str, sym: str, qty: int, sess: ORBSessionState) -> None:
+    """Record that the bounded emergency retries failed; alert for manual action."""
     from app.alerting import fire  # noqa: PLC0415
 
     sess.emergency_exhausted.add(position_id)
@@ -277,16 +284,73 @@ async def _emergency_close(  # noqa: C901 — refactor debt (split this function
                  "position may be unprotected — manual action", symbol=sym, qty=qty)
 
 
+async def _emergency_close(
+    position_id: str,
+    sym: str,
+    qty: int,
+    executor: Executor,
+    session: ORBSessionState | None = None,
+) -> None:
+    """Emergency market close when stop submission fails.
+
+    Cancels any bracket stop/target orders BEFORE closing to prevent the OCA
+    from firing after the emergency close and creating a short position.
+    Persists a deterministic EXIT command BEFORE posting to broker.
+    Uses Alpaca's position-close API (DELETE /v2/positions/{sym}) so Alpaca
+    resolves direction and quantity atomically — if the position is already flat
+    when the request arrives, Alpaca returns a non-200 and no second sell fires.
+    Routes through reconcile_position() after submission to verify closure.
+    """
+    sess = session if session is not None else _sess()
+    if position_id in sess.emergency_exhausted:
+        # Already failed its bounded retries this session (alerted). Re-entering from every
+        # reconcile cycle would hammer the broker and starve other positions' stops.
+        logger.error("emergency_close_skipped_exhausted sym=%s pid=%s", sym, position_id[:8])
+        return
+
+    _any_cancel_failed = await _cancel_emergency_bracket(position_id, sym, executor)
+    await _wait_for_halt_lift(sess, sym, executor)
+
+    held_by_others = False
+    for attempt in range(3):
+        # When a bracket cancel failed the unfilled stop/target is still live at the broker.
+        # Wait longer on the first attempt so the holdings re-check below catches it flat
+        # before we submit a second sell that would create a short position.
+        _wait = 5 if (attempt == 0 and _any_cancel_failed) else 2 ** attempt
+        await asyncio.sleep(_wait)
+        # Re-check every attempt: the stop/target may fill while we back off, and a market
+        # sell against a flat position opens a short.
+        rechecked = await _recheck_emergency_holding(
+            position_id, sym, qty, held_by_others, executor, sess
+        )
+        if rechecked is None:
+            return
+        qty, held_by_others = rechecked
+        try:
+            await _submit_emergency_exit(
+                position_id, sym, qty, held_by_others, attempt, executor, sess
+            )
+            return
+        except Exception as exc:
+            # Kept broad: every failure must consume a bounded retry and end in the
+            # exhausted alert, never crash the emergency path. Traceback exposes bugs.
+            logger.error(
+                "emergency_close_failed symbol=%s attempt=%d err=%s", sym, attempt, exc,
+                exc_info=True,
+            )
+    _mark_emergency_exhausted(position_id, sym, qty, sess)
+
+
 async def _cancel_and_confirm(executor: Executor, broker_order_id: str, polls: int = 8) -> bool:
     """Cancel an order and wait until the broker reports it terminal. True when terminal."""
     try:
         await executor.cancel_order(broker_order_id)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 — best-effort; terminal state is confirmed below
         logger.debug("cancel_request_failed broker=%s err=%s", broker_order_id[:8], exc)
     for _ in range(polls):
         try:
             st = await executor.get_order_state_by_broker_id(broker_order_id)
-        except Exception:
+        except Exception:  # noqa: BLE001 — transient poll failure; the next poll retries
             st = None
         if st is not None and st.status in ORDER_TERMINAL_STATUSES:
             return True
@@ -365,13 +429,104 @@ async def _submit_stop_and_persist(
         # reconcile via deterministic client_order_id. Do not trigger emergency close.
         logger.error(
             "stop_db_persist_failed symbol=%s err=%s — stop live at broker, reconcile will recover",
-            sym, db_exc,
+            sym, db_exc, exc_info=True,
         )
     # Always return broker_stop_id when stop was submitted — position IS protected
     return broker_stop_id
 
 
-async def _place_or_restore_stop(  # noqa: C901 — refactor debt (split this function)
+def _planned_or_actual_stop_price(pos_row: Any) -> Decimal | None:
+    """Stop price for a restore: actual_stop_price, else planned_stop_price, else None."""
+    if pos_row.get("actual_stop_price"):
+        return Decimal(str(pos_row["actual_stop_price"]))
+    if pos_row.get("planned_stop_price"):
+        return Decimal(str(pos_row["planned_stop_price"]))
+    return None
+
+
+async def _bracket_stop_still_working(
+    position_id: str, sym: str, pos_row: Any, executor: Executor
+) -> bool:
+    """True when the recorded stop order is still WORKING at the broker.
+
+    _accumulate_fill_data may have returned has_active_stop=False due to a stale query or
+    bracket leg transitioning — a direct recheck prevents placing a second stop that
+    over-commits shares and blocks the target order (403).
+    """
+    _existing_stop_oid = pos_row.get("stop_order_id")
+    if not _existing_stop_oid:
+        return False
+    try:
+        _existing_os = await executor.get_order_state_by_broker_id(_existing_stop_oid)
+        if _existing_os and _existing_os.status in ORDER_WORKING_STATUSES:
+            logger.info(
+                "reconcile_bracket_stop_active pos=%s sym=%s broker_id=%s status=%s"
+                " — skipping duplicate stop+target",
+                position_id[:8], sym, _existing_stop_oid[:8], _existing_os.status,
+            )
+            return True
+    except Exception as exc:  # noqa: BLE001 — best-effort pre-check; stop placement proceeds
+        logger.debug(
+            "bracket_stop_recheck_failed pos=%s err=%s — proceeding", position_id[:8], exc
+        )
+    return False
+
+
+async def _broker_reports_flat(sym: str, executor: Executor) -> bool:
+    """True when the broker positively reports zero shares of `sym` (lookup failure → False).
+
+    Prevents a 403 storm when the bracket stop has already closed the position but the
+    DB hasn't caught up yet.
+    """
+    try:
+        held = await executor.get_symbol_holding(sym)
+        if held is not None and held <= 0:
+            logger.warning(
+                "protection_skip symbol=%s — broker holds 0 shares, position already flat", sym
+            )
+            return True
+    except Exception as exc:  # noqa: BLE001 — best-effort pre-check; stop placement proceeds
+        logger.debug("holding_check_failed symbol=%s err=%s — proceeding with stop", sym, exc)
+    return False
+
+
+def _handle_stop_forbidden(
+    exc: httpx.HTTPStatusError,
+    position_id: str,
+    sym: str,
+    remaining_shares: int,
+    executor: Executor,
+    sess: ORBSessionState,
+) -> None:
+    """React to a 403 on stop submission: halt wait, bounded re-reconcile, or emergency close."""
+    reason = classify_broker_rejection(exc)
+    attempts = sess.stop_forbidden_count.get(position_id, 0) + 1
+    sess.stop_forbidden_count[position_id] = attempts
+    if reason == REJECT_HALTED:
+        mark_suspected_halt(sess, sym)
+        logger.warning("stop_submit_rejected_halted pid=%s sym=%s", position_id[:8], sym)
+        return
+    if reason == REJECT_INSUFFICIENT_QTY and attempts <= _MAX_STOP_QTY_RETRIES:
+        # Shares are committed to another working sell (usually bracket legs whose
+        # IDs were not yet recorded). Reconcile adopts the legs; retry a bounded
+        # number of times so a persistent conflict cannot loop forever.
+        logger.warning(
+            "stop_submit_forbidden pid=%s sym=%s reason=%s attempt=%d — re-reconciling",
+            position_id[:8], sym, reason, attempts,
+        )
+        asyncio.create_task(reconcile_position(position_id, executor, session=sess))
+        return
+    logger.error(
+        "stop_submit_forbidden pid=%s sym=%s reason=%s attempt=%d body=%s"
+        " — escalating to emergency close",
+        position_id[:8], sym, reason, attempts, exc.response.text[:200],
+    )
+    asyncio.create_task(
+        _emergency_close(position_id, sym, remaining_shares, executor, session=sess)
+    )
+
+
+async def _place_or_restore_stop(
     position_id: str,
     sym: str,
     remaining_shares: int,
@@ -395,43 +550,16 @@ async def _place_or_restore_stop(  # noqa: C901 — refactor debt (split this fu
         logger.debug("reconcile_skip_protection pos=%s — state=EXITING in DB", position_id[:8])
         return
 
-    actual_stop_price: Decimal | None = None
-    if pos_row.get("actual_stop_price"):
-        actual_stop_price = Decimal(str(pos_row["actual_stop_price"]))
-    elif pos_row.get("planned_stop_price"):
-        actual_stop_price = Decimal(str(pos_row["planned_stop_price"]))
+    actual_stop_price = _planned_or_actual_stop_price(pos_row)
 
     # Check if the bracket's stop leg is still active at the broker before placing a
-    # standalone duplicate. _accumulate_fill_data may have returned has_active_stop=False
-    # due to a stale query or bracket leg transitioning — a direct recheck here prevents
-    # placing a second stop that over-commits shares and blocks the target order (403).
-    _existing_stop_oid = pos_row.get("stop_order_id")
-    if _existing_stop_oid:
-        try:
-            _existing_os = await executor.get_order_state_by_broker_id(_existing_stop_oid)
-            if _existing_os and _existing_os.status in ORDER_WORKING_STATUSES:
-                logger.info(
-                    "reconcile_bracket_stop_active pos=%s sym=%s broker_id=%s status=%s"
-                    " — skipping duplicate stop+target",
-                    position_id[:8], sym, _existing_stop_oid[:8], _existing_os.status,
-                )
-                return
-        except Exception as exc:
-            logger.debug(
-                "bracket_stop_recheck_failed pos=%s err=%s — proceeding", position_id[:8], exc
-            )
+    # standalone duplicate.
+    if await _bracket_stop_still_working(position_id, sym, pos_row, executor):
+        return
 
-    # Verify broker actually holds shares before placing a stop — prevents 403 storm
-    # when the bracket stop has already closed the position but the DB hasn't caught up yet.
-    try:
-        held = await executor.get_symbol_holding(sym)
-        if held is not None and held <= 0:
-            logger.warning(
-                "protection_skip symbol=%s — broker holds 0 shares, position already flat", sym
-            )
-            return
-    except Exception as exc:
-        logger.debug("holding_check_failed symbol=%s err=%s — proceeding with stop", sym, exc)
+    # Verify broker actually holds shares before placing a stop.
+    if await _broker_reports_flat(sym, executor):
+        return
 
     if not actual_stop_price or actual_stop_price <= 0:
         logger.error("cannot_protect symbol=%s no_valid_stop_price", sym)
@@ -452,36 +580,13 @@ async def _place_or_restore_stop(  # noqa: C901 — refactor debt (split this fu
             return
     except httpx.HTTPStatusError as exc:
         if exc.response.status_code == 403:
-            reason = classify_broker_rejection(exc)
-            attempts = sess.stop_forbidden_count.get(position_id, 0) + 1
-            sess.stop_forbidden_count[position_id] = attempts
-            if reason == REJECT_HALTED:
-                mark_suspected_halt(sess, sym)
-                logger.warning("stop_submit_rejected_halted pid=%s sym=%s", position_id[:8], sym)
-                return
-            if reason == REJECT_INSUFFICIENT_QTY and attempts <= _MAX_STOP_QTY_RETRIES:
-                # Shares are committed to another working sell (usually bracket legs whose
-                # IDs were not yet recorded). Reconcile adopts the legs; retry a bounded
-                # number of times so a persistent conflict cannot loop forever.
-                logger.warning(
-                    "stop_submit_forbidden pid=%s sym=%s reason=%s attempt=%d — re-reconciling",
-                    position_id[:8], sym, reason, attempts,
-                )
-                asyncio.create_task(reconcile_position(position_id, executor, session=sess))
-                return
-            logger.error(
-                "stop_submit_forbidden pid=%s sym=%s reason=%s attempt=%d body=%s"
-                " — escalating to emergency close",
-                position_id[:8], sym, reason, attempts, exc.response.text[:200],
-            )
-            asyncio.create_task(
-                _emergency_close(position_id, sym, remaining_shares, executor, session=sess)
-            )
+            _handle_stop_forbidden(exc, position_id, sym, remaining_shares, executor, sess)
             return
         logger.error("protection_failed symbol=%s err=%s", sym, exc)
         asyncio.create_task(_emergency_close(position_id, sym, remaining_shares, executor, session=sess))
     except Exception as exc:
-        logger.error("protection_failed symbol=%s err=%s", sym, exc)
+        # Kept broad: any stop-submit failure must fall through to the emergency close.
+        logger.error("protection_failed symbol=%s err=%s", sym, exc, exc_info=True)
         asyncio.create_task(_emergency_close(position_id, sym, remaining_shares, executor, session=sess))
 
 
@@ -608,7 +713,7 @@ async def _fix_stop_coverage(
                            "still covers what it covered)", sym)
             return
     except Exception as exc:
-        logger.warning("stop_coverage_check_failed symbol=%s err=%s", sym, exc)
+        logger.warning("stop_coverage_check_failed symbol=%s err=%s", sym, exc, exc_info=True)
         return
 
     # The old stop is gone. Never reuse the pre-cancel share count: the stop may have
@@ -620,7 +725,7 @@ async def _fix_stop_coverage(
         held = await executor.get_symbol_holding(sym)
         if held is not None:
             qty = min(qty, held)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 — best-effort cap; reissue proceeds with computed qty
         logger.warning("stop_coverage_holding_check_failed symbol=%s err=%s", sym, exc)
     if qty <= 0:
         logger.info("stop_coverage_flat symbol=%s — old stop sold the shares; no reissue", sym)
@@ -638,7 +743,7 @@ async def _fix_stop_coverage(
             return
         logger.error(
             "stop_reissue_failed symbol=%s qty=%d err=%s — old stop already cancelled; "
-            "emergency close", sym, qty, exc,
+            "emergency close", sym, qty, exc, exc_info=True,
         )
         await _emergency_close(position_id, sym, qty, executor, session=session)
 
@@ -699,7 +804,7 @@ async def resolve_live_order_id(executor: Executor, broker_order_id: str, max_ho
     for _ in range(max_hops):
         try:
             st = await executor.get_order_state_by_broker_id(oid)
-        except Exception:
+        except Exception:  # noqa: BLE001 — unresolvable chain falls back to the input id
             return oid
         if st is None or st.status != "replaced" or not st.replaced_by:
             return oid
@@ -756,7 +861,7 @@ async def _replace_stop_at_breakeven(
                 "breakeven_skip symbol=%s — broker holds 0 shares, position already flat", sym
             )
             return
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 — best-effort pre-check; breakeven proceeds
         logger.debug("breakeven_holding_check_failed symbol=%s err=%s — proceeding", sym, exc)
 
     if position_id in _BREAKEVEN_REJECTED:
@@ -775,7 +880,7 @@ async def _replace_stop_at_breakeven(
         )
         try:
             live_state = await executor.get_order_state_by_broker_id(live_oid)
-        except Exception:
+        except Exception:  # noqa: BLE001 — unknown live state is treated as "not yet replaced"
             live_state = None
         await _persist_stop_id(position_id, be_price, live_oid, sess)
         if live_state is not None:
@@ -839,7 +944,10 @@ async def _replace_stop_at_breakeven(
                 "not retrying for this position", sym, status,
             )
         else:
-            logger.error("breakeven_replace_failed symbol=%s err=%s — original stop unchanged", sym, exc)
+            logger.error(
+                "breakeven_replace_failed symbol=%s err=%s — original stop unchanged", sym, exc,
+                exc_info=True,
+            )
 
 
 async def _check_and_move_breakeven(
@@ -892,7 +1000,7 @@ async def _check_and_move_breakeven(
         try:
             qt = await executor.get_latest_quote(sym, sess.resolved_feed)
             bid = Decimal(str(qt.get("bp", 0) or 0))
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 — quote is optional; stop is left as-is
             logger.debug(
                 "trailing_stop_quote_failed symbol=%s err=%s — leaving stop as-is", sym, exc
             )
@@ -923,4 +1031,4 @@ async def _check_and_move_breakeven(
         )
 
     except Exception as exc:
-        logger.debug("breakeven_check_error pos=%s err=%s", position_id[:8], exc)
+        logger.debug("breakeven_check_error pos=%s err=%s", position_id[:8], exc, exc_info=True)
