@@ -37,6 +37,7 @@ from app.orb_persist_entry import (
 )
 from app.orb_risk import (
     check_entry_allowed,
+    entry_blocking_degraded_reason,
     is_halted,
     mark_suspected_halt,
     read_kill_switch,
@@ -984,7 +985,7 @@ async def process_breakout_signal(
     _late_block = (
         ("WORKER_LOCK_LOST" if trading_fenced() else None)
         or sess.entries_halt_reason
-        or sess.risk_degraded_reason
+        or entry_blocking_degraded_reason(sess, entering_position_id=position_id)
         or (None if sess.new_entries_open else "ENTRY_WINDOW_CLOSED")
     )
     if not _late_block:

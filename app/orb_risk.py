@@ -207,6 +207,41 @@ def _open_position_count(sess: ORBSessionState) -> int:
     return sum(1 for p in sess.active_positions.values() if not p.is_terminal())
 
 
+# Degraded reasons that only concern the unrealized P&L of open positions. When the
+# session holds no open position, unrealized P&L is 0 by construction (_refresh_unrealized
+# sums only non-terminal session positions), so such staleness cannot hide a loss.
+_UNREALIZED_ONLY_DEGRADED = frozenset({"RISK_DATA_STALE"})
+
+
+def entry_blocking_degraded_reason(
+    sess: ORBSessionState, entering_position_id: str | None = None
+) -> str:
+    """The risk_degraded reasons that block a new entry ("" = none).
+
+    RISK_DATA_STALE (the broker positions read behind unrealized P&L keeps failing) does
+    not block while the session is flat: with no open position, unrealized P&L is known
+    to be 0, and realized P&L, the daily loss limit, the kill switch and halts are all
+    evaluated independently of it. Any non-terminal position (RESERVED, SUBMITTED,
+    RECOVERING, PROTECTED, EXITING) other than `entering_position_id` (the entry being
+    gated, already registered in the session) keeps it blocking. Every other degraded
+    reason (RISK_MONITOR_FAILING: the risk tick itself, including the kill switch read,
+    is failing) always blocks.
+    """
+    reasons = set(sess.risk_degraded) or {
+        r for r in sess.risk_degraded_reason.split(",") if r
+    }
+    if not reasons:
+        return ""
+    flat = not any(
+        not p.is_terminal()
+        for pid, p in sess.active_positions.items()
+        if pid != entering_position_id
+    )
+    if flat:
+        reasons -= _UNREALIZED_ONLY_DEGRADED
+    return ",".join(sorted(reasons))
+
+
 async def check_entry_allowed(
     sym: str, account: AccountState, sess: ORBSessionState
 ) -> str | None:
@@ -216,9 +251,10 @@ async def check_entry_allowed(
         return _macro_event
     if sess.entries_halt_reason:
         return sess.entries_halt_reason
-    if sess.risk_degraded_reason:
+    _degraded = entry_blocking_degraded_reason(sess)
+    if _degraded:
         # Loss-limit inputs are stale: fail closed until they flow again.
-        return sess.risk_degraded_reason
+        return _degraded
     ks = await read_kill_switch()
     if ks.entries_halted or ks.flatten_requested:
         return "KILL_SWITCH"
