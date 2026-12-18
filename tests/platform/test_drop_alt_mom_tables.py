@@ -118,15 +118,6 @@ def test_setup_db_expects_the_new_head():
     assert setup_db.count(f'"{head}"') == 1
 
 
-def test_orm_metadata_has_no_dropped_table():
-    import app.models  # noqa: F401
-    from app.database import Base
-
-    for module in sorted((ROOT / "app" / "models").glob("*.py")):
-        importlib.import_module(f"app.models.{module.stem}")
-    assert not set(Base.metadata.tables) & set(_load().DROPPED_TABLES)
-
-
 _SOURCE_DIRS = ("app", "backtest", "scripts", "ops", "kube", "ansible", "tests", "contracts")
 _SOURCE_FILES = ("migrations/env.py", "docker-compose.yml", "compose.dev.yaml")
 _SUFFIXES = {".py", ".sql", ".yaml", ".yml", ".sh", ".j2", ".json", ".toml", ".cfg", ".ini"}

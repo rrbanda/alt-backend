@@ -29,7 +29,7 @@ Autonomous paper trading backend for the **ALT-ORB-01** opening range breakout s
 
 **ALT-ORB-01**: `app/orb_*.py` — 19 modules, deployed via `ansible/deploy.yml`.
 
-ALT-MOM-01 was removed on 2026-12-17; migration `0078_drop_alt_mom_tables` dropped its tables and ORM models. See `STRATEGIES.md`.
+ALT-MOM-01 was removed on 2026-12-17; migration `0078_drop_alt_mom_tables` dropped its tables and ORM models. The desk-era tables went in `0081_drop_desk_tables` (2026-12-18); the schema is now the 11 `orb_*` tables. See `STRATEGIES.md`.
 
 ---
 
@@ -180,7 +180,7 @@ Patching only `app.orb_worker._sessions` will hit the real DB in other modules a
 
 ## Adding a migration
 
-1. `alembic revision --autogenerate -m "description"` → review generated file
+1. `alembic revision -m "description"` and write `upgrade()` by hand with `op.execute` / `op.create_table` (there are no ORM models — the ORB worker uses raw SQL — so autogenerate is not used)
 2. Add `GRANT INSERT, UPDATE ON new_table TO alt_paper_executor;` in the upgrade function
 3. Update `ops/portable/setup_db.py:126` and `ansible/test.yml` → change expected schema version string
 4. Run tests with a live DB to confirm migrations apply cleanly

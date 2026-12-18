@@ -1,11 +1,9 @@
 """
-WP01 platform acceptance tests.
+WP01 platform acceptance tests (the negative cases that still apply).
 
-Covers the WP01 negative cases that still apply (the audit-chain cases 10-11 left with
-the desk API's audit service on 2026-12-18; the audit tables remain).
-Tests use a disposable PostgreSQL database with reviewed Alembic migrations
-(never ORM create_all). Expected values are derived from the oracle, not
-from production code.
+The desk API and its tables are gone (code 2026-12-18, tables in migration 0081); what
+remains is the ORB schema, checked with raw SQL. Tests use a disposable PostgreSQL
+database migrated by the reviewed Alembic chain (never ORM create_all).
 """
 
 from __future__ import annotations
@@ -14,20 +12,28 @@ import os
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import func, select, text
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.config import Settings, TradingMode
 from app.main import create_app
-from app.models.audit import AuditEvent
-from app.models.gate import TradingGate
-from app.models.job_lease import JobLease
 
 TEST_DB_URL = os.environ.get(
     "TEST_DATABASE_URL",
     "postgresql+asyncpg://alt:alt@localhost:5432/alt_backend_test",
 )
+
+ORB_TABLES = {
+    "orb_sessions", "orb_universe", "orb_volume_baseline", "orb_opening_ranges",
+    "orb_signals", "orb_positions", "orb_reservations", "orb_commands",
+    "orb_premarket_scans", "orb_decision_attribution", "orb_controls",
+}
+
+
+async def _public_tables(session: AsyncSession) -> set[str]:
+    rows = await session.execute(text(
+        "SELECT tablename FROM pg_tables WHERE schemaname='public'"))
+    return {r[0] for r in rows}
 
 
 # ---------------------------------------------------------------------------
@@ -56,25 +62,27 @@ class TestMissingConfig:
 
 
 # ---------------------------------------------------------------------------
-# Test 2 — Repeated public liveness inserts zero job rows and zero audit events.
+# Test 2 — Repeated public liveness writes nothing to any table.
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
 async def test_liveness_is_side_effect_free(engine):
     """Calling /health multiple times must not create rows in any table."""
+    factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+
+    async def _rows() -> int:
+        async with factory() as session:
+            total = 0
+            for t in sorted(await _public_tables(session) - {"alembic_version"}):
+                total += int(await session.scalar(text(f"SELECT count(*) FROM {t}")) or 0)
+            return total
+
+    before = await _rows()
     app = create_app()
     with TestClient(app) as client:
         for _ in range(5):
-            resp = client.get("/health")
-            assert resp.status_code == 200
-
-    factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
-    async with factory() as session:
-        job_count = await session.scalar(select(func.count()).select_from(JobLease))
-        audit_count = await session.scalar(select(func.count()).select_from(AuditEvent))
-
-    assert job_count == 0, "liveness must not insert job rows"
-    assert audit_count == 0, "liveness must not append audit events"
+            assert client.get("/health").status_code == 200
+    assert await _rows() == before, "liveness must not write rows"
 
 
 # ---------------------------------------------------------------------------
@@ -93,183 +101,15 @@ def test_broker_key_presence_does_not_switch_to_live():
 
 
 # ---------------------------------------------------------------------------
-# Test 4 — Migrate an empty database and a database that already has a prior
-# schema version, including a manual-pending and partially-filled case. (BT6)
-# This is validated by the conftest fixture applying migrations via Alembic.
-# We confirm the tables exist and the gate defaults to CLOSED.
+# Test 4 — The migrated schema is exactly the ORB schema (desk tables dropped by 0081).
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
-async def test_migration_creates_expected_tables(engine):
-    """After migration, all WP01 tables exist and the gate schema is correct."""
+async def test_migration_leaves_exactly_the_orb_schema(engine):
     factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
     async with factory() as session:
-        # Confirm tables exist by inserting a gate row (defaults to CLOSED)
-        gate = TradingGate(environment="test", installation_id="test-install")
-        session.add(gate)
-        await session.commit()
-
-        result = await session.scalar(
-            select(TradingGate.gate_status).where(
-                TradingGate.environment == "test",
-                TradingGate.installation_id == "test-install",
-            )
-        )
-        assert result == "CLOSED"
-
-        await session.execute(
-            text("DELETE FROM trading_gates WHERE environment = 'test'")
-        )
-        await session.commit()
-
-
-# ---------------------------------------------------------------------------
-# Test 5 — Session A flushes an intent, does not commit. Session B sees nothing.
-# Session A rolls back. External I/O records zero calls. (C1, X5 failed-commit)
-# ---------------------------------------------------------------------------
-
-@pytest.mark.asyncio
-async def test_flush_without_commit_invisible_to_other_session(engine):
-    """A flushed but uncommitted row must be invisible to an independent session."""
-    factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
-
-    external_calls: list[str] = []
-
-    async with factory() as session_a:
-        lease = JobLease(
-            scope="test:install",
-            job_kind="pead_scan",
-            session_window="2026-11-18",
-        )
-        session_a.add(lease)
-        await session_a.flush()  # assigns id, still in transaction
-
-        # Simulate what session B would see
-        async with factory() as session_b:
-            count = await session_b.scalar(
-                select(func.count()).select_from(JobLease).where(
-                    JobLease.scope == "test:install",
-                    JobLease.session_window == "2026-11-18",
-                )
-            )
-        assert count == 0, "flushed but uncommitted row must be invisible to session B"
-        assert external_calls == [], "no external I/O before commit"
-
-        await session_a.rollback()
-
-    # After rollback, row must not exist
-    async with factory() as session_check:
-        count_after = await session_check.scalar(
-            select(func.count()).select_from(JobLease).where(
-                JobLease.scope == "test:install",
-            )
-        )
-    assert count_after == 0, "rolled-back row must not persist"
-
-
-# ---------------------------------------------------------------------------
-# Test 6 — Session A commits. Session B reads the same row before any external call.
-# ---------------------------------------------------------------------------
-
-@pytest.mark.asyncio
-async def test_committed_row_visible_to_second_session(engine):
-    """After commit, a second session can read the row before any external I/O."""
-    factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
-
-    async with factory() as session_a:
-        lease = JobLease(
-            scope="test:visible",
-            job_kind="drift_monitor",
-            session_window="2026-11-18",
-        )
-        session_a.add(lease)
-        await session_a.commit()
-
-    async with factory() as session_b:
-        result = await session_b.scalar(
-            select(JobLease).where(
-                JobLease.scope == "test:visible",
-                JobLease.job_kind == "drift_monitor",
-            )
-        )
-        assert result is not None, "committed row must be readable from session B"
-        assert result.lease_generation == 1
-
-    # Cleanup
-    async with factory() as cleanup:
-        await cleanup.execute(
-            text("DELETE FROM job_leases WHERE scope = 'test:visible'")
-        )
-        await cleanup.commit()
-
-
-# ---------------------------------------------------------------------------
-# Test 7 — Two overlapping lease claims → one winner. Stale generation cannot
-# commit a result. (BT6)
-# ---------------------------------------------------------------------------
-
-@pytest.mark.asyncio
-async def test_dual_lease_claim_one_winner(engine):
-    """Unique constraint on (scope, job_kind, session_window) allows only one winner."""
-    factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
-    scope = "test:dual"
-    kind = "reconciliation"
-    window = "2026-11-18"
-
-    async with factory() as s1:
-        lease1 = JobLease(scope=scope, job_kind=kind, session_window=window, holder_id="worker-A")
-        s1.add(lease1)
-        await s1.commit()
-
-    # Second attempt must fail (unique constraint)
-    async with factory() as s2:
-        lease2 = JobLease(scope=scope, job_kind=kind, session_window=window, holder_id="worker-B")
-        s2.add(lease2)
-        with pytest.raises(IntegrityError):
-            await s2.flush()
-        await s2.rollback()
-
-    # Stale generation: even if worker-B has gen=1, it can't commit to gen=2 row
-    async with factory() as s3:
-        result = await s3.scalar(
-            select(JobLease).where(
-                JobLease.scope == scope,
-                JobLease.job_kind == kind,
-                JobLease.session_window == window,
-            )
-        )
-        assert result is not None
-        assert result.holder_id == "worker-A"
-        assert result.lease_generation == 1  # stale gen=1 from worker-B would mismatch
-
-    # Cleanup
-    async with factory() as cleanup:
-        await cleanup.execute(text(f"DELETE FROM job_leases WHERE scope = '{scope}'"))
-        await cleanup.commit()
-
-
-# ---------------------------------------------------------------------------
-# Test 8 — Restored database with writes disabled records zero new dispatch rows.
-# (BT6 restore side)
-# ---------------------------------------------------------------------------
-
-@pytest.mark.asyncio
-async def test_write_disabled_records_no_dispatch(engine):
-    """Simulates a restore state where write flag is off: new dispatch rows = 0."""
-    factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
-
-    writes_enabled = False  # restored state flag
-
-    dispatch_recorded = False
-    if writes_enabled:
-        async with factory() as session:
-            session.add(JobLease(
-                scope="restore:test", job_kind="dispatch", session_window="2026-11-18"
-            ))
-            await session.commit()
-            dispatch_recorded = True
-
-    assert dispatch_recorded is False, "writes must not proceed when disabled after restore"
+        assert await _public_tables(session) == ORB_TABLES | {"alembic_version"}
+        assert await session.scalar(text("SELECT count(*) FROM orb_retention_summary")) == 1
 
 
 # ---------------------------------------------------------------------------

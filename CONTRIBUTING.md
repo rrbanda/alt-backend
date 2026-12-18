@@ -202,10 +202,10 @@ Types: `feat`, `fix`, `refactor`, `test`, `docs`, `ci`, `chore`.
 The DB schema is managed by Alembic. Every migration that adds tables used by `alt_paper_executor` or `alt_paper_reader` must also grant the appropriate privileges.
 
 ```bash
-# 1. Generate a new revision
-alembic revision --autogenerate -m "short_description"
+# 1. Create a new revision (no ORM models: write upgrade() by hand, no autogenerate)
+alembic revision -m "short_description"
 
-# 2. Review the generated file in migrations/versions/
+# 2. Write the DDL in migrations/versions/
 #    Add grants at the end of the upgrade() function:
 #
 #    op.execute("GRANT INSERT, SELECT ON orb_new_table TO alt_paper_executor")

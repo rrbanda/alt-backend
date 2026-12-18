@@ -10,43 +10,15 @@ from sqlalchemy.ext.asyncio import async_engine_from_config
 from sqlalchemy.pool import NullPool
 
 from app.config import settings
-from app.database import Base
-
-# Import all models so autogenerate detects them
-from app.models import (  # noqa: F401
-    account,
-    activity,
-    alert,
-    audit,
-    backtest,
-    book_snapshot,
-    briefing,
-    chat,
-    employer_plan,
-    gate,
-    holding,
-    job_lease,
-    mandate,
-    opening,
-    order,
-    paycheck,
-    protection,
-    rebalance,
-    reconciliation,
-    replay,
-    risk,
-    settlement,
-    sec_feed,
-    strategy,
-    ticket,
-)
 
 config = context.config
 
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
-target_metadata = Base.metadata
+# No ORM models: every table is created and changed by a hand-written migration
+# (autogenerate is not used).
+target_metadata = None
 
 
 def run_migrations_offline() -> None:

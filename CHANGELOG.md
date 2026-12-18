@@ -9,6 +9,19 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Removed
+
+**Desk-era schema and dead code (2026-12-18)**
+
+- Migration `0081_drop_desk_tables` drops the 66 desk-era tables (all empty in production)
+  and their trigger functions; `app/models/` and `database.Base` are gone, and migrations
+  are written by hand (no autogenerate). Schema = the 11 `orb_*` tables.
+- Dead code removed after a whole-repo reference check: unused ORBStream helpers, the
+  desk-era `alpaca_paper` account readers, `Executor.submit_target` / `TargetIntent`
+  (ADR-008), `ORBSessionState.reset`, unused settings / metrics / service helpers, unused
+  backtest helpers, and the pre-0068 export fallback. Eight identical reservation-release
+  statements share `orb_utilities.release_reservation`.
+
 ### Changed
 
 **Order-path refactor, phase 3 (2026-12-18)**

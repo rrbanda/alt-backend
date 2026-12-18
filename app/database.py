@@ -8,7 +8,6 @@ Entry-point (route / worker) is the sole commit owner.
 from __future__ import annotations
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
-from sqlalchemy.orm import DeclarativeBase
 
 from app.config import settings
 
@@ -29,7 +28,4 @@ async_session_factory: async_sessionmaker[AsyncSession] = async_sessionmaker(
     autoflush=False,  # services call flush() explicitly; no implicit flush surprises
 )
 
-
-class Base(DeclarativeBase):
-    pass
 
