@@ -331,7 +331,10 @@ async def test_close_cancels_residual_stop_even_when_not_tracked_in_memory():
 def test_entries_are_sized_and_reserved_at_the_worst_plausible_fill():
     from app import orb_entry
 
-    src = inspect.getsource(orb_entry.process_breakout_signal)
+    # pricing and the locked transaction moved out of process_breakout_signal into helpers
+    # (called in this order by it)
+    src = (inspect.getsource(orb_entry._resolve_entry_pricing)
+           + inspect.getsource(orb_entry._reserve_entry_locked))
     calc = src.index("_worst_entry = max(")
     alloc = src.index("_compute_entry_allocation(")
     assert calc < alloc                                 # resolved before sizing
