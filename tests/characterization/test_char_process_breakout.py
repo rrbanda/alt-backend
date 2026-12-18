@@ -978,7 +978,7 @@ def _lost_ack_assertions(out: Outcome) -> None:
     assert tail[0].params == {"pid": PID0} and tail[0].begin
     out.recon.assert_called_once_with(PID0, out.ex, session=out.sess)
     sess = out.sess
-    assert sess.active_positions[PID0].state == ORBPositionState.SUBMITTED  # memory not moved
+    assert sess.active_positions[PID0].state == ORBPositionState.RECOVERING  # mirrors the DB
     assert sess.session_entries == {"AAAA"}
     assert sess.session_stats == {"attempted": 1}
     out.cancel.assert_not_called()

@@ -854,6 +854,11 @@ async def _submit_bracket_with_recovery(
                 text("UPDATE orb_positions SET state='RECOVERING' WHERE id=:pid"),
                 {"pid": position_id},
             )
+        # Mirror the DB: the RECOVERING watchdog then releases an entry that never reached
+        # the broker (or escalates a stuck filled one) instead of it holding a slot all day.
+        pos = sess.active_positions.get(position_id)
+        if pos is not None and not pos.is_terminal():
+            pos.transition(ORBPositionState.RECOVERING)
         asyncio.create_task(
             reconcile_position(position_id, executor, session=sess),
             name=f"lost-ack-recover-{sym}",
