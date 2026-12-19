@@ -134,11 +134,3 @@ def test_container_entrypoint_installs_sigterm_handler():
     assert "orb_run()" in code and "asyncio.run(" not in code
     assert orb_worker.run.__code__.co_names.count("_run_with_sigterm") == 1
 
-
-def test_worker_pod_allows_graceful_shutdown():
-    import yaml
-
-    docs = yaml.safe_load_all(
-        (Path(__file__).resolve().parents[1] / "kube" / "services.yaml").read_text())
-    pod = next(d for d in docs if d and d.get("metadata", {}).get("name") == "orb-worker")
-    assert pod["spec"]["terminationGracePeriodSeconds"] >= 60

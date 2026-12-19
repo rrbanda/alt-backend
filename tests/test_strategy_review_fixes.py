@@ -79,17 +79,6 @@ async def test_live_vix_stress_ignores_drops():
     assert sess.vix_stress is True
 
 
-# ── paused tier levers (deployed config) ─────────────────────────────────────
-
-def test_deployed_config_runs_every_ai_lever():
-    from pathlib import Path
-
-    import yaml
-    cm = next(d for d in yaml.safe_load_all(Path("kube/configmap.yaml").read_text()) if d)
-    assert cm["data"]["ALT_AGI_LEVERS_DISABLED"] == ""          # all alt-agi levers active
-    assert cm["data"]["ALT_AGI_LEVERS_ENABLED"] == "true"
-
-
 # ── playbook validator bounds ────────────────────────────────────────────────
 
 @pytest.mark.parametrize("values", [

@@ -118,7 +118,7 @@ def test_setup_db_expects_the_new_head():
     assert setup_db.count(f'"{head}"') == 1
 
 
-_SOURCE_DIRS = ("app", "backtest", "scripts", "ops", "kube", "ansible", "tests", "contracts")
+_SOURCE_DIRS = ("app", "backtest", "scripts", "ops", "tests", "contracts")
 _SOURCE_FILES = ("migrations/env.py", "docker-compose.yml", "compose.dev.yaml")
 _SUFFIXES = {".py", ".sql", ".yaml", ".yml", ".sh", ".j2", ".json", ".toml", ".cfg", ".ini"}
 

@@ -88,7 +88,7 @@ END $$;
 GRANT USAGE ON SCHEMA portable_fence TO alt_paper_executor;
 GRANT SELECT ON portable_fence.receipt,portable_fence.evidence TO alt_paper_executor;
 
--- ── Control + reader grants (scripts/standing_control_acl.sql) ──────────────
+-- ── Control + reader grants ────────────────────────────────────────────────
 -- ALT-MOM-01 tables (momentum, standing, validation, pilot, ...) were dropped by
 -- migration 0078_drop_alt_mom_tables; their grants were removed with them.
 GRANT USAGE ON SCHEMA public TO alt_paper_control, alt_paper_reader;
@@ -102,7 +102,7 @@ GRANT INSERT, UPDATE (gate_status,updated_by) ON public.trading_gates TO alt_pap
 GRANT USAGE ON SEQUENCE public.audit_events_id_seq, public.audit_chain_heads_id_seq,
     public.trading_gates_id_seq TO alt_paper_control;
 
--- ── Executor grants (scripts/standing_executor_acl.sql) ─────────────────────
+-- ── Executor grants ─────────────────────────────────────────────────────────
 GRANT USAGE ON SCHEMA public TO alt_paper_executor;
 GRANT SELECT ON public.accounts, public.trading_gates, public.mandates, public.reservations,
     public.strategy_activations, public.activation_runs, public.desk_scans,

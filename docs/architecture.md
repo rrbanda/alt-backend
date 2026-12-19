@@ -587,7 +587,7 @@ ALT_AGI_PREMARKET_SCAN_ENABLED=true
 |-----------------------|------|
 | Where specific functions live | `docs/module-map.md` |
 | How to run tests | `docs/testing-guide.md` |
-| How to deploy from scratch | `ops/DEPLOYMENT.md`, `kube/README.md` |
+| How to deploy from scratch | rrbanda/alt-infra: `ops/DEPLOYMENT.md`, `kube/README.md` |
 | Why bracket orders work the way they do | `docs/adr/ADR-001-bracket-orders.md` |
 | Strategy parameters and their source | `app/research/alt_orb.py:RULE_MANIFEST` |
 | DB schema | `migrations/versions/` (read in order) |

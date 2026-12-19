@@ -431,7 +431,7 @@ SELECT * FROM orb_archive_old_sessions(90);
 SELECT * FROM orb_retention_summary;
 ```
 
-**Scheduled cleanup:** the `db-maintenance` pod (`kube/maintenance.yaml`, deployed by `ansible/deploy.yml`) runs `orb_archive_old_sessions(90)` every Sunday at 22:30 UTC, right after the nightly backup. For a one-off run with a different window use `scripts/run_retention.sh <days>`.
+**Scheduled cleanup:** the `db-maintenance` pod (`kube/maintenance.yaml` in rrbanda/alt-infra, deployed by its `ansible/deploy.yml`) runs `orb_archive_old_sessions(90)` every Sunday at 22:30 UTC, right after the nightly backup. For a one-off run with a different window use `ops/run_retention.sh <days>` in rrbanda/alt-infra.
 
 
 ### `orb_signals.lever_effects` (0080)

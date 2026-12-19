@@ -261,15 +261,9 @@ gh workflow run "Isolated Paper release signer" --ref main
 
 The reader image (`ghcr.io/rrbanda/alt-backend-reader`) is built automatically on every push to `main`.
 
-After a new paper image is published, deploy that digest (CI never deploys; see
-[`ops/DEPLOYMENT.md`](ops/DEPLOYMENT.md)):
-
-```bash
-ansible-playbook -i ansible/inventory.ini ansible/deploy.yml \
-  --vault-password-file ~/.altoguarda-vault-pass \
-  -e paper_image=ghcr.io/rrbanda/alt-backend-paper@sha256:<digest> \
-  -e agi_image=ghcr.io/rrbanda/alt-agi@sha256:<digest>
-```
+After a new paper image is published, deploy it from the private deploy repo
+**rrbanda/alt-infra**: pin the digest in its `releases/images.yml`, commit, and run its
+`ansible/deploy.yml` (CI never deploys; see that repo's `ops/DEPLOYMENT.md`).
 
 ---
 
@@ -309,10 +303,8 @@ alt-backend/
 │   ├── conftest.py            DB fixture (creates temp DB, runs migrations, tears down)
 │   ├── surface/               Unit tests — no DB or Alpaca required
 │   └── research/              Strategy math tests
-├── kube/
-│   └── *.yaml                 Pod manifests (deployed by ansible/deploy.yml)
 ├── ops/
-│   ├── DEPLOYMENT.md          Authoritative deployment reference
+│   ├── experiment-nightly.sh  Nightly experiment loop (launchd job lives in alt-infra)
 │   └── portable/setup_db.py  Init container — migrations + DB role creation
 ├── docs/
 │   ├── adr/                   Architecture decision records

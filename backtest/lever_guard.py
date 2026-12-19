@@ -4,9 +4,9 @@ alt-agi computes, per AI lever, whether it helps realized P&L
 (``GET /v1/analytics/levers``, computed from the worker's recorded
 ``orb_decision_attribution.lever_effects``). When an alt-agi lever is ``active`` and its
 value verdict is ``HURTS`` (the whole bootstrap CI of the mean session effect is below
-0), this opens a PR on rrbanda/alt-backend adding the lever id to
+0), this opens a PR on the deploy repo (rrbanda/alt-infra) adding the lever id to
 ``ALT_AGI_LEVERS_DISABLED`` in ``kube/configmap.yaml``, and regenerates
-``kube/k8s/base/generated.yaml``. The PR is never merged automatically. A human merges
+``kube/k8s/base/generated.yaml``. ``repo_dir`` is a local alt-infra checkout. The PR is never merged automatically. A human merges
 it, and the change takes effect at the next deploy, because the worker reads the setting
 at session start.
 

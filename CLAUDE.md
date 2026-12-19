@@ -27,7 +27,7 @@ Autonomous paper trading backend for the **ALT-ORB-01** opening range breakout s
 
 ## One strategy
 
-**ALT-ORB-01**: `app/orb_*.py` — 19 modules, deployed via `ansible/deploy.yml`.
+**ALT-ORB-01**: `app/orb_*.py` — 19 modules. Deployed from the private deploy repo rrbanda/alt-infra (`ansible/deploy.yml` there).
 
 ALT-MOM-01 was removed on 2026-12-17; migration `0078_drop_alt_mom_tables` dropped its tables and ORM models. The desk-era tables went in `0081_drop_desk_tables` (2026-12-18); the schema is now the 11 `orb_*` tables. See `STRATEGIES.md`.
 
@@ -182,7 +182,7 @@ Patching only `app.orb_worker._sessions` will hit the real DB in other modules a
 
 1. `alembic revision -m "description"` and write `upgrade()` by hand with `op.execute` / `op.create_table` (there are no ORM models — the ORB worker uses raw SQL — so autogenerate is not used)
 2. Add `GRANT INSERT, UPDATE ON new_table TO alt_paper_executor;` in the upgrade function
-3. Update `ops/portable/setup_db.py:126` and `ansible/test.yml` → change expected schema version string
+3. Update `ops/portable/setup_db.py:126` → change expected schema version string; the post-deploy check `ansible/test.yml` in rrbanda/alt-infra pins the same string, so update it there in the deploy that ships this migration
 4. Run tests with a live DB to confirm migrations apply cleanly
 
 ---
@@ -216,23 +216,21 @@ git push
 # CI: Request qualified Paper image → ~10 min → pushes to GHCR
 ```
 
-CI never deploys. Once the image is published, deploy that exact digest with the single,
-idempotent playbook (outside 07:30–16:15 ET; see `ops/DEPLOYMENT.md`):
+CI never deploys. Deployment lives in the private repo **rrbanda/alt-infra** (local checkout
+`~/alt-infra`): ansible, kube manifests, the vault and `releases/images.yml`, the pinned
+digests for every image (paper, reader, alt-agi, alt-ui, hermes, monitoring). To ship a
+published image, pin its digest in `releases/images.yml` there, commit, and run its
+`ansible/deploy.yml` (outside 07:30–16:15 ET; see its `CLAUDE.md` and `ops/DEPLOYMENT.md`):
 
 ```bash
 gh api 'users/rrbanda/packages/container/alt-backend-paper/versions?per_page=1' --jq '.[0].name'
-ansible-playbook -i ansible/inventory.ini ansible/deploy.yml \
-  --vault-password-file ~/.altoguarda-vault-pass \
-  -e paper_image=ghcr.io/rrbanda/alt-backend-paper@sha256:<digest> \
-  -e agi_image=ghcr.io/rrbanda/alt-agi@sha256:<digest> \
-  -e ui_image=ghcr.io/rrbanda/alt-ui@sha256:<digest>
+# in ~/alt-infra: edit releases/images.yml, commit, then
+ansible-playbook -i ansible/inventory.ini ansible/deploy.yml --vault-password-file ~/.altoguarda-vault-pass
 ```
 
-One deploy converges the whole stack, including the alt-ui dashboard (`kube/ui.yaml`, image
-built and attested by rrbanda/alt-ui's `build.yml`, served on 127.0.0.1:3000, runtime config
-from `kube/ui-configmap.yaml` + the `altoguarda-ui-env` secret).
-
-Re-running with the same inputs is a no-op (`changed=0`). Stop: `ansible/down.yml` (keeps data).
+Nothing deploy-related lives in this repo any more: no `ansible/`, `kube/` or vault. Pod
+settings this code reads (e.g. `ALT_AGI_LEVERS_DISABLED`) are set in alt-infra's
+`kube/configmap.yaml`; the nightly lever guard opens its switch-off PRs there.
 
 ---
 
@@ -245,10 +243,8 @@ Re-running with the same inputs is a no-op (`changed=0`). Stop: `ansible/down.ym
 | `app/execution/alpaca.py` | AlpacaExecutor — ALL Alpaca HTTP calls, only here |
 | `app/research/alt_orb.py` | RULE_MANIFEST, signal math, ATR14, RVOL |
 | `app/research/orb_portfolio.py` | Position sizing — 6 capital constraints |
-| `ansible/deploy.yml` | The single deploy path — idempotent converge from GHCR digests + vault |
-| `ansible/vault/secrets.yml` | Encrypted (AES256) single source of all credentials |
 | `ops/portable/setup_db.py` | DB migration + role setup (runs in init container) |
-| `ops/DEPLOYMENT.md` | Authoritative deployment reference |
+| rrbanda/alt-infra | Deploy repo (private): `ansible/deploy.yml`, `kube/`, vault, `releases/images.yml`, `ops/DEPLOYMENT.md` |
 | `docs/module-map.md` | Detailed module ownership and routing |
 | `docs/architecture.md` | Session lifecycle, concurrency model, state machine |
 | `docs/data-model.md` | DB schema, FK ordering, state machine |

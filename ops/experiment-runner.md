@@ -14,9 +14,7 @@ alt-agi `experiment-loop-contract` v1 + v1.1 + v1.2 + v1.3 + v1.4.
 | Promoter (PRs for PROMOTABLE experiments, PR-state sync) | `backtest/experiment_promoter.py` |
 | Engine code digest (contract v1.4) | `backtest/engine_digest.py` |
 | Nightly wrapper (runs from the pinned worktree) | `ops/experiment-nightly.sh` |
-| launchd entry point (installed copy) | `ops/experiment-bootstrap.sh` |
-| Installer (copies bootstrap, renders plist; never loads it) | `ops/install-experiment-runner.sh` |
-| launchd template (not installed) | `ops/launchd/com.altoguarda.experiment-runner.plist` |
+| launchd job (bootstrap + plist), installed and loaded by every deploy | rrbanda/alt-infra `host/experiment-runner/`, `releases/host-jobs.yml` |
 
 ## Principals (alt-agi `ALT_AGI_API_TOKENS`)
 
@@ -42,7 +40,7 @@ ALT_AGI_EXPERIMENT_RUNNER_TOKEN=...      # experiment-runner plaintext
 ALT_AGI_EXPERIMENT_PROMOTER_TOKEN=...    # experiment-promoter plaintext
 BACKTEST_DATA_DIR=/Users/<you>/workspace/alt-backend/backtest_data   # read-only cache
 # account scale: live paper equity, read-only, from the api pod (never Alpaca directly)
-ALTOGUARDA_API_URL=http://127.0.0.1:18849   # api pod hostPort (kube/services.yaml)
+ALTOGUARDA_API_URL=http://127.0.0.1:18849   # api pod hostPort (alt-infra kube/services.yaml)
 ALTOGUARDA_API_READER_KEY=...               # = vault_agent_api_key (AGENT_API_KEY on the pods)
 # defaults: BACKTEST_RUNS_DIR=<runner worktree>/backtest_runs/experiments,
 # runner worktree ~/.altoguarda/experiment-runner/alt-backend, venv next to it
@@ -55,24 +53,18 @@ ALTOGUARDA_API_READER_KEY=...               # = vault_agent_api_key (AGENT_API_K
 `gh` must be authenticated (`gh auth status`) with push + PR rights on
 `rrbanda/alt-backend` for the promoter.
 
-Install the nightly job (optional, opt-in):
+The nightly job is installed by the deploy: rrbanda/alt-infra converges the
+`com.altoguarda.experiment-runner` LaunchAgent and its bootstrap from `host/experiment-runner/`
+(toggle with `experiment_runner.enabled` in its `releases/host-jobs.yml`).
 
-```sh
-sh ops/install-experiment-runner.sh     # from a checkout of origin/main
-cp ~/.altoguarda/experiment-runner/com.altoguarda.experiment-runner.plist ~/Library/LaunchAgents/
-launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.altoguarda.experiment-runner.plist
-```
+launchd never runs a script from the main working copy. The installed bootstrap
+(`~/.altoguarda/experiment-runner/bin/experiment-bootstrap.sh`) only refreshes the pinned
+runner worktree (`git fetch` + `git checkout --detach origin/main`, created from the main
+clone's object store if missing) and then `exec`s `ops/experiment-nightly.sh` **from that
+pinned tree**, so the nightly logic is always the merged origin/main version.
 
-launchd never runs a script from the main working copy. The installer copies
-`ops/experiment-bootstrap.sh` to `~/.altoguarda/experiment-runner/bin/` and renders the
-plist to point there. Each night the bootstrap only refreshes the pinned runner worktree
-(`git fetch` + `git checkout --detach origin/main`, created from the main clone's object
-store if missing) and then `exec`s `ops/experiment-nightly.sh` **from that pinned tree**,
-so the nightly logic is always the merged origin/main version. Re-run the installer only
-when the bootstrap or plist template changes.
-
-launchd fires at 20:05 **local** time; this Mac runs on US/Eastern. Uninstall with
-`launchctl bootout gui/$(id -u)/com.altoguarda.experiment-runner`.
+launchd fires at 20:05 **local** time; this Mac runs on US/Eastern. To disable it, set
+`experiment_runner.enabled: false` in alt-infra and deploy.
 
 ## Pinned engine checkout
 
