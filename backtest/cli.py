@@ -589,11 +589,10 @@ def _add_experiment_parsers(sub: argparse._SubParsersAction[argparse.ArgumentPar
                     help="Local alt-backend clone used for the temporary worktree")
 
     lg = sub.add_parser("levers-guard",
-                        help="Open a switch-off PR for an active alt-agi lever alt-agi measured as HURTS")
-    # The switch-off edits the deployed config, which lives in the deploy repo.
+                        help="Open an issue on the deploy repo to switch off an active alt-agi "
+                             "lever alt-agi measured as HURTS")
+    # The deploy repo owns the setting; the guard only files an issue there (via gh).
     lg.add_argument("--github-repo", default="rrbanda/alt-infra")
-    lg.add_argument("--repo-dir", required=True,
-                    help="Local rrbanda/alt-infra clone used for the temporary worktree")
 
 
 
@@ -1053,8 +1052,7 @@ def cmd_levers_guard(args: argparse.Namespace) -> int:
     url = os.environ.get("ALT_AGI_API_URL", "http://localhost:8090")
     client = er.AltAgiClient(url, token)
     try:
-        promoter = Promoter(client=client, github_repo=args.github_repo,
-                            repo_dir=Path(args.repo_dir))
+        promoter = Promoter(client=client, github_repo=args.github_repo)
         return LeverGuard(promoter=promoter).run()
     finally:
         client.close()

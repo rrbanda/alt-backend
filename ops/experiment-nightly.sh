@@ -9,8 +9,8 @@
 #      to 20 min; skips cleanly without ALTOGUARDA_DRIFT_DATABASE_URL or Alpaca keys)
 #   e. calibration (Fridays ET): export live entry slippage, propose it to rrbanda/alt-data as a
 #      PR via ops/calibration-pr.sh (validated; never merges; backtest/calibration.py)
-#   g. lever guard: an active alt-agi lever alt-agi measured as HURTS gets a switch-off PR
-#      (ALT_AGI_LEVERS_DISABLED; never merges; backtest/lever_guard.py)
+#   g. lever guard: an active alt-agi lever alt-agi measured as HURTS gets an issue on the
+#      deploy repo asking to switch it off (never edits it; backtest/lever_guard.py)
 #   1. re-post results persisted while alt-agi was unreachable
 #   2. forward claims (contract v1.7): re-test merged promotions on the sessions traded
 #      since the merge (bars into FORWARD_DATA_DIR, never backtest_data/); short windows
@@ -113,15 +113,9 @@ if [ "$(TZ=America/New_York date +%u)" = "5" ]; then
     echo "experiment-nightly: calibration skipped — no alt-data checkout at $DATA_DIR" >&2
   fi
 fi
-# The switch-off PR targets the deploy repo (rrbanda/alt-infra), where kube/ lives.
-INFRA_DIR="${ALT_INFRA_REPO_DIR:-$HOME/alt-infra}"
-if [ -d "$INFRA_DIR/.git" ]; then
-  "$PY" -m backtest.cli levers-guard --repo-dir "$INFRA_DIR" --github-repo rrbanda/alt-infra \
-    || worst $?
-else
-  echo "experiment-nightly: lever guard skipped — no alt-infra checkout at $INFRA_DIR" >&2
-  worst 1
-fi
+# Lever guard: files an issue on the deploy repo (rrbanda/alt-infra) through gh; it needs no
+# checkout of that repo and never edits it.
+"$PY" -m backtest.cli levers-guard --github-repo rrbanda/alt-infra || worst $?
 "$PY" -m backtest.cli experiments --repost-only || worst $?
 "$PY" -m backtest.cli experiments --phases forward --once --max-hours 2 --deadline-et 07:00 || worst $?
 "$PY" -m backtest.cli experiments --once --deadline-et 07:00 || worst $?

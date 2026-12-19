@@ -1,35 +1,32 @@
-"""Lever guard — proposes switching off an alt-agi lever that alt-agi measured as HURTS.
+"""Lever guard — asks the deploy repo to switch off an alt-agi lever measured as HURTS.
 
 alt-agi computes, per AI lever, whether it helps realized P&L
-(``GET /v1/analytics/levers``, computed from the worker's recorded
+(``GET /v1/analytics/levers``, from the worker's recorded
 ``orb_decision_attribution.lever_effects``). When an alt-agi lever is ``active`` and its
-value verdict is ``HURTS`` (the whole bootstrap CI of the mean session effect is below
-0), this opens a PR on the deploy repo (rrbanda/alt-infra) adding the lever id to
-``ALT_AGI_LEVERS_DISABLED`` in ``kube/configmap.yaml``, and regenerates
-``kube/k8s/base/generated.yaml``. ``repo_dir`` is a local alt-infra checkout. The PR is never merged automatically. A human merges
-it, and the change takes effect at the next deploy, because the worker reads the setting
-at session start.
+value verdict is ``HURTS`` (the whole bootstrap CI of the mean session effect is below 0),
+this opens an **issue** on the deploy repo (rrbanda/alt-infra) asking for the lever id to be
+added to the worker's ``ALT_AGI_LEVERS_DISABLED`` setting, with the evidence.
+
+It never edits the deploy repo and knows nothing about its layout. Where that setting lives
+and how it is deployed is alt-infra's business. The worker reads the setting at session
+start, so the change takes effect at the next deploy.
 
 The guard only removes AI influence. Every lever is reduce-only, so switching one off
-returns that step to the strategy's own rule sizing. Rule levers (``source: rule``) and
-ids the worker does not know (``app.orb_utilities.AGI_LEVERS``) are never touched.
+returns that step to the strategy's own rule sizing. Rule levers (``source: rule``), skip
+levers, and ids the worker does not know (``app.orb_utilities.AGI_LEVERS``) are never
+proposed.
 
-Idempotent: a PR is found by its head branch ``lever-guard/<lever_id>`` whose body
-carries the exact marker ``<!-- alt-agi-lever-guard: <lever_id> -->``. Any such PR
-(open, merged, or closed unmerged) means nothing to do. A closed one means the operator
-declined, so the guard does not re-propose it. To re-arm the guard, delete the branch.
-A lever already listed in production's ``ALT_AGI_LEVERS_DISABLED`` is skipped (merged
-and awaiting deploy, or switched off by hand). An existing remote branch is never
-force-pushed over (``Promoter._open_branch_pr``).
+Idempotent: an issue is found by the exact marker ``<!-- alt-agi-lever-guard: <lever_id> -->``
+in its body. Any such issue, open or closed, means nothing to do: a closed one means the
+operator applied or declined it, so the guard does not re-propose it. A lever already
+switched off stops being ``active`` in alt-agi's registry, so it is no longer a candidate.
 """
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import logging
 import re
-from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -40,11 +37,8 @@ from backtest.experiment_runner import REPO_ROOT
 logger = logging.getLogger(__name__)
 
 GUARD_MARKER = "alt-agi-lever-guard"
-CONFIGMAP = "kube/configmap.yaml"
-GENERATED = "kube/k8s/base/generated.yaml"
 _LEVER_ID = re.compile(r"^[a-z][a-z0-9_]{1,63}$")
 _MARKER_RE = re.compile(r"<!-- " + re.escape(GUARD_MARKER) + r": ([^\s<>]+) -->")
-_DISABLED_LINE = re.compile(r'^(?P<indent>[ \t]+)ALT_AGI_LEVERS_DISABLED: "(?P<val>[^"\n]*)"[ \t]*$', re.M)
 
 
 def _agi_levers() -> frozenset[str]:
@@ -61,50 +55,10 @@ def body_has_guard_marker(body: str | None, lever_id: str) -> bool:
     return lever_id in _MARKER_RE.findall(body or "")
 
 
-def guard_branch_for(lever_id: str) -> str:
+def validate_lever_id(lever_id: str) -> str:
     if not _LEVER_ID.match(lever_id):
-        raise PromotionError(f"lever id {lever_id!r} is not branch-safe")
-    return f"lever-guard/{lever_id}"
-
-
-def disabled_in(configmap_text: str) -> list[str]:
-    m = _DISABLED_LINE.search(configmap_text)
-    if not m:
-        raise PromotionError(f'{CONFIGMAP}: no ALT_AGI_LEVERS_DISABLED: "<ids>" line')
-    return [p.strip() for p in m.group("val").split(",") if p.strip()]
-
-
-def plan_disable_edits(lever_id: str, read: Callable[[str], str],
-                       render_generated: Callable[[Callable[[str], str]], str]) -> dict[str, str]:
-    """Minimal edit: add ``lever_id`` to ALT_AGI_LEVERS_DISABLED (sorted, deduplicated) and
-    regenerate the k8s manifest from the edited sources."""
-    text = read(CONFIGMAP)
-    if len(_DISABLED_LINE.findall(text)) != 1:
-        raise PromotionError(f"{CONFIGMAP}: expected exactly one ALT_AGI_LEVERS_DISABLED line")
-    current = disabled_in(text)
-    if lever_id in current:
-        raise PromotionError(f"{lever_id} is already disabled in {CONFIGMAP}")
-    new_val = ",".join(sorted({*current, lever_id}))
-    new_text = _DISABLED_LINE.sub(lambda m: f'{m.group("indent")}ALT_AGI_LEVERS_DISABLED: "{new_val}"',
-                                  text, count=1)
-    if disabled_in(new_text) != new_val.split(","):
-        raise PromotionError("configmap edit did not round-trip")
-
-    def _read_edited(path: str) -> str:
-        return new_text if path == CONFIGMAP else read(path)
-
-    return {CONFIGMAP: new_text, GENERATED: render_generated(_read_edited)}
-
-
-def _render_generated_from(repo_dir: Any) -> Callable[[Callable[[str], str]], str]:
-    """scripts/gen_k8s.generate loaded from ``repo_dir`` (scripts/ is not a package)."""
-    path = repo_dir / "scripts" / "gen_k8s.py"
-    spec = importlib.util.spec_from_file_location("_lever_guard_gen_k8s", path)
-    if spec is None or spec.loader is None:
-        raise PromotionError(f"cannot load {path}")
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return lambda read: str(mod.generate(read))
+        raise PromotionError(f"lever id {lever_id!r} is not a valid lever id")
+    return lever_id
 
 
 def _token(v: Any) -> str:
@@ -121,7 +75,7 @@ def _num(v: Any) -> str:
     return "—"
 
 
-def render_guard_body(lever: dict[str, Any], report: dict[str, Any], edits: dict[str, str]) -> str:
+def render_guard_body(lever: dict[str, Any], report: dict[str, Any]) -> str:
     lid = str(lever["lever_id"])
     v = lever.get("value") or {}
     sig = v.get("significance") or {}
@@ -152,17 +106,16 @@ def render_guard_body(lever: dict[str, Any], report: dict[str, Any], edits: dict
         "",
         f"Window: {_token(win.get('first_session'))} → {_token(win.get('last_session'))} (paper).",
         "",
-        "### Change",
-        f"`ALT_AGI_LEVERS_DISABLED` in `{CONFIGMAP}` → `{disabled_in(edits[CONFIGMAP])}`; "
-        f"`{GENERATED}` regenerated.",
+        "### Requested change",
+        f"Add `{lid}` to the alt-backend worker's `ALT_AGI_LEVERS_DISABLED` setting, then deploy "
+        "(outside market hours). The worker reads it at session start.",
         "",
         "- Reduce-only: with the lever off, that sizing step uses the strategy's own rules. "
         "Nothing else changes: no stops, exits or open positions are affected.",
-        "- Takes effect at the next deploy (`ansible/deploy.yml`, outside 07:30–16:15 ET). "
-        "The worker reads the setting at session start.",
         "- To turn the lever back on later, remove it from `ALT_AGI_LEVERS_DISABLED`.",
         "",
-        "Opened by the nightly lever guard (`backtest/lever_guard.py`). Never merged automatically.",
+        "Opened by alt-backend's nightly lever guard (`backtest/lever_guard.py`). It never edits "
+        "this repo. Close this issue once the change is deployed, or to decline it.",
     ]
     return "\n".join(lines) + "\n"
 
@@ -174,13 +127,18 @@ class LeverGuard:
     actions: list[str] = field(default_factory=list)
     failures: list[str] = field(default_factory=list)
 
-    def _find_pr(self, lever_id: str) -> dict[str, Any] | None:
-        prs = self.promoter._head_prs(guard_branch_for(lever_id),
-                                      lambda b: body_has_guard_marker(b, lever_id))
-        for want in ("OPEN", "MERGED", "CLOSED"):
-            for pr in prs:
-                if str(pr.get("state", "")).upper() == want:
-                    return pr
+    def _find_issue(self, lever_id: str) -> dict[str, Any] | None:
+        out = self.promoter.run(
+            ["gh", "issue", "list", "--repo", self.promoter.github_repo, "--state", "all",
+             "--search", f"{GUARD_MARKER}: {lever_id} in:body", "--limit", "50",
+             "--json", "number,state,url,body"], None)
+        issues: list[dict[str, Any]] = [i for i in json.loads(out or "[]")
+                                        if isinstance(i, dict)
+                                        and body_has_guard_marker(i.get("body"), lever_id)]
+        for want in ("OPEN", "CLOSED"):
+            for issue in issues:
+                if str(issue.get("state", "")).upper() == want:
+                    return issue
         return None
 
     def candidates(self, report: dict[str, Any]) -> list[dict[str, Any]]:
@@ -200,28 +158,18 @@ class LeverGuard:
         return out
 
     def process(self, lever: dict[str, Any], report: dict[str, Any]) -> None:
-        lid = str(lever["lever_id"])
-        branch = guard_branch_for(lid)
-        prod = (self.promoter.repo_dir / CONFIGMAP).read_text()
-        if lid in disabled_in(prod):
-            self.actions.append(f"{lid}: already in ALT_AGI_LEVERS_DISABLED (awaiting deploy?)")
-            return
-        existing = self._find_pr(lid)
+        lid = validate_lever_id(str(lever["lever_id"]))
+        existing = self._find_issue(lid)
         if existing:
-            self.actions.append(f"{lid}: {str(existing.get('state')).lower()} PR {existing.get('url')}")
+            self.actions.append(f"{lid}: {str(existing.get('state')).lower()} issue {existing.get('url')}")
             return
-        render = _render_generated_from(self.promoter.repo_dir)
-        url = self.promoter._open_branch_pr(
-            branch, prefix="lever-guard-",
-            edit=lambda read: plan_disable_edits(lid, read, render),
-            body=lambda edits: render_guard_body(lever, report, edits),
-            title=f"levers: switch off {lid} (alt-agi verdict HURTS)",
-            commit_body=f"{GUARD_MARKER}: {lid}\n\nalt-agi lever registry verdict HURTS for an "
-                        "active alt-agi lever; reduce-only switch-off, never merged automatically.")
-        # The PR (GitHub notifies the repo owner) is the durable signal. alt-agi's ops-alert
-        # endpoint is not available to the promoter (role principals may not raise worker
-        # alerts), so the guard logs instead of paging.
-        logger.warning("lever_guard_pr_opened lever=%s url=%s", lid, url)
+        url = self.promoter.run(
+            ["gh", "issue", "create", "--repo", self.promoter.github_repo,
+             "--title", f"levers: switch off {lid} (alt-agi verdict HURTS)",
+             "--body", render_guard_body(lever, report)], None).strip()
+        # The issue (GitHub notifies the repo owner) is the durable signal. alt-agi's
+        # ops-alert endpoint is not available to the promoter principal, so the guard logs.
+        logger.warning("lever_guard_issue_opened lever=%s url=%s", lid, url)
         self.actions.append(f"{lid}: opened {url}")
 
     def run(self) -> int:
@@ -243,5 +191,4 @@ class LeverGuard:
         return 1 if self.failures else 0
 
 
-__all__ = ["GUARD_MARKER", "LeverGuard", "REPO_ROOT", "disabled_in", "plan_disable_edits",
-           "render_guard_body"]
+__all__ = ["GUARD_MARKER", "LeverGuard", "REPO_ROOT", "render_guard_body", "validate_lever_id"]
