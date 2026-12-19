@@ -6,12 +6,9 @@ Historical documentation for code and procedures that are no longer active in th
 
 The ALT-MOM-01 documentation was removed with the ALT-MOM-01 code on 2026-12-17. It is in git history (`git show 604b43c:docs/archive/alt-mom-01/`). See `STRATEGIES.md`.
 
-## operations/
+## operations/ (removed)
 
-Legacy operational documents from earlier deployment iterations using `compose.paper.yaml` and `podman-compose`. The current deployment uses `kube/apply.sh` and `podman kube play` instead.
-
-Includes: AR-002/003/004 release procedures, Alpaca Paper backend setup guides, desk acceptance tests, production Podman stack references.
-
----
-
-These documents are preserved for historical context. For current deployment: see `ops/DEPLOYMENT.md` and `kube/README.md`.
+Legacy operational documents from earlier deployment iterations (compose.paper.yaml,
+podman-compose, kube/apply.sh) were removed on 2026-12-19. Deployment and operations live in
+the private repo rrbanda/alt-infra. The old documents are in git history
+(`git show f466dc9:docs/archive/operations/`).
