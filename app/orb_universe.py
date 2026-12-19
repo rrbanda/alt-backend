@@ -117,6 +117,10 @@ async def attach_iex_volume_share(
     of consolidated volume. Dividing IEX OR volume by this share estimates full-market
     OR volume for the liquidity cap. Symbols without data get no share (cap stays on
     raw IEX volume — conservative).
+
+    A symbol with no IEX daily bars gets the universe median share instead of none:
+    leaving it on raw IEX volume made its cap 30-50x too strict (e.g. 4 shares of PD on
+    2026-12-07 against a ~600-share risk/notional budget).
     """
     syms = [u["symbol"] for u in universe if u.get("adv_shares")]
     if not syms:
@@ -131,6 +135,15 @@ async def attach_iex_volume_share(
         if iex_adv <= 0:
             continue
         u["iex_volume_share"] = min(Decimal("1"), max(IEX_SHARE_MIN, iex_adv / full_adv))
+    known = sorted(u["iex_volume_share"] for u in universe if u.get("iex_volume_share"))
+    if not known:
+        return
+    median_share = known[len(known) // 2]
+    for u in universe:
+        if not u.get("iex_volume_share"):
+            u["iex_volume_share"] = median_share
+            logger.info("iex_volume_share_imputed symbol=%s share=%s (universe median)",
+                        u.get("symbol"), median_share)
 
 # ---------------------------------------------------------------------------
 # Sector rotation filter

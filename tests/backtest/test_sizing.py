@@ -177,3 +177,25 @@ def test_cost_reserve_increases_rshare():
     # With reserve, rshare is larger, so qty is smaller
     assert r_with.rshare > r_no.rshare
     assert r_with.quantity < r_no.quantity
+
+
+
+def test_short_sizes_on_distance_to_stop_above_entry():
+    """A short's stop sits above its entry; it must size, not be refused."""
+    r = allocate_params(
+        params=_PAPER, equity=Decimal("100000"), cash_free=Decimal("100000"),
+        open_risk_usd=Decimal("0"), symbol_used_usd=Decimal("0"), gross_used_usd=Decimal("0"),
+        worst_entry_price=Decimal("49"), stop_price=Decimal("50"), or_volume=100000,
+        side="short",
+    )
+    assert r.quantity > 0 and r.rshare == Decimal("1")
+
+
+def test_short_with_stop_below_entry_sizes_to_zero():
+    r = allocate_params(
+        params=_PAPER, equity=Decimal("100000"), cash_free=Decimal("100000"),
+        open_risk_usd=Decimal("0"), symbol_used_usd=Decimal("0"), gross_used_usd=Decimal("0"),
+        worst_entry_price=Decimal("50"), stop_price=Decimal("49"), or_volume=100000,
+        side="short",
+    )
+    assert r.quantity == 0

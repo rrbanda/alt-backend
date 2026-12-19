@@ -69,6 +69,10 @@ class CostModel:
     slippage_per_share: Decimal = Decimal("0")
 
 
+#: What the live system actually pays at Alpaca: no commission, regulatory fees only.
+ALPACA_COSTS = CostModel(commission_per_share=Decimal("0"), commission_min_per_order=Decimal("0"))
+
+
 @dataclass(frozen=True)
 class StrategyParams:
     # ── universe / ranking ───────────────────────────────────────────────────
@@ -262,5 +266,7 @@ def production(
         initial_equity=Decimal("100000"),
         compounding=True,
         params=params,
-        costs=CostModel(),
+        # Alpaca charges no commission on US equities; regulatory fees (SEC, TAF) and
+        # slippage still apply. The paper() preset keeps the paper's $0.0035/share.
+        costs=ALPACA_COSTS,
     )

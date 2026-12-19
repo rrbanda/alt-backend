@@ -605,6 +605,16 @@ async def test_persist_writes_lever_effects_column():
     assert params["baseline_qty"] == 100 and params["actual_qty"] == 100
 
 
+async def test_persist_writes_intelligence_tier_column():
+    """The typed intelligence_tier column (0068) is populated, not only reason_code."""
+    factory, db = _mock_session_factory()
+    await _persist(factory)
+    sql, params = str(db.execute.await_args.args[0]), db.execute.await_args.args[1]
+    assert "intelligence_tier" in sql and ":intelligence_tier" in sql
+    assert params["intelligence_tier"] == "doubtful"
+    assert params["reason_code"] == "doubtful"
+
+
 async def test_persist_defaults_lever_effects_to_empty_list():
     factory, db = _mock_session_factory()
     await _persist(factory)

@@ -37,6 +37,9 @@ from app.orb_monitor import reconcile_position
 from tests.characterization._fakes import FakeDB, FakeSessions, heads, patch_sessions, seq
 
 SID = "char-sess-2030-01-02"
+# The terminal close UPDATE in orb_fills._process_position_close (CLOSED, or CANCELED for
+# an entry that never filled).
+_CLOSE_SQL = "ELSE 'CLOSED' END"
 PID = "pid-aaaa-0000000000000000000000000000"
 SYM = "AAAA"
 
@@ -590,10 +593,10 @@ async def test_e2e_exiting_to_closed_books_pnl_once() -> None:
         # second pass (e.g. a duplicate fill event): idempotent, no double booking
         await reconcile_position(PID, ex, session=sess)
         await _drain()
-    closes = db.find("SET state='CLOSED'")
+    closes = db.find(_CLOSE_SQL)
     assert len(closes) == 2
     assert closes[0].params == {"qty": 100, "entry": "20.00", "pnl": "100.00", "pid": PID}
-    assert "WHERE id=:pid AND state NOT IN ('CLOSED')" in closes[0].sql
+    assert "WHERE id=:pid AND state NOT IN ('CLOSED','CANCELED','REJECTED')" in closes[0].sql
     releases = db.find("UPDATE orb_reservations SET state='RELEASED'")
     assert len(releases) == 2 and releases[0].params == {"pid": PID}
     assert releases[0].txn == closes[0].txn
@@ -617,23 +620,24 @@ async def test_e2e_concurrent_closes_book_pnl_once() -> None:
     with _e2e(db):
         await asyncio.gather(*(reconcile_position(PID, ex, session=sess) for _ in range(3)))
         await _drain()
-    assert len(db.find("SET state='CLOSED'")) == 3
+    assert len(db.find(_CLOSE_SQL)) == 3
     assert sess.realized_pnl == Decimal("-100.00")
     assert sess.session_stats == {"gross_pnl": -10000, "stopped": 1, "losses": 1,
                                   "consecutive_losses": 1}
 
 
 async def test_e2e_canceled_unfilled_entry_closes_with_zero_shares() -> None:
-    """A TTL-cancelled entry with no fill is closed by reconcile as CLOSED (qty 0, P&L 0)."""
+    """A TTL-cancelled entry with no fill is recorded CANCELED (qty 0), not a $0 CLOSED trade."""
     sess = _sess(active_positions={PID: _mem(ORBPositionState.SUBMITTED)})
     db = _records_db([ENTRY_CMD], [_pos_row("SUBMITTED")])
     ex = _executor({PID: _os("brk-entry", "canceled", 0, None, planned=100)})
     with _e2e(db) as mocks:
         await reconcile_position(PID, ex, session=sess)
         await _drain()
-    close = db.one("SET state='CLOSED'")
+    close = db.one(_CLOSE_SQL)
     assert close.params == {"qty": 0, "entry": "0", "pnl": "0", "pid": PID}
-    assert sess.active_positions[PID].state == ORBPositionState.CLOSED
+    assert "WHEN :qty = 0 THEN 'CANCELED'" in close.sql
+    assert sess.active_positions[PID].state == ORBPositionState.CANCELED
     assert sess.session_stats == {"gross_pnl": 0, "consecutive_losses": 0}
     assert sess.realized_pnl == 0
     mocks["residual_stop"].assert_not_called()  # no stop_order_id on the row
@@ -651,8 +655,8 @@ async def test_e2e_terminal_in_memory_is_a_pnl_noop(mem_state: ORBPositionState)
     with _e2e(db) as mocks:
         await reconcile_position(PID, ex, session=sess)
         await _drain()
-    # the guarded UPDATE still runs (WHERE state NOT IN ('CLOSED') makes it a DB no-op)
-    assert len(db.find("SET state='CLOSED'")) == 1
+    # the guarded UPDATE still runs (WHERE state NOT IN (terminal) makes it a DB no-op)
+    assert len(db.find(_CLOSE_SQL)) == 1
     assert sess.active_positions[PID].state == mem_state
     assert sess.realized_pnl == Decimal("3") and sess.session_stats == {}
     mocks["residual_stop"].assert_called_once_with("brk-stop", SYM, "stop", ex)

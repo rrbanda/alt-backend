@@ -91,6 +91,20 @@ _REJECTION_FIELDS = ["date", "symbol", "time", "reason"]
 MarkIndex = tuple[list[datetime], list[Decimal]]
 
 
+def realized_r_multiple(net_pnl: Decimal, entry_price: Decimal, stop: Decimal, qty: int) -> float:
+    """Net P&L in units of the risk actually taken: ``|fill - initial stop| * qty``.
+
+    R used to divide by the sizing-time ``rshare`` (worst planned entry - stop + cost
+    reserve). When the fill and the planned price diverged (gaps, halts, re-triggers)
+    that denominator was far smaller than the real risk and single trades reported
+    +375R, inflating expectancy. The realised denominator is what the trade risked.
+    """
+    risk_per_share = abs(entry_price - stop)
+    if risk_per_share <= 0 or qty <= 0:
+        return 0.0
+    return float(net_pnl) / (float(risk_per_share) * qty)
+
+
 def build_mark_index(bars: list[dict[str, Any]]) -> MarkIndex:
     """Per-symbol mark-to-market index, in bar order. Pure.
 
@@ -479,8 +493,7 @@ class _ProductionDay:
         slip += 2 * sps * Decimal(qty)
         gross_pnl = (exit_price - entry_price) * Decimal(qty)
         net_pnl = gross_pnl - total_comm - fees_total
-        rshare = ev.sizing_info.rshare if ev.sizing_info is not None else Decimal("0")
-        r_mult = float(net_pnl) / (float(rshare) * qty) if rshare > 0 and qty > 0 else 0.0
+        r_mult = realized_r_multiple(net_pnl, entry_price, stop, qty)
         rec = TradeRecord(
             date=self.d.isoformat(), symbol=cand.symbol, side="long", rvol=str(cand.rvol),
             rvol_rank=cand.rvol_rank, atr14=str(cand.atr14), or_open=str(cand.or_open),
@@ -696,7 +709,7 @@ class _PaperDay:
 
 
 def _paper_stop_price(params: Any, cand: Any, worst_entry: Decimal) -> Decimal:
-    from app.research.alt_orb import stop_at_or_low, stop_reference_price  # noqa: PLC0415
+    from app.research.alt_orb import stop_at_or_low  # noqa: PLC0415
 
     if params.stop_mode == "or_low":
         # stop at the OR boundary — natural ORB invalidation level
@@ -705,7 +718,30 @@ def _paper_stop_price(params: Any, cand: Any, worst_entry: Decimal) -> Decimal:
             if cand.side == "long"
             else stop_at_or_low(cand.or_high)
         )
-    return stop_reference_price(worst_entry, cand.atr14)
+    return atr_fraction_stop(worst_entry, cand.atr14, cand.side, params.stop_atr_fraction)
+
+
+def atr_fraction_stop(entry: Decimal, atr: Decimal, side: str, fraction: Decimal) -> Decimal:
+    """Stop ``fraction * ATR14`` beyond the entry on the losing side, on a valid tick.
+
+    Long: below the entry, rounded down. Short: above the entry, rounded up. (The live
+    ``alt_orb.stop_reference_price`` is long-only and hard-codes 0.10, which put short
+    stops on the profit side and ignored ``stop_atr_fraction``.)
+    """
+    from app.research.alt_orb import tick_round_down  # noqa: PLC0415
+
+    if atr <= 0 or entry <= 0:
+        raise ValueError(f"entry and atr must be positive, got entry={entry} atr={atr}")
+    offset = Decimal(fraction) * atr
+    if side == "long":
+        stop = tick_round_down(entry - offset)
+        if stop <= 0:
+            raise ValueError(f"stop price {stop} <= 0")
+        return stop
+    raw = entry + offset
+    tick = Decimal("0.01") if raw >= 1 else Decimal("0.0001")
+    rounded_down = tick_round_down(raw)
+    return rounded_down if rounded_down == raw else rounded_down + tick
 
 
 def _paper_size(
@@ -733,6 +769,7 @@ def _paper_size(
         gross_used_usd=book.gross_used_usd,
         worst_entry_price=worst_entry,
         stop_price=stop_price,
+        side=cand.side,
         or_volume=cand.or_volume,
     )
 
@@ -795,9 +832,7 @@ def _paper_trade_record(
 
     net_pnl = gross_pnl - total_comm - fees_total
 
-    # R-multiple (net pnl / (qty * rshare))
-    rshare = sizing.rshare
-    r_mult = float(net_pnl) / (float(rshare) * qty) if rshare > 0 and qty > 0 else 0.0
+    r_mult = realized_r_multiple(net_pnl, entry_price, actual_stop, qty)
 
     trade = TradeRecord(
         date=pd.d.isoformat(),
@@ -832,29 +867,37 @@ def _paper_trade_record(
     return trade, net_pnl, gross_pnl
 
 
-def _paper_trade(
-    pd: _PaperDay, cand: Any, all_bars: list[dict], book: _PaperBook,  # type: ignore[type-arg]
-) -> tuple[TradeRecord, Decimal] | None:
-    """Enter (resting stop at the OR boundary), exit and cost one paper-mode candidate.
+@dataclass
+class _PaperEntry:
+    """A candidate whose resting stop entry triggered (sizing happens at entry time)."""
 
-    Returns (trade, net_pnl), or None after recording the rejection.
-    """
-    from app.research.alt_orb import stop_reference_price  # noqa: PLC0415
-    from backtest.fills import try_exit, try_stop_entry  # noqa: PLC0415
+    rank: int
+    cand: Any
+    sym_bars: list[dict]  # type: ignore[type-arg]
+    entry_bars: list[dict]  # type: ignore[type-arg]
+    entry_ts: str
+    entry_price: Decimal
+
+
+@dataclass
+class _OpenPaperPosition:
+    exit_ts: str
+    sym: str
+    risk: Decimal
+    notional: Decimal
+    net_pnl: Decimal
+    gross_pnl: Decimal
+
+
+def _paper_entry(
+    pd: _PaperDay, rank: int, cand: Any, all_bars: list[dict],  # type: ignore[type-arg]
+) -> _PaperEntry | None:
+    """Where the resting stop at the OR boundary would fill, independent of sizing."""
+    from backtest.fills import try_stop_entry  # noqa: PLC0415
 
     params, costs = pd.config.params, pd.config.costs
-    sym = cand.symbol
-    sym_bars = _bars_for_symbol(all_bars, sym)
-    # Only bars after OR finalization are used for entries
+    sym_bars = _bars_for_symbol(all_bars, cand.symbol)
     entry_bars = [b for b in sym_bars if b["ts"] >= pd.or_fin_ts]
-
-    sized = _paper_size(pd, cand, book)
-    if sized is None:
-        return None
-    sizing, qty, stop_price = sized
-
-    # Paper mode: resting stop at the OR boundary (production_confirm_limit is
-    # handled by _run_day_production)
     ef = try_stop_entry(
         bars=entry_bars,
         side=cand.side,
@@ -865,56 +908,67 @@ def _paper_trade(
         entry_cutoff_ts=pd.cutoff_ts,
         dead_zone=params.dead_zone,
     )
-
-    if not ef.filled:
-        pd.reject(sym, pd.or_fin_ts, ef.rejection_reason or "NO_TRIGGER")
+    if not ef.filled or ef.price is None or ef.bar_ts is None:
+        pd.reject(cand.symbol, pd.or_fin_ts, ef.rejection_reason or "NO_TRIGGER")
         return None
+    return _PaperEntry(rank, cand, sym_bars, entry_bars, ef.bar_ts, ef.price)
 
-    entry_price = ef.price
-    assert entry_price is not None
+
+def _paper_trade(
+    pd: _PaperDay, pe: _PaperEntry, book: _PaperBook,
+) -> tuple[TradeRecord, _OpenPaperPosition] | None:
+    """Size at entry time against the open book, then exit and cost one position.
+
+    Returns (trade, open position to release at its exit), or None after a rejection.
+    The book is charged here; ``_release_closed`` gives it back once the exit has passed.
+    """
+    from backtest.fills import try_exit  # noqa: PLC0415
+
+    params, costs = pd.config.params, pd.config.costs
+    cand, sym = pe.cand, pe.cand.symbol
+    sized = _paper_size(pd, cand, book)
+    if sized is None:
+        return None
+    sizing, qty, stop_price = sized
+
     sps = getattr(costs, "slippage_per_share", Decimal("0")) or Decimal("0")
+    entry_price = pe.entry_price
     if sps:
         entry_price = entry_price + sps if cand.side == "long" else entry_price - sps
-    entry_ts = ef.bar_ts
-    assert entry_ts is not None
+    entry_ts = pe.entry_ts
 
     # Recompute stop from actual fill (or_low mode: stop is fixed, not fill-relative)
     try:
         if params.stop_mode == "or_low":
-            actual_stop = stop_price  # already OR-low; fill doesn't change it
+            actual_stop = stop_price
         else:
-            actual_stop = stop_reference_price(entry_price, cand.atr14)
+            actual_stop = atr_fraction_stop(
+                entry_price, cand.atr14, cand.side, params.stop_atr_fraction
+            )
     except (ValueError, TypeError, ArithmeticError):
         actual_stop = stop_price
 
-    # Target
     target: Decimal | None = None
     if params.profit_target_r is not None:
-        # paper mode: entry_fill + R * (entry_fill - stop)
         target = entry_price + params.profit_target_r * (entry_price - actual_stop)
 
-    # Update portfolio state
     notional = entry_price * Decimal(qty)
-    book.open_risk_usd += sizing.rshare * Decimal(qty)
+    risk = sizing.rshare * Decimal(qty)
+    book.open_risk_usd += risk
     book.gross_used_usd += notional
     book.sym_used_usd[sym] = book.sym_used_usd.get(sym, Decimal("0")) + notional
     book.cash_free -= notional
 
-    # Find entry bar object for same-bar stop check
     _fallback_bar = {
         "ts": entry_ts, "open": entry_price,
         "high": entry_price, "low": entry_price, "close": entry_price,
     }
     entry_bar_obj = next(
-        (b for b in entry_bars if b["ts"] == entry_ts),
-        entry_bars[-1] if entry_bars else _fallback_bar,
+        (b for b in pe.entry_bars if b["ts"] == entry_ts),
+        pe.entry_bars[-1] if pe.entry_bars else _fallback_bar,
     )
-
-    # Exit simulation: bars strictly after entry bar
-    exit_bars = _bars_after_ts(sym_bars, entry_ts)
-
     xf = try_exit(
-        bars=exit_bars,
+        bars=_bars_after_ts(pe.sym_bars, entry_ts),
         side=cand.side,
         entry_bar_ts=entry_ts,
         entry_bar=entry_bar_obj,
@@ -927,18 +981,32 @@ def _paper_trade(
         slippage_ticks_exit=costs.slippage_ticks_exit,
         slippage_bps=costs.slippage_bps_extra,
     )
-
     trade, net_pnl, gross_pnl = _paper_trade_record(
         pd, cand, entry_ts=entry_ts, entry_price=entry_price, qty=qty,
         actual_stop=actual_stop, target=target, xf=xf, sizing=sizing, sps=sps,
     )
+    return trade, _OpenPaperPosition(str(xf.exit_ts), sym, risk, notional, net_pnl, gross_pnl)
 
-    # Update portfolio state post-exit
-    book.open_risk_usd -= sizing.rshare * Decimal(qty)
-    book.gross_used_usd -= notional
-    book.sym_used_usd[sym] -= notional
-    book.cash_free += notional + gross_pnl
-    return trade, net_pnl
+
+def _release_closed(
+    book: _PaperBook, open_pos: list[_OpenPaperPosition], before_ts: str | None,
+) -> list[_OpenPaperPosition]:
+    """Give back risk/notional and realise P&L of positions that exited before ``before_ts``.
+
+    A position exiting in the same bar as a new entry is still open (intra-bar order is
+    unknown), so concurrent caps and the loss limit never use a same-bar outcome.
+    """
+    still_open = []
+    for op in open_pos:
+        if before_ts is not None and op.exit_ts >= before_ts:
+            still_open.append(op)
+            continue
+        book.open_risk_usd -= op.risk
+        book.gross_used_usd -= op.notional
+        book.sym_used_usd[op.sym] -= op.notional
+        book.cash_free += op.notional + op.gross_pnl
+        book.day_pnl += op.net_pnl
+    return still_open
 
 
 def _run_day_paper(
@@ -947,9 +1015,14 @@ def _run_day_paper(
     size_eq: Decimal, equity: Decimal, bear_regime: bool, day_result: DayResult,
     reject: Callable[[str, str, str], None], write_trade: Callable[[TradeRecord], None],
 ) -> Decimal:
-    """One paper-mode session (resting stop entries, sequential positions).
+    """One paper-mode session: resting stop entries processed in the order they trigger.
 
-    Appends trades to ``day_result`` and returns the running equity after the session.
+    Every candidate's trigger is found first; entries are then taken in time order (rank
+    breaks ties). At each entry, positions that already exited are released, the daily
+    loss limit sees only P&L realised before that moment, and sizing sees the risk and
+    notional actually open. (Simulating candidates one after another in rank order let
+    20 positions overlap without the portfolio-risk cap, and let the loss limit act on
+    losses that had not happened yet.)
     """
     params = config.params
     eod_bar_ts, eod_at_close = _eod_ts(d, params.eod_exit_min_before_close)
@@ -960,27 +1033,30 @@ def _run_day_paper(
         size_eq=size_eq, bear_regime=bear_regime, equity_before=day_result.equity_start,
         reject=reject,
     )
-    # simplification: full equity available as cash
-    book = _PaperBook(cash_free=size_eq)
+    book = _PaperBook(cash_free=size_eq)  # simplification: full equity available as cash
+    entries = [pe for i, c in enumerate(candidates)
+               if (pe := _paper_entry(pd, i, c, all_bars)) is not None]
+    entries.sort(key=lambda pe: (pe.entry_ts, pe.rank))
 
-    for cand in candidates:
-        # Daily loss limit gate
+    open_pos: list[_OpenPaperPosition] = []
+    for pe in entries:
+        open_pos = _release_closed(book, open_pos, pe.entry_ts)
         if (
             params.daily_loss_limit_usd is not None
             and book.day_pnl <= -params.daily_loss_limit_usd
         ):
-            reject(cand.symbol, pd.or_fin_ts, "DAILY_LOSS_LIMIT")
+            reject(pe.cand.symbol, pe.entry_ts, "DAILY_LOSS_LIMIT")
             continue
-
-        result = _paper_trade(pd, cand, all_bars, book)
+        result = _paper_trade(pd, pe, book)
         if result is None:
             continue
-        trade, net_pnl = result
-        equity += net_pnl
-        book.day_pnl += net_pnl
+        trade, op = result
+        open_pos.append(op)
+        equity += op.net_pnl
         day_result.equity_end = equity
         day_result.trades.append(trade)
         write_trade(trade)
+    _release_closed(book, open_pos, None)
 
     day_result.equity_end = equity
     return equity

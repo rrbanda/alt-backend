@@ -102,7 +102,19 @@ async def test_attach_iex_volume_share_and_clamp():
     assert ex.get_bars.await_args.kwargs["feed"] == "iex"
     assert universe[0]["iex_volume_share"] == Decimal("0.03")
     assert universe[1]["iex_volume_share"] == Decimal("0.01")
-    assert "iex_volume_share" not in universe[2]
+    # no IEX bars → the universe median share, not raw IEX volume (30-50x too strict)
+    assert universe[2]["iex_volume_share"] == Decimal("0.03")
+
+
+@pytest.mark.asyncio
+async def test_attach_iex_volume_share_no_data_anywhere_leaves_unset():
+    from app.orb_universe import attach_iex_volume_share
+
+    universe = [{"symbol": "NONE", "adv_shares": Decimal("1000000")}]
+    ex = AsyncMock()
+    ex.get_bars = AsyncMock(return_value={"NONE": []})
+    await attach_iex_volume_share(universe, date(2026, 12, 7), ex)
+    assert "iex_volume_share" not in universe[0]
 
 
 # ── RVOL like-for-like and liquidity volume ───────────────────────────────────
@@ -153,6 +165,19 @@ def test_liquidity_volume_without_share_stays_raw():
 
     out = _compute_ranked_candidates({"X": _snap(300_000)}, {"X": _u()}, {"X": [100_000] * 14})
     assert out[0]["liquidity_volume"] == 300_000
+
+
+def test_candidate_carries_sector_for_rotation_gate():
+    from app.orb_or_collection import _compute_ranked_candidates
+
+    out = _compute_ranked_candidates(
+        {"X": _snap(300_000), "Y": _snap(300_000)},
+        {"X": _u(sector="Technology"), "Y": _u()},
+        {"X": [100_000] * 14, "Y": [100_000] * 14},
+    )
+    by_sym = {c["symbol"]: c for c in out}
+    assert by_sym["X"]["sector"] == "Technology"
+    assert by_sym["Y"]["sector"] == ""
 
 
 def test_etf_floor_exempt_from_rvol_threshold_and_ranks_last():

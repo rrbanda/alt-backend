@@ -311,10 +311,20 @@ async def _process_position_close(
     """
     async with _sessions.begin() as db:
         await db.execute(
+            # An entry that never filled (qty 0) is CANCELED, not a $0 CLOSED trade (same
+            # rule as orb_cleanup's orphan close). Never overwrite a terminal state: a
+            # CANCELED/REJECTED row must not be rewritten as CLOSED.
             text("""UPDATE orb_positions
-                    SET state='CLOSED', actual_quantity=:qty, actual_avg_entry=:entry,
-                        realized_pnl_usd=:pnl, closed_at=coalesce(closed_at, now())
-                    WHERE id=:pid AND state NOT IN ('CLOSED')"""),
+                    SET state = CASE WHEN :qty = 0 THEN 'CANCELED' ELSE 'CLOSED' END,
+                        actual_quantity=:qty, actual_avg_entry=:entry,
+                        realized_pnl_usd = CASE WHEN :qty = 0 THEN NULL
+                                                ELSE CAST(:pnl AS numeric) END,
+                        -- risk actually taken: real fill and filled quantity vs the initial
+                        -- stop (planned_risk_usd assumed the planned price and full quantity)
+                        actual_risk_usd = CASE WHEN :qty = 0 THEN NULL ELSE
+                            GREATEST(CAST(:entry AS numeric) - planned_stop_price, 0) * :qty END,
+                        closed_at=coalesce(closed_at, now())
+                    WHERE id=:pid AND state NOT IN ('CLOSED','CANCELED','REJECTED')"""),
             dict(qty=cum_buy_qty, entry=str(avg_entry), pnl=str(pnl_gross), pid=position_id),
         )
         await release_reservation(db, position_id)
@@ -323,7 +333,9 @@ async def _process_position_close(
     # remaining_shares==0 before either commits the CLOSED transition.
     was_first_close = False
     if position_id in active_positions and not active_positions[position_id].is_terminal():
-        active_positions[position_id].transition(ORBPositionState.CLOSED)
+        active_positions[position_id].transition(
+            ORBPositionState.CANCELED if cum_buy_qty == 0 else ORBPositionState.CLOSED
+        )
         was_first_close = True
     # The position is flat: cancel any surviving stop/target on EVERY close path (also when
     # this process does not track the position, e.g. after a restart). A live stop on a

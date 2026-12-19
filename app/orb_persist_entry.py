@@ -133,7 +133,8 @@ async def _persist_attribution_safe(
                         intelligence_receipt_time, decision_timestamp,
                         policy_id, policy_version,
                         baseline_quantity, shadow_quantity, actual_quantity,
-                        consumption_result, reason_code, lever_effects
+                        consumption_result, reason_code, intelligence_tier,
+                        lever_effects
                     ) VALUES (
                         :id, :session_id, :signal_id, :account_id, :symbol,
                         :cand_snap_id, :cand_digest,
@@ -141,7 +142,7 @@ async def _persist_attribution_safe(
                         :receipt_time, now(),
                         :policy_id, :policy_version,
                         :baseline_qty, :shadow_qty, :actual_qty,
-                        :consumption_result, :reason_code,
+                        :consumption_result, :reason_code, :intelligence_tier,
                         CAST(:lever_effects AS jsonb)
                     )
                     ON CONFLICT DO NOTHING
@@ -163,7 +164,10 @@ async def _persist_attribution_safe(
                     "shadow_qty": shadow_quantity,
                     "actual_qty": actual_quantity,
                     "consumption_result": consumption_result,
-                    "reason_code": intelligence_tier,  # tier name as the reason code
+                    # reason_code kept for existing readers; intelligence_tier (0068) is the
+                    # typed column analytics should use — it was never written before.
+                    "reason_code": intelligence_tier,
+                    "intelligence_tier": intelligence_tier,
                     "lever_effects": json.dumps(lever_effects or []),
                 },
             )
