@@ -132,6 +132,7 @@ data:
             - report_no_op
             - get_intelligence_gate_value
             - get_lever_registry
+            - propose_lesson
           resources: false
           prompts: false
 
@@ -139,6 +140,13 @@ data:
       enabled: true
 
     # Each alt-agi run uses a fresh session (session_id = alt-agi run id); no cross-run memory.
+    # Hermes' own learning loop (MEMORY.md/USER.md, the post-turn background review, agent-
+    # authored skills, session_search) stays off: the review fork inherits the run's toolsets, the
+    # memory files are shared by every run of this profile (public-scope runs included), staged
+    # writes can only be approved interactively, and alt-agi could not record what a run's
+    # prompt contained. Learning is alt-agi's governed lesson loop instead: the agent proposes a
+    # rule with the propose_lesson MCP tool, alt-agi gates, scopes, delivers (an <alt_agi_lessons>
+    # block in the run instructions) and retires it (docs/concepts/agent-learning.md).
     memory:
       memory_enabled: false
       user_profile_enabled: false
