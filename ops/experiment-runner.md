@@ -424,3 +424,19 @@ make a report reproducible. `backtest/drift.py` is not in the engine digest clos
 - live `filled_at` is stamped at submission, so entry time deltas are within one bar;
 - sizing: the replay runs `agi_sizing off` (live runs alt-agi `active_paper`
   multipliers) with code-default risk settings; live env overrides are not read.
+
+## Calibration export (L1, Fridays)
+
+On Fridays (ET) the nightly job also measures live entry slippage. It runs
+`backtest.cli calibration-export` over the read-only DSN, `ALTOGUARDA_DRIFT_DATABASE_URL`.
+`ops/calibration-pr.sh` then proposes the record (`C-<date>-entry-slippage.yaml`) to
+rrbanda/alt-data as a PR:
+
+- it validates the record with alt-data's own `scripts/validate.py`;
+- it runs from a temporary worktree, so the operator's checkout (`$ALT_DATA_REPO_DIR`,
+  default `~/workspace/alt-data`) is never touched;
+- it is idempotent, and it never merges.
+
+Records are **provisional**, segmented by worker config digest. Adopting a segment into the
+backtest cost model is a separate reviewed change, and only for segments marked `adoptable`
+(n >= 100 fills).

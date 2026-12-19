@@ -54,7 +54,12 @@ dependencies = [
 
 [project.optional-dependencies]
 research = []  # Kept for existing CI and developer install commands.
-backtest = ["pyarrow>=15", "pandas>=2.2"]
+backtest = [
+    "pyarrow>=15",
+    "pandas>=2.2",
+    "PyYAML>=6",              # calibration-export writes alt-data records
+    "jsonschema[format]>=4.25",  # the nightly validates them with alt-data's validator
+]
 dev = [
     "jsonschema[format]>=4.25",
     "PyYAML>=6",
