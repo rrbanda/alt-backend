@@ -599,6 +599,14 @@ def _add_experiment_parsers(sub: argparse._SubParsersAction[argparse.ArgumentPar
 
 def _add_drift_and_stage3_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     """drift and the stage-3 placeholders."""
+    ce = sub.add_parser("calibration-export",
+                        help="Write an alt-data entry-slippage calibration record from live "
+                             "paper fills (read-only DB)")
+    ce.add_argument("--out", type=Path, required=True,
+                    help="Directory to write C-<date>-entry-slippage.yaml into")
+    ce.add_argument("--since", type=_parse_date, default=date(2026, 12, 7),
+                    metavar="YYYY-MM-DD", help="First session to include (default 2026-12-07)")
+
     dr = sub.add_parser("drift",
                         help="Backtest-vs-live drift report for one live session (read-only)")
     dr.add_argument("--date", type=_parse_date, default=None, metavar="YYYY-MM-DD",
@@ -1105,6 +1113,30 @@ def cmd_drift(args: argparse.Namespace) -> int:
                      scope=args.scope, max_minutes=args.max_minutes)
 
 
+def cmd_calibration_export(args: argparse.Namespace) -> int:
+    """Exit 0 with a record written, 0 with nothing to write (no fills yet), 2 on setup error."""
+    import yaml  # noqa: PLC0415
+
+    from backtest.calibration import DB_ENV, load_fills, summarize  # noqa: PLC0415
+
+    dsn = os.environ.get(DB_ENV, "")
+    if not dsn:
+        logger.error("%s is not set", DB_ENV)
+        return 2
+    from zoneinfo import ZoneInfo  # noqa: PLC0415
+
+    today = datetime.now(ZoneInfo("America/New_York")).date()
+    record = summarize(load_fills(dsn, args.since), today)
+    if record is None:
+        logger.info("calibration-export: no filled entries since %s", args.since)
+        return 0
+    args.out.mkdir(parents=True, exist_ok=True)
+    path = args.out / f"{record['id']}.yaml"
+    path.write_text(yaml.safe_dump(record, sort_keys=False, width=100))
+    logger.info("calibration-export: wrote %s (n=%d)", path, record["sample"]["n"])
+    return 0
+
+
 def cmd_not_implemented(args: argparse.Namespace) -> int:
     logger.error("'%s' is not yet implemented (stage 3)", args.command)
     return 1
@@ -1129,6 +1161,7 @@ def main(argv: list[str] | None = None) -> int:
         "forward-download": cmd_forward_download,
         "experiment-arm": cmd_experiment_arm,
         "drift": cmd_drift,
+        "calibration-export": cmd_calibration_export,
         "ablation": cmd_not_implemented,
         "holdout": cmd_not_implemented,
     }

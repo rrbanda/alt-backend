@@ -7,6 +7,8 @@
 #   d. drift monitor: replay the latest completed live session through the engine and
 #      write $BACKTEST_RUNS_DIR/drift/<date>.json (read-only DB, market data only; bounded
 #      to 20 min; skips cleanly without ALTOGUARDA_DRIFT_DATABASE_URL or Alpaca keys)
+#   e. calibration (Fridays ET): export live entry slippage, propose it to rrbanda/alt-data as a
+#      PR via ops/calibration-pr.sh (validated; never merges; backtest/calibration.py)
 #   g. lever guard: an active alt-agi lever alt-agi measured as HURTS gets a switch-off PR
 #      (ALT_AGI_LEVERS_DISABLED; never merges; backtest/lever_guard.py)
 #   1. re-post results persisted while alt-agi was unreachable
@@ -97,6 +99,19 @@ worst() { s=$1; [ "$s" -gt "$rc" ] && rc=$s; }
 : "${DRIFT_DATA_DIR:=$HOME/.altoguarda/drift_data}"
 export DRIFT_DATA_DIR
 "$PY" -m backtest.cli drift --max-minutes 20 || worst $?
+# e. L1 calibration (Fridays, ET): export entry slippage from live paper fills and propose it
+#    to rrbanda/alt-data as a PR (validated; never merged here). Read-only DB, same DSN as drift.
+if [ "$(TZ=America/New_York date +%u)" = "5" ]; then
+  DATA_DIR="${ALT_DATA_REPO_DIR:-$HOME/workspace/alt-data}"
+  if [ -d "$DATA_DIR/.git" ]; then
+    CAL_OUT="$(mktemp -d)"
+    { "$PY" -m backtest.cli calibration-export --out "$CAL_OUT" \
+        && sh "$RUNNER_DIR/ops/calibration-pr.sh" "$DATA_DIR" "$CAL_OUT" "$PY"; } || worst $?
+    rm -rf "$CAL_OUT"
+  else
+    echo "experiment-nightly: calibration skipped — no alt-data checkout at $DATA_DIR" >&2
+  fi
+fi
 # The switch-off PR targets the deploy repo (rrbanda/alt-infra), where kube/ lives.
 INFRA_DIR="${ALT_INFRA_REPO_DIR:-$HOME/alt-infra}"
 if [ -d "$INFRA_DIR/.git" ]; then
