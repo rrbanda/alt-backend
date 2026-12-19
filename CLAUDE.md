@@ -148,7 +148,8 @@ as named **levers**, each reduce-only or skip-only, recorded per entry, and swit
 - Records: `orb_decision_attribution.lever_effects` (accepted entries), `orb_signals.lever_effects`
   (sizing refusals, migration 0080), refusal reasons in `orb_signals.decision`.
 - Value: alt-agi `GET /v1/analytics/levers`; the nightly lever guard (`backtest/lever_guard.py`)
-  opens a switch-off PR for a lever measured HURTS — never merges.
+  opens an issue on rrbanda/alt-infra asking to switch off a lever measured HURTS — it never
+  edits that repo.
 - **Regime playbooks** (`RULE_MANIFEST["regime_playbooks"]`, empty by default) are *propose*
   levers: only a merged, backtest-validated experiment PR writes one. `alt_orb.session_rules`
   builds the session's entry cutoff / EOD start / breakeven into `ORBSessionState.rules` (never module state).
@@ -237,9 +238,10 @@ digest with:
 gh api 'users/rrbanda/packages/container/alt-backend-paper/versions?per_page=1' --jq '.[0].name'
 ```
 
-Nothing deploy-related lives in this repo: no `ansible/`, `kube/`, vault, runbook or host setup. Pod
-settings this code reads (e.g. `ALT_AGI_LEVERS_DISABLED`) are set in alt-infra's
-`kube/configmap.yaml`; the nightly lever guard opens its switch-off PRs there.
+Nothing deploy-related lives in this repo: no `ansible/`, `kube/`, vault, runbook or host setup,
+and no code here knows alt-infra's file layout. Pod settings this code reads (e.g.
+`ALT_AGI_LEVERS_DISABLED`) are set by alt-infra; the nightly lever guard only files an issue
+there.
 
 ---
 

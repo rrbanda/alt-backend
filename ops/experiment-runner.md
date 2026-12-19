@@ -20,7 +20,8 @@ alt-agi `experiment-loop-contract` v1 + v1.1 + v1.2 + v1.3 + v1.4.
 
 The deploy installs and configures the host side. That covers the LaunchAgent, the
 bootstrap, the `experiment-runner` and `experiment-promoter` alt-agi principals, the 0600 env
-file, and the GitHub rights the promoter, lever guard and calibration PRs need. It is all
+file, and the GitHub rights the promoter (PRs here), lever guard (issues on alt-infra) and
+calibration export (PRs on alt-data) need. It is all
 owned and documented by rrbanda/alt-infra: `ops/DEPLOYMENT.md`, "Host jobs" and "Experiment
 runner: credentials and host setup".
 
