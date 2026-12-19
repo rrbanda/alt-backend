@@ -227,7 +227,7 @@ _GAPS_COMMON: tuple[str, ...] = (
 # * 09:35:30 OR finalization -> bracketed by amb (not a gap). alt-agi active_paper sizing
 #   -> bracketed by agi (it would otherwise affect "all": it changes quantities and so the
 #   dollar loss limit, the 5-share minimum and the portfolio-risk / notional caps).
-#   Re-verified against the deployed config (kube/configmap.yaml): ALT_AGI_CONSUMER_MODE=
+#   Re-verified against the deployed config (rrbanda/alt-infra kube/configmap.yaml): ALT_AGI_CONSUMER_MODE=
 #   active_paper with every alt-agi lever active (ALT_AGI_LEVERS_DISABLED=""), each floored
 #   at the minimum quantity. Live sizes therefore lie between "off" (factor 1) and
 #   "max_haircut" (doubtful ×0.5, direction/tail at the 0.5 regime floor, the 85%

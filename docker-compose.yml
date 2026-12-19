@@ -1,3 +1,6 @@
+# CI ONLY: the container smoke test in .github/workflows/backend-tests.yml (container-config)
+# builds the api image, migrates a throwaway Postgres and checks /api/v1/health.
+# Not a deploy path. Production is rrbanda/alt-infra; local dev is compose.dev.yaml.
 services:
   api:
     build: .

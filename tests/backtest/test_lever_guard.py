@@ -24,11 +24,42 @@ from backtest.lever_guard import (
     plan_disable_edits,
 )
 
-REPO = Path(__file__).resolve().parents[2]
-PR_URL = "https://github.com/rrbanda/alt-backend/pull/901"
-FILES = (CONFIGMAP, GENERATED, "kube/agi-configmap.yaml", "kube/hermes-configmap.yaml",
-         "kube/db.yaml", "kube/agi.yaml", "kube/services.yaml", "kube/hermes.yaml",
-         "scripts/gen_k8s.py")
+PR_URL = "https://github.com/rrbanda/alt-infra/pull/901"
+
+# The guard edits the deploy repo (rrbanda/alt-infra). These tests run against a minimal
+# stand-in with the same layout: the paper configmap, a generator, its generated output.
+_FIXTURE_CONFIGMAP = """apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: altoguarda-paper-config
+data:
+  ALT_AGI_LEVERS_ENABLED: "true"
+  ALT_AGI_LEVERS_DISABLED: "doubtful_sizing"
+  OTHER_SETTING: "x"
+"""
+_FIXTURE_GEN = """import yaml
+
+
+def generate(read):
+    cm = yaml.safe_load(read("kube/configmap.yaml"))
+    return yaml.safe_dump_all([cm], sort_keys=True)
+"""
+
+
+def _make_fixture_repo() -> Path:
+    import tempfile
+
+    root = Path(tempfile.mkdtemp(prefix="lever-guard-infra-"))
+    (root / "kube" / "k8s" / "base").mkdir(parents=True)
+    (root / "scripts").mkdir()
+    (root / CONFIGMAP).write_text(_FIXTURE_CONFIGMAP)
+    (root / "scripts" / "gen_k8s.py").write_text(_FIXTURE_GEN)
+    (root / GENERATED).write_text(yaml.safe_dump_all([yaml.safe_load(_FIXTURE_CONFIGMAP)]))
+    return root
+
+
+REPO = _make_fixture_repo()
+FILES = (CONFIGMAP, GENERATED, "scripts/gen_k8s.py")
 
 
 def _lever(lid: str, verdict: str = "HURTS", mode: str = "active", source: str = "alt-agi") -> dict:

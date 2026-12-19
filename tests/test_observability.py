@@ -1,42 +1,11 @@
-"""Observability: worker metrics are actually exported, alert rules reference real
-metrics, and the critical-event webhook is safe (disabled by default, throttled,
-never raises)."""
+"""Observability: worker metrics are actually exported, and the critical-event webhook is
+safe (disabled by default, throttled, never raises). The alert rules that reference these
+metrics are checked against app/metrics.py in rrbanda/alt-infra."""
 from __future__ import annotations
 
-import re
-from pathlib import Path
-
 import pytest
-import yaml
 
 from app import alerting
-
-ROOT = Path(__file__).resolve().parents[1]
-
-
-def _metric_names() -> set[str]:
-    src = (ROOT / "app" / "metrics.py").read_text()
-    return set(re.findall(r'"(orb_[a-z_]+)"', src))
-
-
-def test_alert_rules_only_reference_metrics_that_exist():
-    """The old ORBWorkerSilent rule used orb_session_last_active_at, which never existed,
-    so the alert could never fire."""
-    doc = yaml.safe_load((ROOT / "kube" / "k8s" / "components" / "monitoring" / "orb-alerts.yaml").read_text())
-    defined = _metric_names()
-    exported = defined | {f"{n}_total" for n in defined} | {f"{n}_bucket" for n in defined}
-    for group in doc["spec"]["groups"]:
-        for rule in group["rules"]:
-            for m in re.findall(r"\b(orb_[a-z_]+)\b", rule["expr"]):
-                assert m in exported, (rule["alert"], m)
-
-
-def test_positions_alert_is_gated_on_session_not_wall_clock():
-    doc = yaml.safe_load((ROOT / "kube" / "k8s" / "components" / "monitoring" / "orb-alerts.yaml").read_text())
-    rules = {r["alert"]: r for g in doc["spec"]["groups"] for r in g["rules"]}
-    expr = rules["ORBPositionsOpenOutsideSession"]["expr"]
-    assert "orb_market_session_active == 0" in expr
-    assert "absent(orb_worker_heartbeat_timestamp_seconds)" in rules["ORBWorkerDown"]["expr"]
 
 
 def test_worker_serves_its_own_metrics(monkeypatch):
@@ -56,13 +25,6 @@ def test_worker_serves_its_own_metrics(monkeypatch):
     monkeypatch.setattr(orb_worker.settings, "ALTOGUARDA_ORB_METRICS_PORT", 0, raising=False)
     orb_worker._start_metrics_server()
     assert started == []                                     # 0 = off
-
-
-def test_worker_pod_exposes_metrics_port():
-    docs = yaml.safe_load_all((ROOT / "kube" / "services.yaml").read_text())
-    pod = next(d for d in docs if d and d["metadata"]["name"] == "orb-worker")
-    ports = pod["spec"]["containers"][0]["ports"]
-    assert any(p["containerPort"] == 9108 for p in ports)
 
 
 class _Resp:

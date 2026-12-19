@@ -1,5 +1,0 @@
-{#- `podman kube play` command for one rendered pod (pod_specs entry named `pod`). -#}
-{%- set spec = pod_specs | selectattr('name', 'equalto', pod) | first -%}
-podman kube play --replace {{ state_dir }}/{{ spec.name }}.yaml
-{%- if spec.configmap %} --configmap {{ state_dir }}/{{ spec.configmap }}{% endif %}
-{%- for n in spec.networks %} --network {{ n }}{% endfor %}

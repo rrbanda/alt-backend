@@ -183,7 +183,7 @@ Remember to clear `flatten_requested` before the next session, or it will block 
 
 alt-agi's levers are active and reduce-only (they size down or veto; they never upsize).
 See `docs/architecture.md` "AI levers". To stop them influencing entries, set in
-`kube/configmap.yaml` (`altoguarda-paper-config`), run `python scripts/gen_k8s.py`, and redeploy
+rrbanda/alt-infra `kube/configmap.yaml` (`altoguarda-paper-config`), run `python scripts/gen_k8s.py` there, and redeploy
 or restart the orb-worker. The worker reads them **at session start**, so a mid-session
 change applies from the next session (or after a worker restart, which re-reads config):
 
@@ -208,7 +208,7 @@ from `lever_effects` joined to realized trades. The verdict stays `COLLECTING` u
 are 20 complete sessions and 10 applied trades.
 
 **Lever guard (nightly, never merges).** The 20:05 host job runs `backtest.cli levers-guard`.
-For an alt-agi lever that is `active` with verdict `HURTS`, it opens a PR on branch
+For an alt-agi lever that is `active` with verdict `HURTS`, it opens a PR in rrbanda/alt-infra on branch
 `lever-guard/<lever_id>` that adds the lever to `ALT_AGI_LEVERS_DISABLED` in
 `kube/configmap.yaml` (with `generated.yaml` regenerated). The PR body carries the verdict
 statistics.
@@ -417,13 +417,12 @@ For the first paper mornings after the data pass, also work through
 
 ## 9. Teardown and Redeploy
 
-**Normal redeploy (data preserved)**: re-run the deploy with the target digests. It is idempotent and recreates only the pods that changed (`-e force_recreate=true` restarts all of them):
+**Normal redeploy (data preserved)**: from rrbanda/alt-infra, pin the target digests in `releases/images.yml` and re-run the deploy. It is idempotent and recreates only the pods that changed (`-e force_recreate=true` restarts all of them):
 
 ```bash
+# in ~/alt-infra (digests pinned in releases/images.yml)
 ansible-playbook -i ansible/inventory.ini ansible/deploy.yml \
-  --vault-password-file ~/.altoguarda-vault-pass \
-  -e paper_image=ghcr.io/rrbanda/alt-backend-paper@sha256:<digest> \
-  -e agi_image=ghcr.io/rrbanda/alt-agi@sha256:<digest>
+  --vault-password-file ~/.altoguarda-vault-pass
 ```
 
 The DB volume (`altoguarda-paper-data`) is preserved. The next session on the restored DB will find the existing frozen session and use F9 restart path.
@@ -431,12 +430,12 @@ The DB volume (`altoguarda-paper-data`) is preserved. The next session on the re
 **Fresh database (nuclear option — loses all trading history):**
 
 ```bash
+# in ~/alt-infra
 ansible-playbook -i ansible/inventory.ini ansible/down.yml
 podman volume rm altoguarda-paper-data  # DESTROYS ALL TRADING DATA
+# in ~/alt-infra (digests pinned in releases/images.yml)
 ansible-playbook -i ansible/inventory.ini ansible/deploy.yml \
-  --vault-password-file ~/.altoguarda-vault-pass \
-  -e paper_image=ghcr.io/rrbanda/alt-backend-paper@sha256:<digest> \
-  -e agi_image=ghcr.io/rrbanda/alt-agi@sha256:<digest>
+  --vault-password-file ~/.altoguarda-vault-pass
 ```
 
 Only do this if the DB is corrupted or you explicitly want a clean slate. All ORB sessions, positions, and P&L history is gone.
@@ -452,11 +451,11 @@ gh api 'users/rrbanda/packages/container/alt-backend-paper/versions?per_page=1' 
 ```bash
 date > .github/paper-release-request
 git add .github/paper-release-request && git commit -m "ci: request paper release" && git push
-# Wait ~10 minutes for paper-release-signer CI to complete, read the digest, then deploy it
+# Wait ~10 minutes for paper-release-signer CI, read the digest, pin it in alt-infra's
+# releases/images.yml, commit, then deploy from ~/alt-infra
+# in ~/alt-infra (digests pinned in releases/images.yml)
 ansible-playbook -i ansible/inventory.ini ansible/deploy.yml \
-  --vault-password-file ~/.altoguarda-vault-pass \
-  -e paper_image=ghcr.io/rrbanda/alt-backend-paper@sha256:<digest> \
-  -e agi_image=ghcr.io/rrbanda/alt-agi@sha256:<digest>
+  --vault-password-file ~/.altoguarda-vault-pass
 ```
 
 ---

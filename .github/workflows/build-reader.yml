@@ -61,7 +61,7 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      # Signed provenance: ansible/deploy.yml refuses reader images not attested by
+      # Signed provenance: the deploy (rrbanda/alt-infra ansible/deploy.yml) refuses reader images not attested by
       # this workflow on main.
       - name: Attest build provenance
         if: github.event_name != 'pull_request' && !github.event.repository.private
