@@ -57,10 +57,25 @@ if TYPE_CHECKING:
 # ---------------------------------------------------------------------------
 
 
+class FidelityError(RuntimeError):
+    """The engine's own output shows a defect fingerprint (backtest/fidelity.py)."""
+
+
+def _require_fidelity(output_dir: Path) -> None:
+    """A run that failed the fidelity suite must never be posted as a result."""
+    import json  # noqa: PLC0415
+
+    report = json.loads((output_dir / "fidelity.json").read_text())
+    if not report.get("passed", False):
+        raise FidelityError(f"fidelity failed: {report.get('violations')}")
+
+
 def _default_engine(config: RunConfig, output_dir: Path,
                     candidate_fn: CandidateFn | None = None) -> list[Any]:
     from backtest.engine import run_backtest  # noqa: PLC0415
-    return run_backtest(config, output_dir, candidate_fn=candidate_fn)
+    days = run_backtest(config, output_dir, candidate_fn=candidate_fn)
+    _require_fidelity(output_dir)
+    return days
 
 
 def _default_candidates(d: date, params: Any) -> list[Any]:
