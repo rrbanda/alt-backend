@@ -102,8 +102,9 @@ export DRIFT_DATA_DIR
 # e. L1 calibration (Fridays, ET): export entry slippage from live paper fills and propose it
 #    to rrbanda/alt-data as a PR (validated; never merged here). Read-only DB, same DSN as drift.
 if [ "$(TZ=America/New_York date +%u)" = "5" ]; then
+  # the deploy's bootstrap provides its own bare mirror (rrbanda/alt-infra); any git repo works
   DATA_DIR="${ALT_DATA_REPO_DIR:-$HOME/workspace/alt-data}"
-  if [ -d "$DATA_DIR/.git" ]; then
+  if git -C "$DATA_DIR" rev-parse --git-dir >/dev/null 2>&1; then
     CAL_OUT="$(mktemp -d)"
     { "$PY" -m backtest.cli calibration-export --out "$CAL_OUT" \
         && sh "$RUNNER_DIR/ops/calibration-pr.sh" "$DATA_DIR" "$CAL_OUT" "$PY"; } || worst $?
