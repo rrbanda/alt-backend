@@ -332,3 +332,40 @@ def test_compounding_off_sizes_every_session_at_initial_equity(
         days = eng.run_backtest(cfg, tmp_path / str(compounding), candidate_fn=cand)
         assert [str(x) for x in seen] == expected
         assert days[-1].equity_end == cfg.initial_equity + 300
+
+
+# ── realised R multiple ───────────────────────────────────────────────────────
+
+
+def test_realized_r_multiple_uses_actual_fill_and_stop():
+    from decimal import Decimal as D
+
+    from backtest.engine import realized_r_multiple
+
+    # filled 26.86, stop 26.00, 100 sh → $86 risk; +$86 net is +1R (not the +14R a
+    # 0.06 planned rshare would report)
+    assert realized_r_multiple(D("86"), D("26.86"), D("26.00"), 100) == 1.0
+    assert realized_r_multiple(D("-43"), D("26.86"), D("26.00"), 100) == -0.5
+    # short side: risk is |entry - stop|
+    assert realized_r_multiple(D("50"), D("10.00"), D("10.50"), 100) == 1.0
+
+
+def test_realized_r_multiple_degenerate_inputs_are_zero():
+    from decimal import Decimal as D
+
+    from backtest.engine import realized_r_multiple
+
+    assert realized_r_multiple(D("10"), D("5"), D("5"), 100) == 0.0
+    assert realized_r_multiple(D("10"), D("5"), D("4"), 0) == 0.0
+
+
+def test_production_preset_models_alpaca_zero_commission():
+    from decimal import Decimal as D
+
+    from backtest.config import paper, production
+
+    prod = production()
+    assert prod.costs.commission_per_share == D("0")
+    assert prod.costs.commission_min_per_order == D("0")
+    assert prod.costs.sec_fee_rate > 0  # regulatory fees still charged
+    assert paper().costs.commission_per_share == D("0.0035")  # paper replication unchanged

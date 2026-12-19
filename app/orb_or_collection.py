@@ -115,6 +115,9 @@ def _compute_ranked_candidates(
                 "stop_reference": stop_ref,
                 "prior_close": u["prior_close"],
                 "vwap_or": vwap_or,
+                # The sector-rotation gate (orb_universe.is_sector_allowed) reads this; without
+                # it every candidate silently passed as "unknown sector".
+                "sector": u.get("sector") or "",
                 # Same flag the restore path derives from universe_source, so an ETF is
                 # ordered the same way before and after a restart.
                 "is_etf_floor": bool(u.get("is_etf_floor")),

@@ -91,6 +91,20 @@ _REJECTION_FIELDS = ["date", "symbol", "time", "reason"]
 MarkIndex = tuple[list[datetime], list[Decimal]]
 
 
+def realized_r_multiple(net_pnl: Decimal, entry_price: Decimal, stop: Decimal, qty: int) -> float:
+    """Net P&L in units of the risk actually taken: ``|fill - initial stop| * qty``.
+
+    R used to divide by the sizing-time ``rshare`` (worst planned entry - stop + cost
+    reserve). When the fill and the planned price diverged (gaps, halts, re-triggers)
+    that denominator was far smaller than the real risk and single trades reported
+    +375R, inflating expectancy. The realised denominator is what the trade risked.
+    """
+    risk_per_share = abs(entry_price - stop)
+    if risk_per_share <= 0 or qty <= 0:
+        return 0.0
+    return float(net_pnl) / (float(risk_per_share) * qty)
+
+
 def build_mark_index(bars: list[dict[str, Any]]) -> MarkIndex:
     """Per-symbol mark-to-market index, in bar order. Pure.
 
@@ -479,8 +493,7 @@ class _ProductionDay:
         slip += 2 * sps * Decimal(qty)
         gross_pnl = (exit_price - entry_price) * Decimal(qty)
         net_pnl = gross_pnl - total_comm - fees_total
-        rshare = ev.sizing_info.rshare if ev.sizing_info is not None else Decimal("0")
-        r_mult = float(net_pnl) / (float(rshare) * qty) if rshare > 0 and qty > 0 else 0.0
+        r_mult = realized_r_multiple(net_pnl, entry_price, stop, qty)
         rec = TradeRecord(
             date=self.d.isoformat(), symbol=cand.symbol, side="long", rvol=str(cand.rvol),
             rvol_rank=cand.rvol_rank, atr14=str(cand.atr14), or_open=str(cand.or_open),
@@ -795,9 +808,7 @@ def _paper_trade_record(
 
     net_pnl = gross_pnl - total_comm - fees_total
 
-    # R-multiple (net pnl / (qty * rshare))
-    rshare = sizing.rshare
-    r_mult = float(net_pnl) / (float(rshare) * qty) if rshare > 0 and qty > 0 else 0.0
+    r_mult = realized_r_multiple(net_pnl, entry_price, actual_stop, qty)
 
     trade = TradeRecord(
         date=pd.d.isoformat(),

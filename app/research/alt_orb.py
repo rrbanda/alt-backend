@@ -206,9 +206,12 @@ RULE_MANIFEST: dict[str, tuple[Any, ...]] = {
     # Sources: Relative strength studies in Kirkpatrick & Dahlquist (2010), Ch. 18;
     # sector breadth as ORB filter confirmed by TradingView community back-tests.
     "sector_rotation_filter_enabled": (
-        True,
+        False,
         ALT_ADAPTATION,
-        "Block stock entries when sector ETF < 20-day SMA. ETF floor (SPY/QQQ) exempt.",
+        "Block stock entries when sector ETF < 20-day SMA. ETF floor (SPY/QQQ) exempt."
+        " OFF until backtested: through 2026-12-19 candidates carried no sector, so the gate"
+        " never blocked anything and every live/backtest result so far is without it."
+        " Enable only via a validated experiment.",
     ),
     "sector_sma_period_days": (
         20,

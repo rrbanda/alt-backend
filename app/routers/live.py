@@ -478,7 +478,7 @@ async def get_orb_trades() -> dict[str, Any]:
                         SELECT p.symbol, p.state,
                                p.actual_quantity, p.actual_avg_entry, p.actual_stop_price,
                                p.planned_quantity, p.planned_entry_price, p.planned_stop_price,
-                               p.planned_risk_usd, p.realized_pnl_usd,
+                               p.planned_risk_usd, p.actual_risk_usd, p.realized_pnl_usd,
                                p.submitted_at, p.filled_at, p.protected_at, p.closed_at,
                                (SELECT array_agg(DISTINCT c.command_type)
                                   FROM orb_commands c
@@ -500,10 +500,16 @@ async def get_orb_trades() -> dict[str, Any]:
     closed, open_pos = [], []
     for p in pos_rows:
         sym = p["symbol"]
-        qty = int(p["actual_quantity"] or p["planned_quantity"] or 0)
+        # actual_quantity 0 is a real value (never filled) — don't display the plan for it
+        qty = int(
+            p["actual_quantity"] if p["actual_quantity"] is not None
+            else (p["planned_quantity"] or 0)
+        )
         avg_entry = float(p["actual_avg_entry"] or p["planned_entry_price"] or 0)
         stop = float(p["actual_stop_price"] or p["planned_stop_price"] or 0)
         planned_risk = float(p["planned_risk_usd"] or 0)
+        # R is measured on the risk actually taken (fill price, filled qty) when recorded.
+        r_denominator = float(p["actual_risk_usd"] or 0) or planned_risk
         pnl = float(p["realized_pnl_usd"] or 0) if p["realized_pnl_usd"] is not None else None
 
         # Derive exit price from P&L when possible
@@ -519,7 +525,7 @@ async def get_orb_trades() -> dict[str, Any]:
             )
 
         risk_multiple = (
-            round(pnl / planned_risk, 2) if pnl is not None and planned_risk > 0 else None
+            round(pnl / r_denominator, 2) if pnl is not None and r_denominator > 0 else None
         )
 
         if p["state"] in ("CLOSED", "CANCELED", "REJECTED"):
