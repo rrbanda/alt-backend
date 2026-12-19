@@ -304,8 +304,7 @@ alt-backend/
 │   ├── adr/                   Architecture decision records
 │   ├── module-map.md          15-module ORB architecture diagram
 │   ├── architecture.md        Session lifecycle and data model
-│   ├── testing-guide.md       Test patterns and integration test setup
-│   └── runbook.md             Day-to-day operational procedures
+│   └── testing-guide.md       Test patterns and integration test setup
 ├── .github/workflows/
 │   ├── backend-tests.yml      Unit tests + container verification (every push)
 │   ├── build-reader.yml       Reader image build (push to main)

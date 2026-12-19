@@ -591,4 +591,4 @@ ALT_AGI_PREMARKET_SCAN_ENABLED=true
 | Why bracket orders work the way they do | `docs/adr/ADR-001-bracket-orders.md` |
 | Strategy parameters and their source | `app/research/alt_orb.py:RULE_MANIFEST` |
 | DB schema | `migrations/versions/` (read in order) |
-| Operational runbook | `docs/runbook.md` |
+| Operational runbook | rrbanda/alt-infra `ops/RUNBOOK.md` |

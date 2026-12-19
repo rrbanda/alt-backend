@@ -11,7 +11,7 @@ This repo contains one trading strategy: **ALT-ORB-01**.
 **Worker:** `orb_worker.py` → deployed as `orb-worker` pod  
 **Authorization:** `ALTOGUARDA_PAPER_AUTONOMOUS_APPROVED=true`  
 **Version:** `app.research.alt_orb.VERSION` (sessions record `ALT-ORB-01.1.0.0`); the unused `/api/v1/strategies` catalog was removed on 2026-12-18  
-**Docs:** `docs/` — architecture, module-map, data-model, runbook, testing-guide  
+**Docs:** `docs/` — architecture, module-map, data-model, testing-guide (operator runbook: rrbanda/alt-infra `ops/RUNBOOK.md`)  
 
 Deployed from the private deploy repo rrbanda/alt-infra (`ansible/deploy.yml`).
 
