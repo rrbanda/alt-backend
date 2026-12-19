@@ -369,3 +369,15 @@ def test_production_preset_models_alpaca_zero_commission():
     assert prod.costs.commission_min_per_order == D("0")
     assert prod.costs.sec_fee_rate > 0  # regulatory fees still charged
     assert paper().costs.commission_per_share == D("0.0035")  # paper replication unchanged
+
+
+def test_atr_fraction_stop_is_on_the_losing_side_and_uses_fraction():
+    from decimal import Decimal as D
+
+    from backtest.engine import atr_fraction_stop
+
+    assert atr_fraction_stop(D("100"), D("2"), "long", D("0.10")) == D("99.80")
+    assert atr_fraction_stop(D("100"), D("2"), "short", D("0.10")) == D("100.20")
+    assert atr_fraction_stop(D("100"), D("2"), "long", D("0.25")) == D("99.50")
+    # short rounds up to a valid tick (never tighter than the fraction)
+    assert atr_fraction_stop(D("100"), D("1.234"), "short", D("0.10")) == D("100.13")

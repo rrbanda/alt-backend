@@ -191,27 +191,16 @@ def _report_minute_coverage(minute_dir: Path) -> list[str]:
     return lines
 
 
+# Real US listings that stopped trading inside the 2016-2023 data window (acquisitions,
+# bankruptcies, renames). The previous list held placeholders, duplicates, names that
+# never delisted and 2023 failures outside the window, so its hit rate meant nothing.
 _KNOWN_DELISTED = [
-    "SHLDQ",   # Sears (delisted 2018)
-    "RRGB",    # partial proxy
-    "GE",      # note: GE restructured but kept trading; include for verification
-    "CRBP",    # Corbus Pharma
-    "MNKD",    # MannKind (various delistings)
-    "FXCM",    # FXCM (delisted 2017)
-    "WMIH",    # WMI Holdings (became Nationstar)
-    "BABA",    # always active; use as a true-positive control
-    "LB",      # L Brands (renamed BBWI)
-    "GE",      # duplicate for demonstration
-    "HTZ",     # Hertz (bankruptcy 2020)
-    "NMC",     # just a placeholder
-    "BBBY",    # Bed Bath & Beyond (bankruptcy 2023)
-    "SVB",     # SVB Financial Group (failed 2023)
-    "SIVB",    # SVB (original ticker)
-    "SBNY",    # Signature Bank (failed 2023)
-    "WIRE",    # placeholder
-    "FTX",     # not a stock; placeholder
-    "CELG",    # Celgene (acquired by BMS 2019)
-    "ALXN",    # Alexion (acquired 2021)
+    "SHLD", "CELG", "ALXN", "TWTR", "XLNX", "RTN", "UTX", "MON", "TWX", "ESRX", "CA",
+    "RHT", "APC", "ANDV", "SNI", "JCP", "WFT", "PIR", "DO", "WLL", "GNC", "TIF", "LVLT",
+    "YHOO", "LNKD", "EMC", "WFM", "STJ", "BRCM", "CVC", "HOT", "KRFT", "SYMC", "MXIM",
+    "CERN", "NUAN", "KSU", "DISCA", "VIAC", "CTXS", "INFO", "LLL", "HCN", "BCR", "PCLN",
+    "TSO", "STI", "BBT", "CBS", "AGN", "MYL", "ETFC", "AKS", "CXO", "NBL", "VAR", "WCG",
+    "FLIR",
 ]
 
 

@@ -46,6 +46,7 @@ def allocate_params(
     worst_entry_price: Decimal,
     stop_price: Decimal,
     or_volume: int,
+    side: str = "long",
 ) -> SizingResult:
     """Parameterized allocation matching orb_portfolio.allocate logic.
 
@@ -68,7 +69,12 @@ def allocate_params(
         s = Decimal(stop_price)
         reserve = Decimal(params.cost_reserve_per_share)
 
-        rshare = p - s + reserve
+        # Risk per share is the distance to the stop on the losing side: below a long's
+        # entry, above a short's. (p - s alone was negative for every short, so all 17.5k
+        # short signals in the paper replication were refused as rshare_nonpositive.)
+        # A stop on the wrong side still sizes to zero.
+        distance = (p - s) if side == "long" else (s - p)
+        rshare = distance + reserve if distance > 0 else Decimal("0")
         if rshare <= 0:
             return SizingResult(
                 quantity=0, binding="rshare_nonpositive", rshare=rshare,

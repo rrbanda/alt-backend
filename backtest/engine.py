@@ -709,7 +709,7 @@ class _PaperDay:
 
 
 def _paper_stop_price(params: Any, cand: Any, worst_entry: Decimal) -> Decimal:
-    from app.research.alt_orb import stop_at_or_low, stop_reference_price  # noqa: PLC0415
+    from app.research.alt_orb import stop_at_or_low  # noqa: PLC0415
 
     if params.stop_mode == "or_low":
         # stop at the OR boundary — natural ORB invalidation level
@@ -718,7 +718,30 @@ def _paper_stop_price(params: Any, cand: Any, worst_entry: Decimal) -> Decimal:
             if cand.side == "long"
             else stop_at_or_low(cand.or_high)
         )
-    return stop_reference_price(worst_entry, cand.atr14)
+    return atr_fraction_stop(worst_entry, cand.atr14, cand.side, params.stop_atr_fraction)
+
+
+def atr_fraction_stop(entry: Decimal, atr: Decimal, side: str, fraction: Decimal) -> Decimal:
+    """Stop ``fraction * ATR14`` beyond the entry on the losing side, on a valid tick.
+
+    Long: below the entry, rounded down. Short: above the entry, rounded up. (The live
+    ``alt_orb.stop_reference_price`` is long-only and hard-codes 0.10, which put short
+    stops on the profit side and ignored ``stop_atr_fraction``.)
+    """
+    from app.research.alt_orb import tick_round_down  # noqa: PLC0415
+
+    if atr <= 0 or entry <= 0:
+        raise ValueError(f"entry and atr must be positive, got entry={entry} atr={atr}")
+    offset = Decimal(fraction) * atr
+    if side == "long":
+        stop = tick_round_down(entry - offset)
+        if stop <= 0:
+            raise ValueError(f"stop price {stop} <= 0")
+        return stop
+    raw = entry + offset
+    tick = Decimal("0.01") if raw >= 1 else Decimal("0.0001")
+    rounded_down = tick_round_down(raw)
+    return rounded_down if rounded_down == raw else rounded_down + tick
 
 
 def _paper_size(
@@ -746,6 +769,7 @@ def _paper_size(
         gross_used_usd=book.gross_used_usd,
         worst_entry_price=worst_entry,
         stop_price=stop_price,
+        side=cand.side,
         or_volume=cand.or_volume,
     )
 
@@ -850,7 +874,6 @@ def _paper_trade(
 
     Returns (trade, net_pnl), or None after recording the rejection.
     """
-    from app.research.alt_orb import stop_reference_price  # noqa: PLC0415
     from backtest.fills import try_exit, try_stop_entry  # noqa: PLC0415
 
     params, costs = pd.config.params, pd.config.costs
@@ -894,7 +917,9 @@ def _paper_trade(
         if params.stop_mode == "or_low":
             actual_stop = stop_price  # already OR-low; fill doesn't change it
         else:
-            actual_stop = stop_reference_price(entry_price, cand.atr14)
+            actual_stop = atr_fraction_stop(
+                entry_price, cand.atr14, cand.side, params.stop_atr_fraction
+            )
     except (ValueError, TypeError, ArithmeticError):
         actual_stop = stop_price
 
