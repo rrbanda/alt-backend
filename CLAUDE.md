@@ -25,6 +25,19 @@ Autonomous paper trading backend for the **ALT-ORB-01** opening range breakout s
 
 ---
 
+## Strategy freeze (alt-data F-0007)
+
+ALT-ORB-01's rules are **frozen** (worker config_digest 229f56c4, 2026-12-19): it runs as a
+measurement instrument because it has no net edge after costs (alt-data F-0001). Do not
+change `RULE_MANIFEST` strategy rules before the review (200 closed trades or 2027-03-31).
+Measurement, safety and infrastructure fixes are allowed. New strategy ideas go through the
+backtest and alt-data trials, not into the live rules.
+
+Every backtest run writes `fidelity.json` (`backtest/fidelity.py`). A run whose report has
+`"passed": false` is invalid, and the experiment runner refuses to post it.
+
+---
+
 ## One strategy
 
 **ALT-ORB-01**: `app/orb_*.py` — 19 modules. Deployed from the private deploy repo rrbanda/alt-infra (`ansible/deploy.yml` there).

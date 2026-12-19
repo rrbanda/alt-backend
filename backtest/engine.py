@@ -1263,6 +1263,14 @@ def run_backtest(
         # params: the last session's (as before the split — a playbook session's values)
         _write_entry_diagnostics(output_dir, state, params)
 
+    # Fidelity suite (alt-data F-0002): a run whose own output shows an engine-defect
+    # fingerprint is invalid. Written next to trades.csv; consumers must check it.
+    from backtest import fidelity  # noqa: PLC0415
+    report = fidelity.check_run(base_config, all_results)
+    fidelity.write_report(report, output_dir)
+    if not report.passed:
+        logger.error("fidelity_failed run=%s violations=%s", base_config.name, report.violations)
+
     logger.info(
         "Backtest complete: %d days, %d trades, final equity=%s [%s]",
         len(all_results),
