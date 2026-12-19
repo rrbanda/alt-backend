@@ -55,9 +55,6 @@ jobs:
         # exclude legacy services with no tests so the threshold is achievable.
         run: |
           python -m pytest -q \
-            --ignore=tests/test_process_breakout_integration.py \
-            --ignore=tests/test_intelligence_export_integration.py \
-            -k "not (worker_and_exporter or content_digest_covers or attribution_readable)" \
             --cov=app --cov-report=term-missing --cov-fail-under=60
 
   container-config:

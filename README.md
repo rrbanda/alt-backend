@@ -240,10 +240,7 @@ python -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev,research,backtest]"
 
 # Unit tests: no database, no broker (~25 s)
-python -m pytest -q \
-  --ignore=tests/test_process_breakout_integration.py \
-  --ignore=tests/test_intelligence_export_integration.py \
-  -k "not (worker_and_exporter or content_digest_covers or attribution_readable)"
+python -m pytest -q
 
 # Add the database-backed tests (as CI runs them)
 TEST_DATABASE_URL=postgresql+asyncpg://<user>:<pw>@127.0.0.1:5432/<name>_test python -m pytest -q ...

@@ -97,10 +97,7 @@ The `compose.dev.yaml` database is disposable. The conftest fixture creates an i
 ### Unit tests (no external services required)
 
 ```bash
-python -m pytest -q \
-  --ignore=tests/test_process_breakout_integration.py \
-  --ignore=tests/test_intelligence_export_integration.py \
-  -k "not (worker_and_exporter or content_digest_covers or attribution_readable)"
+python -m pytest -q
 ```
 
 Expected: **~900 tests, <15 seconds**. These run on every machine without any setup.
@@ -120,9 +117,6 @@ The seven-step E2E test (`test_step1_or_finalization` through `test_step7_db_led
 python -m ruff check app/
 python -m mypy app/orb_*.py --ignore-missing-imports
 python -m pytest -q \
-  --ignore=tests/test_process_breakout_integration.py \
-  --ignore=tests/test_intelligence_export_integration.py \
-  -k "not (worker_and_exporter or content_digest_covers or attribution_readable)" \
   --cov=app --cov-fail-under=60
 ```
 

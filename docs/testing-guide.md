@@ -18,10 +18,7 @@ The test suite is split into two tiers with deliberately different requirements.
 
 ```bash
 # Standard unit test run (matches CI exactly)
-python -m pytest -q \
-  --ignore=tests/test_process_breakout_integration.py \
-  --ignore=tests/test_intelligence_export_integration.py \
-  -k "not (worker_and_exporter or content_digest_covers or attribution_readable)"
+python -m pytest -q
 ```
 
 ### Tier 2 — Integration tests (require PostgreSQL)

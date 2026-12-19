@@ -10,7 +10,7 @@
 
 - [ ] Unit tests added/updated: `tests/surface/___`
 - [ ] Integration test verified: `TEST_DATABASE_URL=... python -m pytest tests/surface/test_orb_e2e.py -v`
-- [ ] Ran locally: `python -m pytest -q --ignore=tests/test_process_breakout_integration.py --ignore=tests/test_intelligence_export_integration.py -k "not (worker_and_exporter or content_digest_covers or attribution_readable)"`
+- [ ] Ran locally: `python -m pytest -q`
 
 ---
 

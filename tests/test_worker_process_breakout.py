@@ -22,7 +22,6 @@ Cases:
 from __future__ import annotations
 
 # Test PostgreSQL (orb-test-pg) — has the full ORB schema from migration 0066 + 0067
-import os
 from datetime import UTC, datetime
 from decimal import Decimal
 from unittest.mock import patch
@@ -30,16 +29,11 @@ from unittest.mock import patch
 import pytest
 import pytest_asyncio
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import create_async_engine
 
 from app.research.orb_portfolio import allocate
 from app.services.intelligence_consumer import IntelligenceConsumer, _is_operational
 from app.services.orb_snapshot import candidate_content_digest, candidate_snap_id
 
-TEST_DB = os.environ.get(
-    "TEST_DATABASE_URL",
-    "postgresql+asyncpg://orbtest:orbtest-only@127.0.0.1:15432/orb_test"
-)
 SESSION_ID = "test-session-01"
 CONFIG_DIGEST = "test-config-digest-abc123"
 FROZEN_AT = datetime(2026, 11, 28, 14, 35, 0, tzinfo=UTC)
@@ -65,18 +59,39 @@ def _make_candidates(*symbols: str) -> list[dict]:
 
 
 @pytest_asyncio.fixture
-async def engine():
-    e = create_async_engine(TEST_DB, echo=False)
-    yield e
-    await e.dispose()
+async def seeded(engine):
+    """The frozen session these tests read, seeded into conftest's fresh migrated database.
+
+    (They used to read a pre-seeded external database that no longer exists, so CI
+    deselected them.) Three frozen candidates, ranked 1-3.
+    """
+    async with engine.begin() as conn:
+        await conn.execute(text(
+            "INSERT INTO orb_sessions (id, session, strategy_version, config_digest, feed, scope,"
+            " frozen_at, universe_count, candidate_count)"
+            " VALUES (:sid, DATE '2026-11-28', 'ALT-ORB-01.1.0.0', :cfg, 'iex', 'paper', :fa, 3, 3)"),
+            {"sid": SESSION_ID, "cfg": CONFIG_DIGEST, "fa": FROZEN_AT})
+        for rank, (sym, hi, lo, rv) in enumerate(
+                [("AAPL", "176.50", "174.80", "3.2"), ("MSFT", "410.20", "406.90", "2.7"),
+                 ("NVDA", "133.10", "130.40", "2.1")], start=1):
+            await conn.execute(text(
+                "INSERT INTO orb_opening_ranges (id, session_id, symbol, asset_id, or_open, or_high,"
+                " or_low, or_close, or_volume, rvol, rvol_rank, is_bullish, atr14, entry_limit,"
+                " stop_reference, source, observed_at, finalized_at)"
+                " VALUES (:id, :sid, :sym, :aid, :lo, :hi, :lo, :hi, 450000, :rv, :rank, true,"
+                " 2.10, :hi, :lo, 'test', :fa, :fa)"),
+                {"id": f"or-{sym}", "sid": SESSION_ID, "sym": sym, "aid": f"asset-{sym}",
+                 "hi": Decimal(hi), "lo": Decimal(lo), "rv": Decimal(rv), "rank": rank,
+                 "fa": FROZEN_AT})
+    return engine
 
 
 # ── Task 1: Canonical identity consistency ──────────────────────────────────────
 
 @pytest.mark.asyncio
-async def test_worker_and_exporter_derive_identical_snap_id(engine):
+async def test_worker_and_exporter_derive_identical_snap_id(seeded):
     """The snap_id computed by the worker must match what the exporter computes."""
-    async with engine.connect() as conn:
+    async with seeded.connect() as conn:
         row = await conn.execute(
             text("SELECT id, frozen_at, config_digest FROM orb_sessions WHERE id=:sid"),
             {"sid": SESSION_ID},
@@ -94,9 +109,9 @@ async def test_worker_and_exporter_derive_identical_snap_id(engine):
 
 
 @pytest.mark.asyncio
-async def test_content_digest_covers_persisted_rows(engine):
+async def test_content_digest_covers_persisted_rows(seeded):
     """candidate_content_digest must change when candidate data changes."""
-    async with engine.connect() as conn:
+    async with seeded.connect() as conn:
         rows = await conn.execute(
             text("""
                 SELECT symbol, or_open, or_high, or_low, or_close, or_volume,
@@ -110,8 +125,7 @@ async def test_content_digest_covers_persisted_rows(engine):
         )
         candidates = [dict(r._mapping) for r in rows]
 
-    if not candidates:
-        pytest.skip("No candidates seeded in test DB for session-01")
+    assert len(candidates) == 3, "the seeded session has 3 frozen candidates"
 
     digest1 = candidate_content_digest(candidates, SESSION_ID, CONFIG_DIGEST)
     assert len(digest1) == 64
@@ -266,7 +280,8 @@ async def test_case_d_attribution_failure_does_not_abort():
 # ── Attribution retrieval from reader role ────────────────────────────────────
 
 @pytest.mark.asyncio
-async def test_attribution_readable_by_reader_role(engine):
+async def test_attribution_readable_by_reader_role(seeded):
+    engine = seeded
     """orb_decision_attribution: insert, verify tier-based fields, cleanup."""
     import uuid as _uuid
     test_id = str(_uuid.uuid4())
