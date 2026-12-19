@@ -381,3 +381,69 @@ def test_atr_fraction_stop_is_on_the_losing_side_and_uses_fraction():
     assert atr_fraction_stop(D("100"), D("2"), "long", D("0.25")) == D("99.50")
     # short rounds up to a valid tick (never tighter than the fraction)
     assert atr_fraction_stop(D("100"), D("1.234"), "short", D("0.10")) == D("100.13")
+
+
+# ── paper path: time-ordered entries ──────────────────────────────────────────
+
+
+def _paper_cand(sym: str, rank: int) -> Any:
+    from types import SimpleNamespace  # noqa: PLC0415
+
+    return SimpleNamespace(symbol=sym, side="long", rvol=Decimal("5"), rvol_rank=rank,
+                           atr14=Decimal("2"), or_open=Decimal("99.5"),
+                           or_high=Decimal("100"), or_low=Decimal("99"), or_volume=10**7)
+
+
+def _paper_day(cands: list[Any], bars: list[dict], **params: object) -> Any:  # type: ignore[type-arg]
+    import backtest.engine as eng  # noqa: PLC0415
+
+    cfg = RunConfig(name="t", start=date(2022, 3, 2), end=date(2022, 3, 2),
+                    params=_params(stop_mode="or_low", allow_short=False, **params),
+                    costs=_costs_zero())
+    day = eng.DayResult(date="2022-03-02", equity_start=Decimal("100000"))
+    rejected: list[tuple[str, str]] = []
+    eng._run_day_paper(
+        config=cfg, d=date(2022, 3, 2), candidates=cands, all_bars=bars,
+        size_eq=Decimal("100000"), equity=Decimal("100000"), bear_regime=False,
+        day_result=day, reject=lambda s, t, r: rejected.append((s, r)),
+        write_trade=lambda t: None,
+    )
+    return day, rejected
+
+
+def _breakout_then(sym: str, entry_min: int, stop_min: int | None) -> list[dict]:  # type: ignore[type-arg]
+    """Breaks 100 at 09:{entry_min} ET; trades down through the 99 stop at stop_min."""
+    def ts(m: int) -> str:
+        return f"2022-03-02T{14 + (30 + m) // 60:02d}:{(30 + m) % 60:02d}:00Z"
+    bars = [_make_minute_bar(ts(entry_min), sym, "99.90", "100.20", "99.90", "100.10")]
+    if stop_min is not None:
+        bars.append(_make_minute_bar(ts(stop_min), sym, "99.50", "99.50", "98.50", "98.60"))
+    else:
+        bars.append(_make_minute_bar(ts(entry_min + 30), sym, "101", "101.5", "100.9", "101.2"))
+    return bars
+
+
+def test_paper_loss_limit_only_sees_losses_already_realised() -> None:
+    """A (rank 1) stops out at 09:50. B (rank 2) entered at 09:40, before that loss, so it
+    trades; C entered at 10:00, after it, so the $1 loss limit blocks C. The old rank-order
+    loop blocked B on a loss that had not happened yet."""
+    bars = (_breakout_then("AAAA", 6, 20) + _breakout_then("BBBB", 10, None)
+            + _breakout_then("CCCC", 30, None))
+    day, rejected = _paper_day(
+        [_paper_cand("AAAA", 1), _paper_cand("BBBB", 2), _paper_cand("CCCC", 3)], bars,
+        daily_loss_limit_usd=Decimal("1"),
+    )
+    assert [t.symbol for t in day.trades] == ["AAAA", "BBBB"]
+    assert ("CCCC", "DAILY_LOSS_LIMIT") in rejected
+
+
+def test_paper_portfolio_risk_cap_binds_on_overlapping_positions() -> None:
+    """Two overlapping positions at 1% risk each against a 1.5% portfolio cap: the
+    second is cut to the remaining 0.5%. Rank-order simulation released the first
+    position's risk before sizing the second, so the cap never bound."""
+    bars = _breakout_then("AAAA", 6, None) + _breakout_then("BBBB", 10, None)
+    day, _ = _paper_day([_paper_cand("AAAA", 1), _paper_cand("BBBB", 2)], bars,
+                        max_portfolio_risk=Decimal("0.015"))
+    qty = {t.symbol: t.qty for t in day.trades}
+    assert qty["AAAA"] == 1000  # $1,000 risk / $1 per share
+    assert qty["BBBB"] == 500   # only $500 of portfolio risk left
