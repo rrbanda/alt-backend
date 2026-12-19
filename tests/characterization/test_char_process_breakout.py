@@ -957,12 +957,19 @@ async def test_definitive_broker_rejection_marks_rejected(status: int, message: 
     out = await _run(ex=ex)
     ex.get_order_state.assert_awaited_once_with(PID0)
     tail = out.db.calls[10:]
-    assert [c.sql.split(" WHERE")[0] for c in tail] == [
+    assert [c.sql.split(" WHERE")[0] for c in tail[:2]] == [
         "UPDATE orb_positions SET state='REJECTED', closed_at=now()",
         "UPDATE orb_reservations SET state='RELEASED', released_at=now()",
     ]
-    assert all(c.params == {"pid": PID0} for c in tail)
-    assert tail[0].txn == tail[1].txn
+    assert len(tail) == 3
+    assert tail[2].sql.startswith("UPDATE orb_commands SET terminal_state=:ts")
+    assert "command_type='ENTRY'" in tail[2].sql
+    assert all(c.params == {"pid": PID0} for c in tail[:2])
+    assert tail[2].params["pid"] == PID0
+    assert tail[2].params["ts"].startswith("REJECTED:")
+    assert tail[2].params["status"] == status
+    assert message in tail[2].params["body"]
+    assert tail[0].txn == tail[1].txn == tail[2].txn
     sess = out.sess
     assert sess.active_positions[PID0].state == ORBPositionState.REJECTED
     assert sess.session_entries == {"AAAA"}  # symbol stays blocked for the session

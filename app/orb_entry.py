@@ -509,6 +509,17 @@ async def _entry_definitively_rejected(
             {"pid": position_id},
         )
         await release_reservation(db, position_id)
+        # Record why (worker logs do not survive a container recreate).
+        await db.execute(
+            text("""UPDATE orb_commands SET terminal_state=:ts, terminal_at=now(),
+                    payload = payload || jsonb_build_object('broker_rejection',
+                        jsonb_build_object('status', CAST(:status AS integer),
+                                           'body', CAST(:body AS text)))
+                    WHERE position_id=:pid AND command_type='ENTRY'
+                      AND terminal_state IS NULL"""),
+            {"pid": position_id, "ts": f"REJECTED:{reason}",
+             "status": exc.response.status_code, "body": body},
+        )
     if position_id in sess.active_positions:
         sess.active_positions[position_id].transition(ORBPositionState.REJECTED)
     sess.session_stats["rejected"] = sess.session_stats.get("rejected", 0) + 1
