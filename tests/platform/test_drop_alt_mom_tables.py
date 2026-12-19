@@ -119,7 +119,7 @@ def test_setup_db_expects_the_new_head():
 
 
 _SOURCE_DIRS = ("app", "backtest", "scripts", "ops", "tests", "contracts")
-_SOURCE_FILES = ("migrations/env.py", "compose.dev.yaml")
+_SOURCE_FILES = ("migrations/env.py", "docker-compose.yml", "compose.dev.yaml")
 _SUFFIXES = {".py", ".sql", ".yaml", ".yml", ".sh", ".j2", ".json", ".toml", ".cfg", ".ini"}
 
 
