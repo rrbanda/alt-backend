@@ -226,19 +226,17 @@ git push
 # CI: Request qualified Paper image → ~10 min → pushes to GHCR
 ```
 
-CI never deploys. Deployment lives in the private repo **rrbanda/alt-infra** (local checkout
-`~/alt-infra`): ansible, kube manifests, the vault and `releases/images.yml`, the pinned
-digests for every image (paper, reader, alt-agi, alt-ui, hermes, monitoring). To ship a
-published image, pin its digest in `releases/images.yml` there, commit, and run its
-`ansible/deploy.yml` (outside 07:30–16:15 ET; see its `CLAUDE.md` and `ops/DEPLOYMENT.md`):
+CI never deploys. This repo builds and signs images only. Deployment and operations live in
+the private repo **rrbanda/alt-infra** (`~/alt-infra`, the only place infra lives). That
+covers pinning a digest in its `releases/images.yml`, deploying, rolling back, host jobs, the
+operator runbook and security operations. Follow its `CLAUDE.md`. Find the latest published
+digest with:
 
 ```bash
 gh api 'users/rrbanda/packages/container/alt-backend-paper/versions?per_page=1' --jq '.[0].name'
-# in ~/alt-infra: edit releases/images.yml, commit, then
-ansible-playbook -i ansible/inventory.ini ansible/deploy.yml --vault-password-file ~/.altoguarda-vault-pass
 ```
 
-Nothing deploy-related lives in this repo any more: no `ansible/`, `kube/` or vault. Pod
+Nothing deploy-related lives in this repo: no `ansible/`, `kube/`, vault, runbook or host setup. Pod
 settings this code reads (e.g. `ALT_AGI_LEVERS_DISABLED`) are set in alt-infra's
 `kube/configmap.yaml`; the nightly lever guard opens its switch-off PRs there.
 
@@ -258,7 +256,7 @@ settings this code reads (e.g. `ALT_AGI_LEVERS_DISABLED`) are set in alt-infra's
 | `docs/module-map.md` | Detailed module ownership and routing |
 | `docs/architecture.md` | Session lifecycle, concurrency model, state machine |
 | `docs/data-model.md` | DB schema, FK ordering, state machine |
-| `docs/runbook.md` | Operator runbook — on-call reference |
+| rrbanda/alt-infra `ops/RUNBOOK.md` | Operator runbook — on-call reference (operations live in alt-infra) |
 
 ---
 

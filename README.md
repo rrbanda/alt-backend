@@ -290,7 +290,7 @@ nightly experiment runner, drift monitoring and the lever guard.
 | Document | Contents |
 |---|---|
 | rrbanda/alt-infra (private) | Deployment: playbooks, manifests, vault, pinned images |
-| [`docs/runbook.md`](docs/runbook.md) | Operator runbook and failure scenarios |
+| rrbanda/alt-infra `ops/RUNBOOK.md` | Operator runbook and failure scenarios (private ops repo) |
 | [`docs/architecture.md`](docs/architecture.md) | Session lifecycle, concurrency, AI levers |
 | [`docs/module-map.md`](docs/module-map.md) | Module ownership, routing, import graph |
 | [`docs/data-model.md`](docs/data-model.md) | Schema, FK order, state machine |

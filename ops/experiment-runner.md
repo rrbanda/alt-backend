@@ -16,55 +16,16 @@ alt-agi `experiment-loop-contract` v1 + v1.1 + v1.2 + v1.3 + v1.4.
 | Nightly wrapper (runs from the pinned worktree) | `ops/experiment-nightly.sh` |
 | launchd job (bootstrap + plist), installed and loaded by every deploy | rrbanda/alt-infra `host/experiment-runner/`, `releases/host-jobs.yml` |
 
-## Principals (alt-agi `ALT_AGI_API_TOKENS`)
+## Host setup and credentials
 
-Add two entries through the vault (do not hand-edit deployed env files):
+The deploy installs and configures the host side. That covers the LaunchAgent, the
+bootstrap, the `experiment-runner` and `experiment-promoter` alt-agi principals, the 0600 env
+file, and the GitHub rights the promoter, lever guard and calibration PRs need. It is all
+owned and documented by rrbanda/alt-infra: `ops/DEPLOYMENT.md`, "Host jobs" and "Experiment
+runner: credentials and host setup".
 
-```json
-{"name": "experiment-runner",   "token_sha256": "<sha256 of token>", "scopes": ["write"]},
-{"name": "experiment-promoter", "token_sha256": "<sha256 of token>", "scopes": ["write"]}
-```
-
-Proposed vault vars: `vault_alt_agi_token_experiment_runner` and
-`vault_alt_agi_token_experiment_promoter` (plaintext for this host's env file; the
-alt-agi side stores only the sha256). Neither is an agent principal or a deterministic
-producer; neither needs an `environments` list.
-
-## Host setup (the Mac that holds `backtest_data/`)
-
-`~/.config/alt-backend/experiment-runner.env` (chmod 600; never commit, never log):
-
-```sh
-ALT_AGI_API_URL=http://localhost:8090
-ALT_AGI_EXPERIMENT_RUNNER_TOKEN=...      # experiment-runner plaintext
-ALT_AGI_EXPERIMENT_PROMOTER_TOKEN=...    # experiment-promoter plaintext
-BACKTEST_DATA_DIR=/Users/<you>/workspace/alt-backend/backtest_data   # read-only cache
-# account scale: live paper equity, read-only, from the api pod (never Alpaca directly)
-ALTOGUARDA_API_URL=http://127.0.0.1:18849   # api pod hostPort (alt-infra kube/services.yaml)
-ALTOGUARDA_API_READER_KEY=...               # = vault_agent_api_key (AGENT_API_KEY on the pods)
-# defaults: BACKTEST_RUNS_DIR=<runner worktree>/backtest_runs/experiments,
-# runner worktree ~/.altoguarda/experiment-runner/alt-backend, venv next to it
-# drift monitor (read-only DB DSN; see "Backtest-vs-live drift monitor")
-# ALTOGUARDA_DRIFT_DATABASE_URL=postgresql://alt_paper_reader:...@127.0.0.1:<port>/observer
-# optional third step: alt-agi's issue filer
-# ALT_AGI_FILE_AGENT_ISSUES=/Users/<you>/alt-agi/scripts/file_agent_issues.py
-```
-
-`gh` must be authenticated (`gh auth status`) with push + PR rights on
-`rrbanda/alt-backend` for the promoter.
-
-The nightly job is installed by the deploy: rrbanda/alt-infra converges the
-`com.altoguarda.experiment-runner` LaunchAgent and its bootstrap from `host/experiment-runner/`
-(toggle with `experiment_runner.enabled` in its `releases/host-jobs.yml`).
-
-launchd never runs a script from the main working copy. The installed bootstrap
-(`~/.altoguarda/experiment-runner/bin/experiment-bootstrap.sh`) only refreshes the pinned
-runner worktree (`git fetch` + `git checkout --detach origin/main`, created from the main
-clone's object store if missing) and then `exec`s `ops/experiment-nightly.sh` **from that
-pinned tree**, so the nightly logic is always the merged origin/main version.
-
-launchd fires at 20:05 **local** time; this Mac runs on US/Eastern. To disable it, set
-`experiment_runner.enabled: false` in alt-infra and deploy.
+This document covers what the runner does once started: the pinned engine, safety rails,
+promotion, forward confirmation, drift and calibration.
 
 ## Pinned engine checkout
 
@@ -393,13 +354,11 @@ make a report reproducible. `backtest/drift.py` is not in the engine digest clos
 
 - `ALTOGUARDA_DRIFT_DATABASE_URL` (required; without it the step logs and skips with
   exit 0): a read-only DSN, e.g.
-  `postgresql://alt_paper_reader:<vault_reader_db_password>@127.0.0.1:<port>/observer`.
+  `postgresql://alt_paper_reader:<password>@127.0.0.1:<port>/observer`.
   `alt_paper_reader` already has `SELECT` on every table (`ops/portable/setup_db.py`); the
-  tool also forces `default_transaction_read_only` and a READ ONLY transaction. The db pod
-  publishes no host port today (`kube/db.yaml`), so the deploy must add a loopback-only
-  `hostPort` (`hostIP: 127.0.0.1`) for 5432 and write the DSN into `experiment-runner.env`
-  via `host_client_env_files` in `ansible/deploy.yml` (`ALTOGUARDA_DRIFT_DATABASE_URL:
-  "postgresql://alt_paper_reader:{{ vault_reader_db_password }}@127.0.0.1:<port>/observer"`).
+  tool also forces `default_transaction_read_only` and a READ ONLY transaction. The deploy
+  (rrbanda/alt-infra) publishes the loopback-only db port and renders this DSN into
+  `experiment-runner.env`.
   Optional `ALTOGUARDA_DRIFT_SCOPE` picks an `orb_sessions.scope` (default: newest row).
 - Bars: 1-minute SIP bars of D (`adjustment=raw`, 09:30–16:00 ET) for the candidates +
   SPY, via the market-data-only client (`ALPACA_KEY_ID` / `ALPACA_SECRET_KEY`, already in

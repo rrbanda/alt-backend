@@ -28,50 +28,17 @@ The test `test_live_flag_permanently_blocked` in `tests/surface/test_orb_e2e.py`
 
 ## Secret management
 
-### In production (deployed stack)
+Operations live in the private repo rrbanda/alt-infra, and so do the procedures. See its
+`ops/SECURITY-OPERATIONS.md` for where credentials are stored (one encrypted vault rendered
+into podman secrets), how to rotate them, and the verified network isolation.
 
-All credentials are stored as **podman secrets** — never as environment variable strings, `.env` files on disk, or in image layers.
+What this code relies on:
 
-| Secret | Contents |
-|--------|----------|
-| `alpharadar-basic-observe-postgres-password` | PostgreSQL admin password |
-| `alt-paper-executor-db` | `alt_paper_executor` role password |
-| `alt-paper-reader-db` | `alt_paper_reader` role password |
-| `alpharadar-paper-conformance-alpaca-key-id` | Alpaca API key ID |
-| `alpharadar-paper-conformance-alpaca-secret-key` | Alpaca API secret |
-| `alpharadar-paper-conformance-alpaca-expected-account-number` | Alpaca account number |
-
-The single source of credentials is the encrypted Ansible vault (`ansible/vault/secrets.yml`, AES256) in the private deploy repo rrbanda/alt-infra. Its `ansible/deploy.yml` writes them into the podman secret store, rendering pod secrets in memory, and podman injects them into containers at runtime. They are never written to disk in plaintext or passed through environment variables in compose files.
-
-### In development
-
-Use `.env.example` as a template for local development. Copy it to `.env` (which is gitignored). Never commit a `.env` file. The `.gitignore` excludes all `*.env*` files except the `.example` templates.
-
----
-
-## Credential rotation
-
-If an Alpaca API key pair is suspected compromised:
-
-1. **Immediately revoke the key** in the Alpaca Paper dashboard under API Keys.
-2. Generate a new key pair in the dashboard.
-3. Update the vault in rrbanda/alt-infra (the deploy would otherwise restore the old value):
-   ```bash
-   ansible-vault edit --vault-password-file ~/.altoguarda-vault-pass ansible/vault/secrets.yml
-   # vault_alpaca_key_id / vault_alpaca_secret_key
-   ```
-4. Re-run the deploy from rrbanda/alt-infra (the digests are already pinned in its `releases/images.yml`). It rewrites the changed secrets and recreates only the pods that use them:
-   ```bash
-   ansible-playbook -i ansible/inventory.ini ansible/deploy.yml \
-     --vault-password-file ~/.altoguarda-vault-pass
-   ```
-5. Verify `alpaca_connected account=...` appears in the orb-worker log within 60 seconds.
-
-For PostgreSQL password rotation, follow the same pattern then also update the internal DB roles:
-```sql
-ALTER ROLE alt_paper_executor PASSWORD 'new_password';
-ALTER ROLE alt_paper_reader   PASSWORD 'new_password';
-```
+- **Never hard-code or log credentials.** At runtime the app reads them only from the
+  environment and podman secrets that the deploy injects (`app/config.py`). No credential is
+  ever baked into an image.
+- **In development,** copy `.env.example` to `.env` (gitignored) and never commit it. The
+  `.gitignore` excludes every `*.env*` file except the `.example` templates.
 
 ---
 
@@ -102,9 +69,8 @@ Requests that exceed the limit receive HTTP 429 with:
 
 ## Network isolation
 
-The orb-worker and API containers communicate with Alpaca exclusively through the `alpaca-egress` podman network. The PostgreSQL container is on the internal `altoguarda-paper` network only — it has no egress. The reader API connects to the intelligence bridge network (`intelligence-bridge`) only for alt-agi communication.
-
-No container has host-network access in production.
+The deployed network layout and its known limits are documented and verified in
+rrbanda/alt-infra `ops/SECURITY-OPERATIONS.md`.
 
 ---
 
