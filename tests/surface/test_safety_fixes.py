@@ -359,6 +359,8 @@ async def test_entry_403_without_order_is_rejected_and_released():
     assert sess.active_positions[pid].state == ORBPositionState.REJECTED
     sql = " ".join(str(c.args[0]) for c in db.execute.call_args_list)
     assert "state='REJECTED'" in sql and "RELEASED" in sql
+    cmd = [c for c in db.execute.call_args_list if "orb_commands" in str(c.args[0])]
+    assert cmd and cmd[0].args[1]["ts"] == "REJECTED:INSUFFICIENT_BUYING_POWER"
 
 
 @pytest.mark.asyncio
