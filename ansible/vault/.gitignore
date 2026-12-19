@@ -1,4 +1,0 @@
-# Never commit the vault password file
-.vault_pass
-*.vault_pass
-vault_pass.txt

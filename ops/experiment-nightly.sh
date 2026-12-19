@@ -1,7 +1,7 @@
 #!/bin/sh
-# Nightly experiment loop. Run from the pinned runner worktree by ops/experiment-bootstrap.sh
-# (installed to ~/.altoguarda/experiment-runner/bin/ by ops/install-experiment-runner.sh;
-# launchd runs that installed copy, never a script in a working copy).
+# Nightly experiment loop. Run from the pinned runner worktree by the experiment bootstrap
+# (rrbanda/alt-infra host/experiment-runner/, installed to ~/.altoguarda/experiment-runner/bin/
+# by the deploy; launchd runs that installed copy, never a script in a working copy).
 #   0. refresh a DEDICATED runner worktree pinned to origin/main (never a working copy)
 #      and refuse to continue unless it is clean and HEAD == origin/main
 #   d. drift monitor: replay the latest completed live session through the engine and
@@ -97,7 +97,15 @@ worst() { s=$1; [ "$s" -gt "$rc" ] && rc=$s; }
 : "${DRIFT_DATA_DIR:=$HOME/.altoguarda/drift_data}"
 export DRIFT_DATA_DIR
 "$PY" -m backtest.cli drift --max-minutes 20 || worst $?
-"$PY" -m backtest.cli levers-guard --repo-dir "$RUNNER_DIR" || worst $?
+# The switch-off PR targets the deploy repo (rrbanda/alt-infra), where kube/ lives.
+INFRA_DIR="${ALT_INFRA_REPO_DIR:-$HOME/alt-infra}"
+if [ -d "$INFRA_DIR/.git" ]; then
+  "$PY" -m backtest.cli levers-guard --repo-dir "$INFRA_DIR" --github-repo rrbanda/alt-infra \
+    || worst $?
+else
+  echo "experiment-nightly: lever guard skipped — no alt-infra checkout at $INFRA_DIR" >&2
+  worst 1
+fi
 "$PY" -m backtest.cli experiments --repost-only || worst $?
 "$PY" -m backtest.cli experiments --phases forward --once --max-hours 2 --deadline-et 07:00 || worst $?
 "$PY" -m backtest.cli experiments --once --deadline-et 07:00 || worst $?

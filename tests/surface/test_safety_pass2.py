@@ -632,12 +632,6 @@ async def test_health_heartbeat_writes_only_when_healthy(tmp_path: Path):
     assert not path.exists()
 
 
-def test_liveness_probe_fails_when_file_missing():
-    text = Path("kube/services.yaml").read_text()
-    probe = text.split("p = '/tmp/runtime-health'")[1].split("initialDelaySeconds")[0]
-    assert "exit(1)" in probe.split("os.path.exists(p)")[1].splitlines()[1]
-
-
 # ── Restart restore ───────────────────────────────────────────────────────────
 
 

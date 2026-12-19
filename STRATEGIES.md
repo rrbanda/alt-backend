@@ -13,7 +13,7 @@ This repo contains one trading strategy: **ALT-ORB-01**.
 **Version:** `app.research.alt_orb.VERSION` (sessions record `ALT-ORB-01.1.0.0`); the unused `/api/v1/strategies` catalog was removed on 2026-12-18  
 **Docs:** `docs/` — architecture, module-map, data-model, runbook, testing-guide  
 
-Deployed by `ansible/deploy.yml`.
+Deployed from the private deploy repo rrbanda/alt-infra (`ansible/deploy.yml`).
 
 ---
 

@@ -95,7 +95,7 @@ two stops can sell the same shares twice, which opens a short.
 | Two workers | Impossible: the worker holds a Postgres advisory lock and stops trading if it loses it. |
 | Leftover shares from a prior session | Closed at the next startup if the account is dedicated (`ALTOGUARDA_ORB_ACCOUNT_DEDICATED=true`, the default). On a shared account they are alerted, never sold. Shorts are always covered, because the strategy is long-only. |
 
-Alerts go to `vault_alert_webhook_url` (see `ops/DEPLOYMENT.md`).
+Alerts go to `vault_alert_webhook_url` (see `ops/DEPLOYMENT.md` in rrbanda/alt-infra).
 
 ## Risk controls and entry safety (2026-12-16 audit)
 

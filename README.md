@@ -210,29 +210,18 @@ graph TB
 
 ## Deployment
 
-One idempotent playbook converges the whole stack on the Mac, using images pinned by digest
-and credentials from the encrypted vault. It refuses to run between 07:30 and 16:15 ET on
-weekdays. CI only builds images; it never deploys.
+Deployment lives in a separate private repo, **rrbanda/alt-infra**: the ansible playbooks,
+pod manifests, encrypted vault and `releases/images.yml` (the digest pinned for every image).
+This repo only builds and attests the `alt-backend-paper` and `alt-backend-reader` images.
 
-```bash
-ansible-playbook -i ansible/inventory.ini ansible/deploy.yml \
-  --vault-password-file ~/.altoguarda-vault-pass \
-  -e paper_image=ghcr.io/rrbanda/alt-backend-paper@sha256:<digest> \
-  -e reader_image=ghcr.io/rrbanda/alt-backend-reader@sha256:<digest> \
-  -e agi_image=ghcr.io/rrbanda/alt-agi@sha256:<digest> \
-  -e ui_image=ghcr.io/rrbanda/alt-ui@sha256:<digest> \
-  -e hermes_image=docker.io/nousresearch/hermes-agent@sha256:<digest> \
-  -e prometheus_image=docker.io/prom/prometheus@sha256:<digest> \
-  -e alertmanager_image=docker.io/prom/alertmanager@sha256:<digest>
-```
+To ship an image: CI publishes and attests it, an operator pins its digest in alt-infra's
+`releases/images.yml`, commits, and runs alt-infra's idempotent `ansible/deploy.yml` from the
+host. The play refuses to run between 07:30 and 16:15 ET on weekdays; CI never deploys.
 
-- Add `--check` to preview the run. A converged stack reports `changed=0`, and re-running
-  with the same inputs is a no-op.
 - Each run recreates only the pods whose inputs changed, takes a verified database backup
-  before the api (which runs migrations) is recreated, and verifies image provenance (signed GitHub build attestations) for the paper,
-  reader, alt-agi and alt-ui images.
-- To stop the stack and keep its data: `ansible-playbook -i ansible/inventory.ini ansible/down.yml`.
-- Full reference: [`ops/DEPLOYMENT.md`](ops/DEPLOYMENT.md).
+  before the api (which runs migrations) is recreated, and verifies image provenance (signed
+  GitHub build attestations) for the paper, reader, alt-agi and alt-ui images.
+- A converged stack reports `changed=0`; re-running with the same inputs is a no-op.
 
 **Images**
 
@@ -303,7 +292,7 @@ nightly experiment runner, drift monitoring and the lever guard.
 
 | Document | Contents |
 |---|---|
-| [`ops/DEPLOYMENT.md`](ops/DEPLOYMENT.md) | Authoritative deployment reference |
+| rrbanda/alt-infra (private) | Deployment: playbooks, manifests, vault, pinned images |
 | [`docs/runbook.md`](docs/runbook.md) | Operator runbook and failure scenarios |
 | [`docs/architecture.md`](docs/architecture.md) | Session lifecycle, concurrency, AI levers |
 | [`docs/module-map.md`](docs/module-map.md) | Module ownership, routing, import graph |

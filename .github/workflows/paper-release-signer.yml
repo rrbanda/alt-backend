@@ -32,8 +32,6 @@ jobs:
           # Run the full test suite inside the ARM64 container.
           docker run --rm --network host --entrypoint sh \
             -v "$PWD/tests:/app/tests:ro" \
-            -v "$PWD/kube:/app/kube:ro" \
-            -v "$PWD/ansible:/app/ansible:ro" \
             -v "$PWD/.github:/app/.github:ro" \
             -v "$PWD/backtest:/app/backtest:ro" \
             -e TEST_DATABASE_URL=postgresql+asyncpg://postgres:fixture@127.0.0.1/release_test \

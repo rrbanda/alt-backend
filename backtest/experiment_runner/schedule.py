@@ -74,7 +74,7 @@ def next_deadline(now: datetime, hhmm: str = "07:00", max_hours: float | None = 
     return dl
 
 
-NIGHTLY_START = dtime(20, 5)  # launchd start (ops/launchd), local = US/Eastern
+NIGHTLY_START = dtime(20, 5)  # launchd start (alt-infra host/experiment-runner), local = US/Eastern
 
 
 def full_night_seconds(now: datetime, deadline: datetime) -> float:
