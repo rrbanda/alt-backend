@@ -159,10 +159,7 @@ as named **levers**, each reduce-only or skip-only, recorded per entry, and swit
 
 ```bash
 # Unit tests (no DB, no Alpaca) — fast, run before every commit
-python -m pytest -q \
-  --ignore=tests/test_process_breakout_integration.py \
-  --ignore=tests/test_intelligence_export_integration.py \
-  -k "not (worker_and_exporter or content_digest_covers or attribution_readable)"
+python -m pytest -q
 
 # Type check — strict, all of app/ and backtest/ (same as CI); no per-module exemptions.
 python -m mypy app/ backtest/
