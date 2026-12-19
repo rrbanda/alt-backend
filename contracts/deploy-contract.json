@@ -1,0 +1,476 @@
+{
+  "schema_version": 1,
+  "repo": "rrbanda/alt-backend",
+  "images": [
+    "alt-backend-paper",
+    "alt-backend-reader"
+  ],
+  "path_in_image": "/app/contracts/deploy-contract.json",
+  "roles": [
+    "api",
+    "orb-worker"
+  ],
+  "env": {
+    "AGENT_API_KEY": {
+      "source": "settings",
+      "secret": true
+    },
+    "ALPACA_BAR_LOOKBACK_DAYS": {
+      "source": "settings",
+      "default": 90
+    },
+    "ALPACA_BAR_PAGE_SIZE": {
+      "source": "settings",
+      "default": 500
+    },
+    "ALPACA_BASE_URL": {
+      "source": "settings",
+      "default": "https://paper-api.alpaca.markets"
+    },
+    "ALPACA_CALENDAR_WINDOW_DAYS": {
+      "source": "settings",
+      "default": 30
+    },
+    "ALPACA_CONNECT_TIMEOUT_SECONDS": {
+      "source": "settings",
+      "default": 3
+    },
+    "ALPACA_DATA_FEED": {
+      "source": "settings",
+      "default": "iex"
+    },
+    "ALPACA_EXPECTED_ACCOUNT_NUMBER": {
+      "source": "settings",
+      "secret": true
+    },
+    "ALPACA_FILL_PAGE_SIZE": {
+      "source": "settings",
+      "default": 100
+    },
+    "ALPACA_HISTORY_PERIOD": {
+      "source": "settings",
+      "default": "1M"
+    },
+    "ALPACA_KEY_ID": {
+      "source": "settings",
+      "secret": true
+    },
+    "ALPACA_NEWS_PAGE_SIZE": {
+      "source": "settings",
+      "default": 50
+    },
+    "ALPACA_ORDER_LIMIT": {
+      "source": "settings",
+      "default": 500
+    },
+    "ALPACA_READ_TIMEOUT_SECONDS": {
+      "source": "settings",
+      "default": 8
+    },
+    "ALPACA_SECRET_KEY": {
+      "source": "settings",
+      "secret": true
+    },
+    "ALTOGUARDA_ALERT_WEBHOOK_URL": {
+      "source": "settings",
+      "default": ""
+    },
+    "ALTOGUARDA_ALPACA_DATA_RPM": {
+      "source": "settings",
+      "default": 180
+    },
+    "ALTOGUARDA_LIVE_ACCOUNT_ID": {
+      "source": "settings",
+      "default": ""
+    },
+    "ALTOGUARDA_LIVE_AUTONOMOUS_APPROVED": {
+      "source": "settings",
+      "default": false
+    },
+    "ALTOGUARDA_LIVE_EXECUTION_ENABLED": {
+      "source": "settings",
+      "default": false
+    },
+    "ALTOGUARDA_ORB_ACCOUNT_DEDICATED": {
+      "source": "settings",
+      "default": true
+    },
+    "ALTOGUARDA_ORB_DAILY_BARS_FEED": {
+      "source": "settings",
+      "default": "sip"
+    },
+    "ALTOGUARDA_ORB_ELIGIBILITY_EXCLUSIONS": {
+      "source": "settings",
+      "default": true
+    },
+    "ALTOGUARDA_ORB_ELIGIBILITY_HARD_REASONS": {
+      "source": "settings",
+      "default": "HALTED,SPLIT_WITHIN_2_SESSIONS,ILLIQUID"
+    },
+    "ALTOGUARDA_ORB_FULL_UNIVERSE_CONCURRENCY": {
+      "source": "settings",
+      "default": 4
+    },
+    "ALTOGUARDA_ORB_FULL_UNIVERSE_MIN_COVERAGE": {
+      "source": "settings",
+      "default": 0.5
+    },
+    "ALTOGUARDA_ORB_FULL_UNIVERSE_MIN_IEX_OR_BASELINE": {
+      "source": "settings",
+      "default": 200
+    },
+    "ALTOGUARDA_ORB_FULL_UNIVERSE_OR_TIMEOUT_SECONDS": {
+      "source": "settings",
+      "default": 20.0
+    },
+    "ALTOGUARDA_ORB_FULL_UNIVERSE_PREP_TIMEOUT_SECONDS": {
+      "source": "settings",
+      "default": 900.0
+    },
+    "ALTOGUARDA_ORB_FULL_UNIVERSE_RVOL": {
+      "source": "settings",
+      "default": false
+    },
+    "ALTOGUARDA_ORB_FULL_UNIVERSE_SYMBOLS_PER_REQUEST": {
+      "source": "settings",
+      "default": 100
+    },
+    "ALTOGUARDA_ORB_MAX_DAILY_LOSS_USD": {
+      "source": "settings",
+      "default": "500"
+    },
+    "ALTOGUARDA_ORB_MAX_OPEN_POSITIONS": {
+      "source": "settings",
+      "default": 20
+    },
+    "ALTOGUARDA_ORB_METRICS_PORT": {
+      "source": "settings",
+      "default": 9108
+    },
+    "ALTOGUARDA_ORB_MIN_STOCK_UNIVERSE": {
+      "source": "settings",
+      "default": 20
+    },
+    "ALTOGUARDA_PAPER_ACCOUNT_ID": {
+      "source": "settings",
+      "default": ""
+    },
+    "ALTOGUARDA_PAPER_AUTONOMOUS_APPROVED": {
+      "source": "settings",
+      "default": false
+    },
+    "ALTOGUARDA_PAPER_MARKET_DATA_FEED": {
+      "source": "settings",
+      "default": "auto"
+    },
+    "ALTOGUARDA_PAPER_MAX_ALLOCATED_CAPITAL_USD": {
+      "source": "settings",
+      "default": "ACCOUNT_EQUITY"
+    },
+    "ALTOGUARDA_PAPER_SMOKE_TEST_ENABLED": {
+      "source": "settings",
+      "default": false
+    },
+    "ALTOGUARDA_PAPER_STRATEGY": {
+      "source": "settings",
+      "default": ""
+    },
+    "ALTOGUARDA_PDT_MIN_EQUITY_USD": {
+      "source": "settings",
+      "default": "25000"
+    },
+    "ALT_AGI_API_TOKEN": {
+      "source": "settings",
+      "default": ""
+    },
+    "ALT_AGI_API_URL": {
+      "source": "settings",
+      "default": ""
+    },
+    "ALT_AGI_CACHE_MAX_SECONDS": {
+      "source": "settings",
+      "default": 300
+    },
+    "ALT_AGI_CATALYST_VETO_POLL_SECONDS": {
+      "source": "settings",
+      "default": 60.0
+    },
+    "ALT_AGI_CATALYST_VETO_TIMEOUT_SECONDS": {
+      "source": "settings",
+      "default": 20.0
+    },
+    "ALT_AGI_CONSUMER_MODE": {
+      "source": "settings",
+      "default": "disabled"
+    },
+    "ALT_AGI_DOUBTFUL_SIZING_ENABLED": {
+      "source": "settings",
+      "default": true
+    },
+    "ALT_AGI_GATE_THRESHOLD": {
+      "source": "settings",
+      "default": 0.5
+    },
+    "ALT_AGI_LEVERS_DISABLED": {
+      "source": "settings",
+      "default": ""
+    },
+    "ALT_AGI_LEVERS_ENABLED": {
+      "source": "settings",
+      "default": true
+    },
+    "ALT_AGI_PREMARKET_SCAN_ENABLED": {
+      "source": "settings",
+      "default": true
+    },
+    "ALT_AGI_REQUEST_TIMEOUT_SECONDS": {
+      "source": "settings",
+      "default": 5.0
+    },
+    "API_HOST": {
+      "source": "settings",
+      "default": "127.0.0.1"
+    },
+    "API_LOG_LEVEL": {
+      "source": "settings",
+      "default": "info"
+    },
+    "API_PORT": {
+      "source": "settings",
+      "default": 8000
+    },
+    "API_WORKERS": {
+      "source": "settings",
+      "default": 1
+    },
+    "AUTOPILOT_DRIFT_THRESHOLD_PCT": {
+      "source": "settings"
+    },
+    "BOT_MODE": {
+      "source": "settings"
+    },
+    "CORS_ALLOW_ORIGINS": {
+      "source": "direct"
+    },
+    "DATABASE_URL": {
+      "source": "settings",
+      "secret": true
+    },
+    "DESK_ASSERTION_SECRET": {
+      "source": "settings",
+      "secret": true
+    },
+    "DESK_AUDIENCE": {
+      "source": "settings",
+      "default": "alt-backend"
+    },
+    "DESK_ISSUER": {
+      "source": "settings",
+      "default": "alpharadar-desk"
+    },
+    "DISPLAY_QUOTE_MAX_AGE_SECONDS": {
+      "source": "settings",
+      "default": 60
+    },
+    "ENVIRONMENT": {
+      "source": "settings",
+      "default": "paper"
+    },
+    "HOLDING_STALENESS_WARNING_DAYS": {
+      "source": "settings",
+      "default": 30
+    },
+    "IBKR_ACCOUNT_ID": {
+      "source": "settings",
+      "default": ""
+    },
+    "IBKR_CLIENT_ID": {
+      "source": "settings",
+      "default": 1
+    },
+    "IBKR_GATEWAY_HOST": {
+      "source": "settings",
+      "default": "localhost"
+    },
+    "IBKR_GATEWAY_PORT_LIVE": {
+      "source": "settings",
+      "default": 7497
+    },
+    "IBKR_GATEWAY_PORT_PAPER": {
+      "source": "settings",
+      "default": 7498
+    },
+    "INSTALLATION_ID": {
+      "source": "settings",
+      "default": ""
+    },
+    "NEXTAUTH_SECRET": {
+      "source": "settings",
+      "secret": true
+    },
+    "OWNER_SUBJECT": {
+      "source": "settings",
+      "default": ""
+    },
+    "PAPER_AUTO_APPROVE": {
+      "source": "settings",
+      "default": false
+    },
+    "POSTGRES_DB": {
+      "source": "settings",
+      "default": "alt_backend"
+    },
+    "POSTGRES_HOST": {
+      "source": "settings",
+      "default": "localhost"
+    },
+    "POSTGRES_PASSWORD": {
+      "source": "settings",
+      "secret": true
+    },
+    "POSTGRES_PORT": {
+      "source": "settings",
+      "default": 5432
+    },
+    "POSTGRES_USER": {
+      "source": "settings",
+      "default": "alt"
+    },
+    "REDIS_URL": {
+      "source": "settings",
+      "default": "redis://localhost:6379/0"
+    },
+    "TRADING_MODE": {
+      "source": "settings"
+    },
+    "WEALTH_COMPARISON_TTL_MINUTES": {
+      "source": "settings",
+      "default": 15
+    }
+  },
+  "secret_env": {
+    "ALPACA_EXPECTED_ACCOUNT_NUMBER": [
+      "broker_number",
+      "alpharadar-basic-observe-alpaca-expected-account-number"
+    ],
+    "ALPACA_KEY_ID": [
+      "broker_key",
+      "alpharadar-basic-observe-alpaca-key-id"
+    ],
+    "ALPACA_SECRET_KEY": [
+      "broker_secret",
+      "alpharadar-basic-observe-alpaca-secret-key"
+    ],
+    "POSTGRES_PASSWORD": [
+      "db_login",
+      "db_admin",
+      "alpharadar-basic-observe-postgres-password"
+    ]
+  },
+  "setup_secret_files": [
+    [
+      "alpharadar-basic-observe-postgres-password",
+      "db_admin"
+    ],
+    [
+      "alt-paper-executor-db",
+      "executor_db"
+    ],
+    [
+      "alt-paper-reader-db",
+      "read_db"
+    ]
+  ],
+  "metrics": [
+    {
+      "name": "orb_fills_total",
+      "type": "counter",
+      "samples": [
+        "orb_fills_total",
+        "orb_fills_created"
+      ]
+    },
+    {
+      "name": "orb_intel_fetch_failures_total",
+      "type": "counter",
+      "samples": [
+        "orb_intel_fetch_failures_total",
+        "orb_intel_fetch_failures_created"
+      ]
+    },
+    {
+      "name": "orb_market_session_active",
+      "type": "gauge",
+      "samples": [
+        "orb_market_session_active"
+      ]
+    },
+    {
+      "name": "orb_orders_failed_total",
+      "type": "counter",
+      "samples": [
+        "orb_orders_failed_total",
+        "orb_orders_failed_created"
+      ]
+    },
+    {
+      "name": "orb_orders_submitted_total",
+      "type": "counter",
+      "samples": [
+        "orb_orders_submitted_total",
+        "orb_orders_submitted_created"
+      ]
+    },
+    {
+      "name": "orb_positions_open",
+      "type": "gauge",
+      "samples": [
+        "orb_positions_open"
+      ]
+    },
+    {
+      "name": "orb_reconcile_errors_total",
+      "type": "counter",
+      "samples": [
+        "orb_reconcile_errors_total",
+        "orb_reconcile_errors_created"
+      ]
+    },
+    {
+      "name": "orb_session_candidates",
+      "type": "gauge",
+      "samples": [
+        "orb_session_candidates"
+      ]
+    },
+    {
+      "name": "orb_session_errors_total",
+      "type": "counter",
+      "samples": [
+        "orb_session_errors_total",
+        "orb_session_errors_created"
+      ]
+    },
+    {
+      "name": "orb_session_realized_pnl_usd",
+      "type": "gauge",
+      "samples": [
+        "orb_session_realized_pnl_usd"
+      ]
+    },
+    {
+      "name": "orb_worker_heartbeat_timestamp_seconds",
+      "type": "gauge",
+      "samples": [
+        "orb_worker_heartbeat_timestamp_seconds"
+      ]
+    },
+    {
+      "name": "orb_worker_lock_held",
+      "type": "gauge",
+      "samples": [
+        "orb_worker_lock_held"
+      ]
+    }
+  ]
+}
