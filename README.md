@@ -254,7 +254,7 @@ Each push to `main` must pass the following CI gates (`.github/workflows/backend
 - ruff with `E, F, I, UP, B, C901, BLE`: complexity ≤ 15, and every broad `except` either
   narrows, re-raises, logs a traceback, or states why it fails open;
 - strict mypy;
-- about 1,900 tests, with ≥ 60% coverage of `app/`.
+- about 1,800 tests (1,826 with a database, as CI runs them), with ≥ 60% coverage of `app/` (about 75% today).
 
 `tests/characterization/` pins the order path (`process_breakout_signal`,
 `reconcile_position`, crash recovery) line for line.

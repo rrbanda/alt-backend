@@ -206,11 +206,12 @@ Every commit must pass:
   in `app/` and `backtest/` a broad `except Exception` must narrow, re-raise, log with
   traceback (`exc_info=True` / `logger.exception`), or carry `# noqa: BLE001 — <reason>`
   for a deliberate fail-open boundary
-- `python -m pytest -q ...` — 1900+ tests passing; `tests/characterization/` pins the order
+- `python -m pytest -q` — about 1,800 tests (1,826 with a database, as CI runs them; no
+  exclusions); `tests/characterization/` pins the order
   path (`process_breakout_signal`, `reconcile_position`, F9 restore) — change those pins only
   for a deliberate behaviour change
 
-CI also enforces coverage ≥ 60% on `app/` (ORB modules exceed 72%).
+CI also enforces coverage ≥ 60% on `app/` (about 75% today).
 
 ---
 
