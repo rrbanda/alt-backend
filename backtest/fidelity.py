@@ -51,14 +51,32 @@ def _ts(value: str) -> datetime:
     return datetime.fromisoformat(value.replace("Z", "+00:00"))
 
 
+def _gapped_through_stop(tr: Any, entry: Decimal) -> bool:
+    """The entry filled beyond its own stop (price gapped through both levels between bars)
+    and the stop fired in the entry bar at no better than the fill.
+
+    That is a real market outcome, not a misplaced stop: live, the OTO stop leg is already
+    through the market and triggers at once (2020-03-16 NCLH: confirmed above 10.50, next
+    bar opened 10.28 below the 10.40 stop, out at 10.27).
+    """
+    if getattr(tr, "exit_reason", None) != "STOP" or tr.exit_time != tr.entry_time:
+        return False
+    try:
+        exit_px = Decimal(tr.exit_price)
+    except (AttributeError, InvalidOperation, TypeError):
+        return False
+    return exit_px <= entry if tr.side == "long" else exit_px >= entry
+
+
 def _check_trade(tr: Any, rep: FidelityReport) -> None:
     entry, stop = Decimal(tr.entry_price), Decimal(tr.stop_initial)
     qty = int(tr.qty)
     label = f"{tr.date} {tr.symbol} {tr.side}"
-    if tr.side == "long" and not stop < entry:
-        rep.add("stop_on_losing_side", f"{label}: long stop {stop} >= entry {entry}")
-    if tr.side == "short" and not stop > entry:
-        rep.add("stop_on_losing_side", f"{label}: short stop {stop} <= entry {entry}")
+    wrong_side = (tr.side == "long" and not stop < entry) or (
+        tr.side == "short" and not stop > entry)
+    if wrong_side and not _gapped_through_stop(tr, entry):
+        op = ">=" if tr.side == "long" else "<="
+        rep.add("stop_on_losing_side", f"{label}: {tr.side} stop {stop} {op} entry {entry}")
     risk = abs(entry - stop) * qty
     if risk > 0:
         r_actual = float(Decimal(tr.net_pnl) / risk)

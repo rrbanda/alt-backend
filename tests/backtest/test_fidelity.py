@@ -49,6 +49,33 @@ def test_stop_on_the_profit_side_is_flagged() -> None:
     assert rep.violations == {"stop_on_losing_side": 2}
 
 
+def test_gap_through_the_stop_stopped_out_at_once_is_not_flagged() -> None:
+    # 2020-03-16 NCLH (optimistic arm): filled 10.28 below its 10.40 stop, stopped out in
+    # the entry bar at 10.27; live, the OTO stop triggers immediately too
+    gap = dict(entry_price="10.28", stop_initial="10.40", qty=461, net_pnl="-5.026288532",
+               r_multiple="-0.0909", exit_reason="STOP", exit_price="10.27",
+               entry_time="2020-03-16T13:47:00Z", exit_time="2020-03-16T13:47:00Z",
+               or_high="10.50", or_low="10.40")
+    rep = fidelity.check_run(_cfg(), [_day([_trade(**gap)])])
+    assert rep.passed, rep.violations
+    short_gap = _trade(side="short", entry_price="98.50", stop_initial="99.00",
+                       net_pnl="-10", r_multiple="-0.2", exit_reason="STOP",
+                       exit_price="98.60", exit_time="2022-03-02T14:40:00Z")
+    assert fidelity.check_run(_cfg(), [_day([short_gap])]).passed
+
+
+def test_wrong_side_stop_that_survives_the_entry_bar_is_flagged() -> None:
+    held = _trade(entry_price="10.28", stop_initial="10.40", net_pnl="0", r_multiple="0",
+                  exit_reason="STOP", exit_price="10.27")          # exit in a later bar
+    better = _trade(entry_price="10.28", stop_initial="10.40", net_pnl="0", r_multiple="0",
+                    exit_reason="STOP", exit_price="10.40",       # stop paid above the fill
+                    exit_time="2022-03-02T14:40:00Z")
+    eod = _trade(entry_price="10.28", stop_initial="10.40", net_pnl="0", r_multiple="0",
+                 exit_reason="EOD", exit_price="10.27", exit_time="2022-03-02T14:40:00Z")
+    rep = fidelity.check_run(_cfg(), [_day([held, better, eod])])
+    assert rep.violations == {"stop_on_losing_side": 3}
+
+
 def test_exit_before_entry_and_pre_freeze_entry_are_flagged() -> None:
     rep = fidelity.check_run(_cfg(), [_day([
         _trade(exit_time="2022-03-02T14:30:00Z"),
