@@ -180,7 +180,16 @@ def test_compute_arms_measures_regime_sessions_only(tmp_path: Path, monkeypatch:
     part = er.compute_arms(claim, runs_dir=tmp_path, deadline=er.datetime.max.replace(tzinfo=er.ET),
                            deps=deps, catalog_version=cat.build_catalog()["catalog_version"],
                            require_clean=False)
-    assert captured["dates"][0] == [D2.isoformat()] and captured["td"][0] == [D2]
+    # trades come only from regime sessions, but `daily` lists EVERY trading day (the
+    # result contract; alt-agi rejects a partial list) with zero trades off-regime
+    assert captured["dates"][0] == [D2.isoformat()]
+    assert captured["td"][0] == [d for d in (D1, D2, D3) if d.weekday() < 5]
+    for arm in ("baseline", "variant"):
+        for seg in ("full", "in_sample", "out_of_sample"):
+            lo, hi = {"full": (D1, D3), "in_sample": (D1, D2), "out_of_sample": (D3, D3)}[seg]
+            daily = part["arms"][arm][seg]["daily"]
+            want = [d.isoformat() for d in (D1, D2, D3) if lo <= d <= hi and d.weekday() < 5]
+            assert [x["date"] for x in daily] == want
     assert any("regime playbook vix_stress" in n for n in part["notes"])
     variant_cfg = [c for c in ran if c.playbook_when]
     assert variant_cfg and variant_cfg[0].playbook_when == "vix_stress"

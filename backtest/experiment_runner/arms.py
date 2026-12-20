@@ -238,12 +238,6 @@ def _regime_days(claim: Claim, deps: RunnerDeps, notes: list[str]) -> set[str]:
     return regime_days
 
 
-def _regime_day_filter(deps: RunnerDeps, regime_days: set[str]) -> Callable[[date], bool]:
-    def metric_day(d: date) -> bool:
-        return deps.is_trading_day(d) and d.isoformat() in regime_days
-    return metric_day
-
-
 def _check_estimate(rate: ArmDayRate, n_days: int, runs: int, deps: RunnerDeps,
                     deadline: datetime, notes: list[str]) -> None:
     """Refuse a window that cannot finish within a full night / before the deadline."""
@@ -284,7 +278,6 @@ class _ArmRun:
     ref: str
     digest: Any
     edigest: str
-    metric_day: Callable[[date], bool]
     regime_days: set[str]
     notes: list[str]
 
@@ -348,10 +341,12 @@ class _ArmRun:
                                   "candidates had no cached minute bars (recorded as "
                                   "NO_TRIGGER)")
         if claim.playbook:
+            # Only regime sessions count; the rest stay in `daily` as zero-trade days
+            # because the result contract lists every trading day of the window.
             base_days = [dr for dr in base_days if self._in_regime(dr.date)]
             var_days = [dr for dr in var_days if self._in_regime(dr.date)]
-        return {"baseline": arm_metrics(base_days, claim, self.metric_day),
-                "variant": arm_metrics(var_days, claim, self.metric_day)}
+        return {"baseline": arm_metrics(base_days, claim, self.deps.is_trading_day),
+                "variant": arm_metrics(var_days, claim, self.deps.is_trading_day)}
 
 
 def _corner_notes(corners: tuple[Corner, ...], notes: list[str]) -> None:
@@ -422,11 +417,9 @@ def compute_arms(claim: Claim, *, runs_dir: Path, deadline: datetime,
     ref, digest, edigest = _engine_identity(deps, require_clean)
     notes: list[str] = []
 
-    metric_day = deps.is_trading_day
     regime_days: set[str] = set()
     if claim.playbook:
         regime_days = _regime_days(claim, deps, notes)
-        metric_day = _regime_day_filter(deps, regime_days)
 
     # baseline (cached by engine_digest + baseline_digest + window + corner)
     cacheable = digest is not None and bool(_SHA40.match(ref))
@@ -449,7 +442,7 @@ def compute_arms(claim: Claim, *, runs_dir: Path, deadline: datetime,
     arm_run = _ArmRun(
         claim=claim, runs_dir=runs_dir, deadline=deadline, deps=deps, budget=budget,
         cfgs=cfgs, keys=keys, cached=cached, cacheable=cacheable, ref=ref, digest=digest,
-        edigest=edigest, metric_day=metric_day, regime_days=regime_days, notes=notes,
+        edigest=edigest, regime_days=regime_days, notes=notes,
     )
     arms_by_corner: dict[str, dict[str, Any]] = {
         _corner_key(c): arm_run.corner_arms(c) for c in run_corners
