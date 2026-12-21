@@ -20,6 +20,7 @@ from app.orb_utilities import (
     _et,
     _wait_until,
     classify_exit,
+    record_order_failure,
     release_reservation,
 )
 from app.research import alt_orb
@@ -327,6 +328,7 @@ async def _exit_residuals_after_close(executor: Executor, sess: ORBSessionState)
                 logger.critical(
                     "residual_exit_failed symbol=%s err=%s", sym, close_exc, exc_info=True
                 )
+                record_order_failure(sym, "residual_exit", close_exc)
                 fire("residual_exit_failed", f"{sym}: could not queue exit: {close_exc!r}",
                              symbol=sym)
     except Exception as exc:

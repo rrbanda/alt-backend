@@ -11,6 +11,10 @@ COPY examples examples
 COPY contracts contracts
 COPY ops/portable /ops
 COPY ops/portable /app/ops/portable
+# Run as nobody (the deploy already forces uid 65534 with a read-only root fs; this makes
+# the image safe by default too). Sources must stay world-readable for that user.
+RUN chmod -R a+rX /app /ops
+USER 65534:65534
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 ENVIRONMENT=paper TRADING_MODE=PAPER BOT_MODE=DISABLED
 ENTRYPOINT ["python","-IB","/ops/runtime.py"]
 CMD ["api"]

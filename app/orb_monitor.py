@@ -45,6 +45,7 @@ from app.orb_utilities import (
     ORDER_WORKING_STATUSES,
     classify_exit,
     next_consecutive_losses,
+    record_order_failure,
     release_reservation,
 )
 
@@ -1059,6 +1060,7 @@ async def _eod_submit_market_exit(
         # reconcile re-protects the shares with a stop now; the liquidation retry loops
         # (ensure_flat_before_close / flatten-until-flat) re-attempt the exit.
         logger.error("eod_exit_failed symbol=%s err=%s — restoring stop protection", sym, exc, exc_info=True)
+        record_order_failure(sym, "eod_exit", exc)
         try:
             async with _sessions.begin() as db:
                 await db.execute(

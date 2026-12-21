@@ -22,6 +22,10 @@ def configure(role):
                                "alpharadar-basic-observe-alpaca-secret-key"]),
         ("ALPACA_EXPECTED_ACCOUNT_NUMBER", ["broker_number",
                                "alpharadar-basic-observe-alpaca-expected-account-number"]),
+        # Application tokens (env still wins when set, as for every entry above).
+        ("ALT_AGI_API_TOKEN", ["alt_agi_token"]),
+        ("AGENT_API_KEY",     ["agent_api_key"]),
+        ("DESK_ASSERTION_SECRET", ["desk_assertion_secret"]),
     ):
         # Security check: broker creds must only be in allowed roles
         is_alpaca = key.startswith("ALPACA_")

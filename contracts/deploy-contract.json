@@ -181,7 +181,7 @@
     },
     "ALT_AGI_API_TOKEN": {
       "source": "settings",
-      "default": ""
+      "secret": true
     },
     "ALT_AGI_API_URL": {
       "source": "settings",
@@ -349,6 +349,9 @@
     }
   },
   "secret_env": {
+    "AGENT_API_KEY": [
+      "agent_api_key"
+    ],
     "ALPACA_EXPECTED_ACCOUNT_NUMBER": [
       "broker_number",
       "alpharadar-basic-observe-alpaca-expected-account-number"
@@ -360,6 +363,12 @@
     "ALPACA_SECRET_KEY": [
       "broker_secret",
       "alpharadar-basic-observe-alpaca-secret-key"
+    ],
+    "ALT_AGI_API_TOKEN": [
+      "alt_agi_token"
+    ],
+    "DESK_ASSERTION_SECRET": [
+      "desk_assertion_secret"
     ],
     "POSTGRES_PASSWORD": [
       "db_login",
