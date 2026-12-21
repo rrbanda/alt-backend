@@ -26,7 +26,7 @@ TEST_DB_URL = os.environ.get(
 ORB_TABLES = {
     "orb_sessions", "orb_universe", "orb_volume_baseline", "orb_opening_ranges",
     "orb_signals", "orb_positions", "orb_reservations", "orb_commands",
-    "orb_premarket_scans", "orb_decision_attribution", "orb_controls",
+    "orb_premarket_scans", "orb_decision_attribution", "orb_controls", "orb_control_events",
 }
 
 
