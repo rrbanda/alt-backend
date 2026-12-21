@@ -29,8 +29,9 @@ jobs:
           # Build native ARM64 image for testing.
           docker build -f Containerfile.paper -t paper-artifact .
 
-          # Run the full test suite inside the ARM64 container.
-          docker run --rm --network host --entrypoint sh \
+          # Run the full test suite inside the ARM64 container (as root: it pip-installs
+          # the test extras; the image itself runs as uid 65534).
+          docker run --rm --network host --user 0 --entrypoint sh \
             -v "$PWD/tests:/app/tests:ro" \
             -v "$PWD/.github:/app/.github:ro" \
             -v "$PWD/backtest:/app/backtest:ro" \

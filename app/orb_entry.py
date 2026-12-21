@@ -87,6 +87,7 @@ from app.orb_utilities import (
     REJECT_HALTED,
     _position_id,
     classify_broker_rejection,
+    record_order_failure,
     release_reservation,
 )
 from app.research import alt_orb, orb_portfolio
@@ -591,6 +592,7 @@ async def _submit_bracket_with_recovery(
         )
     except Exception as exc:
         logger.error("order_submit_failed symbol=%s err=%s", sym, exc, exc_info=True)
+        record_order_failure(sym, "entry", exc)
         if await _entry_definitively_rejected(position_id, sym, exc, executor, sess):
             return
         async with _sessions.begin() as db:

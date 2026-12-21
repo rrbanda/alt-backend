@@ -32,6 +32,7 @@ from app.orb_utilities import (
     REJECT_HALTED,
     REJECT_INSUFFICIENT_QTY,
     classify_broker_rejection,
+    record_order_failure,
 )
 
 logger = structlog.get_logger(__name__)
@@ -337,6 +338,7 @@ async def _emergency_close(
                 "emergency_close_failed symbol=%s attempt=%d err=%s", sym, attempt, exc,
                 exc_info=True,
             )
+            record_order_failure(sym, "emergency_exit", exc)
     _mark_emergency_exhausted(position_id, sym, qty, sess)
 
 
@@ -382,6 +384,7 @@ async def _submit_stop_and_persist(
     broker_stop_id = stop_result.broker_order_id
     if not broker_stop_id:
         logger.error("stop_submit_failed symbol=%s — no broker_order_id", sym)
+        record_order_failure(sym, "stop", reason="no_broker_order_id")
         return None
 
     try:
@@ -582,10 +585,12 @@ async def _place_or_restore_stop(
             _handle_stop_forbidden(exc, position_id, sym, remaining_shares, executor, sess)
             return
         logger.error("protection_failed symbol=%s err=%s", sym, exc)
+        record_order_failure(sym, "stop", exc)
         asyncio.create_task(_emergency_close(position_id, sym, remaining_shares, executor, session=sess))
     except Exception as exc:
         # Kept broad: any stop-submit failure must fall through to the emergency close.
         logger.error("protection_failed symbol=%s err=%s", sym, exc, exc_info=True)
+        record_order_failure(sym, "stop", exc)
         asyncio.create_task(_emergency_close(position_id, sym, remaining_shares, executor, session=sess))
 
 

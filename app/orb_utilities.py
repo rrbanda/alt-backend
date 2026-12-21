@@ -209,6 +209,32 @@ def classify_broker_rejection(exc: BaseException) -> str:
     return REJECT_OTHER
 
 
+def order_failure_reason(exc: BaseException) -> str:
+    """Bounded label for orb_orders_failed_total: broker rejection class, http_<code>,
+    timeout or error. Never raises."""
+    import httpx  # noqa: PLC0415
+
+    if isinstance(exc, httpx.HTTPStatusError):
+        code = exc.response.status_code
+        return classify_broker_rejection(exc) if code in (403, 422) else f"http_{code}"
+    if isinstance(exc, (httpx.TimeoutException, asyncio.TimeoutError)):
+        return "timeout"
+    return "error"
+
+
+def record_order_failure(symbol: str, kind: str, exc: BaseException | None = None,
+                         reason: str | None = None) -> None:
+    """Count a failed order submission (kind = entry|stop|emergency_exit|eod_exit|
+    residual_exit). Metrics must never break the order path."""
+    try:
+        from app.metrics import orb_orders_failed  # noqa: PLC0415
+
+        why = reason or (order_failure_reason(exc) if exc is not None else "error")
+        orb_orders_failed.labels(symbol=symbol, reason=f"{kind}:{why}").inc()
+    except Exception:  # noqa: BLE001 — observability only; never fails the caller
+        pass
+
+
 @contextlib.asynccontextmanager
 async def _nullctx(obj: object) -> collections.abc.AsyncGenerator[object, None]:
     """No-op async context manager — lets us write 'async with _nullctx(x)' when x is injected."""

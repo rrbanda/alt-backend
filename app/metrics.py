@@ -22,6 +22,14 @@ class _GaugeLike(Protocol):
     def set(self, value: float) -> None: ...
 
 
+# Every path IntelligenceConsumer._get calls (pre-initialised below).
+INTEL_ENDPOINTS = (
+    "/v1/intelligence",
+    "/v1/market-data/catalyst-vetoes",
+    "/v1/market-data/eligibility",
+    "/v1/market-data/event-calendar",
+)
+
 # Declared up front so both the prometheus_client branch and the no-op
 # fallback type-check whether or not prometheus_client is importable.
 orb_orders_submitted: _CounterLike
@@ -99,6 +107,13 @@ try:
         "alt-agi requests that failed (the worker fails open and trades without them)",
         ["endpoint"],
     )
+
+    # Pre-initialise the labelled failure counters at 0 so their series exist before the
+    # first failure: Prometheus' increase() cannot see a series' first sample, so the
+    # alerts would otherwise miss the very first failure (alt-infra audit 2026-12-20 #8).
+    for _ep in INTEL_ENDPOINTS:
+        orb_intel_fetch_failures.labels(endpoint=_ep)
+    orb_orders_failed.labels(symbol="", reason="none")
 
 except ImportError:
     # prometheus_client not installed — provide no-op stubs so orb_worker

@@ -41,7 +41,8 @@ def test_contract_covers_what_the_deploy_depends_on() -> None:
     assert c["roles"] == ["api", "orb-worker"]
     # entrypoint secret-file mapping, and every mapped secret is flagged secret in env
     assert set(c["secret_env"]) == {"POSTGRES_PASSWORD", "ALPACA_KEY_ID", "ALPACA_SECRET_KEY",
-                                    "ALPACA_EXPECTED_ACCOUNT_NUMBER"}
+                                    "ALPACA_EXPECTED_ACCOUNT_NUMBER", "ALT_AGI_API_TOKEN",
+                                    "AGENT_API_KEY", "DESK_ASSERTION_SECRET"}
     assert all(c["env"][k].get("secret") for k in c["secret_env"])
     # secret defaults are never written into the contract
     assert all("default" not in v for v in c["env"].values() if v.get("secret"))
