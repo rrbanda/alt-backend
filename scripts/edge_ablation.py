@@ -7,12 +7,22 @@ independent process. Choose on 2016-2019, confirm on 2020-2023 (see ``summarize`
     python scripts/edge_ablation.py run  [--arms A,B] [--workers 12]
     python scripts/edge_ablation.py summarize
 
+Window and output come from the environment (defaults = the original 2016-2023 study):
+ABLATION_START / ABLATION_END (YYYY-MM-DD), ABLATION_SPLIT_YEAR (first validation year;
+years before it are "selection"), ABLATION_OUT (results directory). Set BACKTEST_DATA_DIR
+to the matching bar cache. Holdout example (alt-data PR-2026-12-21-orb-holdout-2023-2026):
+
+    ABLATION_START=2023-03-01 ABLATION_END=2026-12-18 ABLATION_SPLIT_YEAR=2023 \
+    ABLATION_OUT=backtest_runs/holdout-2023-2026 python scripts/edge_ablation.py run \
+        --arms A0_baseline,B0_stop_entry,C0_B0_shorts,P0_paper,S3_B0_slip10bps,...
+
 All results are BAR_MODELED (1-minute bars), not broker fills.
 """
 
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import replace
@@ -22,10 +32,16 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
-OUT = ROOT / "backtest_runs" / "ablation"
-YEARS = list(range(2016, 2024))
-DATA_END = date(2023, 2, 28)
-IN_SAMPLE = range(2016, 2020)
+OUT = Path(os.environ.get("ABLATION_OUT", str(ROOT / "backtest_runs" / "ablation")))
+DATA_START = date.fromisoformat(os.environ.get("ABLATION_START", "2016-01-01"))
+DATA_END = date.fromisoformat(os.environ.get("ABLATION_END", "2023-02-28"))
+YEARS = list(range(DATA_START.year, DATA_END.year + 1))
+SPLIT_YEAR = int(os.environ.get("ABLATION_SPLIT_YEAR", "2020"))
+IN_SAMPLE = range(DATA_START.year, SPLIT_YEAR)
+# backtest/macro_calendar.py has no 2023-03..2025 dates: a window crossing that gap would
+# apply the blackout in some years only. ABLATION_NO_MACRO_BLACKOUT=1 turns it off for every
+# arm and year so the window is consistent.
+NO_MACRO_BLACKOUT = os.environ.get("ABLATION_NO_MACRO_BLACKOUT") == "1"
 
 _STOP_ENTRY: dict[str, Any] = {"entry_mode": "stop_at_or"}
 _ATR_STOP: dict[str, Any] = {**_STOP_ENTRY, "stop_mode": "atr_fraction"}
@@ -73,6 +89,9 @@ ARMS: dict[str, tuple[str, dict[str, Any], str]] = {
     "S1_B0_slip3ticks": ("production", _STOP_ENTRY, "B0, 3 ticks slippage per side"),
     "S2_B0_slip5bps": ("production", _STOP_ENTRY, "B0, 1 tick + 5 bps per side"),
     "S3_B0_slip10bps": ("production", _STOP_ENTRY, "B0, 1 tick + 10 bps per side"),
+    "S3_C0_slip10bps": ("production", {**_STOP_ENTRY, "allow_short": True},
+                        "C0, 1 tick + 10 bps per side"),
+    "S3_P0_slip10bps": ("paper", {}, "P0, 1 tick + 10 bps per side"),
 }
 
 # arm -> CostModel overrides applied on top of ALPACA_COSTS
@@ -80,6 +99,8 @@ COSTS: dict[str, dict[str, Any]] = {
     "S1_B0_slip3ticks": {"slippage_ticks_entry": 3, "slippage_ticks_exit": 3},
     "S2_B0_slip5bps": {"slippage_bps_extra": Decimal("5")},
     "S3_B0_slip10bps": {"slippage_bps_extra": Decimal("10")},
+    "S3_C0_slip10bps": {"slippage_bps_extra": Decimal("10")},
+    "S3_P0_slip10bps": {"slippage_bps_extra": Decimal("10")},
 }
 
 
@@ -87,10 +108,12 @@ def _config(arm: str, year: int) -> Any:
     from backtest.config import ALPACA_COSTS, paper, production
 
     preset, overrides, _ = ARMS[arm]
-    start, end = date(year, 1, 1), min(date(year, 12, 31), DATA_END)
+    start, end = max(date(year, 1, 1), DATA_START), min(date(year, 12, 31), DATA_END)
     base = (production if preset == "production" else paper)(
         name=f"{arm}-{year}", start=start, end=end
     )
+    if NO_MACRO_BLACKOUT:
+        overrides = {**overrides, "macro_blackout": False}
     return replace(base, compounding=False, costs=replace(ALPACA_COSTS, **COSTS.get(arm, {})),
                    params=replace(base.params, **overrides))
 
@@ -155,9 +178,15 @@ def summarize() -> None:
     rows = []
     for arm in ARMS:
         t = _arm_trades(arm)
-        for label, part in (("IS 16-19", None if t is None else t[t.year.isin(IN_SAMPLE)]),
-                            ("OOS 20-23", None if t is None else t[~t.year.isin(IN_SAMPLE)])):
-            rows.append({"arm": arm, "period": label, **_stats(part)})
+        if t is None:
+            continue
+        sel = f"select {DATA_START.year}-{SPLIT_YEAR - 1}"
+        val = f"validate {SPLIT_YEAR}-{DATA_END.year}"
+        periods = [(sel, t[t.year.isin(IN_SAMPLE)]), (val, t[~t.year.isin(IN_SAMPLE)])]
+        periods += [(str(y), t[t.year == y]) for y in sorted(t.year.unique())]
+        for label, part in periods:
+            if len(part):
+                rows.append({"arm": arm, "period": label, **_stats(part)})
     df = pd.DataFrame(rows).set_index(["arm", "period"])
     pd.set_option("display.width", 200)
     pd.set_option("display.float_format", "{:.3f}".format)
