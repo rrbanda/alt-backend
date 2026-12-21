@@ -252,6 +252,8 @@ there.
 |------|---------|
 | `app/execution/intents.py` | ORBSessionState, ORBPosition, all intent dataclasses |
 | `app/execution/base.py` | Executor protocol — the broker interface |
+| `app/desk_events.py` | Facts-only #desk session events (`ALTOGUARDA_DESK_EVENTS_URL`, schema `contracts/desk-events.schema.json`); fire-and-forget, never blocks trading |
+| `app/orb_control.py` | Owner pause / resume / kill (audited in `orb_control_events`); `go_live` always refused |
 | `app/execution/alpaca.py` | AlpacaExecutor — ALL Alpaca HTTP calls, only here |
 | `app/research/alt_orb.py` | RULE_MANIFEST, signal math, ATR14, RVOL |
 | `app/research/orb_portfolio.py` | Position sizing — 6 capital constraints |
