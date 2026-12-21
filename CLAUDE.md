@@ -40,13 +40,13 @@ Every backtest run writes `fidelity.json` (`backtest/fidelity.py`). A run whose 
 
 ## One strategy
 
-**ALT-ORB-01**: `app/orb_*.py` — 19 modules. Deployed from the private deploy repo rrbanda/alt-infra (`ansible/deploy.yml` there).
+**ALT-ORB-01**: `app/orb_*.py` — 20 modules. Deployed from the private deploy repo rrbanda/alt-infra (`ansible/deploy.yml` there).
 
-ALT-MOM-01 was removed on 2026-12-17; migration `0078_drop_alt_mom_tables` dropped its tables and ORM models. The desk-era tables went in `0081_drop_desk_tables` (2026-12-18); the schema is now the 11 `orb_*` tables. See `STRATEGIES.md`.
+ALT-MOM-01 was removed on 2026-12-17; migration `0078_drop_alt_mom_tables` dropped its tables and ORM models. The desk-era tables went in `0081_drop_desk_tables` (2026-12-18); the schema is now the 12 `orb_*` tables (`orb_control_events` added in 0082). See `STRATEGIES.md`.
 
 ---
 
-## Module map (19 ORB modules)
+## Module map (20 ORB modules)
 
 | Module | Responsibility | Phase |
 |--------|---------------|-------|
@@ -69,6 +69,7 @@ ALT-MOM-01 was removed on 2026-12-17; migration `0078_drop_alt_mom_tables` dropp
 | `orb_risk.py` | Kill switch, entry gate (incl. `ELIGIBILITY_EXCLUDED` / `CATALYST_VETO` refusals), loss-limit flatten, halts, intraday sweep | Entry window, continuous |
 | `orb_full_universe.py` | Opt-in full-universe RVOL selection (`ALTOGUARDA_ORB_FULL_UNIVERSE_RVOL`) | Pre-market, 9:35 |
 | `orb_event_risk_log.py` | Observe-only premarket eligibility / event-calendar recording | Pre-market, 9:35 |
+| `orb_control.py` | Owner controls: pause / resume / kill on `orb_controls`, every request audited in `orb_control_events`; `go_live` always refused. CLI run by alt-infra's gated executor (`python -m app.orb_control`) | Any time |
 
 Full import DAG: see `docs/module-map.md`. Diagram: `diagrams/orb-module-dependencies.png`.
 
