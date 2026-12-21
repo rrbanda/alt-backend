@@ -79,6 +79,10 @@
       "source": "settings",
       "default": 180
     },
+    "ALTOGUARDA_DESK_EVENTS_URL": {
+      "source": "settings",
+      "default": ""
+    },
     "ALTOGUARDA_LIVE_ACCOUNT_ID": {
       "source": "settings",
       "default": ""

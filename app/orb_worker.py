@@ -159,6 +159,10 @@ async def run_session(
         type(executor).__name__,
     )
 
+    from app.desk_events import emit as desk_emit  # noqa: PLC0415
+
+    desk_emit("session.start", session_date, feed=sess.resolved_feed,
+              agi_levers_disabled=sorted(sess.agi_levers_disabled))
     try:
         async with executor if _created_executor else _nullctx(executor):
             await _run_session_phases(session_date, executor, sess)
