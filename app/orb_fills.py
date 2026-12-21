@@ -286,6 +286,23 @@ async def _cancel_residual_target(
         )
 
 
+def _emit_exit(position_id: str, sym: str, qty: int, avg_entry: Decimal, pnl: Decimal,
+               pos_row: Any) -> None:
+    """exit.filled desk event: realised P&L and R on the risk actually taken."""
+    from app.desk_events import emit as desk_emit  # noqa: PLC0415
+
+    r_multiple = None
+    try:
+        stop = Decimal(str(pos_row.get("planned_stop_price")))
+        risk = (avg_entry - stop) * qty
+        r_multiple = (pnl / risk).quantize(Decimal("0.01")) if qty and risk > 0 else None
+    except Exception:  # noqa: BLE001 — narration only; R is optional in the event
+        r_multiple = None
+    desk_emit("exit.filled", None, position_id=position_id, symbol=sym, quantity=qty,
+              avg_entry=avg_entry, realized_pnl=pnl, r_multiple=r_multiple,
+              outcome="CANCELED" if qty == 0 else "CLOSED")
+
+
 async def _process_position_close(
     position_id: str,
     sym: str,
@@ -354,6 +371,7 @@ async def _process_position_close(
         logger.debug("position_close_duplicate pos=%s — skipping P&L accumulation", position_id[:8])
         return False
     logger.info("position_closed symbol=%s qty=%d pnl=%s", sym, cum_buy_qty, pnl_gross)
+    _emit_exit(position_id, sym, cum_buy_qty, avg_entry, pnl_gross, pos_row)
     orb_fills.labels(symbol=sym, fill_type="stop_or_target").inc()
     orb_positions_open.dec()
     return True

@@ -1157,6 +1157,11 @@ async def _collect_and_freeze_candidates(
             universe,
             session=sess,
         )
+    from app.desk_events import emit as desk_emit  # noqa: PLC0415
+
+    desk_emit("session.go_nogo", sess.session_date, go=bool(sess.candidates),
+              candidates=[c["symbol"] for c in sess.candidates], universe=len(universe),
+              entries_open=bool(sess.new_entries_open))
     if stream is not None:
         unstreamed = [c["symbol"] for c in sess.candidates if c["symbol"] not in stream._symbols]
         if unstreamed:

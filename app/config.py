@@ -137,6 +137,8 @@ class Settings(BaseSettings):
     # critical events go to this webhook (Slack-compatible JSON; empty = off).
     ALTOGUARDA_ORB_METRICS_PORT: int = 9108
     ALTOGUARDA_ALERT_WEBHOOK_URL: str = ""
+    # Facts-only session events for the #desk feed (app/desk_events.py); empty = off.
+    ALTOGUARDA_DESK_EVENTS_URL: str = ""
     # True: the broker account is used only by ALT-ORB-01, so leftover LONG shares in a
     # symbol it traded (with no open strategy position) are its own unprotected residue
     # and are sold. False (shared account): they are alerted, never sold. Shorts are always

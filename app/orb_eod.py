@@ -522,6 +522,27 @@ async def _post_trade_outcome(
         )
 
 
+async def _emit_eod(session_date: date, sess: ORBSessionState) -> None:
+    """session.eod desk event: the day's result and refusals by reason. Never raises."""
+    from app.desk_events import emit as desk_emit  # noqa: PLC0415
+
+    refusals: dict[str, int] = {}
+    if sess.session_id:
+        try:
+            async with _sessions() as db:
+                rows = (await db.execute(text(
+                    "SELECT split_part(decision, ':', 1) AS reason, count(*) AS n "
+                    "FROM orb_signals WHERE session_id=:sid AND decision <> 'ELIGIBLE' "
+                    "GROUP BY 1 ORDER BY 2 DESC"), {"sid": sess.session_id})).mappings().all()
+            refusals = {str(r["reason"]): int(r["n"]) for r in rows}
+        except Exception as exc:  # noqa: BLE001 — narration only; the event goes out without it
+            logger.warning("desk_eod_refusals_failed err=%s", exc)
+    stats = sess.session_stats
+    desk_emit("session.eod", session_date, realized_pnl=sess.realized_pnl,
+              attempted=int(stats.get("attempted", 0)), rejected=int(stats.get("rejected", 0)),
+              halt_reason=sess.entries_halt_reason or None, refusals=refusals)
+
+
 async def _publish_trade_outcome(
     session_date: date, session: ORBSessionState | None = None
 ) -> None:
@@ -634,6 +655,7 @@ async def _session_post_cleanup(session_date: date, session: ORBSessionState | N
             logger.warning("session_stats_persist_failed err=%s", exc)
 
     logger.info("orb_session_complete date=%s", session_date)
+    await _emit_eod(session_date, sess)
 
     # Publish TRADE_OUTCOME to alt-agi so the session-debrief skill has data.
     # Without this, the entire learning loop (debrief → ExperimentResult → patches) is dead.

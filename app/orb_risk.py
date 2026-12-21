@@ -366,6 +366,10 @@ async def flatten_session(executor: Executor, sess: ORBSessionState, reason: str
         await notify("session_flatten", f"flattening all positions: {reason}",
                      realized=sess.realized_pnl, unrealized=sess.unrealized_pnl)
 
+    from app.desk_events import emit as desk_emit  # noqa: PLC0415
+
+    desk_emit("session.halt", sess.session_date, kind="flatten", reason=reason,
+              realized_pnl=sess.realized_pnl, unrealized_pnl=sess.unrealized_pnl)
     _alert = asyncio.create_task(_send_alert(), name="orb-flatten-alert")
     sess.background_tasks.add(_alert)
     _alert.add_done_callback(sess.background_tasks.discard)
@@ -434,6 +438,9 @@ async def _set_risk_degraded(sess: ORBSessionState, reason: str) -> None:
         logger.error("risk_degraded reason=%s — new entries blocked until risk data recovers",
                      reason)
         fire("risk_degraded", f"new entries blocked: {reason}")
+        from app.desk_events import emit as desk_emit  # noqa: PLC0415
+
+        desk_emit("session.halt", sess.session_date, kind="entries_blocked", reason=reason)
 
 
 def _clear_risk_degraded(sess: ORBSessionState, reason: str) -> None:

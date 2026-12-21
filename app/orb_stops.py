@@ -426,6 +426,10 @@ async def _submit_stop_and_persist(
         orb_positions_open.inc()
         logger.info("protection_placed symbol=%s qty=%d stop=%s broker_id=%s",
                     sym, remaining_shares, actual_stop_price, broker_stop_id[:8])
+        from app.desk_events import emit as desk_emit  # noqa: PLC0415
+
+        desk_emit("entry.filled", None, position_id=position_id, symbol=sym,
+                  quantity=cum_buy_qty, avg_entry=avg_entry, stop=actual_stop_price)
     except Exception as db_exc:
         # Stop IS live at broker and protecting the position. DB will recover on next
         # reconcile via deterministic client_order_id. Do not trigger emergency close.
