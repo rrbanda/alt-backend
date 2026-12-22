@@ -101,7 +101,10 @@ def test_env_still_wins_over_the_secret_file(tmp_path: Path, monkeypatch: pytest
 
 
 def test_paper_image_runs_as_nobody() -> None:
-    lines = [ln.strip() for ln in (ROOT / "Containerfile.paper").read_text().splitlines()]
+    cf = ROOT / "Containerfile.paper"
+    if not cf.exists():   # the release job runs the suite inside the image, without build files
+        pytest.skip("Containerfile.paper is not present (running inside the image)")
+    lines = [ln.strip() for ln in cf.read_text().splitlines()]
     user = [ln for ln in lines if ln.startswith("USER ")]
     assert user == ["USER 65534:65534"]
     assert lines.index(user[0]) < next(i for i, ln in enumerate(lines) if ln.startswith("ENTRYPOINT"))
