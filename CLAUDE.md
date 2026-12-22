@@ -38,11 +38,11 @@ Every backtest run writes `fidelity.json` (`backtest/fidelity.py`). A run whose 
 
 ---
 
-## One strategy
+## Strategies
 
 **ALT-ORB-01**: `app/orb_*.py` — 20 modules. Deployed from the private deploy repo rrbanda/alt-infra (`ansible/deploy.yml` there).
 
-ALT-MOM-01 was removed on 2026-12-17; migration `0078_drop_alt_mom_tables` dropped its tables and ORM models. The desk-era tables went in `0081_drop_desk_tables` (2026-12-18); the schema is now the 12 `orb_*` tables (`orb_control_events` added in 0082). See `STRATEGIES.md`.
+ALT-MOM-01 was removed on 2026-12-17; migration `0078_drop_alt_mom_tables` dropped its tables and ORM models. The desk-era tables went in `0081_drop_desk_tables` (2026-12-18); the schema is now the 12 `orb_*` tables (`orb_control_events` added in 0082) plus the 4 `alloc_*` tables of the monthly ETF allocator (0083). See `STRATEGIES.md`.
 
 ---
 
@@ -254,6 +254,7 @@ there.
 | `app/execution/base.py` | Executor protocol — the broker interface |
 | `app/desk_events.py` | Facts-only #desk session events (`ALTOGUARDA_DESK_EVENTS_URL`, schema `contracts/desk-events.schema.json`); fire-and-forget, never blocks trading |
 | `app/orb_control.py` | Owner pause / resume / kill (audited in `orb_control_events`); `go_live` always refused |
+| `app/allocator/` | Monthly ETF allocator, role `allocator`: D2 balanced trend (`d2.py`, pure rule; alt-data T-2026-12-21-goal-portfolios) and `runner.py` (month-end MOC rebalance, daily ledger with self-credited dividends). Shares ORB's paper account, trades only IVV/IEF/BIL, off unless `ALTOGUARDA_ALLOCATOR_ENABLED=true` |
 | `app/execution/alpaca.py` | AlpacaExecutor — ALL Alpaca HTTP calls, only here |
 | `app/research/alt_orb.py` | RULE_MANIFEST, signal math, ATR14, RVOL |
 | `app/research/orb_portfolio.py` | Position sizing — 6 capital constraints |

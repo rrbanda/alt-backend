@@ -139,6 +139,10 @@ class Settings(BaseSettings):
     ALTOGUARDA_ALERT_WEBHOOK_URL: str = ""
     # Facts-only session events for the #desk feed (app/desk_events.py); empty = off.
     ALTOGUARDA_DESK_EVENTS_URL: str = ""
+    # Monthly ETF allocator (app/allocator, role "allocator"): D2 balanced trend. Off by default;
+    # the sleeve starts with this much of the shared paper account's cash.
+    ALTOGUARDA_ALLOCATOR_ENABLED: bool = False
+    ALTOGUARDA_ALLOCATOR_CAPITAL_USD: float = Field(default=45000.0, gt=0)
     # True: the broker account is used only by ALT-ORB-01, so leftover LONG shares in a
     # symbol it traded (with no open strategy position) are its own unprotected residue
     # and are sold. False (shared account): they are alerted, never sold. Shorts are always

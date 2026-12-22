@@ -7,6 +7,7 @@
   ],
   "path_in_image": "/app/contracts/deploy-contract.json",
   "roles": [
+    "allocator",
     "api",
     "orb-worker"
   ],
@@ -74,6 +75,14 @@
     "ALTOGUARDA_ALERT_WEBHOOK_URL": {
       "source": "settings",
       "default": ""
+    },
+    "ALTOGUARDA_ALLOCATOR_CAPITAL_USD": {
+      "source": "settings",
+      "default": 45000.0
+    },
+    "ALTOGUARDA_ALLOCATOR_ENABLED": {
+      "source": "settings",
+      "default": false
     },
     "ALTOGUARDA_ALPACA_DATA_RPM": {
       "source": "settings",

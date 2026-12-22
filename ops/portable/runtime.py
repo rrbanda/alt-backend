@@ -33,7 +33,7 @@ def configure(role):
         any_file = any((Path("/run/secrets") / f).is_file() for f in candidates)
         if (
             is_alpaca
-            and role not in ("orb-worker", "api")
+            and role not in ("orb-worker", "api", "allocator")
             and (any_file or already_set)
         ):
             raise ValueError("BROKER_SECRET_OUTSIDE_BOUNDARY")
@@ -55,6 +55,11 @@ if __name__ == "__main__":
     configure(role)
     if role == "api":
         os.execv(sys.executable, [sys.executable, "-B", "-m", "app"])
+    elif role == "allocator":
+        # Monthly ETF allocator (D2); shares the paper account, never touches ORB symbols.
+        from app.allocator.runner import run as allocator_run
+
+        allocator_run()
     elif role == "orb-worker":
         # run() installs the SIGTERM handler: a bare asyncio.run() let SIGTERM kill the
         # worker mid-session with no task cancellation or connection cleanup.
