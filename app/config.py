@@ -143,6 +143,7 @@ class Settings(BaseSettings):
     # the sleeve starts with this much of the shared paper account's cash.
     ALTOGUARDA_ALLOCATOR_ENABLED: bool = False
     ALTOGUARDA_ALLOCATOR_CAPITAL_USD: float = Field(default=45000.0, gt=0)
+    ALTOGUARDA_ALLOCATOR_METRICS_PORT: int = 9109  # 0 = no /metrics endpoint
     # True: the broker account is used only by ALT-ORB-01, so leftover LONG shares in a
     # symbol it traded (with no open strategy position) are its own unprotected residue
     # and are sold. False (shared account): they are alerted, never sold. Shorts are always

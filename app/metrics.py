@@ -44,6 +44,12 @@ orb_worker_lock_held: _GaugeLike
 orb_market_session_active: _GaugeLike
 orb_session_errors: _CounterLike
 orb_intel_fetch_failures: _CounterLike
+# Monthly ETF allocator (role "allocator"; its own /metrics on ALTOGUARDA_ALLOCATOR_METRICS_PORT)
+allocator_last_ledger_timestamp: _GaugeLike
+allocator_last_rebalance_timestamp: _GaugeLike
+allocator_nav_usd: _GaugeLike
+allocator_cycle_failures: _CounterLike
+allocator_order_failures: _CounterLike
 
 try:
     from prometheus_client import Counter, Gauge
@@ -115,6 +121,22 @@ try:
         orb_intel_fetch_failures.labels(endpoint=_ep)
     orb_orders_failed.labels(symbol="", reason="none")
 
+    allocator_last_ledger_timestamp = Gauge(
+        "allocator_last_ledger_timestamp_seconds",
+        "Unix time the allocator last wrote its daily ledger (alert if stale on a trading day)",
+    )
+    allocator_last_rebalance_timestamp = Gauge(
+        "allocator_last_rebalance_timestamp_seconds",
+        "Unix time the allocator last submitted a monthly rebalance",
+    )
+    allocator_nav_usd = Gauge("allocator_nav_usd", "Allocator sleeve NAV at the last daily ledger")
+    allocator_cycle_failures = Counter(
+        "allocator_cycle_failures_total", "Allocator cycles that raised (retried next poll)"
+    )
+    allocator_order_failures = Counter(
+        "allocator_order_failures_total", "Allocator orders the broker refused or that errored"
+    )
+
 except ImportError:
     # prometheus_client not installed — provide no-op stubs so orb_worker
     # can call .inc()/.set() without conditional checks everywhere.
@@ -137,5 +159,10 @@ except ImportError:
     orb_market_session_active = _Noop()
     orb_session_errors = _Noop()
     orb_intel_fetch_failures = _Noop()
+    allocator_last_ledger_timestamp = _Noop()
+    allocator_last_rebalance_timestamp = _Noop()
+    allocator_nav_usd = _Noop()
+    allocator_cycle_failures = _Noop()
+    allocator_order_failures = _Noop()
     orb_session_pnl = _Noop()
     orb_candidates = _Noop()

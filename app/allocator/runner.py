@@ -21,6 +21,7 @@ import asyncio
 import json
 import logging
 import math
+import time as time_mod
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
@@ -29,6 +30,7 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy import text
 
+from app import metrics
 from app.allocator import d2
 from app.config import settings
 from app.database import async_session_factory as _sessions
@@ -181,6 +183,7 @@ async def rebalance(executor: Any, today: date, trading_days: list[date]) -> str
                 {"c": f"d2-{month}-{sym}-{side}", "r": rid, "sym": sym, "side": side, "q": qty},
             )
     await submit_pending(executor, rid)
+    metrics.allocator_last_rebalance_timestamp.set(time_mod.time())
     logger.info(
         "allocator_rebalance month=%s weights=%s target=%s orders=%s nav=%s",
         month,
@@ -227,6 +230,7 @@ async def submit_pending(executor: Any, rid: str) -> None:
                 exc_info=True,
             )
             status, boid = "submit_failed", None
+            metrics.allocator_order_failures.inc()
         async with _sessions.begin() as db:
             await db.execute(
                 text(
@@ -376,6 +380,8 @@ async def daily_ledger(executor: Any, today: date) -> Decimal:
                 "nav": nav,
             },
         )
+    metrics.allocator_last_ledger_timestamp.set(time_mod.time())
+    metrics.allocator_nav_usd.set(float(nav))
     logger.info(
         "allocator_ledger day=%s holdings=%s cash=%s nav=%s dividends=%s",
         today,
@@ -394,6 +400,11 @@ async def run_forever(poll_seconds: float = 30.0) -> None:
     from app.execution.alpaca import AlpacaExecutor  # noqa: PLC0415
 
     done: dict[str, date] = {}
+    port = int(settings.ALTOGUARDA_ALLOCATOR_METRICS_PORT or 0)
+    if port:
+        from prometheus_client import start_http_server  # noqa: PLC0415
+
+        start_http_server(port, addr="0.0.0.0")  # noqa: S104 — pod network only
     async with AlpacaExecutor(base_url=settings.ALPACA_BASE_URL) as ex:
         while True:
             now = datetime.now(ET)
@@ -418,6 +429,7 @@ async def run_forever(poll_seconds: float = 30.0) -> None:
                         done["ledger"] = today
             except Exception:  # noqa: BLE001 — log and retry next poll; never crash the loop
                 logger.exception("allocator_cycle_failed")
+                metrics.allocator_cycle_failures.inc()
             await asyncio.sleep(poll_seconds)
 
 

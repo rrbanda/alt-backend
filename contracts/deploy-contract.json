@@ -84,6 +84,10 @@
       "source": "settings",
       "default": false
     },
+    "ALTOGUARDA_ALLOCATOR_METRICS_PORT": {
+      "source": "settings",
+      "default": 9109
+    },
     "ALTOGUARDA_ALPACA_DATA_RPM": {
       "source": "settings",
       "default": 180
@@ -404,6 +408,43 @@
     ]
   ],
   "metrics": [
+    {
+      "name": "allocator_cycle_failures_total",
+      "type": "counter",
+      "samples": [
+        "allocator_cycle_failures_total",
+        "allocator_cycle_failures_created"
+      ]
+    },
+    {
+      "name": "allocator_last_ledger_timestamp_seconds",
+      "type": "gauge",
+      "samples": [
+        "allocator_last_ledger_timestamp_seconds"
+      ]
+    },
+    {
+      "name": "allocator_last_rebalance_timestamp_seconds",
+      "type": "gauge",
+      "samples": [
+        "allocator_last_rebalance_timestamp_seconds"
+      ]
+    },
+    {
+      "name": "allocator_nav_usd",
+      "type": "gauge",
+      "samples": [
+        "allocator_nav_usd"
+      ]
+    },
+    {
+      "name": "allocator_order_failures_total",
+      "type": "counter",
+      "samples": [
+        "allocator_order_failures_total",
+        "allocator_order_failures_created"
+      ]
+    },
     {
       "name": "orb_fills_total",
       "type": "counter",
