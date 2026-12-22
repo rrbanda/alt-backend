@@ -38,7 +38,7 @@ def test_stale_contract_is_detected(tmp_path, monkeypatch) -> None:
 def test_contract_covers_what_the_deploy_depends_on() -> None:
     c = json.loads((ROOT / "contracts" / "deploy-contract.json").read_text())
     assert c["schema_version"] == 1 and c["path_in_image"] == "/app/contracts/deploy-contract.json"
-    assert c["roles"] == ["api", "orb-worker"]
+    assert c["roles"] == ["allocator", "api", "orb-worker"]
     # entrypoint secret-file mapping, and every mapped secret is flagged secret in env
     assert set(c["secret_env"]) == {"POSTGRES_PASSWORD", "ALPACA_KEY_ID", "ALPACA_SECRET_KEY",
                                     "ALPACA_EXPECTED_ACCOUNT_NUMBER", "ALT_AGI_API_TOKEN",

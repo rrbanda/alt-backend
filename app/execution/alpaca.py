@@ -493,6 +493,54 @@ class AlpacaExecutor(Executor):
                 break
         return result
 
+    # ── Allocator (monthly ETF portfolio) ──────────────────────────────────
+
+    async def submit_market_on_close(self, symbol: str, side: str, qty: int,
+                                     client_order_id: str) -> SubmittedOrder:
+        """Whole-share market-on-close order (time_in_force=cls). Idempotent on the client id."""
+        if side not in ("buy", "sell") or qty <= 0:
+            raise ValueError(f"bad MOC order {side} {qty} {symbol}")
+        r = await _post_with_retry(
+            self._client, f"{self._base}/v2/orders",
+            json={"symbol": symbol, "qty": str(qty), "side": side, "type": "market",
+                  "time_in_force": "cls", "client_order_id": client_order_id},
+        )
+        if r.status_code == 422:
+            existing = await _existing_live_order(self._client, self._base, client_order_id)
+            if existing is not None:
+                return SubmittedOrder(broker_order_id=existing.get("id", ""),
+                                      client_order_id=client_order_id,
+                                      status=existing.get("status", "new"))
+        r.raise_for_status()
+        d = r.json()
+        return SubmittedOrder(broker_order_id=d.get("id", ""), client_order_id=client_order_id,
+                              status=d.get("status", "new"))
+
+    async def get_trading_days(self, start: date, end: date) -> list[date]:
+        """Exchange trading days in [start, end] from the broker calendar."""
+        r = await self._client.get(f"{self._base}/v2/calendar",
+                                   params={"start": start.isoformat(), "end": end.isoformat()})
+        r.raise_for_status()
+        return [date.fromisoformat(c["date"]) for c in r.json()]
+
+    async def get_cash_dividends(self, symbols: list[str], start: date,
+                                 end: date) -> list[dict[str, Any]]:
+        """Cash dividends (corporate actions) with ex-dates in [start, end]."""
+        out: list[dict[str, Any]] = []
+        params: dict[str, Any] = {"symbols": ",".join(symbols), "types": "cash_dividend",
+                                  "start": start.isoformat(), "end": end.isoformat(),
+                                  "limit": 1000}
+        while True:
+            await _data_limiter.acquire()
+            r = await self._client.get(f"{DATA_BASE}/v1/corporate-actions", params=params)
+            r.raise_for_status()
+            body = r.json()
+            out.extend((body.get("corporate_actions") or {}).get("cash_dividends") or [])
+            token = body.get("next_page_token")
+            if not token:
+                return out
+            params["page_token"] = token
+
     async def get_assets(self, **params: Any) -> list[dict[str, Any]]:
         r = await self._client.get(f"{self._base}/v2/assets", params=params)
         r.raise_for_status()
