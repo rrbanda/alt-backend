@@ -134,6 +134,10 @@ async def test_month_cycle_rebalance_fills_dividends_and_reruns(engine) -> None:
         l2 = await _ledger(engine, date(2027, 1, 4))
         assert Decimal(str(l2["dividends_usd"])) == Decimal("56.7")    # 0.30 x 189
         assert nav2 == Decimal("45000.0") + 45 * 6 + Decimal("56.7")
+    from prometheus_client import REGISTRY
+    assert REGISTRY.get_sample_value("allocator_nav_usd") == pytest.approx(float(nav2))
+    assert REGISTRY.get_sample_value("allocator_last_ledger_timestamp_seconds") > 0
+    assert REGISTRY.get_sample_value("allocator_last_rebalance_timestamp_seconds") > 0
     async with engine.connect() as cx:
         st = await cx.scalar(text("SELECT status FROM alloc_rebalances"))
         n_applied = await cx.scalar(text("SELECT count(*) FROM alloc_orders WHERE applied_on IS NOT NULL"))
