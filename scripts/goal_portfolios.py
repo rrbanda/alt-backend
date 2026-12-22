@@ -80,7 +80,8 @@ def weights(adj: pd.DataFrame, tr: pd.DataFrame) -> dict[str, dict[pd.Timestamp,
         if i < 253:
             continue
         s = days[i - 1]
-        up = lambda x: bool(adj.loc[s, x] > sma.loc[s, x])  # noqa: E731
+        def up(x: str, s: pd.Timestamp = s) -> bool:
+            return bool(adj.loc[s, x] > sma.loc[s, x])
         out["D1"][t] = {"SPY": 1.0} if up("SPY") else {"BIL": 1.0}
         w: dict[str, float] = {}
         for sym, wt in (("SPY", 0.6), ("IEF", 0.4)):
