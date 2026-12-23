@@ -1,6 +1,9 @@
 # ALT-SWING-01 — Regime-gated relative-strength swing strategy (feature spec)
 
-**Status:** Draft, not approved. No strategy code may be written until Gate G1 passes.
+**Status:** **Stopped at Gate G1 (2026-12-23).** The pre-registered history test failed in development
+(alt-data `T-2026-12-23-swing-relative-strength`, finding F-0009). The holdout is unopened, and no
+live code will be built. The research code (`app/swing` pure core, `backtest/swing`) stays as the
+tested harness for any future pre-registered idea.
 **Date:** 2026-12-23
 **Decisions:** made from the evidence, see §10 (the owner can override)
 **Related:** ADR-009 (multi-strategy coexistence, proposed), alt-data pre-registration
