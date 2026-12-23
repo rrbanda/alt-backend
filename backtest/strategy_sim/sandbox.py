@@ -35,7 +35,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
-from app.strategy_sdk import Strategy
+from app.strategy_sdk import Strategy, StrategyManifest
 
 ROOT = Path(__file__).resolve().parents[2]
 EXIT_DONE, EXIT_REFUSED = 0, 2
@@ -77,7 +77,7 @@ def _resolve(job: Mapping[str, Any]) -> tuple[Callable[[], Strategy], Path, str]
     return factory, ROOT / "app" / "strategies" / package, f"app.strategies.{package}"
 
 
-def run_job(job: Mapping[str, Any], panel_loader: Callable[[tuple[str, ...]], Any]
+def run_job(job: Mapping[str, Any], panel_loader: Callable[[StrategyManifest], Any]
             ) -> dict[str, Any]:
     from backtest.strategy_sim import trial
     from backtest.strategy_sim.conformance import run_all
@@ -95,7 +95,7 @@ def run_job(job: Mapping[str, Any], panel_loader: Callable[[tuple[str, ...]], An
     if not report.passed:
         return {**out, "status": "invalid", "reason": "conformance failed"}
     strategy = factory()
-    panel = panel_loader(strategy.manifest.instruments)
+    panel = panel_loader(strategy.manifest)
     if step == "development":
         g = job.get("global_trials") or {}
         trials = trial.GlobalTrials(int(g["n_trials"]),
@@ -106,14 +106,15 @@ def run_job(job: Mapping[str, Any], panel_loader: Callable[[tuple[str, ...]], An
     return {**out, "status": "completed", "result": result}
 
 
-def default_panel_loader(instruments: tuple[str, ...]) -> Any:
+def default_panel_loader(manifest: StrategyManifest) -> Any:
     from app.swing.rules import S1
-    from backtest.swing.data import build_panel
+    from backtest.swing.data import build_instrument_panel, build_panel
 
     base = Path(os.environ.get("SWING_BASE_DATA", "/data/holdout_data"))
     swing = Path(os.environ.get("SWING_DATA_DIR", "/data/swing_v4"))
-    extra = tuple(s for s in instruments if s != "SPY") + ("SPY",)
-    return build_panel(base, swing, S1, instruments=tuple(dict.fromkeys(extra)))
+    if not manifest.uses_stock_universe:          # ETF allocators: a fraction of the memory
+        return build_instrument_panel(base, swing, manifest.instruments)
+    return build_panel(base, swing, S1, instruments=manifest.instruments)
 
 
 def main(argv: list[str] | None = None) -> int:
