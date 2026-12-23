@@ -153,7 +153,8 @@ def _safe(trial_id: str) -> str:
     return quote(str(trial_id), safe="-_.")
 
 
-def run_trial(cfg: Config, claim: dict[str, Any], run: Runner = _default_run) -> dict[str, Any]:
+def run_trial(cfg: Config, claim: dict[str, Any], run: Runner = _default_run,
+              base: str = "origin/main") -> dict[str, Any]:
     """Steps 2–5 for one claim; returns the result document (also kept under state_dir)."""
     package = str(claim.get("package") or "")
     with tempfile.TemporaryDirectory(prefix="lab-trial-") as tmp:
@@ -164,7 +165,7 @@ def run_trial(cfg: Config, claim: dict[str, Any], run: Runner = _default_run) ->
         out_dir.chmod(0o777)                       # the container runs as nobody
         checkout(cfg, str(claim.get("commit", "")), worktree, run)
         try:
-            static_gates(cfg, worktree, package, run=run)
+            static_gates(cfg, worktree, package, base=base, run=run)
             (job_dir / "job.json").write_text(json.dumps(build_job(cfg, claim)))
             proc = run(sandbox_command(cfg, worktree, job_dir, out_dir), cfg.timeout_s)
             result_file = out_dir / "result.json"
@@ -234,6 +235,7 @@ def main(argv: list[str] | None = None) -> int:
     loc.add_argument("--step", choices=["development", "holdout"], default="development")
     loc.add_argument("--template", default="beat-cash-v1")
     loc.add_argument("--trial-id", default=None)
+    loc.add_argument("--base", default="origin/main", help="what the path gate diffs against")
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
     cfg = Config.from_env()
@@ -244,7 +246,9 @@ def main(argv: list[str] | None = None) -> int:
         claim = {"trial_id": args.trial_id or f"local-{args.package}-{args.commit[:8]}",
                  "commit": args.commit, "package": args.package, "step": args.step,
                  "template": args.template, "pass_overrides": {}}
-        print(json.dumps(run_trial(cfg, claim), indent=1, default=str))
+        doc = run_trial(cfg, claim, base=args.base)
+        print(json.dumps({k: doc.get(k) for k in ("trial_id", "status", "reason")}, indent=1))
+        print(json.dumps((doc.get("result") or {}).get("checks"), indent=1))
         return 0
     client = LabClient(os.environ.get("ALT_AGI_URL", "http://127.0.0.1:8090"),
                        os.environ.get("ALT_AGI_LAB_TOKEN", ""))
