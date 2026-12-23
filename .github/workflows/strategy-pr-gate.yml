@@ -1,0 +1,27 @@
+name: Strategy PR gate
+# ADR-010 §3: an agent's strategy PR may add one package under app/strategies/<id>/ (and its
+# tests) and must pass the conformance kit. Runs on agent/* branches and PRs labelled agent-pr.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+permissions:
+  contents: read
+jobs:
+  gate:
+    if: startsWith(github.head_ref, 'agent/') || contains(github.event.pull_request.labels.*.name, 'agent-pr')
+    runs-on: ubuntu-latest
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - run: python -m pip install -e '.[dev,research,backtest]'
+
+      - name: Paths, purity and conformance
+        run: python scripts/strategy_pr_gate.py --base origin/${{ github.base_ref }}
