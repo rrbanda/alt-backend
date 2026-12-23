@@ -1,122 +1,168 @@
-# ALT-SWING-01 — Trend-breakout swing strategy (feature spec)
+# ALT-SWING-01 — Regime-gated relative-strength swing strategy (feature spec)
 
 **Status:** Draft, not approved. No strategy code may be written until Gate G1 passes.
 **Date:** 2026-12-23
-**Owner decisions pending:** see [§10](#10-decisions-the-owner-must-make)
+**Decisions:** made from the evidence, see §10 (the owner can override)
 **Related:** ADR-009 (multi-strategy coexistence, proposed), alt-data pre-registration
-`PR-2026-12-23-swing-trend-breakout` (draft), F-0001/F-0007 (ORB frozen), F-0008 (daily
+`PR-2026-12-23-swing-relative-strength` (draft), F-0001/F-0007 (ORB frozen), F-0008 (daily
 reversal and trend fail), `T-2026-12-21-swing-gap-and-go` (failed, see §2.3).
 
 ---
 
 ## 1. Problem and goal
 
-The owner wants a second strategy, run beside ALT-ORB-01 and the D2 allocator: a swing
-strategy (holds days to weeks) built for **"profit, almost no loss"**.
+The owner wants a second strategy beside ALT-ORB-01 and the D2 allocator. It should use swing
+traders' methods, aim for **"profit, almost no loss"**, and above all **be profitable**:
+a strategy without net profit is useless.
 
-What that means in practice. Research on 2026-12-23 covered practitioners (Minervini,
-O'Neil, Kullamägi, Kell, Zanger, Connors/Raschke) and the peer-reviewed literature
-(Han/Zhou/Zhu, Kaminski & Lo, Barroso & Santa-Clara, Faber, McLean & Pontiff). It found
-that no strategy has no losing trades; profitable swing traders win 25–50% of the time. Their
-"almost no loss" comes from five mechanics, and this strategy is those five mechanics:
+### 1.1 What the evidence says (research 2026-12-23)
 
-| # | Mechanic | Evidence |
-|---|---|---|
-| M1 | Fixed small risk per trade (0.25–1% of equity) | practitioner consensus; sizing math |
-| M2 | Trade only leaders in established uptrends (trend template, near 52-week high) | George & Hwang 2004 (52-week high); Minervini |
-| M3 | Breakeven stop early: sell part at +2R, move the stop on the rest to entry | Minervini, Kullamägi |
-| M4 | Trailing exit on a short moving average; let winners run | Kaminski & Lo: stops add value only when returns persist |
-| M5 | Market regime filter: no new entries when the market is weak | Faber 2007/2013: drawdowns roughly halved |
+Sources:
+- practitioners' own published rules (Minervini, O'Neil, Kullamägi, Kell, Zanger, Clenow,
+  Radge, Bensdorp, Antonacci, Alvarez/Connors);
+- independent replications (QuanterLab, TuringTrader, QuantConnect, Teddy Koker, AmiBroker and
+  WealthLab forums);
+- practitioner interviews and press;
+- the peer-reviewed literature (Faber; Kaminski & Lo; Han, Zhou & Zhu; Barroso & Santa-Clara;
+  Frazzini, Israel & Moskowitz; McLean & Pontiff);
+- our own 11 alt-data trials.
 
-**Success (owner goal, 2026-12-21):** CAGR above about 4.5% net of costs, max drawdown at
-or below the owner's bar (15% by default; the owner may tighten it — §10 D1), proven on
-history (pre-registered dev window, then an untouched holdout), then 1–3 months of paper
-trading that matches the backtest.
+1. **Rules that recur across independent practitioner sources** (counts out of about 20):
+   - market regime filter (7);
+   - small fixed risk and cutting losers (6);
+   - buying the strongest stocks (4);
+   - low win rate with big winners, letting them run (4);
+   - trailing on a moving average (3);
+   - sizing down when losing (3).
+2. **Nobody credible achieves "no loss".** Kullamägi, the best-documented swing trader alive,
+   fell about 57% in 2022, by his own account because he ignored his regime rule. "Almost no
+   loss" in practice means **small losses per trade, and a portfolio drawdown kept small by
+   the regime filter, position caps and cash**.
+3. **Costs decide everything at our scale.** Our own trials:
+   - ORB: gross +0.03R, net negative at 10–15 bps per side.
+   - Weekly reversal: gross 19 bps a week against 25–53 bps a week of costs.
+   - Gap-and-go swing: flat.
 
-**Non-goals:** live (real-money) trading, which is permanently disabled; shorts; options;
-intraday entries (see §2.4); AI levers in v1 (alt-agi reduce-only levers can come later
-through the existing lever pattern); changing ALT-ORB-01 rules (frozen, F-0007) or D2.
+   Annual cost drag ≈ two-way turnover × cost per side. A Qullamaggie-style breakout system
+   entered on daily bars (10 slots, about 2-week holds) turns over 25–50× a year: **4–15% a
+   year of drag**, more than any published gross edge. **Turnover must stay at or below about
+   8× a year** (holds of 1–3 months).
+4. **What survives replication:**
+   - The **regime gate** (index trend → cash) is the part of every momentum system that holds
+     up out of sample. It cut drawdowns from −55% to about −25–30%.
+   - **Cross-sectional stock momentum** still works, but is thin since 2015. Clenow's rules
+     match the equal-weight S&P (RSP) on stock selection, and QMOM's live record trails SPY.
+   - **Single-stock short-term mean reversion** dies on costs.
+5. **No long-only stock system kept max drawdown at or below 15% through 2020 out of sample**
+   without a cash or T-bill buffer. The drawdown bar is met by construction: volatility-
+   scaled sizing, an exposure cap and a drawdown throttle, with idle cash in BIL. Not by
+   hoping the picks don't fall.
+
+### 1.2 Decision: what ALT-SWING-01 is
+
+A **slow, regime-gated relative-strength swing strategy on liquid US stocks**: a "position
+swing" holding leaders for weeks to months. It uses the swing traders' recurring rules,
+tuned for low turnover:
+
+| Practitioner rule | How ALT-SWING-01 applies it |
+|---|---|
+| Trade only in a healthy market (Qullamaggie, Minervini, Clenow, Bensdorp) | entries only while SPY > SMA200; full exit to BIL when SPY closes below SMA200 × 0.97 |
+| Only the strongest stocks in confirmed uptrends (Minervini trend template, Clenow ranking) | trend template filter, then rank by Clenow's 90-day exponential-regression slope × R² |
+| Small fixed risk, cut losers without exception (all) | 0.75% of equity at risk per position, 2 × ATR(20) protective stop, never widened |
+| Let winners run, trail them (Qullamaggie, Minervini, Clenow) | no profit target; exit on a close below SMA50 (variant S1) or SMA100 (S2), or when the stock drops out of the top ranks |
+| Size down when losing (Minervini, Qullamaggie) | drawdown throttle: risk per position halves while strategy equity is more than 8% below its peak |
+| Few, concentrated positions (Clenow 20, Minervini 4–10) | at most 12 positions, each capped at 12% of equity |
+| Low turnover (cost evidence) | weekly review, monthly-only rank replacements, a rank buffer; target ≤ 8× a year |
+
+**What is deliberately excluded:**
+- **Intraday breakout entries:** unreplicable on daily bars, and the turnover is fatal at our
+  costs.
+- **Partial profit-taking at 2R:** it cuts the few big winners that pay for everything,
+  the ADR-008 lesson.
+- **Single-stock mean reversion:** dies on costs.
+
+**The bar it must clear (profit, not just "positive"):**
+1. CAGR ≥ BIL + 3 points net of costs.
+2. Max drawdown ≤ 15%.
+3. It must **beat the passive alternative at the same risk**: an RSP + BIL blend scaled to the
+   same max drawdown. If it can't beat what a passive investor gets at equal risk, it is
+   useless, and the pre-registration says so in advance.
+
+**Non-goals:** live trading (permanently disabled); shorts; options; AI levers in v1;
+changing ALT-ORB-01 (frozen, F-0007) or D2.
 
 ## 2. Domain design (what the strategy does)
 
 ### 2.1 Rules (v1 — the pre-registration fixes the exact numbers)
 
-All signals are computed **after the close on day D** from daily bars; orders execute on D+1.
+Signals use daily bars **after the close on day D**; orders execute on D+1.
 
-- **Universe (D):** US common stocks, non-ETF; close ≥ $10; 50-day average dollar volume
-  ≥ $20M; excludes the allocator's symbols (IVV, IEF, BIL).
-- **Trend template (M2), all true on D:** close > SMA50 > SMA150 > SMA200; SMA200 above
-  its value 20 sessions ago; close ≥ 1.30 × 52-week low; close ≥ 0.75 × 52-week high;
-  6-month return in the universe's top 30% (relative-strength proxy for an RS rating ≥ 70).
-- **Setup (tight base):** the 10-day high-low range ≤ 1.5 × ATR(20) (a volatility
-  contraction); the base's high is the *pivot*.
-- **Trigger:** close_D > pivot (prior 10-day high) on volume ≥ 1.5 × its 50-day average.
-  Ranked by volume ratio; at most 3 new entries a day.
-- **Regime (M5):** new entries only while SPY close > SPY SMA200 *and* SPY SMA10 > SMA20.
-  Open positions are managed regardless.
-- **Initial stop:** fixed on D, before the order is sent:
-  - stop = max(lowest low over D−10..D, close_D − 1.0 × ATR(20)_D);
-  - skip the trade if the stop is more than 8% below close_D.
-- **Size (M1):** decided on D from close_D, because the D+1 open is unknown when the order is
-  sent:
-  - shares = floor(equity × 0.5% / (close_D − stop));
-  - cap of 20% of equity per position, and 10 open positions;
-  - skip if shares < 2, because the two lots need at least one share each.
-  - Equity is the strategy's own capital (§4.3).
-- **Entry:** limit-on-open on D+1 (`type=limit`, `time_in_force=opg`, limit = 1.03 × close_D)
-  sent after the close on D.
-  - **Timing:** Alpaca rejects OPG orders between 09:28 and 19:00 ET, so it is sent in the
-    evening.
-  - **No chasing:** the limit itself enforces the 3% cap.
-  - **Unfilled:** the order simply expires.
-  - **Fill at or below the stop:** exit at once (rare, but defined).
-- **Protection:** OPG orders can't carry OTO/bracket legs, so the stops are sent as separate
-  GTC orders the moment the entry fill is seen. Target: within 60 s (§8). That short gap at
-  the open is the accepted cost of an auction entry.
-- **Lots (M3):** the position is two lots.
-  - **Lot A:** lot A = floor(shares/2). It sells at fill + 2R or at the stop (broker OCO, GTC).
-  - **Lot B:** the rest, stop only (GTC).
-  - **Breakeven:** when lot A's target fills, lot B's stop moves to the fill price, effective
-    from the next session.
-  - **Definition:** R = fill − stop.
-- **Trailing exit (M4):** after lot A's target fills, sell lot B at the next open after
-  the first close below SMA10 (variant S1) or SMA20 (variant S2).
-- **Time stop:** if neither +2R nor the stop is reached within 15 sessions, exit at the
-  next open (frees capital from dead trades).
-- **Corporate events:** no new entry if a split takes effect within the next 2 sessions.
-  Splits are announced weeks ahead, so the backtest uses the actual split date.
-  - **Held positions:** Alpaca does not adjust or cancel bracket/OCO legs for corporate
-    actions; they are DNR/DNC. Before every split ex-date, a daily job cancels and resubmits
-    the stops and OCOs at the split-adjusted price and quantity. Otherwise an unadjusted stop
-    triggers at once after a split.
-  - **Dividends and earnings:** logged only in v1. There is no stock dividend or earnings
-    history to backtest a filter (§2.4).
-- **GTC expiry:** Alpaca cancels GTC orders 90 days after creation. Reconcile re-arms any
-  stop older than 80 days.
+- **Universe (D):**
+  - US common stocks, non-ETF;
+  - close ≥ $10;
+  - 50-day average dollar volume ≥ $25M;
+  - the 500 largest by 50-day dollar volume (a point-in-time S&P 500 proxy; no constituent
+    history is available);
+  - excludes IVV, IEF and BIL.
+- **Trend template, all true on D:**
+  - close > SMA50 > SMA150 > SMA200;
+  - SMA200 above its value 20 sessions earlier;
+  - close ≥ 0.75 × 52-week high.
+- **Rank:** annualized slope of the 90-day log-price regression × R² (Clenow). Ineligible if
+  the stock gapped more than 15% in the last 90 days.
+- **Regime:**
+  - new entries only while SPY close > SPY SMA200;
+  - if SPY closes below SMA200 × 0.97, exit everything at the next open and hold BIL.
+- **Review weekly (Fridays):**
+  1. **Exits (any week):**
+     - close < SMA50 (S1) or close < SMA100 (S2);
+     - rank outside the top 100;
+     - the trend template fails for 2 consecutive weeks.
+  2. **Entries (only the first Friday of each month):** fill empty slots, highest rank first,
+     from stocks ranked in the top 30 and passing every filter.
+- **Orders:** limit-on-open on the next session (`opg`, limit = 1.02 × Friday's close), sized
+  on Friday's close. An unfilled order expires and the slot waits for next month.
+- **Protective stop:** entry − 2 × ATR(20), GTC, never moved down. It is raised to the entry
+  price once the close reaches entry + 3 × ATR(20), so a big winner can't turn into a loss.
+- **Size:** shares = floor(equity × risk / (2 × ATR20)).
+  - risk = 0.75% of equity, or 0.375% while equity is more than 8% below its peak;
+  - capped at 12% of equity, 12 positions and available cash;
+  - skip if shares < 1.
+- **Idle cash:** held in BIL (live: bought on the monthly entry day; backtest: BIL total
+  return). The paper account pays no interest, so cash must sit in BIL to earn the T-bill yield.
+- **Corporate events:** no entry if a split takes effect within 2 sessions. Before every split
+  ex-date, held positions' stops are resubmitted at the split-adjusted price and quantity
+  (Alpaca does not adjust them: DNR/DNC). GTC stops older than 80 days are re-armed (Alpaca
+  cancels GTC orders at 90 days).
+- **Earnings:** logged only in v1. There is no earnings history to backtest a blackout, and
+  2 × ATR stops on 12 names limit the damage.
 
 ### 2.2 Expected profile, so nobody is surprised
+- **Win rate:** 35–50%, with a few large winners carrying the year.
+- **Typical loss:** about 0.75% of equity per losing position; overnight gaps can make it 2–3×.
+- **Market behaviour:**
+  - months fully in BIL during bear markets;
+  - lags sharp V-shaped recoveries (2020, 2023), because the regime filter re-enters late.
+- **Published replications of the closest design** (Clenow, 2006–2025): about 9.5% CAGR with
+  −30% max drawdown, unscaled. Our version adds a drawdown throttle, position caps and BIL
+  parking to reach ≤15%. The pre-registered test decides whether enough return is left.
 
-Win rate 30–45%; average win 2–3× average loss; frequent small losses (−1R or less, but
-overnight gaps can cause −2R to −5R on a single trade); long flat periods in choppy
-markets; months in cash during bear markets. Even Kullamägi reportedly had a ~57%
-drawdown in 2022; the regime filter and 0.5% risk are what must keep this far smaller.
-
-### 2.3 Why this is not a repeat of the failed gap-and-go trial
-
-`T-2026-12-21-swing-gap-and-go` bought large gaps and exited on a fixed 10/20-day timer.
-It had no trend template, no regime filter, no breakeven or trailing exit and no
-risk-based sizing (stop hit 41–52%, market-adjusted R about −0.11 to −0.14). This
-strategy adds those five controls. If it fails, we stop searching for swing setups on
-this data and these costs (see the decision rule in the pre-registration).
+### 2.3 Why this is different from what already failed
+- **Gap-and-go** (failed) bought catalysts and held a fixed 10–20 days, with high turnover
+  and no trend filter, ranking or trailing exit.
+- **ORB and weekly reversal** failed on costs; this strategy is built for ≤ 8× a year.
+- **The vol-targeted ETF trend** (failed on Sharpe) and **D2** (running) time the market only.
+  ALT-SWING-01 adds stock selection, and must show that selection adds value over a passive
+  blend at the same drawdown (pass rule 3).
 
 ### 2.4 Deliberate simplifications (data limits)
 
 | Practitioner rule | v1 treatment | Reason |
 |---|---|---|
-| Intraday buy-stop above the pivot | limit-on-open next day after a close above the pivot | daily bars can't sequence intraday entry vs stop; minute bars cover only ~42 names a day |
-| EPS growth ≥ 20%, sector group strength | dropped | no historical fundamentals or sector data (the TradingView map is current only — look-ahead) |
-| IBD RS rating | 6-month return percentile | equivalent intent, computable from bars |
-| Earnings blackout | logged, not enforced | live can see the calendar; the backtest can't, so enforcing it would break parity |
+| S&P 500 membership | top 500 by dollar volume | no point-in-time constituent history |
+| EPS growth, sector group strength | dropped | no historical fundamentals or sectors (the TradingView map is current only, so it would look ahead) |
+| Intraday entries | limit-on-open after the weekly review | daily bars; and turnover |
+| Earnings blackout | logged only | no earnings history; live can't differ from the backtest |
 
 ## 3. Reuse map
 
@@ -195,8 +241,8 @@ app/swing/
   rules.py        # RULE_MANIFEST + digest (frozen dataclass), VERSION — pure
   indicators.py   # SMA, ATR, 52-week range, RS percentile — pure, numpy/pandas
   signals.py      # universe → trend template → setup → trigger → ranked candidates — pure
-  sizing.py       # risk-based shares, caps, lot split — pure, Decimal
-  exits.py        # stop / target / breakeven / trailing / time-stop decisions — pure
+  sizing.py       # ATR risk shares, drawdown throttle, caps — pure, Decimal
+  exits.py        # stop / breakeven raise / trailing-SMA / rank / template / regime exits — pure
   plan.py         # today's intended actions from (positions, bars, rules) — pure
   store.py        # swing_* tables: the only state — raw SQL, async
   broker.py       # turns plan actions into Executor calls, idempotent ids
@@ -218,7 +264,7 @@ of the rules.
 ### 4.2 Position state machine
 
 ```
-PLANNED ─► ENTRY_SUBMITTED ─► OPEN(lot A OCO + lot B stop) ─► RUNNER(lot B, stop at entry)
+PLANNED ─► ENTRY_SUBMITTED ─► OPEN(GTC stop at entry−2ATR) ─► PROTECTED_BE(stop raised to entry)
    │              │                    │                          │
    ▼              ▼                    ▼                          ▼
 SKIPPED       CANCELED              CLOSED ◄──────────────────── CLOSED
@@ -281,7 +327,7 @@ No phase starts before the previous gate passes.
    delisted ETFs can't enter the universe or the RS percentile; add total-return closes for SPY/BIL.
 3. Build `app/swing/{rules,indicators,signals,sizing,exits,plan}.py` (pure, fully tested) and
    `backtest/swing/simulator.py` that drives them day by day: overlapping positions,
-   cash, caps, lot A/B, costs per side, dividends,
+   cash, caps, BIL parking, the drawdown throttle, the regime exit, costs per side, dividends,
    delistings (exit at the last price).
 4. Fidelity checks for the simulator: no look-ahead (signals use data ≤ D only — a test
    shifts future bars and asserts identical decisions), deterministic outputs, a
@@ -290,7 +336,7 @@ No phase starts before the previous gate passes.
    - the open is resolved first: a gap through the stop fills at the open, and a gap through
      the target fills at the open;
    - then intraday, where the stop is assumed hit before the target if both are in range;
-   - a breakeven stop takes effect the session after lot A's target fills.
+   - a raised (breakeven) stop takes effect from the next session.
 5. Run development 2017–2023 (252-bar warm-up from the 2016-01 data start) → only if it passes, open the 2024–2026 holdout once →
    `trial.yaml` + finding in alt-data.
 
@@ -302,9 +348,9 @@ plan says in advance that we do not tune and retry on the same data.
    - An OPG limit entry fills in the opening auction only at or below its limit. It is
      rejected between 09:28 and 19:00 ET.
    - A GTC stop survives overnight.
-   - OCO (limit + stop) on lot A and a stop on lot B can coexist with no INSUFFICIENT_QTY
-     rejection.
-   - Replacing lot B's stop works.
+   - A GTC stop plus a later market-on-open exit for the same shares: the stop must be
+     cancelled first, or the exit is rejected for insufficient quantity.
+   - Replacing a GTC stop (raise to breakeven) works.
    - Open orders across a split or dividend are adjusted or cancelled.
 2. Accept ADR-009 (account + controls). Finalize migration 0084.
 3. Restart / failure-mode table: crash between intent and ack, lost ack, a stop missing
@@ -334,13 +380,15 @@ Enable `paper` mode on the swing account; 1–3 months. A weekly live-vs-backtes
 
 | ID | Risk | Mitigation |
 |---|---|---|
-| R1 | Overnight gap through the stop (−2R to −5R) | modelled in the simulator at the open; 0.5% risk; 10-position cap; no entries before known splits/dividends |
+| R1 | Overnight gap through the stop (−2R to −3R) | modelled in the simulator at the open; 0.75% risk; 12-position cap; 12% position cap; no entries before known splits/dividends |
 | R2 | Survivorship bias in 2023–26 data inflates results | extend the delisting supplement before Phase 1 runs; report delisted exits |
 | R3 | Backtest/live mismatch (two implementations) | one pure rule core used by both; shadow-mode parity gate |
 | R4 | Shared-account netting with ORB | dedicated paper account (ADR-009 A) |
 | R5 | Strategy fails like the others | pre-registered stop rule; no tuning on spent data |
 | R6 | Splits leave unadjusted resting orders (Alpaca DNR/DNC) | pre-ex-date cancel-and-resubmit job; daily reconcile of stop price and qty; GTC re-arm at 80 days |
-| R7 | Overfitting via many variants | 2 variants only (S1/S2); deflated Sharpe reported |
+| R7 | Overfitting via many variants | 2 variants only (S1 SMA50 / S2 SMA100 trail); deflated Sharpe over all 12 daily-bar variants |
+| R8 | Stock selection adds nothing over passive since 2015 (Clenow replications) | pass rule 3: must beat RSP + BIL at the same drawdown, or it is not built |
+| R9 | Turnover creeps above the cost budget | turnover is a reported metric; monthly-only replacements, rank buffer (enter top 30, exit outside top 100) |
 
 ## 7. Coding standards (from day one)
 
@@ -386,7 +434,7 @@ on `app/` and `backtest/`, no broad `except` without a logged traceback or a rea
   cent, every day (dedicated account), or the difference is alerted. Self-crediting follows
   the allocator's method; Alpaca paper does not pay dividends.
 - The start-up account-number check refuses to run swing on any account but its own.
-- Before every split ex-date, stops and OCOs on held symbols are resubmitted at adjusted
+- Before every split ex-date, stops on held symbols are resubmitted at adjusted
   prices. No GTC stop is older than 80 days.
 
 ## 9. What the coding agent needs
@@ -400,14 +448,15 @@ on `app/` and `backtest/`, no broad `except` without a logged traceback or a rea
   runs.
 - **Gate reviews:** time at G1–G4 to approve or stop.
 
-## 10. Decisions the owner must make
+## 10. Decisions (made 2026-12-23 from the evidence; the owner can override any)
 
-| # | Decision | Recommendation |
-|---|---|---|
-| D1 | Max drawdown pass bar | 15% (stated goal), or tighter if "almost no loss" means 10% |
-| D2 | Account: dedicated swing paper account (A) or shared with ORB + symbol locks (B) | A |
-| D3 | Strategy capital (sizing base) | $25,000 |
-| D4 | Risk per trade | 0.5% of strategy equity |
-| D5 | Long-only v1 | yes |
-| D6 | Accept the §2.4 simplifications (next-open entry, no EPS/sector) | yes, for v1 |
-| D7 | Name | ALT-SWING-01 |
+| # | Decision | Choice | Why |
+|---|---|---|---|
+| D1 | Max drawdown pass bar | **15%**, plus it must beat RSP + BIL at the same drawdown | the owner's stated goal; "almost no loss" = small per-trade losses + capped drawdown; beating passive at equal risk is what makes it worth running |
+| D2 | Account | **dedicated Alpaca paper account** (needed at G4) | a shared account leaves ORB stops rejected (ADR-009) |
+| D3 | Strategy capital | **$25,000** | about 12 positions of about $2k: whole shares size cleanly |
+| D4 | Risk per position | **0.75%**, halved in a >8% drawdown | inside the practitioner range (0.25–1%); the throttle is the "size down when losing" rule |
+| D5 | Direction | **long-only** | shorts add borrow cost and squeeze risk; no evidence they help at our scale |
+| D6 | Simplifications (§2.4) | **accepted for v1** | data limits; anything we can't backtest isn't enforced live |
+| D7 | Name | **ALT-SWING-01** | |
+| D8 | Design family | **slow relative-strength position swing** (not fast breakouts) | costs: turnover ≤ 8× a year is the only regime where a published gross edge survives our measured costs |
