@@ -56,7 +56,7 @@ V3_REFERENCE = ALT_DATA / "reference" / "delisted-supplement-2016-2023.yaml"
 DATA_START = date(2015, 10, 1)
 DATA_END = date(2026, 12, 18)
 ACTION_TYPES = "cash_merger,stock_merger,stock_and_cash_merger,name_change"
-BENCHMARKS = ("SPY", "RSP", "BIL")
+BENCHMARKS = ("SPY", "RSP", "BIL", "IEF", "IVV")
 BARS_BATCH = 100
 
 
