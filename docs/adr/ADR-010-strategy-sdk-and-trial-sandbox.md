@@ -1,6 +1,6 @@
 # ADR-010: Strategy SDK and sandboxed trials (execution side of the Strategy Lab)
 
-**Status:** Proposed
+**Status:** Accepted (owner delegated the decision, 2026-12-23)
 **Date:** 2026-12-23
 **Related:**
 - alt-agi `docs/concepts/strategy-lab.md` (design) and spec 0015 (P1, draft);

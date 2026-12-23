@@ -1,6 +1,8 @@
 # ADR-009: Multi-strategy coexistence (ALT-ORB-01, D2 allocator, ALT-SWING-01)
 
-**Status:** Proposed (needs owner decision D2 in `docs/specs/ALT-SWING-01.md`)
+**Status:** Superseded in part by ADR-010. Per-strategy ownership (tables, controls, metrics) stands.
+The dedicated account per strategy is replaced, from P5 on, by one strategy host with virtual ledgers
+and symbol claims on a single paper account: Alpaca allows 3 paper accounts per login.
 **Date:** 2026-12-23
 
 ## Context
