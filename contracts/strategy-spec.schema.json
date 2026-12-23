@@ -1,0 +1,113 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "altoguarda.strategy-spec.v1",
+  "title": "StrategySpec (approved strategy idea)",
+  "description": "Written by alt-agi's strategy-spec skill (mirrors alt-agi contracts/strategy_spec.py), approved by the owner, and committed with the pre-registration before any code exists (ADR-010). The codegen agent implements it as app/strategies/<package>/ with this file as spec.json; the conformance kit replays its test_vectors; the trial runner applies its pass_rule. Windows and cost floors are fixed by the template and cannot be set here.",
+  "type": "object",
+  "required": ["schema", "strategy_id", "package", "version", "hypothesis", "cadence", "universe", "rules", "pass_rule", "test_vectors", "source"],
+  "additionalProperties": false,
+  "properties": {
+    "schema": {"const": "altoguarda.strategy-spec.v1"},
+    "strategy_id": {"type": "string", "pattern": "^[a-z][a-z0-9-]{2,48}$"},
+    "package": {"type": "string", "pattern": "^[a-z][a-z0-9_]{2,48}$", "not": {"enum": ["alt_swing_01", "d2_balanced_trend", "registry"]}},
+    "version": {"type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"},
+    "hypothesis": {"type": "string", "minLength": 20, "maxLength": 2000},
+    "cadence": {"const": "daily", "description": "v1: decisions after the close, fills at the next open or close"},
+    "universe": {
+      "type": "object",
+      "required": ["kind"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": {"enum": ["instruments", "stocks"]},
+        "instruments": {"type": "array", "items": {"type": "string", "pattern": "^[A-Z][A-Z.]{0,9}$"}, "maxItems": 20, "uniqueItems": true},
+        "stock_filters": {"type": "string", "maxLength": 1000, "description": "Plain-language liquidity / price / listing rules for kind=stocks"}
+      },
+      "allOf": [{"if": {"properties": {"kind": {"const": "instruments"}}}, "then": {"required": ["instruments"], "properties": {"instruments": {"minItems": 1}}}}]
+    },
+    "rules": {
+      "type": "object",
+      "required": ["signals", "entries", "exits", "sizing"],
+      "additionalProperties": false,
+      "properties": {
+        "review": {"type": "string", "maxLength": 300, "description": "When decisions are made, e.g. 'second-to-last session of each month'"},
+        "signals": {"type": "array", "items": {"type": "string", "maxLength": 500}, "minItems": 1},
+        "entries": {"type": "array", "items": {"type": "string", "maxLength": 500}},
+        "exits": {"type": "array", "items": {"type": "string", "maxLength": 500}},
+        "sizing": {"type": "string", "maxLength": 500},
+        "risk": {"type": "string", "maxLength": 500},
+        "building_blocks": {"type": "array", "items": {"type": "string", "pattern": "^app\\.strategy_sdk\\.[a-z_]+\\.[a-z_]+$"}, "description": "SDK functions the implementation must reuse (from the lab knowledge catalog)"}
+      }
+    },
+    "params": {"type": "object", "additionalProperties": {"type": ["number", "integer", "string", "boolean"]}, "maxProperties": 30},
+    "pass_rule": {
+      "type": "object",
+      "required": ["template"],
+      "additionalProperties": false,
+      "properties": {
+        "template": {"enum": ["beat-cash-v1"]},
+        "overrides": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Each may only tighten the template (the trial runner refuses otherwise)",
+          "properties": {
+            "cagr_margin_vs_bil": {"type": "number", "minimum": 0.03},
+            "max_drawdown": {"type": "number", "minimum": -0.15, "maximum": 0},
+            "max_turnover": {"type": "number", "exclusiveMinimum": 0, "maximum": 10},
+            "min_deflated_sharpe": {"type": "number", "minimum": 0.95, "maximum": 1},
+            "holdout_years_above_bil": {"type": "integer", "minimum": 2, "maximum": 3},
+            "beat_equal_risk_blend": {"const": true},
+            "must_survive_stress": {"const": true}
+          }
+        }
+      }
+    },
+    "test_vectors": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 30,
+      "description": "Example days with expected decisions (format: backtest/strategy_sim/conformance.py)",
+      "items": {
+        "type": "object",
+        "required": ["name", "day", "expect"],
+        "additionalProperties": false,
+        "properties": {
+          "name": {"type": "string", "maxLength": 200},
+          "day": {"type": "string", "format": "date"},
+          "instruments": {"type": "object", "additionalProperties": {"$ref": "#/$defs/series"}},
+          "stocks": {"type": "object", "additionalProperties": {"$ref": "#/$defs/series"}},
+          "cash": {"type": "number", "exclusiveMinimum": 0},
+          "expect": {
+            "type": "object",
+            "additionalProperties": false,
+            "minProperties": 1,
+            "properties": {
+              "rebalance": {"type": "object", "additionalProperties": {"type": "number", "minimum": 0, "maximum": 1}},
+              "enter": {"type": "array", "items": {"type": "string"}},
+              "exit": {"type": "array", "items": {"type": "string"}},
+              "no_decision": {"const": true}
+            }
+          }
+        }
+      }
+    },
+    "source": {
+      "type": "object",
+      "required": ["idea_id"],
+      "additionalProperties": false,
+      "properties": {
+        "idea_id": {"type": "string"},
+        "research_report_id": {"type": "string"},
+        "preregistration": {"type": "string", "description": "alt-data docs/preregistrations/PR-*.md path"}
+      }
+    }
+  },
+  "$defs": {
+    "series": {
+      "oneOf": [
+        {"type": "array", "items": {"type": "number"}, "minItems": 1, "maxItems": 2000},
+        {"type": "object", "additionalProperties": false, "required": ["linear"], "properties": {"linear": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3}, "then": {"type": "array", "items": {"type": "number"}, "maxItems": 500}}},
+        {"type": "object", "additionalProperties": false, "required": ["geometric"], "properties": {"geometric": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3}, "then": {"type": "array", "items": {"type": "number"}, "maxItems": 500}}}
+      ]
+    }
+  }
+}

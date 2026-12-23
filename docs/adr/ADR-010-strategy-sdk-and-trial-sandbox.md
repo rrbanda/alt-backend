@@ -117,3 +117,53 @@ Only merged code can reach the strategy host.
   - trial claim/results, the same pattern as experiments.
 - **Runtime unchanged.** ORB, D2 and the deploy contract are untouched until P5. `app/swing` moves
   under the SDK with its tests.
+
+## Implementation notes (2026-12-23)
+
+What was built, and where it differs from the text above:
+
+- **Location.** Strategies live in `app/strategies/<package>/`, not a top-level `strategies/`, so
+  mypy strict and the coverage run include them. The registry is `app/strategies/registry.py`. A
+  generated package defines `build() -> Strategy` in `strategy.py` and ships `test_vectors.json`.
+- **§5.1, swing parity: met exactly.** On 12 synthetic scenarios and the real 2017–2023 data, the
+  SDK reproduces the research simulator's trades and equity to the cent.
+- **§5.2, D2 parity: the decisions match; the CAGR criterion as written is not met.**
+  - The SDK reproduces all 120 monthly target weights of `T-2026-12-21-goal-portfolios` (84 in
+    2016–23, 36 in 2024–26).
+  - CAGR is 6.74% vs 6.79% in development and **6.77% vs 7.18%** in the holdout, so the 0.1-point
+    tolerance holds in development but not in the holdout.
+  - Cause: the trial engine holds constant weights every day (a free daily rebalance). The SDK
+    holds whole shares that drift until the month-end rebalance, as the live account does. With
+    drifting holdings, the trial engine itself gives 6.78% and 6.68%, within 0.1 points of the SDK
+    in both windows.
+  - The criterion is therefore re-read as: identical decisions, and the same engine semantics
+    within 0.1 points. The trial's 7.18% holdout figure overstates what an account trading D2
+    earns.
+  - `tests/strategy_sdk/test_parity_d2.py` pins the SDK's D2 to the live allocator's rule.
+- **Conformance kit.** `backtest/strategy_sim/conformance.py`, run on every registered strategy by
+  `tests/strategy_conformance/`. Two additions to §3:
+  - the purity rule also forbids reflection (`getattr`, dunders) and private attributes of other
+    objects, so a strategy can't reach behind `MarketView`;
+  - an "exercised" check: a strategy that never decides anything fails.
+- **Agent PR gate.** `scripts/strategy_pr_gate.py` and the workflow
+  `.github/workflows/strategy-pr-gate.yml` (branches `agent/*` or the label `agent-pr`).
+- **Trial runner.** `backtest/strategy_sim/trial.py`.
+  - Template `beat-cash-v1` holds the floors of the swing pre-registration.
+  - `global_trials` counts every hypothesis arm recorded in alt-data (benchmark arms excluded):
+    n = 55 today.
+  - At that n, **D2 itself fails** the deflated-Sharpe floor (0.275 < 0.95), although it passes
+    every return test in 2017–23 (7.6% CAGR, −10.1% drawdown, Sharpe 1.09). The floor is kept:
+    it is the price of running many trials.
+- **Sandbox.**
+  - In the container: `backtest/strategy_sim/sandbox.py`, entrypoint `scripts/strategy_sandbox.py`.
+  - On the host: `backtest/strategy_sim/lab_runner.py` (claim, pinned worktree, static gates
+    without importing, podman with `--network=none`, a read-only root, read-only mounts, no
+    secrets, `--cap-drop=ALL` and caps, then post the result).
+  - The image is `Containerfile.sandbox` and holds dependencies only.
+  - ETF-only strategies load `build_instrument_panel`, which gives the same results as the full
+    panel (verified on D2 over 2017–2026); the full panel peaks near 11 GB.
+  - Verified end to end on an example candidate (SPY 210-day timing): it conformed and then failed
+    on the drawdown and deflated-Sharpe tests.
+- **Contracts.** `contracts/strategy-spec.schema.json`. The lab knowledge catalog comes from
+  `backtest/strategy_sim/lab_knowledge.py`, version = content digest, `PUT /v1/lab/knowledge`.
+  The trial claim/results endpoints (`/v1/lab/trials/*`) are alt-agi's to add (Strategy Lab P2/P4).

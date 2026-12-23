@@ -1,0 +1,20 @@
+{
+  "vectors": [
+    {"name": "both sleeves above their 200-day SMA", "day": "2024-05-30",
+     "instruments": {"SPY": {"geometric": [400, 0.0005, 260]}, "IEF": {"geometric": [95, 0.0002, 260]}},
+     "expect": {"rebalance": {"SPY": 0.6, "IEF": 0.4}}},
+    {"name": "bonds below their SMA go to cash", "day": "2024-05-30",
+     "instruments": {"SPY": {"geometric": [400, 0.0005, 260]}, "IEF": {"geometric": [100, -0.0004, 260]}},
+     "expect": {"rebalance": {"SPY": 0.6, "CASH": 0.4}}},
+    {"name": "a sharp fall under the SMA moves stocks to cash", "day": "2024-05-30",
+     "instruments": {"SPY": {"linear": [400, 0.2, 250], "then": [380, 370, 360, 350, 340, 330, 320, 310, 300, 290]},
+                     "IEF": {"geometric": [95, 0.0002, 260]}},
+     "expect": {"rebalance": {"CASH": 0.6, "IEF": 0.4}}},
+    {"name": "no decision mid-month", "day": "2024-05-15",
+     "instruments": {"SPY": {"geometric": [400, 0.0005, 260]}, "IEF": {"geometric": [95, 0.0002, 260]}},
+     "expect": {"no_decision": true}},
+    {"name": "never guesses a trend without enough history", "day": "2024-05-30",
+     "instruments": {"SPY": {"geometric": [400, 0.0005, 120]}, "IEF": {"geometric": [95, 0.0002, 120]}},
+     "expect": {"no_decision": true}}
+  ]
+}

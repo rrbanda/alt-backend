@@ -304,3 +304,42 @@ def build_panel(base_dir: Path, swing_dir: Path, rules: SwingRules,
                                            extra=swing_dir / "dividends.parquet"),
                  instruments=tuple(s for s in instruments if s in symbols),
                  report=report)
+
+
+def build_instrument_panel(base_dir: Path, swing_dir: Path,
+                           instruments: tuple[str, ...]) -> Panel:
+    """A panel of only ``instruments`` (plus SPY and the benchmarks), for strategies with no
+    stock universe (ETF allocators). Same cleaning, returns and dividends as ``build_panel``,
+    but it reads only those symbols' rows, so it needs a fraction of the memory."""
+    want = sorted(set(instruments) | {"SPY"} | set(BENCHMARKS))
+    flt = [("symbol", "in", want)]
+
+    def read(directory: Path, columns: list[str]) -> pd.DataFrame:
+        files = sorted(directory.glob("*.parquet"))
+        return pd.concat([pd.read_parquet(f, columns=columns, filters=flt) for f in files],
+                         ignore_index=True)
+
+    adj = _typed(read(base_dir / "daily", ["symbol", "date", "open", "high", "low", "close",
+                                           "volume"]))
+    raw = _typed(read(base_dir / "daily_raw", ["symbol", "date", "close"]))
+    dates = pd.DatetimeIndex(sorted(adj.loc[adj["symbol"] == "SPY", "date"].unique()))
+    bench = total_returns(adj, pd.read_parquet(swing_dir / "dividends.parquet"), dates)
+    spy_close = adj[adj["symbol"] == "SPY"].set_index("date")["close"].reindex(dates).to_numpy()
+    held = adj[adj["symbol"].isin(instruments) & adj["date"].isin(dates)]
+    raw = raw[raw["symbol"].isin(instruments) & raw["date"].isin(dates)]
+    symbols = sorted(held["symbol"].unique())
+    mats = {c: _pivot(held, c, dates, symbols) for c in (*_PRICE_COLS, "volume")}
+    raw_close = _pivot(raw, "close", dates, symbols)
+    has_bar = ~np.isnan(mats["close"])
+    last_row = np.where(has_bar.any(axis=0),
+                        len(dates) - 1 - np.argmax(has_bar[::-1], axis=0), -1)
+    return Panel(dates=dates, symbols=symbols, open=mats["open"], high=mats["high"],
+                 low=mats["low"], close=mats["close"], volume=mats["volume"],
+                 raw_close=raw_close, spy_close=spy_close, benchmark_returns=bench,
+                 split_sessions=split_rows(mats["close"], raw_close), last_row=last_row,
+                 dividends=stock_dividends(swing_dir / "stock_dividends.parquet", symbols, dates,
+                                           mats["close"], raw_close,
+                                           extra=swing_dir / "dividends.parquet"),
+                 instruments=tuple(symbols),
+                 report={"sessions": len(dates), "symbols": len(symbols),
+                         "instrument_only": True})

@@ -15,7 +15,7 @@ decide() runs after every close:
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from decimal import Decimal
 
 from app.strategy_sdk import (
@@ -87,7 +87,7 @@ class AltSwing01:
         self.p = params
         self.manifest = StrategyManifest(
             strategy_id=f"alt-swing-01-{params.name.lower()}", version=VERSION,
-            params={k: getattr(params, k) for k in params.__dataclass_fields__},
+            params=asdict(params),
             instruments=("SPY",), uses_stock_universe=True, min_history=params.min_bars)
 
     # ── helpers ───────────────────────────────────────────────────────────────
@@ -180,7 +180,7 @@ class AltSwing01:
                                      throttled=p.throttle_risk_frac, drawdown=p.throttle_drawdown)
         out = []
         eligible = [s for s, k in ranks.items() if k <= p.entry_rank]
-        for sym in sorted(eligible, key=ranks.__getitem__):
+        for sym in sorted(eligible, key=lambda s: ranks[s]):
             bars = universe_bars[sym]
             if sym in book.holdings or not self._template(bars):
                 continue

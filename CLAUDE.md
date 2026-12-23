@@ -256,6 +256,9 @@ there.
 | `app/orb_control.py` | Owner pause / resume / kill (audited in `orb_control_events`); `go_live` always refused |
 | `app/allocator/` | Monthly ETF allocator, role `allocator`: D2 balanced trend (`d2.py`, pure rule; alt-data T-2026-12-21-goal-portfolios) and `runner.py` (month-end MOC rebalance, daily ledger with self-credited dividends). Shares ORB's paper account, trades only IVV/IEF/BIL, off unless `ALTOGUARDA_ALLOCATOR_ENABLED=true` |
 | `app/execution/alpaca.py` | AlpacaExecutor — ALL Alpaca HTTP calls, only here |
+| `app/strategy_sdk/`, `app/strategies/` | Strategy SDK (ADR-010): strategies only `decide()`; `registry.py` is the human-merged list (ALT-SWING-01, D2) |
+| `backtest/strategy_sim/` | SDK simulator, conformance kit, pre-registered trial runner (`trial.py`), sandbox entry + host lab runner, lab knowledge catalog (alt-agi Strategy Lab) |
+| `contracts/strategy-spec.schema.json` | StrategySpec, mirrored by alt-agi; pass-rule overrides may only tighten |
 | `app/swing/`, `backtest/swing/` | ALT-SWING-01 research: a pure rule core plus a daily portfolio simulator on the survivorship-v4 panel. It failed G1 (alt-data F-0009) and becomes the Strategy SDK (ADR-010). Not deployed |
 | `app/research/alt_orb.py` | RULE_MANIFEST, signal math, ATR14, RVOL |
 | `app/research/orb_portfolio.py` | Position sizing — 6 capital constraints |
