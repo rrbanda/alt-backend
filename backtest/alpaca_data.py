@@ -220,6 +220,11 @@ class AlpacaClient:
         data = self._get(f"{PAPER_BASE}/v2/assets", params=params)
         return list(data) if isinstance(data, list) else []
 
+    def get_corporate_actions(self, params: dict[str, Any]) -> dict[str, Any]:
+        """One page of ``/v1/corporate-actions`` (pass ``page_token`` to continue)."""
+        data = self._get(f"{DATA_BASE}/v1/corporate-actions", params=params)
+        return dict(data) if isinstance(data, dict) else {}
+
     def get_bars(
         self,
         symbols: list[str],
