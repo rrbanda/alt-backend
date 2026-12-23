@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import ast
 import json
+import re
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, is_dataclass
@@ -360,6 +361,32 @@ def check_test_vectors(factory: Factory, vectors: Mapping[str, Any] | None) -> C
         problems += [f"{v.get('name', i)}: {e}" for e in errs]
     return CheckResult("test_vectors", not problems,
                        "; ".join(problems[:10]) or f"{len(items)} vectors reproduce")
+
+
+# ── agent PR path rule ─────────────────────────────────────────────────────────
+
+PROTECTED_PACKAGES = frozenset({"alt_swing_01", "d2_balanced_trend"})
+_PATTERNS = (re.compile(r"^app/strategies/([a-z][a-z0-9_]*)/.+$"),
+             re.compile(r"^tests/strategies/([a-z][a-z0-9_]*)/.+$"))
+
+
+def strategy_package(files: Sequence[str]) -> tuple[str | None, list[str]]:
+    """The single strategy package the files belong to, or problems."""
+    if not files:
+        return None, ["the PR changes no files"]
+    problems, ids = [], set()
+    for f in files:
+        m = next((p.match(f) for p in _PATTERNS if p.match(f)), None)
+        if m is None:
+            problems.append(f"{f}: outside app/strategies/<id>/ and tests/strategies/<id>/")
+            continue
+        ids.add(m.group(1))
+    if len(ids) > 1:
+        problems.append(f"more than one strategy package: {sorted(ids)}")
+    protected = ids & PROTECTED_PACKAGES
+    if protected:
+        problems.append(f"reference strategies are human-only: {sorted(protected)}")
+    return (ids.pop() if len(ids) == 1 and not problems else None), problems
 
 
 # ── all ───────────────────────────────────────────────────────────────────────
