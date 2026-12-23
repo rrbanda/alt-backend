@@ -79,6 +79,8 @@ class Panel:
     last_row: np.ndarray                     # last row with a bar, per column (-1 if none)
     # column → {row: cash dividend per split-adjusted share, on the ex-date row}
     dividends: dict[int, dict[int, float]] = field(default_factory=dict)
+    # non-stock symbols (e.g. ETFs a strategy trades) included as columns, never in a stock universe
+    instruments: tuple[str, ...] = ()
     report: dict[str, object] = field(default_factory=dict)
 
 
@@ -198,16 +200,18 @@ def total_returns(adj: pd.DataFrame, dividends: pd.DataFrame,
 
 
 def stock_dividends(path: Path, symbols: list[str], dates: pd.DatetimeIndex,
-                    adj_close: np.ndarray, raw_close: np.ndarray) -> dict[int, dict[int, float]]:
+                    adj_close: np.ndarray, raw_close: np.ndarray,
+                    extra: Path | None = None) -> dict[int, dict[int, float]]:
     """Cash dividends per split-adjusted share, keyed by column and ex-date row.
 
     Alpaca rates are per share on the ex-date. The panel's share counts are split-adjusted,
     so each rate is scaled by adjusted/unadjusted close on that row. An alias ``SYM~cutoff``
     takes ``SYM``'s dividends up to its cutoff.
     """
-    if not path.exists():
+    frames = [pd.read_parquet(f) for f in (path, extra) if f is not None and f.exists()]
+    if not frames:
         return {}
-    div = pd.read_parquet(path)
+    div = pd.concat(frames, ignore_index=True).drop_duplicates(["symbol", "ex_date", "rate"])
     div["ex_date"] = pd.to_datetime(div["ex_date"])
     by_symbol = {s: g for s, g in div.groupby("symbol")}
     row_of = {d: i for i, d in enumerate(dates)}
@@ -244,7 +248,8 @@ def _pivot(df: pd.DataFrame, value: str, dates: pd.DatetimeIndex,
     return out
 
 
-def build_panel(base_dir: Path, swing_dir: Path, rules: SwingRules) -> Panel:
+def build_panel(base_dir: Path, swing_dir: Path, rules: SwingRules,
+                instruments: tuple[str, ...] = ()) -> Panel:
     """Load, clean and align everything the simulator needs (see module docstring)."""
     assets = pd.read_parquet(base_dir / "assets.parquet")
     etfs = set(assets.loc[assets["is_etf"].astype(bool), "symbol"])
@@ -269,6 +274,8 @@ def build_panel(base_dir: Path, swing_dir: Path, rules: SwingRules) -> Panel:
     stocks = stocks[stocks["symbol"].isin(keep)]
     dups = duplicate_series(stocks)
     stocks = stocks[~stocks["symbol"].isin(dups)]
+    extra = adj[adj["symbol"].isin(instruments)]
+    stocks = pd.concat([stocks[~stocks["symbol"].isin(instruments)], extra], ignore_index=True)
     stocks = stocks[stocks["date"].isin(dates)]
     raw = raw[raw["symbol"].isin(stocks["symbol"].unique()) & raw["date"].isin(dates)]
 
@@ -293,5 +300,7 @@ def build_panel(base_dir: Path, swing_dir: Path, rules: SwingRules) -> Panel:
                  raw_close=raw_close, spy_close=spy_close, benchmark_returns=bench,
                  split_sessions=split_rows(mats["close"], raw_close), last_row=last_row,
                  dividends=stock_dividends(swing_dir / "stock_dividends.parquet", symbols, dates,
-                                           mats["close"], raw_close),
+                                           mats["close"], raw_close,
+                                           extra=swing_dir / "dividends.parquet"),
+                 instruments=tuple(s for s in instruments if s in symbols),
                  report=report)
