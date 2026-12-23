@@ -11,5 +11,5 @@ RUN pip install --no-cache-dir '.[backtest]' \
  && rm -rf /build
 WORKDIR /work
 USER 65534:65534
-ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 GPG_KEY=
 # The host passes the command: python -IB /work/scripts/strategy_sandbox.py --job ... --out ...

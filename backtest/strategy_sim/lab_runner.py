@@ -250,8 +250,8 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({k: doc.get(k) for k in ("trial_id", "status", "reason")}, indent=1))
         print(json.dumps((doc.get("result") or {}).get("checks"), indent=1))
         return 0
-    client = LabClient(os.environ.get("ALT_AGI_URL", "http://127.0.0.1:8090"),
-                       os.environ.get("ALT_AGI_LAB_TOKEN", ""))
+    client = LabClient(os.environ.get("ALT_AGI_API_URL", "http://localhost:8090"),
+                       os.environ.get("ALT_AGI_EXPERIMENT_RUNNER_TOKEN", ""))
     once(cfg, client)
     return 0
 
