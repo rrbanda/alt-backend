@@ -17,6 +17,16 @@ Deployed from the private deploy repo rrbanda/alt-infra (`ansible/deploy.yml`).
 
 ---
 
+## ALT-SWING-01 — Regime-gated relative-strength swing (RESEARCH, FAILED G1 2026-12-23)
+
+- **Status:** never traded. The pre-registered history test failed in development (alt-data
+  `T-2026-12-23-swing-relative-strength`, F-0009); the holdout is unopened.
+- **Code:** `app/swing/` is a pure rule core; `backtest/swing/` holds the survivorship-v4 panel,
+  simulator and metrics; trials run through `scripts/swing_trial.py`.
+- **Next life:** this code becomes the primitives and simulator of the Strategy SDK (ADR-010).
+
+---
+
 ## ALT-MOM-01 — Momentum Breakout (REMOVED 2026-12-17)
 
 ALT-MOM-01 was a swing-style end-of-day momentum strategy. It was never part of the
