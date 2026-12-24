@@ -33,7 +33,13 @@ import httpx
 import yaml
 
 from backtest.strategy_sim.simulator import BASE_COSTS, STRESS_COSTS
-from backtest.strategy_sim.trial import DEV_WINDOW, HOLDOUT_WINDOW, TEMPLATES, global_trials
+from backtest.strategy_sim.trial import (
+    DEV_WINDOW,
+    HOLDOUT_WINDOW,
+    TEMPLATES,
+    global_trials,
+    recorded_lab_specs,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 SDK_MODULES = ("indicators", "screens", "sizing")
@@ -120,6 +126,7 @@ def build_catalog(alt_data: Path) -> dict[str, Any]:
                          "development passes",
         },
         "global_trials": {"n_trials": g.n_trials, "development_sharpes": list(g.sharpe_values),
+                          "recorded_lab_specs": recorded_lab_specs(alt_data),
                           "note": "every new trial adds one; deflated Sharpe uses this n"},
         "sdk": {"building_blocks": sdk_building_blocks(), "v1_limits": list(V1_LIMITS),
                 "decisions": ["Enter", "Exit", "RaiseStop", "Rebalance"]},

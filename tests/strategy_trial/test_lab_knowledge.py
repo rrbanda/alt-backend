@@ -33,7 +33,7 @@ def test_catalog_carries_findings_costs_rules_and_trial_count(tmp_path: Path) ->
     assert c["datasets"][0]["period"]["end"] == "2026-12-18"
     assert c["cost_model"]["charged_by_trials"]["base"]["stock_side_bps"] == 15.0
     assert c["cost_model"]["charged_by_trials"]["stress"]["stock_side_bps"] == 30.0
-    assert c["global_trials"]["n_trials"] == 12
+    assert c["global_trials"]["n_trials"] == 12 and c["global_trials"]["recorded_lab_specs"] == []
     assert "beat-cash-v1" in c["trial_rules"]["templates"]
     names = {b["name"] for b in c["sdk"]["building_blocks"]}
     assert "app.strategy_sdk.screens.above_sma" in names
@@ -61,3 +61,11 @@ def test_publish_puts_with_the_runner_token(tmp_path: Path) -> None:
     assert seen[0].method == "PUT" and seen[0].url.path == "/v1/lab/knowledge"
     assert seen[0].headers["Authorization"] == "Bearer tok"
     assert json.loads(seen[0].content)["version"] == catalog["version"]
+
+
+def test_recorded_lab_specs_come_from_trial_provenance(tmp_path: Path) -> None:
+    root = _alt_data(tmp_path)
+    (root / "trials" / "T-lab").mkdir()
+    (root / "trials" / "T-lab" / "trial.yaml").write_text(
+        "arms: [{name: A, change: x}]\nprovenance: {dataset: d, code_commit: c, lab_spec_id: spec_ab12}\n")
+    assert lk.build_catalog(root)["global_trials"]["recorded_lab_specs"] == ["spec_ab12"]
