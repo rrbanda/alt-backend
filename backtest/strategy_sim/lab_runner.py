@@ -1,5 +1,6 @@
 """Host-side Strategy Lab trial runner (ADR-010 §4): claim → pinned checkout → sandbox → post.
 
+    python -m backtest.strategy_sim.lab_runner handoff     # issues for approved specs; gated PR commits
     python -m backtest.strategy_sim.lab_runner once        # claim and run at most one trial
     python -m backtest.strategy_sim.lab_runner local --commit <sha> --package <pkg> \\
         --step development                                  # no alt-agi: run and print
@@ -52,6 +53,8 @@ class Config:
     alt_data: Path                 # alt-data checkout (global trial count)
     state_dir: Path                # this host's trial records
     image: str = "localhost/alt-backend-sandbox:latest"
+    remote: str = "origin"         # where PR commits are fetched from (a pinned mirror's GitHub remote)
+    base: str = "origin/main"      # what the path gate diffs against (the latest alt-backend main)
     podman: str = "podman"
     memory: str = "6g"
     cpus: str = "2"
@@ -69,6 +72,8 @@ class Config:
             alt_data=Path(env("ALT_DATA_DIR", str(home / "workspace/alt-data"))),
             state_dir=Path(env("LAB_RUNNER_STATE", str(home / ".altoguarda/lab-trials"))),
             image=env("LAB_SANDBOX_IMAGE", "localhost/alt-backend-sandbox:latest"),
+            remote=env("LAB_RUNNER_REMOTE", "origin"),
+            base=env("LAB_RUNNER_BASE", "origin/main"),
         )
 
 
@@ -87,7 +92,7 @@ def checkout(cfg: Config, commit: str, dest: Path, run: Runner = _default_run) -
     if len(commit) != 40 or any(c not in "0123456789abcdef" for c in commit):
         raise RunnerRefused(f"commit must be a full 40-hex sha, got {commit!r}")
     git = ["git", "-C", str(cfg.repo)]
-    run([*git, "fetch", "--quiet", "origin", commit], 300)
+    run([*git, "fetch", "--quiet", cfg.remote, f"+refs/heads/main:refs/remotes/{cfg.remote}/main", commit], 300)
     r = run([*git, "worktree", "add", "--detach", str(dest), commit], 300)
     if r.returncode != 0:
         raise RunnerRefused(f"worktree add failed: {r.stderr.strip()[:300]}")
@@ -125,9 +130,13 @@ def build_job(cfg: Config, claim: dict[str, Any]) -> dict[str, Any]:
     job["job_id"] = claim["trial_id"]
     if claim["step"] == "development":
         g = global_trials(cfg.alt_data)
-        job["global_trials"] = {"n_trials": g.n_trials, "sharpe_values": list(g.sharpe_values)}
+        # alt-agi's count adds the specs approved since the catalog was published (pre-registered,
+        # not yet recorded in alt-data); never use fewer trials than either source knows
+        claimed = int((claim.get("global_trials") or {}).get("n_trials") or 0)
+        job["global_trials"] = {"n_trials": max(g.n_trials, claimed),
+                                "sharpe_values": list(g.sharpe_values)}
     else:
-        own = cfg.state_dir / _safe(claim["trial_id"]) / "development.json"
+        own = _record_dir(cfg, claim) / "development.json"
         if not own.exists():
             raise RunnerRefused("holdout refused: this host has no development result")
         job["development_result"] = json.loads(own.read_text()).get("result")
@@ -153,8 +162,13 @@ def _safe(trial_id: str) -> str:
     return quote(str(trial_id), safe="-_.")
 
 
+def _record_dir(cfg: Config, claim: dict[str, Any]) -> Path:
+    """This host's record of one spec's trial steps (development and holdout share it)."""
+    return cfg.state_dir / _safe(str(claim.get("spec_id") or claim["trial_id"]))
+
+
 def run_trial(cfg: Config, claim: dict[str, Any], run: Runner = _default_run,
-              base: str = "origin/main") -> dict[str, Any]:
+              base: str | None = None) -> dict[str, Any]:
     """Steps 2–5 for one claim; returns the result document (also kept under state_dir)."""
     package = str(claim.get("package") or "")
     with tempfile.TemporaryDirectory(prefix="lab-trial-") as tmp:
@@ -165,7 +179,7 @@ def run_trial(cfg: Config, claim: dict[str, Any], run: Runner = _default_run,
         out_dir.chmod(0o777)                       # the container runs as nobody
         checkout(cfg, str(claim.get("commit", "")), worktree, run)
         try:
-            static_gates(cfg, worktree, package, base=base, run=run)
+            static_gates(cfg, worktree, package, base=base or cfg.base, run=run)
             (job_dir / "job.json").write_text(json.dumps(build_job(cfg, claim)))
             proc = run(sandbox_command(cfg, worktree, job_dir, out_dir), cfg.timeout_s)
             result_file = out_dir / "result.json"
@@ -179,7 +193,7 @@ def run_trial(cfg: Config, claim: dict[str, Any], run: Runner = _default_run,
             remove_checkout(cfg, worktree, run)
     doc.update({"trial_id": claim["trial_id"], "commit": claim.get("commit"),
                 "package": package, "step": claim.get("step")})
-    record = cfg.state_dir / _safe(claim["trial_id"])
+    record = _record_dir(cfg, claim)
     record.mkdir(parents=True, exist_ok=True)
     (record / f"{claim['step']}.json").write_text(json.dumps(doc, indent=1, default=str))
     return doc
@@ -206,6 +220,20 @@ class LabClient:
         body: dict[str, Any] = r.json()
         return body
 
+    def specs(self) -> list[dict[str, Any]]:
+        r = self._http.get("/v1/lab/specs")
+        r.raise_for_status()
+        out: list[dict[str, Any]] = r.json().get("specs") or []
+        return out
+
+    def set_issue(self, spec_id: str, issue_url: str) -> None:
+        self._http.post(f"/v1/lab/specs/{_safe(spec_id)}/issue",
+                        json={"issue_url": issue_url}).raise_for_status()
+
+    def set_build(self, spec_id: str, commit: str, pr_url: str) -> None:
+        self._http.post(f"/v1/lab/specs/{_safe(spec_id)}/build",
+                        json={"commit": commit, "pr_url": pr_url}).raise_for_status()
+
     def post_result(self, trial_id: str, lease_id: str, doc: dict[str, Any]) -> None:
         r = self._http.post(f"/v1/lab/trials/{_safe(trial_id)}/results",
                             json={"lease_id": lease_id, "result": doc})
@@ -229,17 +257,18 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("once")
+    sub.add_parser("handoff", help="file agent-strategy issues and register gated PR commits")
     loc = sub.add_parser("local")
     loc.add_argument("--commit", required=True)
     loc.add_argument("--package", required=True)
     loc.add_argument("--step", choices=["development", "holdout"], default="development")
     loc.add_argument("--template", default="beat-cash-v1")
     loc.add_argument("--trial-id", default=None)
-    loc.add_argument("--base", default="origin/main", help="what the path gate diffs against")
+    loc.add_argument("--base", default=None, help="what the path gate diffs against (default LAB_RUNNER_BASE)")
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
     cfg = Config.from_env()
-    if shutil.which(cfg.podman) is None:
+    if args.cmd != "handoff" and shutil.which(cfg.podman) is None:
         logger.error("%s not found", cfg.podman)
         return 1
     if args.cmd == "local":
@@ -252,6 +281,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     client = LabClient(os.environ.get("ALT_AGI_API_URL", "http://localhost:8090"),
                        os.environ.get("ALT_AGI_EXPERIMENT_RUNNER_TOKEN", ""))
+    if args.cmd == "handoff":
+        from backtest.strategy_sim.lab_handoff import GitHubCli, handoff
+
+        repo = os.environ.get("LAB_STRATEGY_REPO", "rrbanda/alt-backend")
+        print(json.dumps(handoff(client, GitHubCli(repo))))
+        return 0
     once(cfg, client)
     return 0
 

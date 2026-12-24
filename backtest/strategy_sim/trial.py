@@ -120,6 +120,17 @@ def _is_benchmark(arm: Mapping[str, Any]) -> bool:
         str(arm.get("change", "")).lower().startswith("benchmark")
 
 
+def recorded_lab_specs(alt_data: Path) -> list[str]:
+    """alt-agi lab spec ids whose trials alt-data already records (``provenance.lab_spec_id``)."""
+    out = []
+    for f in sorted((alt_data / "trials").glob("*/trial.yaml")):
+        doc = yaml.safe_load(f.read_text()) or {}
+        spec_id = (doc.get("provenance") or {}).get("lab_spec_id")
+        if spec_id:
+            out.append(str(spec_id))
+    return sorted(set(out))
+
+
 def global_trials(alt_data: Path, extra: int = 1) -> GlobalTrials:
     """Count every recorded hypothesis arm (or ``trials_counted``) and collect their
     development Sharpes. Benchmark arms (``B_*``, "benchmark ...") are not hypotheses."""
@@ -236,7 +247,8 @@ def _brief(run: Mapping[str, Any]) -> dict[str, Any]:
 
 def trial_record(trial_id: str, family: str, hypothesis: str, change: str, concluded: str,
                  code_commit: str, dataset: str, development: Mapping[str, Any],
-                 holdout: Mapping[str, Any] | None = None) -> dict[str, Any]:
+                 holdout: Mapping[str, Any] | None = None,
+                 lab_spec_id: str | None = None) -> dict[str, Any]:
     """An alt-data trial record (``schemas/trial.schema.json``)."""
     t = development["template"]
     results: dict[str, Any] = {
@@ -264,6 +276,7 @@ def trial_record(trial_id: str, family: str, hypothesis: str, change: str, concl
         },
         "provenance": {"dataset": dataset, "code_commit": code_commit,
                        "strategy_digest": development["strategy_digest"],
+                       "lab_spec_id": lab_spec_id,
                        "engine_digest": None, "calibration": None,
                        "fidelity_suite_passed": None},
         "deflated_sharpe_inputs": {"n_trials": development["n_trials"],
