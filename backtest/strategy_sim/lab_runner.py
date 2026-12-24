@@ -53,6 +53,8 @@ class Config:
     alt_data: Path                 # alt-data checkout (global trial count)
     state_dir: Path                # this host's trial records
     image: str = "localhost/alt-backend-sandbox:latest"
+    remote: str = "origin"         # where PR commits are fetched from (a pinned mirror's GitHub remote)
+    base: str = "origin/main"      # what the path gate diffs against (the latest alt-backend main)
     podman: str = "podman"
     memory: str = "6g"
     cpus: str = "2"
@@ -70,6 +72,8 @@ class Config:
             alt_data=Path(env("ALT_DATA_DIR", str(home / "workspace/alt-data"))),
             state_dir=Path(env("LAB_RUNNER_STATE", str(home / ".altoguarda/lab-trials"))),
             image=env("LAB_SANDBOX_IMAGE", "localhost/alt-backend-sandbox:latest"),
+            remote=env("LAB_RUNNER_REMOTE", "origin"),
+            base=env("LAB_RUNNER_BASE", "origin/main"),
         )
 
 
@@ -88,7 +92,7 @@ def checkout(cfg: Config, commit: str, dest: Path, run: Runner = _default_run) -
     if len(commit) != 40 or any(c not in "0123456789abcdef" for c in commit):
         raise RunnerRefused(f"commit must be a full 40-hex sha, got {commit!r}")
     git = ["git", "-C", str(cfg.repo)]
-    run([*git, "fetch", "--quiet", "origin", commit], 300)
+    run([*git, "fetch", "--quiet", cfg.remote, f"+refs/heads/main:refs/remotes/{cfg.remote}/main", commit], 300)
     r = run([*git, "worktree", "add", "--detach", str(dest), commit], 300)
     if r.returncode != 0:
         raise RunnerRefused(f"worktree add failed: {r.stderr.strip()[:300]}")
@@ -164,7 +168,7 @@ def _record_dir(cfg: Config, claim: dict[str, Any]) -> Path:
 
 
 def run_trial(cfg: Config, claim: dict[str, Any], run: Runner = _default_run,
-              base: str = "origin/main") -> dict[str, Any]:
+              base: str | None = None) -> dict[str, Any]:
     """Steps 2–5 for one claim; returns the result document (also kept under state_dir)."""
     package = str(claim.get("package") or "")
     with tempfile.TemporaryDirectory(prefix="lab-trial-") as tmp:
@@ -175,7 +179,7 @@ def run_trial(cfg: Config, claim: dict[str, Any], run: Runner = _default_run,
         out_dir.chmod(0o777)                       # the container runs as nobody
         checkout(cfg, str(claim.get("commit", "")), worktree, run)
         try:
-            static_gates(cfg, worktree, package, base=base, run=run)
+            static_gates(cfg, worktree, package, base=base or cfg.base, run=run)
             (job_dir / "job.json").write_text(json.dumps(build_job(cfg, claim)))
             proc = run(sandbox_command(cfg, worktree, job_dir, out_dir), cfg.timeout_s)
             result_file = out_dir / "result.json"
@@ -260,7 +264,7 @@ def main(argv: list[str] | None = None) -> int:
     loc.add_argument("--step", choices=["development", "holdout"], default="development")
     loc.add_argument("--template", default="beat-cash-v1")
     loc.add_argument("--trial-id", default=None)
-    loc.add_argument("--base", default="origin/main", help="what the path gate diffs against")
+    loc.add_argument("--base", default=None, help="what the path gate diffs against (default LAB_RUNNER_BASE)")
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
     cfg = Config.from_env()
